@@ -3,7 +3,7 @@ mod push;
 mod push_tests;
 #[cfg(test)]
 mod state_tests;
-mod store;
+pub(crate) mod store;
 mod watch;
 #[cfg(test)]
 mod watch_tests;

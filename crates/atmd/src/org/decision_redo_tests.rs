@@ -67,6 +67,7 @@ fn start(
         health: status,
         committed,
         reads: Some(crate::org::watch::ReadAccess {
+            notice_attempts: Default::default(),
             reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
         }),
     };
@@ -91,7 +92,7 @@ fn notes(state: &OrgState) -> Vec<MessageContent> {
     state
         .messages()
         .filter(|m| m.content.body.starts_with("Task t14 needs redo"))
-        .map(|m| m.content.clone())
+        .map(|m| m.content.to_local().unwrap())
         .collect()
 }
 

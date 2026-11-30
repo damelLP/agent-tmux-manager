@@ -261,12 +261,12 @@ fn post_row(
                     .map(|(step, decision)| post_decision(step, decision)),
             }
         }
-        ChannelPost::Legacy(message) => PostRow {
+        ChannelPost::Legacy(message, author) => PostRow {
             id: message.id,
             channel: channel.clone(),
             thread: None,
             also_in_chat: false,
-            author: message.content.from.clone(),
+            author: author.clone(),
             session_id: None,
             session_started: None,
             kind: message.content.kind,
@@ -353,13 +353,14 @@ pub(super) async fn seen(
         ));
     }
     let committed = org
-        .execute(
+        .execute_as(
             OrgCommand::Channel(ChannelCommand::Seen {
                 channel: p.channel.clone(),
                 reader,
                 through: p.through,
             }),
             now,
+            caller,
         )
         .await
         .map_err(org_error)?;

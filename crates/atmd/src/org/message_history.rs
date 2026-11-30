@@ -40,7 +40,7 @@
 //! or retain an unknown-outcome hold. Never roll back a successful evidence arm.
 
 use super::{message_evidence::AttemptScope, messages::MessageError};
-use crate::control::reservation::PaneId;
+use crate::{control::reservation::PaneId, eventlog::OrgSequence};
 use atm_core::{
     DialogState, Harness, InputState, ScreenFacts, SessionId, SessionStatus, TurnState,
 };
@@ -323,6 +323,14 @@ impl RecipientHistory {
     }
 }
 
+/// A closed source can explain the editor without authorizing a retract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClosedReference {
+    StartLine,
+    Proven,
+    Manual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OriginalAttemptExit {
     attempt_seq: u64,
@@ -490,7 +498,11 @@ fn named_agent(event: &OrgEvent) -> Option<&AgentId> {
         | OrgEvent::AgentStuck { agent_id, .. }
         | OrgEvent::AgentDown { agent_id, .. } => Some(agent_id),
         OrgEvent::ProjectRegistered { .. }
+        | OrgEvent::PaneReleased { .. }
+        | OrgEvent::PaneServerRetired(_)
+        | OrgEvent::PaneRebindVerified(_)
         | OrgEvent::MessageSent(_)
+        | OrgEvent::PeerMessageReceived(_)
         | OrgEvent::MessageDeliveryAttempted { .. }
         | OrgEvent::MessageDelivered { .. }
         | OrgEvent::MessageDeliveryFailed { .. }
@@ -517,9 +529,10 @@ fn named_agent(event: &OrgEvent) -> Option<&AgentId> {
         | OrgEvent::DecisionOverruled(_)
         | OrgEvent::DecisionExpired { .. }
         | OrgEvent::DecisionWithdrawn(_)
-        // Audits of a handover: they name an agent and change nothing in it.
+        // Audits name an agent but do not change delivery continuity.
         | OrgEvent::AgentSaveRequested { .. }
         | OrgEvent::AgentSaved { .. }
+        | OrgEvent::AgentModelChanged(_)
         // Owner policy changes no agent's continuity.
         | OrgEvent::OwnerAway(_)
         | OrgEvent::OwnerBack(_)
@@ -531,7 +544,11 @@ fn named_agent(event: &OrgEvent) -> Option<&AgentId> {
         | OrgEvent::ChannelSeen(_)
         | OrgEvent::ChannelPostEdited(_)
         | OrgEvent::ChannelPostRemoved(_)
-        | OrgEvent::ChannelReacted(_) => None,
+        | OrgEvent::ChannelReacted(_)
+        // Peer registrations never change a local agent's continuity.
+        | OrgEvent::JournalIncarnationSet { .. }
+        | OrgEvent::PeerBound(_)
+        | OrgEvent::PeerSeatsInstalled(_) => None,
     }
 }
 
@@ -565,6 +582,7 @@ fn agent_facts(agent: &Agent) -> AgentFacts {
 pub struct MessageHistory {
     state: Arc<OrgState>,
     cursor: u64,
+    sequence: OrgSequence,
     startup_high_water: u64,
     recovery_time: DateTime<Utc>,
     policy: DeliveryPolicy,
@@ -583,9 +601,24 @@ impl MessageHistory {
         recovery_time: DateTime<Utc>,
         policy: DeliveryPolicy,
     ) -> Self {
+        Self::with_sequence(
+            OrgSequence::default(),
+            startup_high_water,
+            recovery_time,
+            policy,
+        )
+    }
+
+    pub(super) fn with_sequence(
+        sequence: OrgSequence,
+        startup_high_water: u64,
+        recovery_time: DateTime<Utc>,
+        policy: DeliveryPolicy,
+    ) -> Self {
         Self {
             state: Arc::new(OrgState::default()),
             cursor: 0,
+            sequence,
             startup_high_water,
             recovery_time,
             policy,
@@ -637,6 +670,39 @@ impl MessageHistory {
             .get(recipient)
             .and_then(|h| h.last_attempted);
         Ok(id.and_then(|id| self.state.message(&id)).cloned())
+    }
+
+    /// Replay reconstructs the binding, never the executor's input certainties.
+    fn closed_reference(&self, recipient: &AgentId, id: MessageId) -> Option<ClosedReference> {
+        let message = self.state.message(&id)?;
+        if self.recipients.get(recipient)?.last_attempted != Some(id)
+            || message.status != DeliveryStatus::Failed
+            || self.state.agent(recipient)?.pane.as_deref()? != message.last_attempt.as_ref()?.pane
+        {
+            return None;
+        }
+        if super::start_line::is_start_line(&message.content) {
+            return Some(ClosedReference::StartLine);
+        }
+        let track = self.messages.get(&id)?;
+        // ReadMessages commits this cancellation before the separate read event.
+        let ack_cancelled = message.failure.as_deref().is_some_and(|reason| {
+            reason.starts_with("recipient acknowledged; automatic delivery cancelled")
+        });
+        let proven = message.read_at.is_none()
+            && !ack_cancelled
+            && !track.prior_attempt_unproven
+            && !track.recovery_used
+            && track.original_exit.is_some_and(|e| {
+                !e.cancelled
+                    && e.paste == EffectCertainty::Applied
+                    && e.enter == EffectCertainty::NotStarted
+            });
+        Some(if proven {
+            ClosedReference::Proven
+        } else {
+            ClosedReference::Manual
+        })
     }
 
     fn queue(&self, recipient: &AgentId) -> Queue {
@@ -978,6 +1044,10 @@ impl MessageHistory {
             let moved = before
                 .as_ref()
                 .is_none_or(|old| (&old.1, &old.2, &old.3) != (&after.1, &after.2, &after.3));
+            // A committed adoption starts a new binding even if it reuses both IDs.
+            if moved || matches!(event, OrgEvent::AgentAdopted { .. }) {
+                history.last_attempted = None;
+            }
             if moved {
                 history.lose(after.0, at);
                 // A paste time is kept only while some agent holds its pane.
@@ -1007,7 +1077,7 @@ impl MessageHistory {
             }
         }
         let id = match event {
-            OrgEvent::MessageSent(_) => MessageId::new(seq),
+            OrgEvent::MessageSent(_) | OrgEvent::PeerMessageReceived(_) => MessageId::new(seq),
             OrgEvent::MessageDeliveryAttempted { message_id, .. }
             | OrgEvent::MessageDelivered { message_id, .. }
             | OrgEvent::MessageDeliveryFailed { message_id, .. } => *message_id,
@@ -1044,11 +1114,11 @@ impl MessageHistory {
                 history.start_first = None;
             } else if is_open
                 && history.start_first.is_none()
-                && matches!(event, OrgEvent::MessageSent(content) if super::start_line::is_start_line(content))
-                && self
-                    .state
-                    .agent(recipient)
-                    .is_some_and(|agent| agent.status == AgentStatus::Clearing)
+                && matches!(event, OrgEvent::MessageSent(content) if match self.state.agent(recipient).map(|a| a.status) {
+                    Some(AgentStatus::Clearing) => super::start_line::is_start_line(content),
+                    Some(AgentStatus::Starting) => super::start_line::is_resume_line(content),
+                    _ => false,
+                })
             {
                 history.start_first = Some(id);
             }
@@ -1116,10 +1186,10 @@ impl MessageHistory {
         }
         match update {
             HistoryUpdate::Applied { seq, at, event } => {
-                if seq <= self.cursor {
+                if self.sequence.contains(seq) && seq <= self.cursor {
                     return Ok(());
                 }
-                if self.cursor.checked_add(1) != Some(seq) {
+                if self.sequence.expected_next(self.cursor) != Some(seq) {
                     return Err(MessageError::Conflict(
                         "message history sequence gap".into(),
                     ));
@@ -1495,6 +1565,7 @@ enum HistoryBackend {
     Live {
         state: Box<Mutex<MessageHistory>>,
         cursor: watch::Sender<u64>,
+        sequence: OrgSequence,
     },
 }
 
@@ -1521,16 +1592,32 @@ impl MessageHistoryHandle {
         recovery_time: DateTime<Utc>,
         policy: DeliveryPolicy,
     ) -> Result<Self, MessageError> {
-        Ok(Self {
+        Ok(Self::with_sequence(
+            OrgSequence::default(),
+            startup_high_water,
+            recovery_time,
+            policy,
+        ))
+    }
+
+    pub(crate) fn with_sequence(
+        sequence: OrgSequence,
+        startup_high_water: u64,
+        recovery_time: DateTime<Utc>,
+        policy: DeliveryPolicy,
+    ) -> Self {
+        Self {
             inner: Arc::new(HistoryBackend::Live {
-                state: Box::new(Mutex::new(MessageHistory::new(
+                state: Box::new(Mutex::new(MessageHistory::with_sequence(
+                    sequence,
                     startup_high_water,
                     recovery_time,
                     policy,
                 ))),
                 cursor: watch::channel(0).0,
+                sequence,
             }),
-        })
+        }
     }
 
     /// Wait for the sole watch writer's fold. B bounds this by its work deadline;
@@ -1538,7 +1625,14 @@ impl MessageHistoryHandle {
     pub async fn folded(&self, seq: u64) -> Result<(), MessageError> {
         match self.inner.as_ref() {
             HistoryBackend::Disabled(reason) => Err(MessageError::Unavailable(reason.clone())),
-            HistoryBackend::Live { cursor, .. } => {
+            HistoryBackend::Live {
+                cursor, sequence, ..
+            } => {
+                if seq != 0 && !sequence.contains(seq) {
+                    return Err(MessageError::Conflict(format!(
+                        "sequence {seq} is outside the organisation journal"
+                    )));
+                }
                 let mut receiver = cursor.subscribe();
                 receiver
                     .wait_for(|cursor| *cursor >= seq)
@@ -1586,6 +1680,19 @@ impl MessageHistoryHandle {
             HistoryBackend::Disabled(reason) => Err(MessageError::Unavailable(reason.clone())),
             HistoryBackend::Live { state, .. } => history_state(state)?.last_attempted(recipient),
         }
+    }
+
+    /// Check the source again after capture. Replay reconstructs its binding,
+    /// but never the original executor's proof that only its paste landed.
+    pub(super) fn closed_reference(
+        &self,
+        recipient: &AgentId,
+        id: MessageId,
+    ) -> Result<Option<ClosedReference>, MessageError> {
+        let HistoryBackend::Live { state, .. } = self.inner.as_ref() else {
+            return Ok(None);
+        };
+        Ok(history_state(state)?.closed_reference(recipient, id))
     }
 
     /// Read-only retained-facts query; S5 must supply every fresh input guard.
@@ -1659,7 +1766,7 @@ impl MessageHistoryHandle {
     pub fn record(&self, update: HistoryUpdate, now: DateTime<Utc>) -> Result<(), MessageError> {
         match self.inner.as_ref() {
             HistoryBackend::Disabled(reason) => Err(MessageError::Unavailable(reason.clone())),
-            HistoryBackend::Live { state, cursor } => {
+            HistoryBackend::Live { state, cursor, .. } => {
                 let mut state = history_state(state)?;
                 state.record(update, now)?;
                 cursor.send_replace(state.cursor());

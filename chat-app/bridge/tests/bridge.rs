@@ -222,6 +222,45 @@ async fn health_requires_login_before_dial() {
 }
 
 #[tokio::test]
+async fn shell_aliases_deny_framing_without_changing_other_assets() {
+    guard(async {
+        let rig = Rig::new();
+        let web = rig.path("web");
+        fs::create_dir(&web).unwrap();
+        fs::write(
+            web.join("index.html"),
+            "<!doctype html><title>Shell</title>",
+        )
+        .unwrap();
+        fs::write(
+            web.join("other.html"),
+            "<!doctype html><title>Separate page</title>",
+        )
+        .unwrap();
+        let bridge = rig
+            .bridge_with(&rig.path("daemon.sock"), &[Path::new("--page-dir"), &web])
+            .await;
+        let policy = format!("frame-ancestors 'none'; frame-src {ORIGIN}/dashboard/pages/");
+        for method in ["GET", "HEAD"] {
+            for path in ["/", "/index.html"] {
+                let (head, _) = bridge.http(method, path, &[OWNER]).await;
+                assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+                let policies: Vec<_> = head
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("content-security-policy: "))
+                    .collect();
+                assert_eq!(policies, [policy.as_str()], "{method} {path}: {head}");
+            }
+        }
+        let (head, _) = bridge.http("GET", "/other.html", &[OWNER]).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(!head.contains("content-security-policy:"), "{head}");
+        bridge.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn identity_required_for_get_and_upgrade() {
     guard(async {
         let rig = Rig::new();
@@ -823,6 +862,58 @@ fn serve_directory(rig: &Rig, name: &str) -> PathBuf {
     let root = rig.path(name);
     fs::create_dir_all(&root).unwrap();
     root.canonicalize().unwrap()
+}
+
+// The sender's snapshot uses the existing shared-root route. A dot prefix in
+// the root's own spelling does not authorize the unrelated source tree.
+#[tokio::test]
+async fn dotted_data_home_share_serves_only_the_markdown_snapshot() {
+    guard(async {
+        let rig = Rig::new();
+        let shared = serve_directory(&rig, "home/.local/share/atm-chat/shared");
+        let store = rig.path("home/.local/share/atm-chat/files");
+        let private = serve_directory(&rig, "home/.config/private");
+        let original = private.join("notes.md");
+        fs::write(&original, "# Shared report\n").unwrap();
+        let parent = shared.join("1700000000000-1234abcd");
+        fs::create_dir(&parent).unwrap();
+        let copy = parent.join("notes.md");
+        fs::copy(&original, &copy).unwrap();
+        fs::write(parent.join(".partial"), "incomplete").unwrap();
+        let bridge = rig
+            .bridge_with(
+                &rig.path("unused.sock"),
+                &[
+                    Path::new("--files-dir"),
+                    &store,
+                    Path::new("--serve-root"),
+                    &shared,
+                ],
+            )
+            .await;
+        for unserved in [original, private, parent.join(".partial")] {
+            assert_file_error(
+                bridge
+                    .file_http("GET", &file_query(&unserved), &[LOGIN_HEADER], &[], false)
+                    .await,
+                "GET",
+                403,
+                "path",
+            );
+        }
+        let (head, bytes) = bridge
+            .file_http("GET", &file_query(&copy), &[LOGIN_HEADER], &[], false)
+            .await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(
+            head.contains("content-type: text/plain; charset=utf-8"),
+            "{head}"
+        );
+        assert!(head.contains("cache-control: no-store"), "{head}");
+        assert_eq!(bytes, b"# Shared report\n");
+        bridge.stop().await;
+    })
+    .await;
 }
 
 #[tokio::test]

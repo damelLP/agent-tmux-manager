@@ -29,11 +29,15 @@ pub(crate) async fn load(dir: Option<PathBuf>) -> Result<Assets> {
         .context("loading chat assets timed out")??
 }
 
+pub(crate) fn default_dir() -> std::io::Result<PathBuf> {
+    Ok(env::current_exe()?.with_file_name("web").join("dist"))
+}
+
 fn snapshot(dir: Option<PathBuf>) -> Result<Assets> {
     let root = match dir {
         Some(path) => path,
         None => {
-            let root = env::current_exe()?.with_file_name("web").join("dist");
+            let root = default_dir()?;
             if !root.try_exists()? {
                 let index = Bytes::from_static(include_bytes!("../assets/index.html"));
                 return Ok(Assets::from([("/index.html".into(), (HTML, index))]));

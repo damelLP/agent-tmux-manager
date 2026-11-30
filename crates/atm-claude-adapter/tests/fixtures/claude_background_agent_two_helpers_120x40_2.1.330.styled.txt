@@ -1,0 +1,41 @@
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40, sanitized.
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.330[39m                             
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · API Usage Billing[39m                   
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/fixture/xxxxxxxxxxxxxxxxx/proj[39m                  
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m   
+[38;5;174m▎[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and [39m    
+[38;5;174m▎[39m [38;5;246mprompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.[39m                      
+[38;5;174m▎[39m [38;5;246m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[39m]8;;\          
+
+[38;5;246m[48;5;237m❯ [38;5;231mgo[39m                                                                                                                    
+
+[38;5;114m[49m●[39m [1m2[0m background agents launched [38;5;246m(↓ to manage)[39m                
+   [38;5;246m├[39m [1mAgent[0m (Fixture helper task)                            
+   [38;5;246m└[39m [1mExplore[0m (Fixture search task)                          
+                                                            
+[38;5;220m●[39m [38;5;220mAuto mode can't check actions in this session. Its safety check runs on the server, and your requests go [39m             
+  [38;5;220mthrough 127.0.0.1:18457, which doesn't pass it through. Actions that need the check now ask for your approval.[39m        
+  [38;5;220mTo work without these prompts, switch permission mode with Shift+Tab. To use auto mode, ask whoever runs [39m             
+  [38;5;220m127.0.0.1:18457 to pass Claude Code's server-side safety check through: [39m                                              
+  [38;5;220mhttps://code.claude.com/docs/en/permission-modes#server-side-classifier-review[39m                                        
+                                                                                                                        
+[38;5;231m●[39m ok                                                                                                                    
+
+[38;5;246m✻[39m [38;5;246mWaiting for [1m2[0m[38;5;246m background agents to finish[39m                                                                             
+                                                                                                                        
+
+                                                                                                                        
+
+
+                                                                                                                        
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7m [0m                                                                                                                     
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m                                                                                                                        
+  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · ↓ to manage[39m                                                                    
+                                                                                                                        
+  [1m● main[0m                                                                                                                
+  [38;5;246m◯ general-purpose[39m  [38;5;246mFixture helper task[39m                                                            [38;5;246m0s · ↑ 4.8k tokens[39m  
+  [38;5;246m◯ Explore[39m          [38;5;246mFixture search task[39m                                                            [38;5;246m0s · ↑ 4.8k tokens[39m  

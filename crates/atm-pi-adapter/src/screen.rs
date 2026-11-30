@@ -11,13 +11,18 @@
 //! Historical update-notice rules require complete chrome plus every non-whitespace
 //! label glyph faint or a bold title (also captured with built-in dark/light themes),
 //! not startup-only history. Unknown notices and unexplained pasted rules still refuse.
+//! Captured: pi version not recorded (eff-build-1 %355), 2026-11-24, tmux capture-pane -p -e by org/chief.
+//! A lone matching rule at the clipped viewport edge may be excluded only if it
+//! is outside stock editor capacity and no intervening top is possible. This
+//! does not establish freshness, or change Plain capture handling.
 //!
 //! Pi has no native tool approvals, but extension/core dialogs replace the editor.
 //! Recognized select/input/editor hints and the reload box report Other with
 //! unknown input/turn. Ambiguous nested borders refuse observation.
 //! Plain capture drops trailing spaces: whitespace-only drafts can read Empty.
 //! Styled input requires `capture-pane -p -e -N`; strict decoding rejects unknown
-//! escapes, conceal and malformed input without fallback. Coordinates are ignored.
+//! escapes, conceal and malformed input without fallback. Viewport reads also
+//! require compatible cursor and pane geometry; this veto does not prove focus.
 //!
 //! Captured: pi 1.5.0, 2026-11-14, P1 private tmux 120x40 styled-N captures.
 //! One-line/multiline drafts, working/queued editors, model selector and retry
@@ -40,7 +45,9 @@
 //! process/pane identity and temporal delivery checks.
 
 mod control;
-pub use control::{observe_control_screen, CONTROL_POLICY};
+pub use control::{observe_control_screen, observe_control_viewport, CONTROL_POLICY};
+mod model;
+pub use model::{model_commands, model_picker_miss};
 
 use atm_core::styled_screen::StyledScreen;
 use atm_core::{
@@ -67,10 +74,18 @@ pub const LAUNCH_POLICY: LaunchPolicy = LaunchPolicy {
 /// Recognize complete captured layouts only; unknown never authorizes input.
 #[must_use]
 pub fn observe_screen(input: ScreenInput<'_>, cursor: Option<ScreenCursor>) -> ScreenFacts {
-    inspect(input, cursor).0
+    read(input, cursor, None).0
 }
 
-fn inspect(input: ScreenInput<'_>, cursor: Option<ScreenCursor>) -> (ScreenFacts, Option<String>) {
+type View = (Option<ScreenCursor>, u16, u16);
+type Read = (ScreenFacts, Option<String>);
+
+#[cfg(test)]
+fn inspect(input: ScreenInput<'_>, cursor: Option<ScreenCursor>) -> Read {
+    read(input, cursor, None)
+}
+
+fn read(input: ScreenInput<'_>, cursor: Option<ScreenCursor>, view: Option<View>) -> Read {
     let decoded;
     let (text, styled) = match input {
         ScreenInput::Plain(text) if cursor.is_none() => (text, None),
@@ -88,10 +103,10 @@ fn inspect(input: ScreenInput<'_>, cursor: Option<ScreenCursor>) -> (ScreenFacts
     if text.chars().any(|c| c.is_control() && c != '\n') {
         return Default::default();
     }
-    inspect_prepared(text, styled)
+    inspect_prepared(text, styled, view)
 }
 
-fn inspect_prepared(text: &str, styled: Option<&StyledScreen>) -> (ScreenFacts, Option<String>) {
+fn inspect_prepared(text: &str, styled: Option<&StyledScreen>, view: Option<View>) -> Read {
     let mut lines: Vec<_> = text
         .lines()
         .map(|line| {
@@ -102,10 +117,15 @@ fn inspect_prepared(text: &str, styled: Option<&StyledScreen>) -> (ScreenFacts, 
             }
         })
         .collect();
+    if view.is_some_and(|(_, _, height)| {
+        styled.is_none() || !text.ends_with('\n') || lines.len() != usize::from(height)
+    }) {
+        return Default::default();
+    }
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
-    editor(&lines, styled).unwrap_or_default()
+    read_editor(&lines, styled, view).unwrap_or_default()
 }
 
 /// Compare only a reconstructable active single-line draft, never history.
@@ -118,6 +138,16 @@ fn inspect_prepared(text: &str, styled: Option<&StyledScreen>) -> (ScreenFacts, 
 /// and refuse both Some(false) and None.
 #[must_use]
 pub fn staged_draft_matches(input: ScreenInput<'_>, expected: &str) -> Option<bool> {
+    staged(input, None, expected)
+}
+
+/// Like `staged_draft_matches`, but `(cursor, width, height)` may veto the match.
+#[must_use]
+pub fn staged_in_viewport(input: ScreenInput<'_>, view: View, expected: &str) -> Option<bool> {
+    staged(input, Some(view), expected)
+}
+
+fn staged(input: ScreenInput<'_>, view: Option<View>, expected: &str) -> Option<bool> {
     if !matches!(input, ScreenInput::Styled(_))
         || expected.is_empty()
         || expected.ends_with(char::is_whitespace)
@@ -125,8 +155,7 @@ pub fn staged_draft_matches(input: ScreenInput<'_>, expected: &str) -> Option<bo
     {
         return None;
     }
-    let (_, draft) = inspect(input, None);
-    let draft = draft?;
+    let draft = read(input, None, view).1?;
     Some(draft.trim_end_matches(' ') == expected)
 }
 
@@ -202,7 +231,28 @@ fn update_rules(history: &[&str], lower: &str, screen: &StyledScreen) -> bool {
         })
 }
 
-fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<(ScreenFacts, Option<String>)> {
+// Stock pi 1.5.2 shows at most max(5, floor(0.3 * terminal rows)) editor
+// body rows. With one candidate body row, the first visible row would put
+// history.len() + 1 body rows before the lower border. Only rule out that
+// one leading rule; never skip a possible intervening top (including scroll
+// and Working/status borders). The caller supplies the full Styled viewport.
+fn clipped_history_rule(history: &[&str], lower: &str, viewport_rows: usize) -> bool {
+    let [leading, rest @ ..] = history else {
+        return false;
+    };
+    let max_body = (viewport_rows.saturating_mul(3) / 10).max(5);
+    *leading == lower
+        && lower.chars().count() >= 62 // smallest width checked with the stock renderer
+        && history.len().saturating_add(1) > max_body
+        && rest.iter().all(|line| !line.trim_start().starts_with('─'))
+}
+
+#[cfg(test)]
+fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<Read> {
+    read_editor(lines, styled, None)
+}
+
+fn read_editor(lines: &[&str], styled: Option<&StyledScreen>, view: Option<View>) -> Option<Read> {
     let (footer, before_footer) = lines.split_last()?;
     let zero_usage = usage_footer(footer)?;
     let (cwd, before_cwd) = before_footer.split_last()?;
@@ -214,20 +264,42 @@ fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<(ScreenFacts,
         .iter()
         .rposition(|line| line.starts_with("──"))?;
     let body = before_lower.get(top + 1..)?;
+    if let Some((cursor, width, _)) = view {
+        let cursor = cursor?;
+        let row = usize::try_from(cursor.row).ok()?;
+        // The body spans the grid between full-width rules; each ─ is one cell.
+        if !(top + 1..before_lower.len()).contains(&row)
+            || cursor.column >= u32::from(width)
+            || lower.chars().count() != usize::from(width)
+        {
+            return None;
+        }
+    }
     if editor_dialog(body) {
         let mut facts = ScreenFacts::default();
         facts.dialog = DialogState::Other;
         return Some((facts, None));
     }
-    // Every earlier border needs its own rendered-notice proof: a pasted
-    // rule can masquerade as the editor top, even after otherwise valid startup.
-    let history = lines.get(..top)?;
     // A later pasted rule cannot hide the real Working border. Real pi themes
     // also use colored, nonfaint borders, so faintness cannot prove the top.
+    let history = lines.get(..top)?;
     if styled.is_some() && history.iter().any(|line| working_border(line, lower)) {
         return None;
     }
-    if history.contains(lower)
+    let upper = *lines.get(top)?;
+    let earlier_rule = history.contains(lower);
+    let clipped_history = earlier_rule
+        && upper == *lower
+        && body.len() == 1
+        && styled.is_some_and(|screen| {
+            let viewport = screen.text();
+            viewport.ends_with('\n')
+                && clipped_history_rule(history, lower, viewport.lines().count())
+        });
+    // An earlier same-width rule needs its own notice or clipped-history
+    // proof; otherwise a pasted rule could masquerade as the editor top.
+    if earlier_rule
+        && !clipped_history
         && !styled.map_or_else(
             || startup_only(history),
             |screen| update_rules(history, lower, screen),
@@ -235,7 +307,6 @@ fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<(ScreenFacts,
     {
         return None;
     }
-    let upper = *lines.get(top)?;
     let turn = if upper == *lower {
         TurnState::NotRunning
     } else if working_border(upper, lower) {
@@ -270,6 +341,7 @@ fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<(ScreenFacts,
     let fresh_editor = if input == InputState::Empty
         && turn == TurnState::NotRunning
         && zero_usage
+        && !clipped_history
         && startup_only(lines.get(..top)?)
     {
         FreshEditorEvidence::Present

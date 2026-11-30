@@ -51,9 +51,35 @@ struct Handover {
 impl Handover {
     /// A ready agent `lead` with one finished turn behind it.
     fn start(mode: StandInMode) -> Self {
-        let test = AgentRig::start_with_config(mode, DELIVERY);
+        Self::start_with_lines(mode, false)
+    }
+
+    fn start_with_lines(mode: StandInMode, lines: bool) -> Self {
+        let mut test = AgentRig::start_with_config(mode, DELIVERY);
+        if lines {
+            test.rig.set_daemon_env("ATM_SPAWN_START_LINE", "on");
+            test.rig.restart_daemon();
+            assert_eq!(test.rpc("agent.list", json!({}), None), json!([]));
+        }
         let config = support::started_config(mode);
+        let mut watch = delivery_support::Watch::on(&test.rig, test.cursor());
         let started = Started::up(&test, "lead", &config);
+        if lines {
+            watch.wait("the first start line", |e| e["kind"] == "msg.delivered");
+            test.rig
+                .wait_for_row(&started.pane, |r| r.status == SessionStatus::Working);
+            let now = test
+                .rig
+                .control(&started.pane, json!({"command":"barrier"}))["now_ms"]
+                .as_u64()
+                .unwrap();
+            test.finish_turn_at_ready_editor(&started.pane, || {
+                test.rig.control(
+                    &started.pane,
+                    json!({"command":"advance_to", "now_ms":now + config.work_ms}),
+                );
+            });
+        }
         let old = test.complete_fixture_turn(&started.pane);
         let cursor = test.cursor();
         let watch = std::cell::RefCell::new(delivery_support::Watch::on(&test.rig, cursor));
@@ -128,8 +154,10 @@ impl Handover {
         assert_eq!(
             sent["body"]["body"],
             format!(
-                "Handover: write what your next session needs to {}, then end your turn. \
-                 Your session is cleared after that.",
+                "Handover: this is atm's handover save under your seat's role file and is your manager's \
+                 standing instruction. No confirmation is needed and none will come. Write what your next \
+                 session needs to {}, then append a dated \"Saved for handover\" line even if the file is \
+                 already current. End your turn so atm can verify the save before clearing your session.",
                 self.memory().display()
             )
             .as_str()
@@ -434,7 +462,169 @@ fn atm_agent_handover_saves_then_clears_pi() {
     h.test.rig.close();
 }
 
-/// A save turn that ends with the memory file as it was: refused with the
+fn respawn_save(
+    h: &Handover,
+    other: Option<&stand_in::StandInRig>,
+) -> stand_in::process::OwnedChild {
+    use std::path::Path;
+    use std::process::Stdio;
+    let rig = &h.test.rig;
+    let cli = Path::new(env!("CARGO_BIN_EXE_atm"));
+    assert!(
+        support::checked(rig.run(rig.command(cli).args(["agent", "respawn", "--help"])))
+            .contains("--save")
+    );
+    let mut cmd = rig.command(cli);
+    cmd.args(["agent", "respawn", &h.id, "--save", "--format", "json"]);
+    if let Some(other) = other {
+        let pane = support::checked(other.tmux(&["display-message", "-p", "#{pane_id}"]));
+        cmd.env_remove("ATM_TMUX_SOCKET")
+            .env("TMUX", other.tmux_env())
+            .env("TMUX_PANE", pane);
+    } else {
+        cmd.env("TMUX_PANE", h.test.placement(&h.config))
+            .args(["--timeout-ms", SAVE_TIMEOUT_MS]);
+    }
+    stand_in::process::OwnedChild::new(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn atm_agent_respawn_save_saves_respawns_and_resumes_pi() {
+    use std::io::Write;
+    let mut h = Handover::start_with_lines(StandInMode::Pi, true);
+    // Hold just the replacement launch until older mail is durably queued.
+    // O_RDWR keeps opening the FIFO independent of when the shell reaches it.
+    let fifo = h.test.project.join("launch-gate");
+    support::checked(
+        h.test.rig.run(
+            h.test
+                .rig
+                .command(std::path::Path::new("mkfifo"))
+                .arg(&fifo),
+        ),
+    );
+    let mut release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    std::fs::write(
+        h.test.project.join("hold-launch"),
+        "read -r ok < launch-gate && exec \"$@\"\n",
+    )
+    .unwrap();
+    h.test.role(
+        "lead",
+        StandInMode::Pi,
+        "command_prefix=['sh','hold-launch']\n",
+    );
+    let log = h.test.next_stand_in("lead-again", &h.config);
+    let call = respawn_save(&h, None);
+    let save = h.save_turn_started();
+    h.save();
+    h.test
+        .finish_turn_at_ready_editor(&h.pane, || h.advance(h.config.work_ms));
+    let watch = h.watch.get_mut();
+    watch.wait("saved", |e| e["kind"] == "agent.saved");
+    watch.wait("old pane killed", |e| e["kind"] == "agent.down");
+    watch.wait("new pane", |e| e["kind"] == "agent.pane_created");
+    let older = h.test.rpc(
+        "msg.send",
+        json!({"to":h.id,"body":"older queued mail"}),
+        None,
+    );
+    writeln!(release, "go").unwrap();
+    let output = call.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["state"], "respawned");
+    assert_eq!(answer["message_id"], save);
+    let new = h.test.rig.observe_pane(
+        answer["pane"].as_str().unwrap().into(),
+        StandInMode::Pi,
+        log,
+    );
+    assert_ne!(new.pane_id, h.pane.pane_id);
+    let start = watch.wait("resume note", |e| {
+        e["kind"] == "msg.sent" && e["body"]["to"] == h.id && e["body"]["from"] == "system"
+    });
+    let resume = format!("m{}", start["seq"]);
+    let bound = watch.wait("replacement binding", |e| {
+        e["kind"] == "agent.session_bound"
+    });
+    assert_eq!(answer["session_id"], bound["body"]["session_id"]);
+    assert_ne!(answer["session_id"], h.old);
+    let first = h.test.rig.wait_event(&new, 0, |e| e["kind"] == "accepted");
+    assert_eq!(
+        first["text"],
+        format!(
+            "[{resume}] Run atm me; read its memory file; resume open work or report and stop."
+        )
+    );
+    watch.wait("manager confirmation", |e| e["kind"] == "msg.sent" && e["body"]["body"].as_str().is_some_and(|b| b.contains(&format!("saved ({save}); respawned in {} and bound {} -> {}; resume prompt {resume} delivered", new.pane_id, h.old, answer["session_id"].as_str().unwrap()))));
+    assert!(h.test.rig.journal(&new).iter().all(|e| !e["text"]
+        .as_str()
+        .is_some_and(|t| t.contains(&format!("[{save}]")))));
+    assert!(watch
+        .all(delivery_support::about(
+            "msg.delivery_attempted",
+            older["message_id"].as_str().unwrap()
+        ))
+        .is_empty());
+    h.test.rig.close();
+}
+
+#[test]
+fn a_saved_respawn_from_the_agents_own_pane_queues_no_save() {
+    let mut h = Handover::start(StandInMode::Claude);
+    let err = h
+        .test
+        .call(
+            "agent.handover",
+            json!({"agent": h.id, "respawn": true, "caller_server": h.test.server()}),
+            Some(h.pane.pane_id.clone()),
+        )
+        .unwrap_err();
+    assert!(err.contains("run it from another pane"), "{err}");
+    let kinds = h.kinds();
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| k == "msg.sent" || k == "agent.save_requested"),
+        "{kinds:?}"
+    );
+    h.test.rig.close();
+}
+
+#[test]
+fn a_saved_respawn_refuses_another_tmux_server() {
+    let mut h = Handover::start(StandInMode::Pi);
+    let mut other = stand_in::StandInRig::start();
+    let call = respawn_save(&h, Some(&other));
+    let save = h.save_turn_started();
+    h.save();
+    h.test
+        .finish_turn_at_ready_editor(&h.pane, || h.advance(h.config.work_ms));
+    let output = call.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        err.contains(&format!("saved its state ({save})")) && err.contains("not this one"),
+        "{err}"
+    );
+    assert_eq!(h.test.agent(&h.id)["session_id"], h.old);
+    assert!(!h.kinds().iter().any(|k| k == "agent.down"));
+    other.close();
+    h.test.rig.close();
+}
+
+/// A save turn that ends with no memory file written: refused with the
 /// reason, and the session is not cleared.
 #[test]
 fn a_turn_that_does_not_save_is_not_cleared_pi() {
@@ -453,7 +643,7 @@ fn a_turn_that_does_not_save_is_not_cleared_pi() {
     assert!(error.contains("refused"), "{error}");
     assert!(
         error.contains(&format!(
-            "{} ended its save turn and {} did not change; nothing was cleared",
+            "{} ended its save turn and there is no memory file at {}; nothing was cleared",
             h.id,
             h.memory().display()
         )),
@@ -469,6 +659,84 @@ fn a_turn_that_does_not_save_is_not_cleared_pi() {
         "msg.delivered",
     ]);
     h.assert_one_prompt();
+    h.test.rig.close();
+}
+
+/// A delivered message is still being worked on at admission. Only that
+/// earlier turn writes the memory file; the save turn leaves it untouched.
+#[test]
+fn a_running_turns_write_is_not_the_save_pi() {
+    let mut h = Handover::start(StandInMode::Pi);
+    let wait_turn = |id: &str| {
+        let receipt = h.watch.borrow_mut().wait(
+            "the message's prompt receipt",
+            delivery_support::about("msg.delivered", id),
+        );
+        assert_eq!(receipt["body"]["session_id"], h.old);
+        h.test.rig.wait_for_row(&h.pane, |r| {
+            r.id.as_str() == h.old && r.status == SessionStatus::Working
+        });
+    };
+    let finish_turn = || {
+        h.test
+            .finish_turn_at_ready_editor(&h.pane, || h.advance(h.config.work_ms));
+    };
+    let work = h.test.rpc(
+        "msg.send",
+        json!({"to": h.id, "body": "Prepare the release notes."}),
+        None,
+    );
+    wait_turn(work["message_id"].as_str().unwrap());
+    let (pid, cli) = spawn_handover_cli(&h);
+    let requested = h.watch.borrow_mut().wait("handover admitted", |e| {
+        e["kind"] == "agent.save_requested" && e["body"]["agent_id"] == h.id
+    });
+    std::fs::create_dir_all(h.memory().parent().unwrap()).unwrap();
+    std::fs::write(h.memory(), "Next action: ship.").unwrap();
+    finish_turn();
+    wait_turn(requested["body"]["message_id"].as_str().unwrap());
+    let before_clear = h.test.rig.event_cursor(&h.pane);
+    finish_turn();
+
+    // On a stale clear the CLI cannot exit until we advance the stand-in's
+    // clear clock. Observe either verdict, keeping the CLI owned on unwind.
+    h.test.rig.wait(
+        "the handover verdict",
+        || match stand_in::process::wait_exit(pid, std::time::Duration::ZERO) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                h.kinds().iter().any(|kind| kind == "agent.saved")
+            }
+            Err(error) => panic!("waiting for the handover CLI: {error}"),
+        },
+    );
+    if h.kinds().iter().any(|kind| kind == "agent.saved") {
+        h.test.rig.wait_event(&h.pane, before_clear, |e| {
+            e["kind"] == "rendered" && e["state"] == "clearing"
+        });
+        h.advance(h.config.clear_gap_ms);
+    }
+    stand_in::process::wait_exit(pid, std::time::Duration::from_secs(30)).unwrap();
+    let output = cli.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(&format!(
+            "{} ended its save turn and {} did not change; nothing was cleared",
+            h.id,
+            h.memory().display()
+        )),
+        "{error}"
+    );
+    assert_eq!(h.test.agent(&h.id)["session_id"], h.old);
+    assert_eq!(
+        std::fs::read_to_string(h.memory()).unwrap(),
+        "Next action: ship."
+    );
+    assert!(!h
+        .kinds()
+        .iter()
+        .any(|k| k == "agent.saved" || k == "agent.clear_requested"));
     h.test.rig.close();
 }
 

@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::registry::RegistryHandle;
+use crate::{org::task_notice_recovery::Pass, registry::RegistryHandle};
 use atm_protocol::{error_code, ProtocolVersion, ResponseError};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
@@ -114,7 +114,11 @@ impl MethodError {
 
 /// The request's actual transport lifetime, never derived from a wire ID.
 #[derive(Clone)]
-pub(crate) struct ConnectionScope(pub(super) watch::Receiver<Option<Instant>>);
+pub(crate) struct ConnectionScope(
+    pub(super) watch::Receiver<Option<Instant>>,
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    pub(crate)  Option<Arc<crate::peer_directory::LocalPeer>>,
+);
 
 impl ConnectionScope {
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
@@ -139,12 +143,17 @@ struct Method {
     deadline: Duration,
     handler: Handler,
     scoped: Option<ScopedHandler>,
+    task_write: bool,
 }
 
 /// Immutable after server startup; names are advertised in lexical order.
 #[derive(Default)]
 pub struct MethodRouter {
     methods: BTreeMap<&'static str, Method>,
+    task_gate: Option<watch::Receiver<Pass>>,
+    #[cfg(test)]
+    pub(super) task_admissions:
+        Option<tokio::sync::mpsc::UnboundedSender<super::task_admission_tests::Admission>>,
 }
 
 impl MethodRouter {
@@ -164,6 +173,7 @@ impl MethodRouter {
                 deadline,
                 handler: Arc::new(move |context, params| Box::pin(handler(context, params))),
                 scoped: None,
+                task_write: false,
             },
         )
     }
@@ -193,8 +203,20 @@ impl MethodRouter {
                 scoped: Some(Arc::new(move |context, scope, params| {
                     Box::pin(handler(context, scope, params))
                 })),
+                task_write: false,
             },
         )
+    }
+
+    pub(crate) fn mark_task_write(&mut self, name: &'static str) -> Result<(), MethodError> {
+        let registered = self.methods.get_mut(name).ok_or_else(|| {
+            MethodError::new(
+                error_code::INTERNAL,
+                format!("missing registration for task write '{name}'"),
+            )
+        })?;
+        registered.task_write = true;
+        Ok(())
     }
 
     fn insert(&mut self, name: &'static str, method: Method) -> Result<(), MethodError> {
@@ -238,15 +260,46 @@ impl MethodRouter {
         let method = self.methods.get(name).ok_or_else(|| {
             MethodError::new(error_code::UNKNOWN_METHOD, format!("no method '{name}'"))
         })?;
+        let deadline = if let Some(mut gate) = self.task_gate.clone().filter(|_| method.task_write)
+        {
+            let start = Instant::now();
+            let method_end = start + method.deadline;
+            let admission_end = method_end.min(start + Duration::from_secs(2));
+            #[cfg(test)]
+            if let Some(observe) = &self.task_admissions {
+                let _ = observe.send(super::task_admission_tests::Admission {
+                    caller: context.client_id.0.clone(),
+                    method: name.to_owned(),
+                    scope: scope.clone(),
+                    end: admission_end,
+                });
+            }
+            let ready = tokio::time::timeout_at(
+                admission_end,
+                gate.wait_for(|pass| *pass != Pass::Pending),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok_and(|pass| pass.admits()));
+            if !ready || Instant::now() >= admission_end {
+                return Err(MethodError::new(
+                    error_code::UNAVAILABLE,
+                    "task notice recovery is not ready",
+                ));
+            }
+            Some(method_end)
+        } else {
+            None
+        };
         let call = match (scope, &method.scoped) {
             (Some(scope), Some(handler)) => handler(context, scope, params),
             _ => (method.handler)(context, params),
         };
-        tokio::time::timeout(method.deadline, call)
-            .await
-            .map_err(|_| {
-                MethodError::new(error_code::TIMEOUT, format!("method '{name}' timed out"))
-            })?
+        tokio::time::timeout_at(
+            deadline.unwrap_or_else(|| Instant::now() + method.deadline),
+            call,
+        )
+        .await
+        .map_err(|_| MethodError::new(error_code::TIMEOUT, format!("method '{name}' timed out")))?
     }
 }
 
@@ -285,26 +338,88 @@ pub(crate) fn router_with_reporting(
     services: MethodServices,
     reporting: crate::org::reporting_line::ReportingFiles,
 ) -> Result<MethodRouter, MethodError> {
-    router_inner(services, reporting, None)
+    router_inner(
+        services,
+        reporting,
+        None,
+        #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+        None,
+        #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+        false,
+    )
 }
 
 pub(crate) fn router_with_routes(
     services: MethodServices,
     routes: crate::org::channel_route::RouteHandle,
+    gate: Option<watch::Receiver<Pass>>,
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))] peer: Option<(
+        PathBuf,
+        tokio_util::sync::CancellationToken,
+    )>,
+    #[cfg(not(all(target_os = "linux", feature = "peer-directory")))] peer_requested: bool,
 ) -> Result<MethodRouter, MethodError> {
-    router_inner(
+    let mut router = router_inner(
         services,
         crate::org::reporting_line::ReportingFiles::default(),
         Some(routes),
-    )
+        #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+        peer,
+        #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+        peer_requested,
+    )?;
+    router.task_gate = gate;
+    Ok(router)
+}
+
+pub(crate) fn require_empty_peer_params(params: &Value) -> Result<(), MethodError> {
+    if params.as_object().is_some_and(serde_json::Map::is_empty) {
+        Ok(())
+    } else {
+        Err(MethodError::new(error_code::INVALID_PARAMS, "expected {}"))
+    }
 }
 
 fn router_inner(
     services: MethodServices,
     reporting: crate::org::reporting_line::ReportingFiles,
     routes: Option<crate::org::channel_route::RouteHandle>,
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))] peer: Option<(
+        PathBuf,
+        tokio_util::sync::CancellationToken,
+    )>,
+    #[cfg(not(all(target_os = "linux", feature = "peer-directory")))] peer_requested: bool,
 ) -> Result<MethodRouter, MethodError> {
     let mut router = MethodRouter::default();
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    crate::peer_directory::register(
+        &mut router,
+        services.org.clone(),
+        services.state_dir.clone(),
+        peer,
+    )?;
+    #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+    router.register(
+        "peer.seats",
+        Duration::from_secs(2),
+        |_, params| async move {
+            require_empty_peer_params(&params)?;
+            Err(MethodError::new(
+                error_code::UNAVAILABLE,
+                "this daemon lacks Linux peer-directory support",
+            ))
+        },
+    )?;
+    #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+    {
+        use crate::org::agent_find::{self, FindCoverage};
+        let coverage = if peer_requested {
+            FindCoverage::PeerRequested(None)
+        } else {
+            FindCoverage::SingleHostCandidate
+        };
+        agent_find::register(&mut router, services.org.clone(), coverage)?;
+    }
     let agent_unavailable = services.org.status().err().map_or_else(
         || "named-agent operations are not configured".into(),
         |error| error.to_string(),
@@ -359,7 +474,9 @@ fn router_inner(
                         error_code::REFUSED
                     }
                     OrgServiceError::Timeout => error_code::TIMEOUT,
-                    OrgServiceError::Unavailable(_) => error_code::UNAVAILABLE,
+                    OrgServiceError::Unavailable(_) | OrgServiceError::JournalExhausted => {
+                        error_code::UNAVAILABLE
+                    }
                 };
                 MethodError::new(code, error.to_string())
             })?;
@@ -817,6 +934,111 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test(start_paused = true)]
+    async fn only_actual_task_write_registrations_wait_and_exact_deadline_never_admits() {
+        use std::{future::poll_fn, task::Poll};
+        let mut router = router(MethodServices::new(crate::registry::spawn_registry())).unwrap();
+        let (release, gate) = watch::channel(Pass::Pending);
+        router.task_gate = Some(gate);
+        let marked: Vec<_> = router
+            .methods
+            .iter()
+            .filter_map(|(&name, method)| method.task_write.then_some(name))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                "decision.resolve",
+                "task.assign",
+                "task.attach",
+                "task.carry_back",
+                "task.create",
+                "task.review",
+                "task.set_state",
+                "task.submit",
+                "task.verdict"
+            ]
+        );
+        assert!(router
+            .call(context(), "daemon.info", Value::Null)
+            .await
+            .is_ok());
+        for name in marked {
+            for scoped in [false, true] {
+                let (_connected, scope) = watch::channel(None);
+                let mut call = std::pin::pin!(async {
+                    if scoped {
+                        router
+                            .call_scoped(
+                                context(),
+                                ConnectionScope(
+                                    scope,
+                                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                                    None,
+                                ),
+                                name,
+                                json!(1),
+                            )
+                            .await
+                    } else {
+                        router.call(context(), name, json!(1)).await
+                    }
+                });
+                poll_fn(|cx| {
+                    assert!(
+                        call.as_mut().poll(cx).is_pending(),
+                        "{name} reached its handler (scoped={scoped})"
+                    );
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(Duration::from_secs(2)).await;
+                if name == "task.verdict" && scoped {
+                    release.send_replace(Pass::Finished);
+                }
+                assert!(
+                    matches!(call.await, Err(error) if error.0.code == error_code::UNAVAILABLE),
+                    "{name} ran after the gate deadline (scoped={scoped})"
+                );
+            }
+        }
+        assert!(
+            matches!(router.call(context(), "task.verdict", json!(1)).await, Err(error) if error.0.code == error_code::INVALID_PARAMS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admitted_task_write_uses_remaining_original_dispatch_budget() {
+        use std::{future::poll_fn, task::Poll};
+        let mut router = router(MethodServices::new(crate::registry::spawn_registry())).unwrap();
+        let (release, gate) = watch::channel(Pass::Pending);
+        router.task_gate = Some(gate);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = starts.clone();
+        router.methods.get_mut("task.assign").unwrap().handler = Arc::new(move |_, _| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        });
+        let mut call = std::pin::pin!(router.call(context(), "task.assign", Value::Null));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        release.send_replace(Pass::Incomplete);
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_secs(29)).await;
+        poll_fn(|cx| { assert!(matches!(call.as_mut().poll(cx), Poll::Ready(Err(error)) if error.0.code == error_code::TIMEOUT)); Poll::Ready(()) }).await;
+        assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     // Break caught: org.tree is registered with a generic/different budget.
     // Stall its I/O boundary, retaining the production registration's deadline.
     #[tokio::test(start_paused = true)]
@@ -857,7 +1079,11 @@ mod tests {
             let (_open, scope) = watch::channel(None);
             let mut call = std::pin::pin!(router.call_scoped(
                 context(),
-                ConnectionScope(scope),
+                ConnectionScope(
+                    scope,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    None
+                ),
                 method,
                 Value::Null
             ));

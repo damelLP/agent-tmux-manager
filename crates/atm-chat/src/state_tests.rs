@@ -41,11 +41,26 @@ fn facts(bound: bool) -> ThreadFacts {
         caller_bound: bound,
     }
 }
+#[test]
+fn qualified_remote_inbox_row_is_readable_but_not_a_local_chat_target() {
+    let mut wire =
+        serde_json::to_value(row(7, "alpha/chief", "beta/chief", "remote note")).unwrap();
+    wire["content"]["from"] = serde_json::json!("tower:alpha/chief");
+    wire["origin"] = serde_json::json!({"host":"tower", "from":"alpha/chief", "id":1});
+    let received: InboxEntry = serde_json::from_value(wire).unwrap();
+    assert_eq!(received.content.from.to_string(), "tower:alpha/chief");
+    assert_eq!(received.origin.as_ref().unwrap().id, 1);
+    assert!(in_thread(&ThreadKey::All, &received));
+    assert_eq!(counterpart(&received), None);
+    assert!("tower:alpha/chief".parse::<Address>().is_err());
+}
+
 fn row(id: u64, from: &str, to: &str, body: &str) -> InboxEntry {
     InboxEntry {
         message_id: MessageId::new(id),
+        origin: None,
         content: MessageContent {
-            from: address(from),
+            from: atm_comms::message_types::MessageAuthor::Local(address(from)),
             to: address(to),
             kind: MessageKind::Note,
             body: body.into(),

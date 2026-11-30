@@ -45,24 +45,33 @@ function notifications(reg:ServiceWorkerRegistration) {
   void refresh();
 }
 
-export function registerPwa(canReload:()=>boolean,prepareReload:()=>boolean) {
+export function registerPwa(blocker:()=>string|undefined,prepareReload:()=>boolean,draftBlock:()=>string|undefined,discardResume:()=>void) {
   if(!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
   const banner=document.getElementById('update-banner'), reload=document.getElementById('update-reload');
   if(!banner||!(reload instanceof HTMLButtonElement)) return;
-  const sw=navigator.serviceWorker;
+  const sw=navigator.serviceWorker, status=banner.querySelector('strong'), ready=status?.textContent??'';
+  let feedback:(()=>string|undefined)|undefined;
+  const explain=(text=ready)=>{if(status&&status.textContent!==text) status.textContent=text;if(text===ready) feedback=undefined;};
   void sw.register('/sw.js',{updateViaCache:'none'}).then(reg=>{
-    let accepting=false;
-    const reflect=()=>{banner.hidden=!reg.waiting||!sw.controller;reload.disabled=accepting;};
+    let accepting:ServiceWorker|null=null;
+    const pending=()=>accepting&&accepting.state!=='redundant'&&(!reg.waiting||reg.waiting===accepting);
+    const abandon=()=>{if(accepting){accepting=null;discardResume();}};
+    const reflect=()=>{if(accepting!==sw.controller&&!pending()) abandon();banner.hidden=!reg.waiting||!sw.controller;reload.disabled=!!accepting;
+      if(banner.hidden) {if(!feedback) explain();} else if(feedback) explain(feedback());};
     function check() {void reg.update().catch(()=>{});reflect();}
     reg.addEventListener('updatefound',()=>reg.installing?.addEventListener('statechange',reflect));
     addEventListener('online',check);
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') check();});
-    sw.addEventListener('controllerchange',()=>{if(accepting){accepting=false;location.reload();}else reflect();});
+    sw.addEventListener('controllerchange',()=>{if(accepting&&sw.controller===accepting){accepting=null;location.reload();}else reflect();});
     reload.addEventListener('click',()=>{
-      if(!reg.waiting||accepting||!canReload()||!prepareReload()) return;
-      accepting=true;reload.disabled=true;reg.waiting.postMessage('activate');
+      const worker=reg.waiting;if(!worker||accepting) return reflect();
+      const reason=blocker();
+      if(reason||!prepareReload()) {feedback=()=>blocker()??draftBlock();return explain(reason??draftBlock());}
+      explain();accepting=worker;reload.disabled=true;worker.addEventListener('statechange',reflect);
+      try {worker.postMessage('activate');} catch {abandon();reflect();explain('Update did not start. Tap Reload to try again.');}
     });
     check();
     void sw.ready.then(notifications);
   }).catch(()=>{});
+  return ()=>{if(feedback) explain(feedback());};
 }

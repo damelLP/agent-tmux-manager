@@ -119,6 +119,7 @@ pub(super) fn question(
         body.push_str(&decision.request.context);
     }
     Some(PostRequest {
+        notice: None,
         target: PostTarget::Channel(channel),
         author: requester.clone(),
         kind: MessageKind::Question,
@@ -253,6 +254,7 @@ fn unsaid(state: &OrgState, step: Step) -> Option<Vec<Said>> {
     // `owner`, or a seat's long form, which resolves from any channel.
     let tags = unsent.iter().map(|note| note.to.to_string()).collect();
     Some(vec![Said::Post(Box::new(PostRequest {
+        notice: None,
         target: PostTarget::Reply(root),
         author: Address::System,
         kind: step.kind,

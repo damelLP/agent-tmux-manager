@@ -8,20 +8,22 @@
 #[path = "org_mirror_tests.rs"]
 mod tests;
 
-use crate::org::OrgHandle;
-use atm_org::OrgState;
+use crate::org::{OrgHandle, PaneAdmissions};
 use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 
 #[derive(Clone)]
 enum Projection {
     Loading,
-    Ready { through: u64, state: Arc<OrgState> },
+    Ready {
+        through: u64,
+        state: Arc<PaneAdmissions>,
+    },
     Unavailable,
 }
 pub(super) enum View {
     Loading,
-    Ready(Arc<OrgState>),
+    Ready(Arc<PaneAdmissions>),
     Unavailable,
 }
 pub(super) struct Mirror {
@@ -32,12 +34,13 @@ pub(super) struct Mirror {
 }
 impl Mirror {
     pub(super) fn start(org: OrgHandle) -> Self {
-        Self::start_with_snapshot(org, |org| async move { org.snapshot().await })
+        Self::start_with_snapshot(org, |org| async move { org.pane_admissions().await })
     }
     fn start_with_snapshot<F, Fut>(org: OrgHandle, mut snapshot: F) -> Self
     where
         F: FnMut(OrgHandle) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<OrgState, crate::org::OrgServiceError>> + Send,
+        Fut: std::future::Future<Output = Result<PaneAdmissions, crate::org::OrgServiceError>>
+            + Send,
     {
         let (updates, projection) = watch::channel(Projection::Loading);
         let source = org.clone();
@@ -95,7 +98,7 @@ async fn refresh(
     updates: &watch::Sender<Projection>,
 ) -> Result<(), crate::org::OrgServiceError> {
     refresh_with_snapshot(&org, updates, &mut |org: OrgHandle| async move {
-        org.snapshot().await
+        org.pane_admissions().await
     })
     .await
 }
@@ -106,7 +109,7 @@ async fn refresh_with_snapshot<F, Fut>(
 ) -> Result<(), crate::org::OrgServiceError>
 where
     F: FnMut(OrgHandle) -> Fut,
-    Fut: std::future::Future<Output = Result<OrgState, crate::org::OrgServiceError>>,
+    Fut: std::future::Future<Output = Result<PaneAdmissions, crate::org::OrgServiceError>>,
 {
     let mut events = org.watch(Vec::new(), org.status()?)?;
     loop {

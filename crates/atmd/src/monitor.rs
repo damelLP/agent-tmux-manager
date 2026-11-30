@@ -14,7 +14,7 @@
 use std::process;
 use std::time::Duration;
 
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -87,11 +87,17 @@ impl ProcessMonitor {
     /// CPU usage. For periodic monitoring, the previous refresh serves as
     /// the baseline, so single refresh works after the first call.
     ///
-    /// On Linux, sysinfo 0.32.1 computes process CPU usage in its all-process
-    /// refresh path, not when refreshing a single PID. Keep refresh_all()
-    /// to use that path; sysinfo owns the CPU calculation.
+    /// Linux sysinfo 0.32.1 computes process CPU usage only on the all-process
+    /// path. Refresh only CPU and memory, and discard entries for dead PIDs.
     pub fn refresh(&mut self) -> ProcessMetrics {
-        self.system.refresh_all();
+        // This is the daemon's only sysinfo user. Don't cache /proc stat files.
+        static NO_STAT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        NO_STAT_CACHE.get_or_init(|| sysinfo::set_open_files_limit(0));
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::new().with_cpu().with_memory(),
+        );
 
         let sample = self
             .system
@@ -152,15 +158,11 @@ fn metrics_from_sample(
 /// A join handle for the spawned task.
 pub fn spawn_monitor_task(cancel_token: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut monitor = ProcessMonitor::new();
+        let mut monitor = None;
         let mut tick = interval(METRICS_INTERVAL);
-
-        // Initial refresh to establish baseline for CPU calculation
-        let _ = monitor.refresh();
-
         info!(
-            memory_threshold_mb = monitor.memory_threshold_mb(),
-            cpu_threshold_percent = monitor.cpu_threshold_percent(),
+            memory_threshold_mb = HIGH_MEMORY_THRESHOLD_MB,
+            cpu_threshold_percent = HIGH_CPU_THRESHOLD_PERCENT,
             interval_secs = METRICS_INTERVAL.as_secs(),
             "Process monitor started"
         );
@@ -168,19 +170,33 @@ pub fn spawn_monitor_task(cancel_token: CancellationToken) -> tokio::task::JoinH
         loop {
             tokio::select! {
                 biased;
-
-                _ = cancel_token.cancelled() => {
-                    info!("Process monitor shutting down");
-                    break;
-                }
-
-                _ = tick.tick() => {
-                    let metrics = monitor.refresh();
-                    log_metrics(&metrics, &monitor);
-                }
+                _ = cancel_token.cancelled() => break,
+                sample = async {
+                    tick.tick().await;
+                    let (send, mut receive) = tokio::sync::oneshot::channel();
+                    let previous: Option<ProcessMonitor> = monitor.take();
+                    std::thread::Builder::new().spawn(move || {
+                        let mut monitor = previous.unwrap_or_default();
+                        let metrics = monitor.refresh();
+                        let _ = send.send((monitor, metrics));
+                    })?;
+                    // Keep a slow scan pending, rather than spawning another.
+                    let result = tokio::select! {
+                        result = &mut receive => result,
+                        _ = tokio::time::sleep(METRICS_INTERVAL) => {
+                            warn!("Process monitor refresh exceeded its interval");
+                            receive.await
+                        }
+                    };
+                    result.map_err(std::io::Error::other)
+                } => {
+                    let Ok((updated, metrics)) = sample.inspect_err(|error| warn!(%error, "Process monitor sampling stopped")) else { break };
+                    log_metrics(&metrics, &updated);
+                    monitor = Some(updated);
+                },
             }
         }
-
+        info!("Process monitor shutting down");
         debug!("Process monitor task completed");
     })
 }
@@ -352,6 +368,58 @@ mod tests {
         // Just verify it's a valid number
         assert!(metrics.cpu_percent.is_finite());
         assert!(metrics.cpu_percent >= 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_does_not_hold_processes_or_stat_fds_after_children_exit() {
+        use std::process::{Command, Stdio};
+
+        // Other tests can sample the same children and open their stat files.
+        if crate::eventlog::test_support::isolated(
+            "monitor::tests::refresh_does_not_hold_processes_or_stat_fds_after_children_exit",
+        ) {
+            return;
+        }
+        let mut monitor = ProcessMonitor::new();
+        let mut children: Vec<_> = (0..8)
+            .map(|_| {
+                // Keep each child live until its stdin closes, not for a time window.
+                Command::new("/bin/sh")
+                    .args(["-c", "read -r line || exit 0"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let pids: Vec<_> = children.iter().map(std::process::Child::id).collect();
+        let stat_files: Vec<_> = pids.iter().map(|id| format!("/proc/{id}/")).collect();
+        let open_child_stats = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.path().read_link().ok())
+                .filter(|path| {
+                    let path = path.to_string_lossy();
+                    path.contains("/stat")
+                        && stat_files.iter().any(|prefix| path.starts_with(prefix))
+                })
+                .count()
+        };
+        monitor.refresh();
+        let live_fds = open_child_stats();
+        for child in &mut children {
+            assert!(child.wait().unwrap().success()); // wait closes the piped stdin first
+        }
+        monitor.refresh();
+        let dead_records = pids
+            .iter()
+            .filter(|id| monitor.system.process(Pid::from_u32(**id)).is_some())
+            .count();
+        assert_eq!(
+            (dead_records, live_fds, open_child_stats()),
+            (0, 0, 0),
+            "(reaped children cached, stat fds while live, stat fds after reaping)"
+        );
     }
 
     #[test]

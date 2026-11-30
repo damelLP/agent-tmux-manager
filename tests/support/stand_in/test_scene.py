@@ -112,6 +112,24 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(drafted.lines[end:], original.lines[end:])
             self.assertEqual(render("pi", frame).lines, original.lines)
 
+    def test_pi_runtime_moves_cursor_back_to_the_editor_after_paint(self):
+        # Synthetic: cursor per stock pi 1.5.2 renderer on these scene bodies,
+        # measured in private tmux. The two numbers in CUP are 1-based.
+        for frame, draft, columns, rows, cursor in [
+            ("fresh", "", 120, 40, "37;1"),
+            ("fresh", "", 200, 50, "37;1"),
+            ("idle", "[m123456] Read: atm inbox --id m123456", 120, 40, "37;39"),
+        ]:
+            with self.subTest(frame=frame, columns=columns, rows=rows):
+                result = render("pi", frame, draft, columns=columns, rows=rows)
+                self.assertTrue(result.terminal.endswith(f"\x1b[{cursor}H"))
+
+    def test_pi_runtime_cursor_counts_authored_trailing_spaces(self):
+        # Synthetic: explicit draft whose two spaces are typed, not grid padding.
+        result = render("pi", "idle", "ok  ")
+        self.assertEqual(result.lines[36], "ok  ")
+        self.assertEqual(result.cursor, (4, 36))
+
     def test_real_draft_value_replays_captured_styling(self):
         for mode, variant in [("claude", "rich-enabled"), ("codex", "rich")]:
             result = render(mode, "fresh", "baseline draft 123", variant, 100, 30)

@@ -66,6 +66,20 @@ const CODEX_P6_AFTER_ENTER: [&str; 5] = [
     fixture!("codex", "p6_B-120x40-after-enter-poll-004_0.167.0.styled"),
 ];
 
+use crate::org::agent_lifecycle::SavedSeat;
+
+// These actor tests drive reservation, registry and screen timing only.
+// The full handover test supplies a real sampled memory file instead.
+fn saved_seat() -> SavedSeat {
+    SavedSeat {
+        agent: lead(),
+        pane: pane("%1"),
+        session: "old".into(),
+        action: "cleared",
+        memory: std::sync::Arc::new(|| Box::pin(std::future::ready(Ok(())))),
+    }
+}
+
 const NOTHING_SENT: &str = "nothing was sent to %1";
 const NOT_SUBMITTED: &str = "the clear command was typed and not submitted";
 
@@ -143,6 +157,9 @@ impl Clearing {
         let mut inspection = Rig::inspection("%1", "p/lead", false)
             .with_foreground_process(None, Some(self.harness.short_tag().into()));
         inspection.pane.height = text.lines().count() as u16;
+        if self.harness == Harness::Pi {
+            replay_pi_metadata(text, &mut inspection);
+        }
         PaneCapture::new(text.into(), inspection, CaptureFormat::Ansi).with_focus(Some(false))
     }
 
@@ -164,6 +181,14 @@ impl Clearing {
         self.frame(conversation);
         self.frame(staged);
         self.frame(staged);
+    }
+
+    /// A saved input takes a new capture after the memory check, for both
+    /// paste and Enter. Standalone inputs have their original single guard.
+    fn saved_frames_through_enter(&self, conversation: &str, staged: &str) {
+        for screen in [conversation, conversation, conversation, staged, staged, staged] {
+            self.frame(screen);
+        }
     }
 
     /// Script the inspection of one observation. Registry events of the pane
@@ -307,14 +332,14 @@ const ANNOUNCING: [(Harness, &str, &str, &str, &str); 2] = [
 // Clear, or following a changed target to a perfectly safe replacement.
 #[tokio::test(start_paused = true)]
 async fn handover_clear_rechecks_identity_and_blocks_without_input() {
-    use crate::org::agent_lifecycle::{ClearAttempt, SavedSeat};
+    use crate::org::agent_lifecycle::ClearAttempt;
     use tokio::time::Instant;
     let c = Clearing::new(Harness::ClaudeCode, Old::Lingering).await;
     let mut committed = c.rig.org.committed.subscribe();
-    let target = SavedSeat { agent: lead(), pane: pane("%1"), session: "old".into() };
+    let target = saved_seat();
     for text in [CLAUDE_DRAFT, CLAUDE_RUNNING, CLAUDE_MODAL] {
         c.frame(text);
-        let result = c.agents.clear_handover(target.clone(), None, Instant::now() + std::time::Duration::from_secs(120)).await;
+        let result = c.agents.clear_handover(target.clone(), c.rig.registry.subscribe(), None, Instant::now() + std::time::Duration::from_secs(120)).await;
         assert!(matches!(result, Ok(ClearAttempt::Blocked("the editor is not empty and idle"))), "{result:?}");
         let row = c.agent().await;
         assert_eq!(row.status, AgentStatus::Ready);
@@ -323,12 +348,12 @@ async fn handover_clear_rechecks_identity_and_blocks_without_input() {
         assert!(c.sent().is_empty());
     }
     // An expired read-only preflight cannot admit Clear.
-    let result = c.agents.clear_handover(target.clone(), Some(Instant::now()), Instant::now() + std::time::Duration::from_secs(120)).await;
+    let result = c.agents.clear_handover(target.clone(), c.rig.registry.subscribe(), Some(Instant::now()), Instant::now() + std::time::Duration::from_secs(120)).await;
     assert!(matches!(result, Ok(ClearAttempt::Expired)), "{result:?}");
     assert!(committed_kinds(&mut committed).is_empty());
     // The reservation cannot clear a rebind even with the same pane ID.
     c.rig.command(OrgCommand::SessionBound { agent_id: lead(), session_id: "replacement".into() }).await;
-    let result = c.agents.clear_handover(target, None, Instant::now() + std::time::Duration::from_secs(120)).await;
+    let result = c.agents.clear_handover(target, c.rig.registry.subscribe(), None, Instant::now() + std::time::Duration::from_secs(120)).await;
     assert!(matches!(result, Err(AgentError::Refused(reason)) if reason.contains("no longer has its saved session old")));
     assert_eq!(committed_kinds(&mut committed), ["agent.session_bound"]);
     assert!(c.sent().is_empty());
@@ -338,23 +363,23 @@ async fn handover_clear_rechecks_identity_and_blocks_without_input() {
 // preflight; a fresh editor alone cannot authorize pasting into a new session.
 #[tokio::test(start_paused = true)]
 async fn handover_clear_does_not_paste_into_replacement() {
-    use crate::org::agent_lifecycle::{ClearAttempt, SavedSeat};
+    use crate::org::agent_lifecycle::ClearAttempt;
     use tokio::time::Instant;
     for replace in [true, false] {
         let (gate, mut entered) = mpsc::channel(1);
         let rig = Rig::gated(Some(("agent.clear_requested", gate))).await;
         let mut c = Clearing::on(rig, Harness::ClaudeCode, Old::SameProcess).await;
-        let target = SavedSeat { agent: lead(), pane: pane("%1"), session: "old".into() };
+        let target = saved_seat();
         let finish_by = Instant::now() + std::time::Duration::from_secs(120);
         c.frame(CLAUDE_DRAFT);
-        assert!(matches!(c.agents.clear_handover(target.clone(), None, finish_by).await, Ok(ClearAttempt::Blocked(_))));
-        c.frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+        assert!(matches!(c.agents.clear_handover(target.clone(), c.rig.registry.subscribe(), None, finish_by).await, Ok(ClearAttempt::Blocked(_))));
+        c.saved_frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
         c.frame(CLAUDE_CLEARED);
         c.follow_up();
         c.follow_up();
-        let agents = c.agents.clone();
+        let (agents, rows) = (c.agents.clone(), c.rig.registry.subscribe());
         let mut call = tokio::spawn(async move {
-            agents.clear_handover(target, Some(Instant::now() + std::time::Duration::from_secs(20)), finish_by).await
+            agents.clear_handover(target, rows, Some(Instant::now() + std::time::Duration::from_secs(20)), finish_by).await
         });
         let release = entered.recv().await.unwrap();
         assert!(c.sent().is_empty());
@@ -380,22 +405,178 @@ async fn handover_clear_does_not_paste_into_replacement() {
     }
 }
 
+// Break caught (review 203, finding 1): the same session works and goes idle
+// again while a reserved retry is between its preflight and its paste, held
+// here at the Clear write, or before the attempt even has the pane (`early`:
+// the events are in the job's evidence when the attempt starts). The seat and
+// its idle row are as they were, so only the registry's events show that the
+// save is stale. An idle share update in the same places is no work.
+#[tokio::test(start_paused = true)]
+async fn handover_clear_does_not_type_after_a_newer_turn_of_the_same_session() {
+    use crate::org::agent_lifecycle::ClearAttempt;
+    use tokio::time::Instant;
+    for (early, worked) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (gate, mut entered) = mpsc::channel(1);
+        let rig = Rig::gated(Some(("agent.clear_requested", gate))).await;
+        let mut c = Clearing::on(rig, Harness::ClaudeCode, Old::SameProcess).await;
+        let target = saved_seat();
+        let finish_by = Instant::now() + std::time::Duration::from_secs(120);
+        c.frame(CLAUDE_DRAFT);
+        assert!(matches!(c.agents.clear_handover(target.clone(), c.rig.registry.subscribe(), None, finish_by).await, Ok(ClearAttempt::Blocked(_))));
+        c.saved_frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+        c.frame(CLAUDE_CLEARED);
+        c.follow_up();
+        c.follow_up();
+        let (agents, rows, registry) = (c.agents.clone(), c.rig.registry.subscribe(), c.rig.registry.clone());
+        let since_save = move || async move {
+            let turn = [LifecycleEvent::WorkingStart, LifecycleEvent::Idle];
+            let share = [LifecycleEvent::ContextUpdate { tokens: None, current_tokens: Some(1_000), context_window_size: Some(1_000_000), cost_usd: None }];
+            for event in if worked { &turn[..] } else { &share[..] } {
+                registry.apply_lifecycle_event("old".into(), event.clone(), Harness::ClaudeCode, None, None).await.unwrap();
+            }
+            assert_eq!(registry.get_session("old".into()).await.unwrap().status, atm_core::SessionStatus::Idle);
+        };
+        if early {
+            since_save.clone()().await;
+        }
+        let mut call = tokio::spawn(async move {
+            agents.clear_handover(target, rows, Some(Instant::now() + std::time::Duration::from_secs(600)), finish_by).await
+        });
+        if !(early && worked) {
+            let release = entered.recv().await.unwrap();
+            assert!(c.sent().is_empty());
+            if !early {
+                since_save().await;
+            }
+            release.send(()).unwrap();
+        }
+        let result = tokio::select! {
+            result = &mut call => result.unwrap(),
+            () = c.awaiting_session() => {
+                c.session_start("after-daemon-clear", Some("clear")).await;
+                call.await.unwrap()
+            }
+        };
+        if worked {
+            assert!(c.sent().is_empty(), "early {early}: typed after the newer turn: {:?}", c.sent());
+            const WORKED: &str = "superseded: the session worked after it saved; nothing was cleared";
+            let Err(AgentError::Refused(reason)) = &result else { panic!("early {early}: {result:?}") };
+            if early {
+                // Found before the Clear write: the seat is untouched.
+                assert_eq!(reason, WORKED);
+                assert_eq!(c.agent().await.status, AgentStatus::Ready);
+                assert_eq!(c.agent().await.session_id, Some("old".into()));
+            } else {
+                // Found after it: the clear is on record and ends Stuck, with the reason.
+                assert_eq!(reason, &format!("agent p/lead: clear did not complete: the clear command was not typed: {WORKED}; inspect %1"));
+                assert_eq!(c.agent().await.status, AgentStatus::Stuck);
+            }
+        } else {
+            assert_eq!(c.sent(), ["paste %1 /clear", "keys %1 Enter"], "early {early}");
+            assert!(matches!(result, Ok(ClearAttempt::Cleared(_))), "early {early}");
+        }
+    }
+}
+
+// Proof at preflight alone is insufficient: even a safe capture cannot
+// authorize the paste after a file disappears while Clear is being written.
+#[tokio::test]
+async fn handover_clear_does_not_type_after_a_reserved_save_file_vanishes() {
+    use crate::org::agent_handover::{HandoverParams, Handovers};
+    use std::{sync::Arc, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join(".atm/memory/lead.md");
+    std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    let (gate, mut entered) = mpsc::channel(1);
+    let rig = Rig::gated(Some(("agent.clear_requested", gate))).await;
+    rig.command(OrgCommand::RegisterProject {
+        project_id: "p".parse().unwrap(),
+        root: dir.path().to_str().unwrap().into(),
+        move_root: true,
+    }).await;
+    let mut c = Clearing::on(rig, Harness::ClaudeCode, Old::SameProcess).await;
+    c.frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+    c.frame(CLAUDE_CLEARED);
+    let mut commits = c.rig.org.committed.subscribe();
+    let handovers = Handovers::new(
+        c.rig.org.clone(), c.rig.registry.clone(), Arc::new(c.agents.clone()), c.rig.cancel.clone(),
+    );
+    let mut call = tokio::spawn(async move {
+        handovers.request_until(
+            HandoverParams { agent: lead(), timeout_ms: 600_000, respawn: false, caller_server: None },
+            CallContext { client_id: CallerId("owner".into()), from_pane: None },
+            Box::pin(std::future::pending()),
+        ).await
+    });
+    let guard = Duration::from_secs(30);
+    let save = tokio::time::timeout(guard, async {
+        loop {
+            let event = commits.recv().await.unwrap();
+            if event.kind == "agent.save_requested" {
+                break serde_json::from_value(event.body["message_id"].clone()).unwrap();
+            }
+        }
+    }).await.unwrap();
+    c.rig.command(OrgCommand::DeliveryAttempted { message_id: save, attempt: 1, pane: "%1".into() }).await;
+    c.rig.registry.apply_lifecycle_event("old".into(), LifecycleEvent::WorkingStart, Harness::ClaudeCode, None, None).await.unwrap();
+    c.rig.command(OrgCommand::Delivered { message_id: save, session_id: "old".into(), confirmation: "prompt".into() }).await;
+    std::fs::write(&memory, "saved while working").unwrap();
+    c.rig.registry.apply_lifecycle_event("old".into(), LifecycleEvent::Idle, Harness::ClaudeCode, None, None).await.unwrap();
+
+    let release = tokio::time::timeout(guard, entered.recv()).await.unwrap().unwrap();
+    assert!(c.sent().is_empty());
+    std::fs::remove_file(&memory).unwrap();
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(guard, async {
+        tokio::select! {
+            result = &mut call => result.unwrap(),
+            () = c.awaiting_session() => panic!("clear sent input after the save file vanished: {:?}", c.sent()),
+        }
+    }).await.unwrap();
+    assert!(c.sent().is_empty(), "clear typed after the file vanished: {:?}", c.sent());
+    let error = result.unwrap_err();
+    assert!(error.0.message.contains("memory file changed or vanished after the save; nothing was cleared"), "{error}");
+}
+
+// Break caught (review 203, finding 6): another operation holds the pane when
+// a saved handover looks again. Admission refused before anything ran, so it
+// is one more look that has to wait, not the end of the saved job. The first
+// attempt waits for the pane itself and is not told Busy.
+#[tokio::test(start_paused = true)]
+async fn handover_clear_retry_takes_a_reserved_pane_as_a_blocked_look() {
+    use crate::org::agent_lifecycle::ClearAttempt;
+    use tokio::time::{Duration, Instant};
+    let c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    let target = saved_seat();
+    c.frame(CLAUDE_DRAFT);
+    let finish_by = Instant::now() + Duration::from_secs(120);
+    assert!(matches!(c.agents.clear_handover(target.clone(), c.rig.registry.subscribe(), None, finish_by).await, Ok(ClearAttempt::Blocked(_))));
+    let (release, held) = hold_agent_reservation(&c.rig, "p/lead", "%1").await;
+    let start = Instant::now();
+    let result = c.agents.clear_handover(target, c.rig.registry.subscribe(), Some(start + Duration::from_secs(600)), finish_by).await;
+    assert_eq!(Instant::now(), start, "the refused look waited");
+    release.send(()).unwrap();
+    held.await.unwrap();
+    assert!(c.sent().is_empty());
+    assert!(matches!(result, Ok(ClearAttempt::Blocked("another operation holds the pane"))), "{result:?}");
+    assert_eq!(c.agent().await.status, AgentStatus::Ready);
+}
+
 // Break caught: a retry pasted safely, but a replacement starts after the
 // row read for Enter. A staged-looking frame must not authorize submission.
 #[tokio::test(start_paused = true)]
 async fn handover_clear_does_not_submit_in_replacement() {
-    use crate::org::agent_lifecycle::SavedSeat;
     use std::time::Duration;
     use tokio::time::Instant;
     let mut c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
-    c.frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+    c.saved_frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
     c.frame(CLAUDE_CLEARED);
     c.follow_up();
     c.follow_up();
-    let agents = c.agents.clone();
+    let (agents, rows) = (c.agents.clone(), c.rig.registry.subscribe());
     let mut call = tokio::spawn(async move {
-        let target = SavedSeat { agent: lead(), pane: pane("%1"), session: "old".into() };
-        agents.clear_handover(target, Some(Instant::now() + Duration::from_secs(20)), Instant::now() + Duration::from_secs(120)).await
+        let target = saved_seat();
+        agents.clear_handover(target, rows, Some(Instant::now() + Duration::from_secs(20)), Instant::now() + Duration::from_secs(120)).await
     });
     progress(&mut c.events, "clear_submitting", Some("p/lead")).await;
     assert_eq!(c.sent(), ["paste %1 /clear"]);
@@ -419,7 +600,7 @@ mod actor_closure {
     use crate::control::reservation::Quarantine;
     use crate::eventlog::{Envelope, EventLogError};
     use crate::org::agent_handover::{Answer, Clearer, HandoverParams, Handovers, NoteOrigin};
-    use crate::org::agent_lifecycle::{ClearAttempt, SavedSeat};
+    use crate::org::agent_lifecycle::ClearAttempt;
     use crate::org::{actor, OrgHandle};
     use atm_org::MessageId;
     use std::{
@@ -540,6 +721,9 @@ mod actor_closure {
     }
 
     impl Clearer for ObserveClear {
+        fn respawn_saved(&self, target: SavedSeat, rows: broadcast::Receiver<crate::registry::SessionEvent>, caller: CallContext, server: Option<String>) -> Answer<(String, ClearOutcome)> {
+            self.agents.respawn_saved(target, rows, caller, server)
+        }
         fn available(&self) -> Answer<()> {
             self.agents.available()
         }
@@ -547,10 +731,11 @@ mod actor_closure {
         fn clear(
             &self,
             target: SavedSeat,
+            rows: broadcast::Receiver<crate::registry::SessionEvent>,
             retry_before: Option<Instant>,
             finish_by: Instant,
         ) -> Answer<ClearAttempt> {
-            let work = Clearer::clear(&self.agents, target, retry_before, finish_by);
+            let work = Clearer::clear(&self.agents, target, rows, retry_before, finish_by);
             let steps = self.steps.clone();
             let first = self.first.lock().unwrap().take();
             Box::pin(async move {
@@ -638,6 +823,7 @@ mod actor_closure {
             let admitted = service
                 .admit(
                     HandoverParams {
+                        respawn: false, caller_server: None,
                         agent: lead(),
                         timeout_ms: 600_000,
                     },
@@ -647,10 +833,11 @@ mod actor_closure {
                     },
                     Box::pin(std::future::pending()),
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
-            service
+            let _ = service
                 .until_stopped(service.finish_admitted(
                     &lead(),
                     admitted,
@@ -865,11 +1052,8 @@ mod actor_closure {
         let error = c
             .agents
             .clear_handover(
-                SavedSeat {
-                    agent: lead(),
-                    pane: pane("%1"),
-                    session: "old".into(),
-                },
+                saved_seat(),
+                c.rig.registry.subscribe(),
                 Some(Instant::now() + Duration::from_secs(20)),
                 Instant::now() + GUARD,
             )
@@ -1147,6 +1331,259 @@ async fn clear_refuses_focused_pane() {
         assert_eq!(agent.status, AgentStatus::Ready);
         assert_eq!(agent.session_id, Some(SessionId::new("old")));
     }
+}
+
+// Claude Code 2.1.330 with a helper running under its list while the main
+// turn has ended (sealed rig; the `Captured:` line is in the adapter's fixture
+// README). On the real harness the base daemon typed `/clear` here and could
+// not submit it; submitted by hand, the helper outlived the clear and reported
+// into the new session. So both clear paths wait, and type nothing.
+#[tokio::test(start_paused = true)]
+async fn clear_waits_while_a_background_agent_runs() {
+    use crate::org::agent_lifecycle::ClearAttempt;
+    use tokio::time::Instant;
+    const HELPER_RUNNING: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_wait_tasks_120x40_2.1.330.styled.txt"
+    );
+    const RUNNING: &str = "a background agent is still running";
+
+    // By hand: refused with the reason, and nothing was sent.
+    let clearing = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    let before = clearing.rig.org.status().unwrap();
+    // One capture, the precheck's: the clear never reaches its paste guard.
+    clearing.frame(HELPER_RUNNING);
+    match clearing.clear().await {
+        Err(AgentError::Refused(refusal)) => {
+            assert!(refusal.contains(RUNNING), "{refusal}");
+            assert!(refusal.contains(NOTHING_SENT), "{refusal}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(clearing.sent().is_empty());
+    assert_eq!(clearing.unread(), 0);
+    assert_eq!(clearing.rig.org.status().unwrap(), before);
+    let agent = clearing.agent().await;
+    assert_eq!(agent.status, AgentStatus::Ready);
+    assert_eq!(agent.session_id, Some(SessionId::new("old")));
+
+    // After a saved handover: blocked for now, to be looked at again.
+    let c = Clearing::new(Harness::ClaudeCode, Old::Lingering).await;
+    let mut committed = c.rig.org.committed.subscribe();
+    let target = saved_seat();
+    c.frame(HELPER_RUNNING);
+    let finish_by = Instant::now() + std::time::Duration::from_secs(120);
+    let result = c.agents.clear_handover(target, c.rig.registry.subscribe(), None, finish_by).await;
+    assert!(
+        matches!(result, Ok(ClearAttempt::Blocked(RUNNING))),
+        "{result:?}"
+    );
+    let row = c.agent().await;
+    assert_eq!(row.status, AgentStatus::Ready);
+    assert_eq!(row.session_id, Some("old".into()));
+    assert!(committed_kinds(&mut committed).is_empty());
+    assert!(c.sent().is_empty());
+    assert_eq!(c.unread(), 0);
+}
+
+fn clear_staged_with_helper() -> String {
+    use atm_claude_adapter::screen::{clear_veto, observe_control_screen, staged_draft_matches};
+    use atm_core::{harness_control::ControlDialog, ScreenInput};
+
+    const CLEAR: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_clear_staged_120x40_2.1.330.styled.txt"
+    );
+    const NO_PILL: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_no_pill_staged_120x40_2.1.330.styled.txt"
+    );
+    let footer = |frame: &'static str| {
+        frame
+            .lines()
+            .rfind(|row| row.contains("⏵⏵ auto mode on"))
+            .unwrap()
+    };
+    // Synthetic: replace only the mode footer with the captured no-pill footer.
+    // The menu is now recognised, so a menu refusal cannot hide a missing veto.
+    assert_eq!(CLEAR.matches(footer(CLEAR)).count(), 1);
+    let frame = CLEAR.replacen(footer(CLEAR), footer(NO_PILL), 1);
+    let input = ScreenInput::Styled(body(&frame));
+    assert_eq!(clear_veto(input), Some("a background agent is still running"));
+    assert_eq!(staged_draft_matches(input, "/clear"), Some(true));
+    assert_eq!(observe_control_screen(input, None).dialog, ControlDialog::None);
+    frame
+}
+
+fn submitting_steps(c: &mut Clearing) -> usize {
+    let mut count = 0;
+    loop {
+        match c.events.try_recv() {
+            Ok(event) if event.phase == "clear_submitting" => count += 1,
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Empty) => return count,
+            Err(error) => panic!("lost clear progress: {error}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_submit_helper_at_decision() {
+    let mut c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    c.frame(CLAUDE_CONVERSATION);
+    c.frame(CLAUDE_CONVERSATION);
+    c.frame(&clear_staged_with_helper());
+    c.frame(CLAUDE_TRUST); // Ends the flow on the next decision read.
+    assert!(c.clear().await.is_err());
+    assert_eq!(submitting_steps(&mut c), 0, "the flow tried to submit");
+    assert_eq!(c.sent(), ["paste %1 /clear"]);
+    assert_eq!(c.unread(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_submit_helper_at_key_guard() {
+    let mut c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    c.frame(CLAUDE_CONVERSATION);
+    c.frame(CLAUDE_CONVERSATION);
+    c.frame(CLAUDE_STAGED);
+    c.frame(&clear_staged_with_helper()); // Only the actor's key guard sees it.
+    c.frame(CLAUDE_TRUST);
+    assert!(c.clear().await.is_err());
+    assert_eq!(submitting_steps(&mut c), 1, "the decision did not reach the guard");
+    assert_eq!(c.sent(), ["paste %1 /clear"]);
+    assert_eq!(c.unread(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_submit_helper_absent() {
+    let mut c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    c.frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+    c.frame(CLAUDE_CLEARED);
+    c.follow_up();
+    c.follow_up();
+    let call = c.start();
+    c.awaiting_session().await;
+    c.session_start("new", Some("clear")).await;
+    call.await.unwrap().unwrap();
+    c.settled().await;
+    assert_eq!(c.sent(), ["paste %1 /clear", "keys %1 Enter"]);
+    assert_eq!(c.agent().await.session_id, Some(SessionId::new("new")));
+    assert_eq!(c.unread(), 0);
+}
+
+/// A handover on command of `p/lead`, as far as its admission.
+async fn admit_handover(
+    c: &Clearing,
+) -> Result<crate::org::agent_handover::Admitted, crate::server::methods::MethodError> {
+    use crate::org::agent_handover::{HandoverParams, Handovers};
+    Handovers::for_agents(c.agents.clone(), c.rig.org.clone(), c.rig.registry.clone())
+        .admit(
+            HandoverParams {
+                respawn: false, caller_server: None,
+                agent: lead(),
+                timeout_ms: 600_000,
+            },
+            CallContext {
+                client_id: CallerId("owner".into()),
+                from_pane: None,
+            },
+            Box::pin(std::future::pending()),
+            None,
+            None,
+        )
+        .await
+}
+
+// A handover beside a running helper used to deliver its save request and then
+// fail at its clear, with the save turn spent and no retry. Admission now asks
+// the clear's veto on a capture of its own, before anything is queued. The
+// clock is real: an admitted handover reads the memory file's metadata.
+#[tokio::test]
+async fn handover_admission_waits_while_a_background_agent_runs() {
+    const HELPER_RUNNING: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_wait_tasks_120x40_2.1.330.styled.txt"
+    );
+    // An agent that asks from inside its own turn: main runs beside the helper.
+    const HELPER_AND_TURN: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_main_running_120x40_2.1.330.styled.txt"
+    );
+    let c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    let mut committed = c.rig.org.committed.subscribe();
+    for frame in [HELPER_RUNNING, HELPER_AND_TURN] {
+        c.frame(frame);
+        let Err(error) = admit_handover(&c).await else {
+            panic!("a handover was admitted beside a running helper");
+        };
+        assert_eq!(error.0.code, atm_protocol::error_code::REFUSED);
+        assert_eq!(
+            error.0.message,
+            "agent p/lead was not handed over: a background agent is still running; \
+             no save request was sent"
+        );
+        assert_eq!(c.unread(), 0, "admission reads the screen once");
+    }
+    assert!(committed_kinds(&mut committed).is_empty());
+    assert!(c.sent().is_empty());
+
+    // With no helper on the screen it is admitted as before, and the retained
+    // work queues the request.
+    c.frame(CLAUDE_CONVERSATION);
+    let admitted = match admit_handover(&c).await {
+        Ok(admitted) => admitted,
+        Err(error) => panic!("{error:?}"),
+    };
+    assert!(admitted.job.await.is_ok());
+    assert_eq!(c.unread(), 0, "admission reads the screen once");
+    assert_eq!(
+        committed_kinds(&mut committed),
+        ["msg.sent", "agent.save_requested"]
+    );
+    assert!(c.sent().is_empty());
+}
+
+#[tokio::test]
+async fn handover_refuses_a_witnessed_helper_when_its_pill_has_focus() {
+    const FOCUSED: &str = include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_pill_focused_120x40_2.1.330.styled.txt"
+    );
+    let c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    c.frame(FOCUSED);
+    let mut committed = c.rig.org.committed.subscribe();
+    let error = match admit_handover(&c).await {
+        Err(error) => error,
+        Ok(admitted) => {
+            assert!(admitted.job.await.is_ok());
+            panic!(
+                "admitted a handover with the focused helper list: {:?}",
+                committed_kinds(&mut committed)
+            );
+        }
+    };
+    assert_eq!(error.0.code, atm_protocol::error_code::REFUSED);
+    assert_eq!(
+        error.0.message,
+        "agent p/lead was not handed over: a background agent is still running; \
+         no save request was sent"
+    );
+    assert!(committed_kinds(&mut committed).is_empty());
+    assert!(c.sent().is_empty());
+    assert_eq!(c.unread(), 0);
+}
+
+// Only a witnessed helper refuses. A harness with no such state is not
+// captured at all, and a screen that cannot be read refuses nothing here: the
+// clear's own preflight still asks.
+#[tokio::test]
+async fn handover_admission_refuses_only_on_a_witnessed_helper() {
+    let pi = Clearing::new(Harness::Pi, Old::SameProcess).await;
+    pi.frame(PI_CONVERSATION);
+    let scripted = pi.unread();
+    assert!(admit_handover(&pi).await.is_ok());
+    assert_eq!(pi.unread(), scripted, "admission captured a pi pane");
+
+    // Nothing is scripted for the pane: the capture fails. A failed read is
+    // no effect, so nothing is quarantined either.
+    let unread = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
+    assert!(admit_handover(&unread).await.is_ok());
+    assert!(unread.sent().is_empty());
+    assert!(!quarantined(&unread.rig, "p/lead").await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2406,7 +2843,7 @@ async fn a_clear_queues_one_start_line_and_a_second_clear_reuses_it() {
     clearing.frame(CODEX_FRESH);
     clearing.clear().await.unwrap();
     let once = vec![(
-        crate::org::start_line::start_line(&lead()),
+        crate::org::start_line::start_line(&lead()).map_author(atm_org::MessageAuthor::Local),
         atm_org::DeliveryStatus::Queued,
     )];
     assert_eq!(lines().await, once);
@@ -2428,7 +2865,7 @@ async fn a_clear_queues_one_start_line_and_a_second_clear_reuses_it() {
 
 #[tokio::test(start_paused = true)]
 async fn handover_clear_does_not_claim_a_carried_plain_start_is_a_resume() {
-    use crate::org::agent_lifecycle::{ClearAttempt, SavedSeat};
+    use crate::org::agent_lifecycle::ClearAttempt;
     use crate::org::start_line::{StartLineDisposition, start_line};
     for copy in ["New session: run the shell command atm me", "New session: run atm me"] {
         let mut c = Clearing::new(Harness::ClaudeCode, Old::SameProcess).await;
@@ -2436,14 +2873,15 @@ async fn handover_clear_does_not_claim_a_carried_plain_start_is_a_resume() {
         note.body = copy.into();
         c.rig.command(OrgCommand::SendMessage(note.clone())).await;
         let mut committed = c.rig.org.committed.subscribe();
-        c.frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
+        c.saved_frames_through_enter(CLAUDE_CONVERSATION, CLAUDE_STAGED);
         c.frame(CLAUDE_CLEARED);
         c.follow_up();
         c.follow_up();
-        let agents = c.agents.clone();
+        let (agents, rows) = (c.agents.clone(), c.rig.registry.subscribe());
         let call = tokio::spawn(async move {
             agents.clear_handover(
-                SavedSeat { agent: lead(), pane: pane("%1"), session: "old".into() },
+                saved_seat(),
+                rows,
                 None,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(120),
             ).await
@@ -2456,6 +2894,7 @@ async fn handover_clear_does_not_claim_a_carried_plain_start_is_a_resume() {
                 && matches!(clear.start_line, StartLineDisposition::Unidentified)), "{result:?}");
         assert_eq!(committed_kinds(&mut committed), ["agent.clear_requested", "agent.session_bound"]);
         let state = c.rig.org.snapshot().await.unwrap();
+        let note = note.map_author(atm_org::MessageAuthor::Local);
         assert_eq!(state.messages().map(|m| (&m.content, m.status)).collect::<Vec<_>>(),
             [(&note, atm_org::DeliveryStatus::Queued)]);
     }
@@ -2465,17 +2904,18 @@ use crate::org::agent_lifecycle::ClearOutcome;
 use crate::org::start_line::StartLineDisposition;
 
 async fn saved_clear_at_width(c: &mut Clearing, before: u16, after: u16) -> ClearOutcome {
-    use crate::org::agent_lifecycle::{ClearAttempt, SavedSeat};
-    for screen in [CLAUDE_CONVERSATION, CLAUDE_CONVERSATION, CLAUDE_STAGED, CLAUDE_STAGED] {
+    use crate::org::agent_lifecycle::ClearAttempt;
+    for screen in [CLAUDE_CONVERSATION, CLAUDE_CONVERSATION, CLAUDE_CONVERSATION, CLAUDE_STAGED, CLAUDE_STAGED, CLAUDE_STAGED] {
         c.frame_with(screen, |capture| capture.inspection.pane.width = before);
     }
     c.frame_with(CLAUDE_CLEARED, |capture| capture.inspection.pane.width = after);
     c.follow_up();
     c.follow_up();
-    let agents = c.agents.clone();
+    let (agents, rows) = (c.agents.clone(), c.rig.registry.subscribe());
     let call = tokio::spawn(async move {
         agents.clear_handover(
-            SavedSeat { agent: lead(), pane: pane("%1"), session: "old".into() },
+            saved_seat(),
+            rows,
             None,
             tokio::time::Instant::now() + std::time::Duration::from_secs(120),
         ).await

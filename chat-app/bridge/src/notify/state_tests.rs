@@ -98,7 +98,7 @@ async fn committed_event_offers_once_seen_clears_and_late_gone_cannot_remove_a_n
             assets: Default::default(),
             socket: root.path().join("org.sock"),
             stop: stop.clone(),
-        }, None, Some(n.clone()));
+        }, None, Some(n.clone()), None);
         let http = tokio::spawn(async move {axum::serve(listener, app).await.unwrap()});
         let mut stream = connect(&daemon).await;
         let req = next(&mut stream).await;

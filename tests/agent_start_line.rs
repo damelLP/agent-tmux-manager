@@ -289,6 +289,188 @@ fn a_clear_start_line_precedes_an_ordinary_message_queued_before_clear() {
     rig.test.rig.close();
 }
 
+#[test]
+fn a_timed_out_save_does_not_cross_agent_clear() {
+    timed_out_save_then_clear(false);
+}
+
+#[test]
+fn a_timed_out_save_does_not_cross_manual_clear() {
+    timed_out_save_then_clear(true);
+}
+
+fn timed_out_save(rig: &MessageRig, watch: &mut Watch, agent: &str, pane: &StandInPane) -> String {
+    rig.hold_turn(pane);
+    let (code, reason) = support::call_on(
+        &rig.test.rig.socket(),
+        "agent.handover",
+        json!({"agent": agent, "timeout_ms": 30_000}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(code, "timeout", "{reason}");
+    assert!(reason.contains("it stays queued"), "{reason}");
+    let save = watch.wait("save request", |e| e["kind"] == "agent.save_requested")["body"]
+        ["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        rig.inbox_entry(None, Some(agent), &save)["status"],
+        "queued"
+    );
+    save
+}
+
+#[test]
+fn a_timed_out_save_does_not_cross_a_dead_pane_adopt() {
+    let mode = StandInMode::Claude;
+    let mut rig = start_line_rig(mode);
+    let mut watch = rig.watch();
+    let (agent, pane, old, _) = up_through_start_line(&rig, &mut watch, mode);
+    let save = timed_out_save(&rig, &mut watch, &agent, &pane);
+    assert_eq!(rig.test.tag(&pane.pane_id), agent);
+    rig.test.server(); // Verify the private socket and server PID before killing this pane.
+    lifecycle::checked(rig.test.rig.tmux(&["kill-pane", "-t", &pane.pane_id]));
+    watch.wait("observer recorded the missing pane", |e| {
+        e["kind"] == "agent.down" && e["body"]["agent_id"] == agent
+    });
+    let new_pane = rig
+        .test
+        .shell_agent("replacement", &lifecycle::config(mode));
+    let new = rig.test.complete_fixture_turn(&new_pane).id.to_string();
+    assert_ne!(new, old);
+    let cursor = rig.test.rig.event_cursor(&new_pane);
+    let adopted = rig.test.adopt("lead", &new_pane);
+    assert_eq!(adopted["agent_id"], agent);
+    assert_eq!(adopted["state"], "ready");
+    let delivered_to =
+        check_mail_after_session_change(&rig, &mut watch, &agent, &save, &new_pane, cursor, vec![]);
+    assert_eq!(delivered_to, new);
+    rig.test.rig.close();
+}
+
+fn timed_out_save_then_clear(manual: bool) {
+    let mode = StandInMode::Claude;
+    let mut rig = start_line_rig(mode);
+    let mut watch = rig.watch();
+    let (agent, pane, old, _) = up_through_start_line(&rig, &mut watch, mode);
+    let save = timed_out_save(&rig, &mut watch, &agent, &pane);
+
+    // Delivery still sees Working until the idle editor has entered /clear.
+    let held = rig
+        .test
+        .rig
+        .control(&pane, json!({"command":"hold_next_hook", "event":"Stop"}));
+    assert!(held["error"].is_null(), "{held}");
+    rig.finish_turn(&pane);
+    assert_eq!(
+        rig.test
+            .rig
+            .wait_for_row(&pane, |r| r.id.as_str() == old)
+            .status,
+        atm_core::SessionStatus::Working
+    );
+    let clear = if manual {
+        let cursor = rig.test.rig.event_cursor(&pane);
+        rig.test.rig.paste(&pane, "/clear");
+        rig.test.rig.wait_event(&pane, cursor, |e| {
+            e["kind"] == "rendered" && e["state"] == "clearing"
+        });
+        None
+    } else {
+        Some(hold_clear(&rig, &agent, &pane))
+    };
+    let cursor = rig.test.rig.event_cursor(&pane);
+    let released = rig
+        .test
+        .rig
+        .control(&pane, json!({"command":"release_hook"}));
+    assert!(released["error"].is_null(), "{released}");
+    rig.advance(&pane, 100, "idle");
+    let mut expected = Vec::new();
+    if let Some(clear) = clear {
+        let result = clear.join().unwrap().expect("agent.clear");
+        assert_ne!(result["session_id"], old);
+        let start = id_of(&watch.wait("start after clear", start_line_for(&agent)));
+        watch.wait("start delivered", about("msg.delivered", &start));
+        expected.push(line(&start));
+        rig.finish_turn(&pane);
+    } else {
+        watch.wait("manual clear rebound", |e| {
+            e["kind"] == "agent.session_bound" && e["body"]["session_id"] != old
+        });
+    }
+    let new =
+        check_mail_after_session_change(&rig, &mut watch, &agent, &save, &pane, cursor, expected);
+    assert_ne!(new, old);
+    assert_eq!(
+        watch
+            .all(|e| e["kind"] == "agent.session_bound" && e["body"]["session_id"] == new)
+            .len(),
+        1
+    );
+    rig.test.rig.close();
+}
+
+fn check_mail_after_session_change(
+    rig: &MessageRig,
+    watch: &mut Watch,
+    agent: &str,
+    save: &str,
+    pane: &StandInPane,
+    cursor: u64,
+    mut expected: Vec<String>,
+) -> String {
+    let mail = rig.send(None, agent, "ordinary mail for the replacement session");
+    let mail_receipt = about("msg.delivered", &mail);
+    let stale_receipt = about("msg.delivered", save);
+    let first = watch.wait("mail or stale save", |e| {
+        mail_receipt(e) || stale_receipt(e)
+    });
+    let delivered = if stale_receipt(&first) {
+        // A regression starts an unwanted turn. Finish it so the ordinary
+        // mail still supplies the positive delivery barrier in either case.
+        rig.finish_turn(pane);
+        watch.wait("ordinary mail receipt", mail_receipt)
+    } else {
+        first
+    };
+    let new = delivered["body"]["session_id"].as_str().unwrap();
+    let accepted = rig.accepted_since(pane, cursor);
+    let stale = watch.all(stale_receipt);
+    assert!(
+        stale.is_empty(),
+        "stale save {save} delivered after session change: {stale:?}; {new} accepted {accepted:?}"
+    );
+    assert!(watch.all(about("msg.delivery_attempted", save)).is_empty());
+    let failures = watch.all(about("msg.delivery_failed", save));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["body"]["final"], true);
+    assert_eq!(
+        failures[0]["body"]["reason"],
+        "superseded: the handover save belongs to a previous session"
+    );
+    expected.push(reference(&mail));
+    assert_eq!(accepted, expected);
+    let stale_line = reference(save);
+    for e in rig
+        .test
+        .rig
+        .journal(pane)
+        .iter()
+        .filter(|e| e["event_sequence"].as_u64().unwrap() > cursor)
+    {
+        assert!(
+            !["draft", "text"]
+                .iter()
+                .any(|key| e[*key].as_str().is_some_and(|s| s.contains(&stale_line))),
+            "stale paste: {e}"
+        );
+    }
+    new.to_owned()
+}
+
 /// Restart after a clear's Ready and before any attempt. As in the launch
 /// replay case, an idle stabilization window longer than the test's hang
 /// guard is never awaited; a held stand-in turn fences the actual restart.

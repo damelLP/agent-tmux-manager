@@ -381,6 +381,7 @@ fn lead_seats() -> Vec<OrgEvent> {
 
 fn owner_channel_post(channel: &str, body: &str) -> OrgCommand {
     OrgCommand::Channel(ChannelCommand::Post(Box::new(PostRequest {
+        notice: None,
         target: PostTarget::Channel(ChannelId::from(channel.to_owned())),
         author: Address::Owner,
         kind: MessageKind::Note,

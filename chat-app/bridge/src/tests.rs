@@ -17,6 +17,29 @@ use crate::{assets, http, origin_port, policy, relay};
 
 const CONNECT: &str = r#"{"type":"connect","protocol_version":{"major":1,"minor":1}}"#;
 
+/// For fixture reads after the full request, when the test expects curl to be
+/// killed without `close_notify`. A failed alert write can follow the EOF on
+/// the error stack, so inspect the first reason rather than its length.
+pub(super) fn unexpected_tls_eof(error: &io::Error) -> bool {
+    use openssl::ssl::{Error, ErrorCode};
+
+    // OpenSSL's public library and reason codes (err.h and sslerr.h).
+    const ERR_LIB_SSL: i32 = 20;
+    const SSL_R_UNEXPECTED_EOF_WHILE_READING: i32 = 294;
+
+    error.kind() == io::ErrorKind::Other
+        && error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<Error>())
+            .filter(|ssl| ssl.code() == ErrorCode::SSL)
+            .and_then(Error::ssl_error)
+            .and_then(|stack| stack.errors().first())
+            .is_some_and(|cause| {
+                cause.library_code() == ERR_LIB_SSL
+                    && cause.reason_code() == SSL_R_UNEXPECTED_EOF_WHILE_READING
+            })
+}
+
 fn request(method: &str) -> String {
     format!(
         r#"{{"method":"{method}","type":"request","id":"r1","params":{{"extra":"left to atmd"}},"protocol_version":{{"major":1,"minor":1}}}}"#

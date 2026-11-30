@@ -17,7 +17,7 @@ use atm_core::{
     StatusLineData,
 };
 
-use super::commands::{PaneSession, RegistryCommand, RegistryError, SessionEvent};
+use super::commands::{LiveModel, PaneSession, RegistryCommand, RegistryError, SessionEvent};
 
 // ============================================================================
 // Registry Handle
@@ -181,6 +181,27 @@ impl RegistryHandle {
             .map_err(|_| RegistryError::ChannelClosed)?;
 
         rx.await.map_err(|_| RegistryError::ChannelClosed)?
+    }
+
+    pub(crate) async fn observe_live_model(
+        &self,
+        session_id: SessionId,
+        harness: Harness,
+        pid: u32,
+        model: LiveModel,
+    ) -> Result<(), RegistryError> {
+        let (respond_to, result) = oneshot::channel();
+        self.sender
+            .send(RegistryCommand::ObserveLiveModel {
+                session_id,
+                harness,
+                pid,
+                model,
+                respond_to,
+            })
+            .await
+            .map_err(|_| RegistryError::ChannelClosed)?;
+        result.await.map_err(|_| RegistryError::ChannelClosed)
     }
 
     /// Get a single session by ID.

@@ -115,6 +115,7 @@ fn top() -> PostTarget {
 }
 fn make_post(author: Address, target: PostTarget, body: &str) -> Box<PostRequest> {
     Box::new(PostRequest {
+        notice: None,
         target,
         author,
         body: body.into(),
@@ -232,7 +233,10 @@ impl Rig {
             requests,
             health: status,
             committed,
-            reads: Some(ReadAccess { reader }),
+            reads: Some(ReadAccess {
+                reader,
+                notice_attempts: Default::default(),
+            }),
         };
         for command in setup() {
             org.execute(command, utc()).await.unwrap();
@@ -331,7 +335,18 @@ async fn connect(org: &OrgHandle, routes: RouteHandle) -> FakeRouter<DuplexStrea
     let registry = crate::registry::spawn_registry();
     let mut services = MethodServices::new(registry.clone());
     services.org = org.clone();
-    let methods = Arc::new(router_with_routes(services, routes).unwrap());
+    let methods = Arc::new(
+        router_with_routes(
+            services,
+            routes,
+            None,
+            #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+            None,
+            #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+            false,
+        )
+        .unwrap(),
+    );
     let subscribers: SubscribersMap<_> = Arc::new(RwLock::new(HashMap::new()));
     let handler = ConnectionHandler::new(
         read,
@@ -370,6 +385,56 @@ impl Timer {
 }
 fn stopgap(cause: &str) -> Value {
     json!({"kind":"stopgap","cause":cause})
+}
+
+// Break caught: a due stopgap at MAX arms the transient-error retry timer.
+#[tokio::test]
+async fn terminal_prefix_route_does_not_arm_a_retry() {
+    if crate::eventlog::test_support::isolated(
+        "org::channel_route::tests::terminal_prefix_route_does_not_arm_a_retry",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("log/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("9007199254740987.jsonl"), []).unwrap();
+    let stop = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), stop.clone()).await;
+    for command in setup() {
+        org.execute(command, utc()).await.unwrap();
+    }
+    let id = write(
+        &org,
+        utc(),
+        make_post(Address::Owner, top(), "route at MAX"),
+    )
+    .await;
+    assert_eq!(id.seq(), 9_007_199_254_740_991);
+    assert_eq!(
+        pending_routes(&org.snapshot().await.unwrap()).collect::<Vec<_>>(),
+        [(id, utc())]
+    );
+    let routes = RouteHandle::new(
+        org.clone(),
+        RouterSettings::default(),
+        MessageClock::new(Instant::now(), utc()),
+        utc(),
+    );
+    timeout(
+        secs(20),
+        routes.run(stop.clone(), |_, due| {
+            panic!("terminal routing pass parked with {due:?} instead of stopping");
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org.status().unwrap(), id.seq());
+    assert_eq!(
+        pending_routes(&org.snapshot().await.unwrap()).collect::<Vec<_>>(),
+        [(id, utc())]
+    );
+    stop.cancel();
 }
 
 // Break: disabled routes wait for grace, bypass the stopgap policy, or write
@@ -740,7 +805,7 @@ async fn channel_route_refused_stopgap_commits_empty_once() {
     r.down("demo/lead").await;
     assert!(r
         .routes
-        .commit_stopgap(&stale, p, utc(), "disabled")
+        .commit_stopgap(&stale, p, utc(), "disabled", None)
         .await
         .unwrap());
     assert!(pending_routes(&r.state().await).next().is_none());

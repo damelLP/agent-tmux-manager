@@ -83,8 +83,8 @@ use super::agent_unreadable::{ScreenSample, ShortViewport};
 use super::agents::{AgentHandle, Recipient};
 use super::message_delivery::{attempt_session, deliver, observation, ATTEMPT_WORK_BUDGET};
 use super::message_history::{
-    DeliverySnapshot, ExecutorHold, HistoryUpdate, MessageHistoryHandle, PanePresence,
-    RecipientObservation,
+    ClosedReference, DeliverySnapshot, ExecutorHold, HistoryUpdate, MessageHistoryHandle,
+    PanePresence, RecipientObservation,
 };
 use super::message_inbox::Progress;
 use super::message_retract::{retract, Retracted};
@@ -96,7 +96,7 @@ use super::start_line::delivery_line;
 use super::OrgServiceError;
 use crate::{
     control::{
-        reservation::{PaneCapture, PaneId},
+        reservation::{PaneCapture, PaneId, Quarantine, ReservationError},
         service::ControlHandle,
     },
     eventlog::Envelope,
@@ -104,8 +104,8 @@ use crate::{
 use atm_core::{DialogState, InputState, ScreenFacts, SessionId, TurnState};
 use atm_org::{
     delivery::{
-        busy_notice_due, next_delivery, DeliveryStep, FailureReason, PaneLiveness, WaitReason,
-        BUSY_NOTICE_AFTER,
+        busy_notice_due, next_delivery, DeliveryStep, FailureReason, InputLine, PaneLiveness,
+        WaitReason, BUSY_NOTICE_AFTER,
     },
     Agent, AgentId, AgentStatus, DeliveryNotice, DeliveryReceipt, OrgCommand,
 };
@@ -155,7 +155,7 @@ fn observation_loss_reason(error: &MessageError) -> &'static str {
 /// One write of the job's own and its fold: 6 s organisation execute and the
 /// 4 s fold margin of the resolution budget (see `message_delivery`).
 const COMMIT_BUDGET: Duration = Duration::from_secs(10);
-/// Accounting after an attempt: the 5 s FIFO snapshot and the same 4 s margin.
+/// Accounting after an attempt: a 5 s FIFO acknowledgment plus the same 4 s margin.
 const ACCOUNTING_BUDGET: Duration = Duration::from_secs(9);
 const GIVE_UP_REASON: &str = "owner gave up on delivery";
 /// Notice keys of atm's one retract per message (s3-5c): committed, either
@@ -188,12 +188,13 @@ impl ShortRead {
 
 /// A fresh observation with an unreadable episode and a geometry hint, if
 /// any, and the adapter's exact match of the editor with the reference it
-/// was given (s3-5c S2). It takes no reservation and sends nothing.
+/// was given (s3-5c S2), and whether that adapter has a retract key.
 type Observed = (
     RecipientObservation,
     Option<Instant>,
     Option<ShortRead>,
     Option<bool>,
+    bool,
 );
 pub(super) type Observe =
     Arc<dyn Fn(Agent, Option<String>) -> Boxed<Result<Observed, MessageError>> + Send + Sync>;
@@ -271,8 +272,9 @@ async fn observe(
         None
     };
     let staged = reference.and_then(|line| screen.staged(&capture, &recipient.baseline, &line));
+    let has_key = screen.retract().is_some();
     observed(&agent.id, &recipient, &capture, control.facts)
-        .map(|seen| (seen, episode, short_viewport, staged))
+        .map(|seen| (seen, episode, short_viewport, staged, has_key))
 }
 
 /// What one recipient answer and one capture of its pane say, through the
@@ -316,6 +318,25 @@ pub(super) enum Resolve {
     GiveUp,
 }
 
+/// Positive draft evidence beneath a registry-only busy wait. This is a
+/// diagnosis, not a different policy step or permission to use the editor.
+fn masked_draft_pane(snapshot: &DeliverySnapshot, reason: WaitReason) -> Option<PaneId> {
+    let live = &snapshot.live;
+    if reason != WaitReason::SessionBusy
+        || live.agent_status != AgentStatus::Ready
+        || snapshot.blocked_by.is_some()
+        || live.pane != PaneLiveness::Alive
+        || live.owner_focused
+        || live.copy_mode != Some(false)
+        || live.dialog_open != Some(false)
+        || live.input_line != InputLine::NonEmpty
+        || live.running_turn_since.is_some()
+    {
+        return None;
+    }
+    PaneId::parse(snapshot.recipient.pane.as_deref()?).ok()
+}
+
 /// A wait as the person waiting reads it: unsent text names its pane.
 fn wait_text(reason: WaitReason, pane: Option<&str>) -> String {
     match (reason, pane) {
@@ -355,6 +376,7 @@ pub(super) struct Resolution {
     pub id: MessageId,
     /// A relayed give-up's record of the owner's words.
     pub relayed: Option<String>,
+    pub caller_pane: Option<String>,
     pub reply: oneshot::Sender<Result<DeliveryStatus, MessageError>>,
 }
 
@@ -698,8 +720,8 @@ struct Unaccounted {
     before: Option<u32>,
     /// Recovery intentionally keeps the original attempt number/sequence.
     recovery: bool,
-    /// The executor's error, and whether it is one to look again soon after.
-    error: Option<(String, bool)>,
+    /// The executor's error, retry pace and phase if admission was refused.
+    error: Option<(String, bool, DeliveryPhase)>,
 }
 
 /// A span in which no observation of the recipient was usable.
@@ -711,11 +733,22 @@ struct Lost {
     reason: &'static str,
 }
 
+/// Continuity of the draft diagnosis, not the policy's delivery hold clock.
+struct MaskedDraftWait {
+    id: MessageId,
+    pane: PaneId,
+    bound: Option<SessionId>,
+    excluded: Option<SessionId>,
+    since: chrono::DateTime<chrono::Utc>,
+}
+
 struct Job {
     service: Arc<Service>,
     effects: Effects,
     recipient: AgentId,
     observed: Option<Instant>,
+    quarantine_refresh: Instant,
+    quarantines: Vec<Quarantine>,
     unreadable_episode: Option<Instant>,
     short_viewport: Option<ShortRead>,
     /// The last recorded observation's focus sample; None when it was lost.
@@ -729,8 +762,13 @@ struct Job {
     /// its editor held exactly that reference (false also for an empty
     /// editor; None unknown). Not kept across a lost look (s3-5c S2).
     staged: Option<(MessageId, Option<bool>)>,
+    /// Capability of the screen that supplied `staged`, including for an adopted seat.
+    has_retract_key: bool,
+    /// Presentation only: the same look read an exact draft but not the turn.
+    staged_turn_unread: bool,
     /// Set while the last observation failed or was refused.
     lost: Option<Lost>,
+    masked_draft_wait: Option<MaskedDraftWait>,
     unaccounted: Option<Unaccounted>,
     /// Not a dedupe key: retained content until committed state resolves a write.
     pending_notice: Option<MessageContent>,
@@ -751,13 +789,18 @@ impl Job {
             effects,
             recipient,
             observed: None,
+            quarantine_refresh: Instant::now(),
+            quarantines: Vec::new(),
             unreadable_episode: None,
             short_viewport: None,
             focused: None,
             recovery_ready: false,
             turn_unread: false,
             staged: None,
+            has_retract_key: false,
+            staged_turn_unread: false,
             lost: None,
+            masked_draft_wait: None,
             unaccounted: None,
             pending_notice: None,
             not_before: None,
@@ -781,6 +824,7 @@ impl Job {
             let next = match self.round(&mut queued).await {
                 Ok(next) => next,
                 Err(error) => {
+                    self.masked_draft_wait = None;
                     tracing::warn!(recipient = %self.recipient, %error, "Message scheduling round failed; no input");
                     Next::At(Instant::now() + ERROR_BACKOFF)
                 }
@@ -831,7 +875,12 @@ impl Job {
         }
         while let Some(resolution) = service.board.next_resolution(&self.recipient) {
             let result = self
-                .resolve(resolution.kind, resolution.id, resolution.relayed)
+                .resolve(
+                    resolution.kind,
+                    resolution.id,
+                    resolution.relayed,
+                    resolution.caller_pane,
+                )
                 .await;
             let _ = resolution.reply.send(result);
         }
@@ -845,6 +894,9 @@ impl Job {
                 .await?;
         }
         let open = service.open(&self.recipient)?;
+        let _ = self
+            .masked_draft_wait
+            .take_if(|wait| !open.contains(&wait.id));
         self.shown.retain(|id| {
             let kept = open.contains(id);
             if !kept {
@@ -856,12 +908,36 @@ impl Job {
             return Ok(Next::Idle);
         }
         self.observe().await?;
-        if self.retract().await? {
+        // Don't query the control mailbox at guard-poll frequency. A failed
+        // read gives no diagnosis. Only admission has the full ownership set
+        // (the summary names a respawn's new pane, not its original one).
+        if Instant::now() >= self.quarantine_refresh {
+            self.quarantines = service
+                .rt
+                .control
+                .quarantines(Instant::now() + super::agents::QUARANTINE_BUDGET)
+                .await
+                .unwrap_or_default();
+            self.quarantine_refresh = Instant::now() + Duration::from_secs(3);
+        }
+        let pane = service.agent(&self.recipient)?.and_then(|a| a.pane);
+        let fence = self
+            .quarantines
+            .iter()
+            .find(|q| {
+                q.agent == self.recipient
+                    || q.pane
+                        .as_ref()
+                        .is_some_and(|p| Some(p.as_str()) == pane.as_deref())
+            })
+            .map(super::agents::quarantine_text);
+        if fence.is_none() && self.retract().await? {
+            self.masked_draft_wait = None;
             return Ok(Next::Again);
         }
         let mut next = Next::Change;
         for id in open {
-            let step = self.step(id, queued).await?;
+            let step = self.step(id, queued, fence.as_deref()).await?;
             if matches!(step, Next::Again) {
                 return Ok(step);
             }
@@ -905,7 +981,10 @@ impl Job {
     /// to tell, only its recipient screen). True when a key was or may have
     /// been sent: look again first.
     async fn retract(&mut self) -> Result<bool, MessageError> {
-        let Some(id) = self.staged().filter(|_| self.recovery_ready) else {
+        let Some(id) = self
+            .staged()
+            .filter(|_| self.recovery_ready && self.has_retract_key)
+        else {
             return Ok(false);
         };
         if self.retracted == Some(id)
@@ -917,7 +996,12 @@ impl Job {
         }
         let service = self.service.clone();
         let rt = &service.rt;
-        // A Failed message has no receipt: a receipt makes it Delivered.
+        if !matches!(
+            rt.history.closed_reference(&self.recipient, id)?,
+            Some(ClosedReference::Proven | ClosedReference::StartLine)
+        ) {
+            return Ok(false);
+        }
         let Some(message) = (service.message(id)?).filter(|m| m.status == DeliveryStatus::Failed)
         else {
             return Ok(false);
@@ -1006,6 +1090,7 @@ impl Job {
             self.recovery_ready = false;
             self.turn_unread = false;
             self.staged = None;
+            self.staged_turn_unread = false;
             self.lost = None;
             let observation = RecipientObservation {
                 pane: None,
@@ -1045,7 +1130,8 @@ impl Job {
                 .unwrap_or(Err(MessageError::Timeout));
         self.observed = Some(Instant::now());
         let now = rt.clock.now()?;
-        let recorded = observed.and_then(|(observation, episode, short_viewport, staged)| {
+        let recorded = observed.and_then(|read| {
+            let (observation, episode, short_viewport, staged, has_key) = read;
             // An empty editor positively holds no reference.
             let staged = staged.or((observation.facts.input == InputState::Empty).then_some(false));
             let focused = observation.focused;
@@ -1055,10 +1141,12 @@ impl Job {
                 && observation.facts.dialog == DialogState::None
                 && observation.copy_mode == Some(false)
                 && focused == Some(false);
-            let turn_unread = observation.presence == PanePresence::Alive
-                && observation.facts.input == InputState::Empty
+            let unread_turn = observation.presence == PanePresence::Alive
                 && observation.facts.turn == TurnState::Unknown
                 && observation.facts.dialog == DialogState::None;
+            let turn_unread = unread_turn && observation.facts.input == InputState::Empty;
+            let staged_turn_unread =
+                unread_turn && observation.facts.input == InputState::Draft && staged == Some(true);
             let update = HistoryUpdate::Observed {
                 recipient: recipient.clone(),
                 observation,
@@ -1066,21 +1154,31 @@ impl Job {
             rt.history.record(update, now).map(|()| {
                 (
                     focused,
-                    (recovery_ready, turn_unread),
+                    (recovery_ready, turn_unread, staged_turn_unread),
                     episode,
                     short_viewport,
                     staged,
+                    has_key,
                 )
             })
         });
         match recorded {
-            Ok((focused, (recovery_ready, turn_unread), episode, short_viewport, staged)) => {
+            Ok((
+                focused,
+                (recovery_ready, turn_unread, staged_turn_unread),
+                episode,
+                short_viewport,
+                staged,
+                has_key,
+            )) => {
                 self.focused = focused;
                 self.turn_unread = turn_unread;
                 self.unreadable_episode = episode;
                 self.short_viewport = short_viewport;
                 self.recovery_ready = recovery_ready;
                 self.staged = candidate.map(|(id, _)| (id, staged));
+                self.has_retract_key = has_key;
+                self.staged_turn_unread = staged_turn_unread;
                 self.lost = None;
             }
             Err(error) => {
@@ -1095,6 +1193,7 @@ impl Job {
                 self.recovery_ready = false;
                 self.turn_unread = false;
                 self.staged = None;
+                self.staged_turn_unread = false;
                 let since = Instant::now();
                 let reason = observation_loss_reason(&error);
                 (self.lost)
@@ -1110,18 +1209,63 @@ impl Job {
         Ok(())
     }
 
+    fn clear_masked_draft(&mut self, id: MessageId) {
+        let _ = self.masked_draft_wait.take_if(|wait| wait.id == id);
+    }
+
+    fn masked_draft_due(
+        &mut self,
+        snapshot: &DeliverySnapshot,
+        pane: Option<&PaneId>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let id = snapshot.message.id;
+        let source = &snapshot.message.content;
+        let Some(pane) = pane.filter(|_| {
+            snapshot.message.status == DeliveryStatus::Queued
+                && snapshot.hold.is_none()
+                && snapshot.live.confirmation.is_none()
+                && self.staged().is_none()
+                && source.delivery_notice.is_none()
+                && source.from != Address::System
+                && source.from != source.to
+        }) else {
+            self.clear_masked_draft(id);
+            return false;
+        };
+        let agent = &snapshot.recipient;
+        let timer = &mut self.masked_draft_wait;
+        let _ = timer.take_if(|wait| {
+            wait.id != id
+                || &wait.pane != pane
+                || wait.bound != agent.session_id
+                || wait.excluded != agent.excluded_session_id
+        });
+        let wait = timer.get_or_insert_with(|| MaskedDraftWait {
+            id,
+            pane: pane.clone(),
+            bound: agent.session_id.clone(),
+            excluded: agent.excluded_session_id.clone(),
+            since: now,
+        });
+        (now - wait.since)
+            .to_std()
+            .is_ok_and(|elapsed| elapsed >= self.service.rt.policy.settings().readiness_timeout)
+    }
+
     /// Evaluate one open message on fresh evidence and act on A2's rows.
     async fn step(
         &mut self,
         id: MessageId,
         queued: &mut watch::Receiver<u64>,
+        fence: Option<&str>,
     ) -> Result<Next, MessageError> {
         let service = self.service.clone();
         let rt = &service.rt;
         let now = rt.clock.now()?;
-        let facts = match rt.evidence.snapshot(id) {
-            Ok(facts) => facts,
-            Err(_) => return self.without_evidence(id, now).await,
+        let Ok(facts) = rt.evidence.snapshot(id) else {
+            self.clear_masked_draft(id);
+            return self.without_evidence(id, now).await;
         };
         let copied = rt.history.record(
             HistoryUpdate::Evidence {
@@ -1140,6 +1284,11 @@ impl Job {
             Err(MessageError::Conflict(_)) if step == DeliveryStep::Complete => {}
             Err(error) => return Err(error),
         }
+        #[cfg(debug_assertions)]
+        if let Some(origin) = &snapshot.message.origin {
+            rt.evidence
+                .trace_peer_wake(id, &snapshot.recipient.id, origin);
+        }
         if !matches!(step, DeliveryStep::PasteNow { .. }) {
             // The executor consumes PasteNow itself, inside its reservation.
             let consumed = HistoryUpdate::Consumed {
@@ -1149,11 +1298,81 @@ impl Job {
             match rt.history.record(consumed, now) {
                 Ok(()) => {}
                 // No longer the current decision: evaluate again.
-                Err(MessageError::Conflict(_)) => return Ok(Next::Again),
+                Err(MessageError::Conflict(_)) => {
+                    self.clear_masked_draft(id);
+                    return Ok(Next::Again);
+                }
                 Err(error) => return Err(error),
             }
         }
         let poll = Instant::now() + rt.policy.settings().guard_poll_interval;
+        let fence = fence.filter(|_| snapshot.blocked_by.is_none());
+        // Only the unattempted FIFO head gets discard advice. An exact line is
+        // evidence about the editor, not proof that the daemon owns its text.
+        if let (Some(source), Some(pane)) = (self.staged(), snapshot.recipient.pane.as_deref()) {
+            if source != id
+                && snapshot.blocked_by.is_none()
+                && snapshot.message.last_attempt.is_none()
+                && snapshot.message.status == DeliveryStatus::Queued
+                && snapshot.live.input_line == InputLine::NonEmpty
+                && self.focused == Some(false)
+                && snapshot.live.copy_mode == Some(false)
+                && matches!(
+                    step,
+                    DeliveryStep::Wait { .. }
+                        | DeliveryStep::Blocked {
+                            reason: FailureReason::DraftPresent | FailureReason::ReadinessTimeout
+                        }
+                )
+                && match rt.history.closed_reference(&self.recipient, source)? {
+                    Some(ClosedReference::Manual) => true,
+                    Some(ClosedReference::Proven) => fence.is_some() || !self.has_retract_key,
+                    _ => false,
+                }
+            {
+                let mut reason = format!("The editor in {pane} matches the reference for {source}, whose delivery is closed; do not submit it. Ask the pane owner to discard it only if they confirm it is the unchanged reference. Later messages are still queued.");
+                if let Some(fence) = fence {
+                    reason.push(' ');
+                    reason.push_str(fence);
+                }
+                self.clear_masked_draft(id);
+                self.show(id, DeliveryPhase::Blocked, Some(reason.clone()), None);
+                self.blocked_notice(
+                    id,
+                    "blocked.closed_reference",
+                    &reason,
+                    false,
+                    fence.is_some(),
+                )
+                .await?;
+                return Ok(Next::At(poll));
+            }
+        }
+        if let Some(reason) = fence {
+            // Keep observing the pane, but don't enter the executor. Ambiguous
+            // attempts keep their own diagnosis and resolution advice below.
+            let wake = match step {
+                DeliveryStep::Wait { until, reason } if reason != WaitReason::PaneGoneGrace => {
+                    Some(Next::At(rt.clock.deadline(until)?))
+                }
+                DeliveryStep::PasteNow { .. } => Some(Next::At(poll)),
+                _ => None,
+            };
+            if let Some(wake) = wake {
+                self.clear_masked_draft(id);
+                self.show(id, DeliveryPhase::Blocked, Some(reason.into()), None);
+                self.blocked_notice(id, "blocked.control_quarantine", reason, false, true)
+                    .await?;
+                return Ok(wake);
+            }
+        }
+        let masked_draft = match step {
+            DeliveryStep::Wait { reason, .. } if self.lost.is_none() => {
+                masked_draft_pane(&snapshot, reason)
+            }
+            _ => None,
+        };
+        let draft_due = self.masked_draft_due(&snapshot, masked_draft.as_ref(), now);
         match step {
             // Delivered while this round ran. Its fold, which this job has
             // yet to see, removes it from the open messages.
@@ -1166,16 +1385,30 @@ impl Job {
             } if self.lost.is_some() => self.unobserved(&snapshot, until).await,
             DeliveryStep::Wait { until, reason } => {
                 let pane = snapshot.recipient.pane.as_deref();
-                let text = match (reason, self.staged(), pane) {
+                let display_reason = masked_draft
+                    .as_ref()
+                    .map_or(reason, |_| WaitReason::InputNotEmpty);
+                let text = match (display_reason, self.staged(), pane) {
                     (WaitReason::InputNotEmpty, Some(staged), Some(pane)) => {
                         unsent_reference(staged, pane)
                     }
                     (WaitReason::InputUnknown, _, Some(pane)) if self.turn_unread() => {
                         unread_turn(pane)
                     }
-                    _ => wait_text(reason, pane),
+                    _ => wait_text(display_reason, pane),
                 };
                 self.show(id, DeliveryPhase::Waiting, Some(text), None);
+                if let Some(pane) = masked_draft.filter(|_| draft_due) {
+                    let tag = blocked_notice_tag(FailureReason::DraftPresent, None);
+                    self.publish_with(id, &tag, |to| {
+                        let advice = if *to == Address::Owner {
+                            "Inspect the draft in the pane."
+                        } else {
+                            "Ask the pane owner to inspect the draft."
+                        };
+                        note(format!("{id} waiting: {}'s input box holds unsent text in {pane}. Messages are still queued. {advice}", snapshot.recipient.id))
+                    }).await?;
+                }
                 if busy_notice_due(&snapshot.message, &snapshot.live, now) {
                     let body = format!(
                         "{} busy for {} min; message still queued ({id})",
@@ -1255,7 +1488,15 @@ impl Job {
                         Some(pane),
                         _,
                     ) if staged == id => {
-                        format!("atm's reference {id} is waiting for Enter in {pane}")
+                        let detail = if reason == FailureReason::ProbablyDelivered
+                            && enter_not_sent.is_some()
+                            && self.staged_turn_unread
+                        {
+                            "; atm did not send Enter and cannot read the turn state on the current screen"
+                        } else {
+                            ""
+                        };
+                        format!("atm's reference {id} is waiting for Enter in {pane}{detail}")
                     }
                     (
                         FailureReason::DraftPresent | FailureReason::ReadinessTimeout,
@@ -1280,8 +1521,13 @@ impl Job {
                     ),
                     _ => blocked_reason(reason, snapshot.hold),
                 };
-                self.show(id, DeliveryPhase::Blocked, Some(text.clone()), None);
                 let tag = blocked_notice_tag(reason, snapshot.hold);
+                let (text, tag) = match fence {
+                    Some(fence) if latched => (format!("{text}; {fence}"), tag),
+                    Some(fence) => (fence.into(), "blocked.control_quarantine".into()),
+                    None => (text, tag),
+                };
+                self.show(id, DeliveryPhase::Blocked, Some(text.clone()), None);
                 // Starting is a state, not proof that parsing is what kept
                 // the agent from becoming Ready. Only these Unknown guards
                 // from this job's attributable frame can be the same cause.
@@ -1296,8 +1542,9 @@ impl Job {
                         .is_some_and(|(screens, episode)| {
                             screens.reported(&snapshot.recipient, episode)
                         });
-                if !duplicate {
-                    self.blocked_notice(id, &tag, &text, latched).await?;
+                if !duplicate || fence.is_some() {
+                    self.blocked_notice(id, &tag, &text, latched, fence.is_some())
+                        .await?;
                 }
                 if reason == FailureReason::ProbablyDelivered
                     && snapshot.blocked_by.is_none()
@@ -1306,7 +1553,7 @@ impl Job {
                         .recovery_candidate(id, rt.clock.now()?)?
                         .is_some()
                 {
-                    return if self.recovery_ready {
+                    return if self.recovery_ready && fence.is_none() {
                         self.attempt(&snapshot, queued, true).await
                     } else {
                         Ok(Next::At(poll))
@@ -1348,7 +1595,7 @@ impl Job {
         let text = error.to_string();
         self.show(id, DeliveryPhase::Blocked, Some(text.clone()), None);
         if snapshot.blocked_by.is_none() {
-            self.blocked_notice(id, "evidence_unavailable", &text, false)
+            self.blocked_notice(id, "evidence_unavailable", &text, false, false)
                 .await?;
         }
         Ok(Next::At(Instant::now() + ERROR_BACKOFF))
@@ -1454,7 +1701,16 @@ impl Job {
                         | MessageError::Refused(_)
                         | MessageError::Reservation(_)
                 );
-                (error.to_string(), soon)
+                let phase = if matches!(
+                    error,
+                    MessageError::Reservation(ReservationError::Quarantined { .. })
+                ) {
+                    self.quarantine_refresh = Instant::now();
+                    DeliveryPhase::Blocked
+                } else {
+                    DeliveryPhase::Waiting
+                };
+                (error.to_string(), soon, phase)
             }),
         });
         self.account().await
@@ -1462,9 +1718,9 @@ impl Job {
 
     /// Account for what the executor committed before anything else is
     /// decided, and never lose a veto to an error. Its commands went through
-    /// the one FIFO writer: a snapshot answered after them, then the fold,
-    /// covers a commit whose reply was lost. Until this succeeds the attempt
-    /// stays unaccounted and the job decides nothing.
+    /// the one FIFO writer: wait for its acknowledgment, then for the history
+    /// fold to reach the latest committed cursor. Until this succeeds the
+    /// attempt stays unaccounted and the job decides nothing.
     async fn account(&mut self) -> Result<Next, MessageError> {
         let Some(attempt) = self.unaccounted.clone() else {
             return Ok(Next::Again);
@@ -1473,7 +1729,7 @@ impl Job {
         let rt = &service.rt;
         let id = attempt.id;
         let folded = async {
-            rt.org.snapshot().await?;
+            rt.org.accounting_ack().await?;
             let committed = rt.org.status()?;
             rt.history.folded(committed).await
         };
@@ -1497,12 +1753,12 @@ impl Job {
         if !attempted && !attempt.recovery {
             // Nothing was attempted: look again later, never paste directly.
             let wait = match &attempt.error {
-                Some((_, false)) => ERROR_BACKOFF,
+                Some((_, false, _)) => ERROR_BACKOFF,
                 _ => poll,
             };
-            if let Some((error, _)) = attempt.error {
+            if let Some((error, _, phase)) = attempt.error {
                 tracing::debug!(%id, %error, "Message attempt did not start");
-                self.show(id, DeliveryPhase::Waiting, Some(error), None);
+                self.show(id, phase, Some(error), None);
             }
             let until = Instant::now() + wait;
             self.not_before = Some(until);
@@ -1537,9 +1793,14 @@ impl Job {
         kind: Resolve,
         id: MessageId,
         relayed: Option<String>,
+        caller_pane: Option<String>,
     ) -> Result<DeliveryStatus, MessageError> {
         let service = self.service.clone();
         let rt = &service.rt;
+        if let Some(pane) = caller_pane.as_deref() {
+            super::message_inbox::address_for_pane(&rt.org.snapshot().await?, Some(pane))
+                .map_err(|error| MessageError::Refused(error.to_string()))?;
+        }
         rt.history.revoke_recovery(id)?;
         let message = service
             .message(id)?
@@ -1548,15 +1809,19 @@ impl Job {
             (_, DeliveryStatus::Delivered) => Err(kind.refuse_delivered(id)),
             (Resolve::GiveUp, DeliveryStatus::Failed) => Ok(DeliveryStatus::Failed),
             (Resolve::GiveUp, _) => {
-                self.commit(OrgCommand::DeliveryFailed {
-                    message_id: id,
-                    reason: relayed.map_or_else(
-                        || GIVE_UP_REASON.into(),
-                        |words| format!("{GIVE_UP_REASON}; {words}"),
-                    ),
-                    final_failure: true,
-                })
-                .await?;
+                service
+                    .execute_from(
+                        OrgCommand::DeliveryFailed {
+                            message_id: id,
+                            reason: relayed.map_or_else(
+                                || GIVE_UP_REASON.into(),
+                                |words| format!("{GIVE_UP_REASON}; {words}"),
+                            ),
+                            final_failure: true,
+                        },
+                        caller_pane,
+                    )
+                    .await?;
                 Ok(DeliveryStatus::Failed)
             }
             (Resolve::Retry, DeliveryStatus::Failed) => Err(not_blocked(id)),
@@ -1607,6 +1872,7 @@ impl Job {
         tag: &str,
         reason: &str,
         latched: bool,
+        fenced: bool,
     ) -> Result<(), MessageError> {
         let service = self.service.clone();
         let recipient = self.recipient.clone();
@@ -1634,10 +1900,12 @@ impl Job {
             // Preview only. The recovery path still checks again after publication.
             let enter_recovery = (tag == "hold.enter_not_sent").then(|| {
                 let rt = &service.rt;
-                rt.clock
-                    .now()
-                    .and_then(|now| rt.history.recovery_candidate(id, now))
-                    .is_ok_and(|candidate| candidate.is_some())
+                !fenced
+                    && rt
+                        .clock
+                        .now()
+                        .and_then(|now| rt.history.recovery_candidate(id, now))
+                        .is_ok_and(|candidate| candidate.is_some())
             });
             note(blocked_notice(
                 id,

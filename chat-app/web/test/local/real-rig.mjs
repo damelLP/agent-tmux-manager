@@ -44,16 +44,22 @@ function start(exe,args,pattern) {
   }};
 }
 
-export async function realRig([atmd,atm,bridge], {files=false}={}) {
+export async function realRig([atmd,atm,bridge], {files=false,sections=false,dashboard=false}={}) {
   const root=process.env.ATM_CHAT_TEST_RUN, socket=process.env.ATM_SOCKET;
   assert.ok(process.pid===1&&root&&socket===join(root,'s/atm.sock')&&!process.env.TMUX&&!process.env.TMUX_PANE,
     'run --real through test/local/seal-real.sh');
   assert.equal(process.env.TMUX_TMPDIR,join(root,'tmux'));
   [atmd,atm,bridge]=[atmd,atm,bridge].map(path=>realpathSync(path));
   const project=join(root,'demo'), roles=join(project,'.atm/roles'), store=join(root,'files');mkdirSync(roles,{recursive:true});
-  const docs=join(project,'docs/plans');
+  const docs=join(project,'docs/plans'), sectionsDir=join(root,'sections');
+  if(sections) mkdirSync(sectionsDir,{mode:0o700});
   if(files) mkdirSync(docs,{recursive:true});
   const serveRoot=files?realpathSync(docs):undefined;
+  const dashboardDir=dashboard?join(root,'dashboard'):undefined;
+  if(dashboardDir) {
+    mkdirSync(join(dashboardDir,'demo/worker'),{recursive:true});
+    writeFileSync(join(dashboardDir,'catalog.json'),JSON.stringify({channels:[{id:'demo',folder:'demo',publishers:[{slot:'worker',by:'demo/worker'}]}]}));
+  }
   writeFileSync(join(project,'.atm/away.toml'),'stacking_cap = 2\n');
   const tmux=(...args)=>command('/usr/bin/tmux',['-L',process.env.ATM_TMUX_SOCKET,'-f','/dev/null',...args]);
   const login='fixture-owner';
@@ -71,13 +77,14 @@ export async function realRig([atmd,atm,bridge], {files=false}={}) {
     try {return command(atm,args,pane?{...process.env,TMUX_PANE:pane}:process.env);}
     catch(e){throw new Error(`sealed atm ${args[0]} ${args[1] ?? ''}: ${e.stderr ?? e.message}`,{cause:e});}
   };
-  const rig={origin:hop.origin,certificatePin,login,store,serveRoot,setLogin(value){sentLogin=value;},cli,
+  const rig={origin:hop.origin,certificatePin,login,store,serveRoot,dashboardDir,setLogin(value){sentLogin=value;},cli,
     json:(seat,...args)=>JSON.parse(cli(seat,...args,'--format','json')),
     async startDaemon(){daemon=start(atmd,['start'],/Daemon server listening/);await daemon.ready;},
     async stopDaemon(){const d=daemon;daemon=undefined;await d?.stop();},
     async startBridge(origin=hop.origin){
       relay=start(bridge,['--socket',socket,'--owner-login',login,'--public-origin',origin,
-        '--page-dir',process.env.ATM_CHAT_TEST_DIST,'--port','0',...(files?['--files-dir',store,'--serve-root',serveRoot]:[])],/^Local: http:\/\/127\.0\.0\.1:(\d+)\//);
+        '--page-dir',process.env.ATM_CHAT_TEST_DIST,'--port','0',...(files?['--files-dir',store,'--serve-root',serveRoot]:[]),
+        ...(sections?['--sections-dir',sectionsDir]:[]),...(dashboardDir?['--dashboard-dir',dashboardDir]:[])],/^Local: http:\/\/127\.0\.0\.1:(\d+)\//);
       port=Number((await relay.ready)[1]);
     },
     async stopBridge(){const d=relay;port=0;relay=undefined;await d?.stop();},

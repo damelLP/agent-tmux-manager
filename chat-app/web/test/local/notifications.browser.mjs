@@ -143,7 +143,7 @@ test('You stays at the top of Home when a bookmark places the list below it',()=
   await you(page).tap();await inPane(page,'settings');
   await page.getByRole('button',{name:'Back',exact:true}).tap();await inPane(page,'home');
   expect(await side.evaluate(el=>el.scrollTop)).toBe(scroll);
-},{...phoneViewport,hasTouch:true}));
+},{...phoneViewport,viewport:{width:360,height:300},hasTouch:true}));
 
 test('the visible-document and online events update the mounted control even on Home',()=>withChat(browser,async(page,server)=>{
   const writes=[];let status=200;
@@ -185,7 +185,7 @@ test('Settings hides the conversation panes and cannot mark an arriving message 
   await enterSettings(page);
   for(const width of [360,2240]) {
     await page.setViewportSize({width,height:787});await frame(page);
-    for(const id of ['#side-log','#channel-log','#thread-log','#needs-wide']) expect(await page.locator(id).isVisible()).toBe(false);
+    for(const id of ['#side-log','#channel-log','#thread-log']) expect(await page.locator(id).isVisible()).toBe(false);
     expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(width);
   }
   const arriving=server.fake.inject('demo','Unseen while looking at Settings',{woke:['owner']});
@@ -217,7 +217,7 @@ test('Enable asks once, replaces an expired endpoint, and Disable clears both en
   await page.locator(on).click();
   await buttonText(page,'Notifications: On');
   expect(await page.evaluate(()=>window.pushCalls)).toEqual(['permission',{userVisibleOnly:true,applicationServerKey:key}]);
-  // An ordinary reload resets navigation but reads both endpoints without another prompt.
+  // An ordinary reload leaves Settings but reads both endpoints without another prompt.
   await page.reload();await inPane(page,'home');await atRoot(page);
   await buttonText(page,'Notifications: On');
   expect(await page.evaluate(()=>window.pushCalls)).toEqual([]);
@@ -297,17 +297,125 @@ test('an empty push pulls a private preview, focuses an existing app, and replay
   await waitForPost(fresh,reply.id,'replies');
 },options));
 
-test('a provisional-decision tap focuses the card; unreachable or refused preview opens Home without losing a draft',()=>withChat(browser,async(page,server)=>{
-  let status=200;
-  const d=server.fake.ask('Review this provisional decision',true);
-  routes(server,{status:()=>status,preview:()=>({body:'Review this provisional decision',target:{decision:d}})});
+async function tapNotice(page,worker,notice) {
+  await page.evaluate(notice=>{
+    window.handledNotice=new Promise(done=>{
+      function handler(e) {
+        if(e.data?.notice!==notice) return;
+        navigator.serviceWorker.removeEventListener('message',handler);done();
+      }
+      navigator.serviceWorker.addEventListener('message',handler);
+    });
+  },notice);
+  const click=await deliver(worker,'notificationclick',{notice});
+  await page.evaluate(()=>window.handledNotice);
+  return click;
+}
+
+for(const mode of ['fine writable','fine read-only','coarse']) {
+  const coarse=mode==='coarse', readOnly=mode==='fine read-only';
+  test(`a warm channel notice reselects without pushing history (${mode})`,()=>withChat(browser,async(page,server)=>{
+    const channel=readOnly?'demo/lead+demo/worker':'demo';
+    const worker=await activeWorker(page,server.origin);
+    await dom(page,'#app[data-phase="live"]');
+    expect(await page.evaluate(()=>matchMedia('(pointer:fine)').matches)).toBe(!coarse);
+    if(readOnly) await page.getByText('Behind the scenes · #demo',{exact:true}).click();
+    const row=page.locator(`#channels [data-channel="${channel}"]`);
+    if(coarse) await row.tap();else await row.click();
+    await inPane(page,'channel');
+    const composer=page.locator('#channel-form textarea'), heading=page.locator('#channel-title');
+    if(!coarse&&!readOnly) {await composer.fill('Unsent reply');await composer.press('Home');await composer.press('Shift+ArrowRight');}
+    const start=readOnly?page.locator('#channel-log'):heading;
+    await start.focus();expect(await start.evaluate(n=>n===document.activeElement)).toBe(true);
+    const before=await page.evaluate(()=>history.state);
+    const click=await tapNotice(page,worker,`c=${encodeURIComponent(channel)}`);
+    expect(click).toMatchObject({focused:true,closed:true});
+    expect(await page.evaluate(()=>history.state)).toEqual(before);
+    if(readOnly||coarse) expect(await heading.evaluate(n=>n===document.activeElement)).toBe(true);
+    else expect(await composer.evaluate(n=>[n===document.activeElement,n.value,n.selectionStart,n.selectionEnd])).toEqual([true,'Unsent reply',0,1]);
+  },{...options,...(coarse?{...phoneViewport,hasTouch:true}:{viewport:{width:800,height:905}})}));
+}
+
+test.each(['warm','cold'])('a %s decision notification focuses the older inline question and can answer it',kind=>withChat(browser,async(page,server)=>{
+  const target='demo/chief+owner', title='Review this provisional decision';
+  const q=server.fake.inject(target,title,{kind:'question'});
+  const id=server.fake.ask(title,true,{channel:target,post_id:q.id});
+  for(let i=0;i<56;i++) server.fake.inject(target,`Newer post ${i}`);
+  routes(server,{preview:()=>({body:title,target:{decision:id}})});
   const worker=await activeWorker(page,server.origin);
-  await openChannel(page,server);
+  await dom(page,'#app[data-phase="live"]');
+  const p=await deliver(worker,'push');
+  expect(p.shown.data).toBe(`d=${id}`);
+  const at=server.frames.length;
+  const check=async active=>{
+    expect(await active.evaluate(()=>history.state)).toMatchObject({view:{pane:'channel',channel:target},post:q.id});
+    const post=`#posts article[data-post-id="${q.id}"]`;
+    await dom(active,`${post}[data-focus=true]:focus`);
+    expect(server.frames.slice(at).some(f=>f.method==='channel.history'&&f.params.channel===target&&f.params.before)).toBe(true);
+    const row=active.locator(post);
+    expect(await row.getByRole('button',{name:'Overrule: Second sample',exact:true}).isEnabled()).toBe(true);
+    await row.getByRole('button',{name:'Keep First sample',exact:true}).click();
+    await dom(active,`${post}:not(:has(.opts))`);
+    expect(server.frames.slice(at).filter(f=>f.method==='decision.resolve').map(f=>f.params)).toEqual([{id,option:'First sample'}]);
+  };
+  if(kind==='warm') {
+    await page.locator('#channels [data-channel="demo"]').click();
+    const click=await tapNotice(page,worker,p.shown.data);
+    expect(click).toMatchObject({focused:true,closed:true});
+    await check(page);
+  } else {
+    const cold=await deliver(worker,'notificationclick',{notice:p.shown.data,noWindows:true});
+    expect(cold.opened).toBe(`${server.origin}/#d=${id}`);
+    const fresh=await browser.newPage(phoneViewport);
+    try {
+      await fresh.goto(cold.opened);
+      await dom(fresh,'#app[data-phase="live"]');
+      await check(fresh);
+    } finally {await fresh.close();}
+  }
+},{...options,...phoneViewport}));
+
+test('Home has no Needs you section even with an open decision',()=>withChat(browser,async(page,server)=>{
+  const q=server.fake.inject('demo','An open linked question',{kind:'question'});
+  server.fake.ask(q.body,false,{channel:'demo',post_id:q.id});
+  await page.goto(server.origin);
+  await dom(page,'#app[data-phase="live"][data-pane="home"]');
+  for(const width of [360,2240]) {
+    await page.setViewportSize({width,height:787});await frame(page);
+    expect(await page.getByRole('heading',{name:/Needs you/}).count()).toBe(0);
+    expect(await page.locator('#needs-home,#needs-wide').count()).toBe(0);
+  }
+},phoneViewport));
+
+test('a tap before the question is linked falls back to Home with no later redirect',()=>withChat(browser,async(page,server)=>{
+  let status=200, linked=false;
+  const title='Question link is not ready';
+  const q=server.fake.inject('demo',title,{kind:'question'});
+  const id=server.fake.ask(title,true,{channel:'demo',post_id:q.id});
+  await page.routeWebSocket('**/ws',route=>{
+    const ws=route.connectToServer();
+    ws.onMessage(raw=>{
+      const f=JSON.parse(String(raw));
+      if(!linked) for(const row of f.result?.decisions??[]) if(row.id===id) {delete row.channel;delete row.post_id;}
+      route.send(JSON.stringify(f));
+    });
+  });
+  routes(server,{status:()=>status,preview:()=>({body:title,target:{decision:id}})});
+  const worker=await activeWorker(page,server.origin);
+  await dom(page,'#app[data-phase="live"]');
+  await page.locator('#channels [data-channel="demo"]').click();
   const input=page.locator('#channel-form textarea');
   await input.fill('unsent draft');
-  const p=await deliver(worker,'push');
-  await deliver(worker,'notificationclick',{notice:p.shown.data});
-  await dom(page,`#app[data-pane="home"] article[data-scroll-id="${d}"]:focus`);
+  const push=await deliver(worker,'push');
+  expect(push.shown.data).toBe(`d=${id}`);
+  await tapNotice(page,worker,push.shown.data);
+  await inPane(page,'home');await atRoot(page);
+  expect(await page.evaluate(()=>document.activeElement?.id)).not.toBe(id);
+  linked=true;
+  server.fake.inject('demo','Question projection now includes its post');
+  await dom(page,`#posts article[data-post-id="${q.id}"] .opts`);
+  expect(await page.locator('#app').getAttribute('data-pane')).toBe('home');
+  expect(await depth(page)).toBe(0);
   await page.locator('#channels [data-channel="demo"]').click();
   expect(await input.inputValue()).toBe('unsent draft');
   status=403;
@@ -315,6 +423,6 @@ test('a provisional-decision tap focuses the card; unreachable or refused previe
   expect(denied.shown).toMatchObject({body:'New activity in ATM Chat',tag:'atm-chat'});
   const cold=await deliver(worker,'notificationclick',{notice:denied.shown.data,noWindows:true});
   expect(cold.opened).toBe(`${server.origin}/`);
-  await deliver(worker,'notificationclick',{notice:denied.shown.data});
-  await dom(page,'#app[data-pane="home"]');
-},options));
+  await tapNotice(page,worker,denied.shown.data);
+  await inPane(page,'home');
+},{...options,...phoneViewport}));

@@ -10,10 +10,13 @@
 //! still require the adapter's exact screen, the pane tag and focus.
 
 use crate::control::reservation::{CaptureFormat, PaneCapture, PaneKey};
+use atm_claude_adapter::screen as claude;
+use atm_codex_adapter::screen as codex;
 use atm_core::harness_control::{
     ControlPolicy, ControlScreen, HookListEntry, ScreenInput, ScreenTextFormat,
 };
 use atm_core::{Harness, ScreenCursor, ScreenFacts, SessionDomain, StatusLineData};
+use atm_pi_adapter::screen as pi;
 
 /// What was recorded about a pane's processes when it was created or adopted.
 ///
@@ -109,16 +112,22 @@ pub fn foreground(
 }
 
 type LegacySendVeto = fn(ScreenInput<'_>, &str, Option<bool>) -> Option<&'static str>;
+type StagedRead = fn(ScreenInput<'_>, &PaneCapture, &str) -> Option<bool>;
+type ModelCommands = fn(&str, Option<&str>) -> Result<Vec<String>, &'static str>;
 
 /// One harness's screen readers and lifecycle policy, as data.
 pub struct AgentScreen {
     harness: Harness,
     policy: &'static ControlPolicy,
-    staged: fn(ScreenInput<'_>, &str) -> Option<bool>,
-    control: fn(ScreenInput<'_>, Option<ScreenCursor>) -> ControlScreen,
+    staged: StagedRead,
+    control: fn(ScreenInput<'_>, Option<&PaneCapture>) -> ControlScreen,
     inbox_paste: Option<fn(ScreenInput<'_>) -> bool>,
     legacy_send_veto: Option<LegacySendVeto>,
     legacy_submit_veto: Option<fn(ScreenInput<'_>, bool) -> Option<&'static str>>,
+    /// Why a clear must wait although the editor is safe, where the harness has such a state.
+    clear_veto: Option<fn(ScreenInput<'_>) -> Option<&'static str>>,
+    pub(super) model_commands: Option<ModelCommands>,
+    model_picker_miss: Option<fn(ScreenInput<'_>, &str) -> bool>,
     /// The key that clears a single-row draft, where a real capture proved it.
     retract: Option<PaneKey>,
     hooks_valid: fn(&[HookListEntry]) -> bool,
@@ -140,11 +149,14 @@ static SCREENS: [AgentScreen; 3] = [
     AgentScreen {
         harness: Harness::ClaudeCode,
         policy: &atm_claude_adapter::screen::CONTROL_POLICY,
-        staged: atm_claude_adapter::screen::staged_draft_matches,
-        control: atm_claude_adapter::screen::observe_control_screen,
+        staged: |input, _, expected| claude::staged_draft_matches(input, expected),
+        control: |input, _| claude::observe_control_screen(input, None),
         inbox_paste: Some(atm_claude_adapter::screen::inbox_survey_ready),
         legacy_send_veto: Some(atm_claude_adapter::screen::legacy_send_veto),
         legacy_submit_veto: Some(atm_claude_adapter::screen::legacy_submit_veto),
+        clear_veto: Some(atm_claude_adapter::screen::clear_veto),
+        model_commands: None,
+        model_picker_miss: None,
         // Proven on real captures: see the adapter's `screen` module docs.
         retract: Some(PaneKey::CtrlU),
         hooks_valid: no_hook_list,
@@ -154,11 +166,19 @@ static SCREENS: [AgentScreen; 3] = [
     AgentScreen {
         harness: Harness::Pi,
         policy: &atm_pi_adapter::screen::CONTROL_POLICY,
-        staged: atm_pi_adapter::screen::staged_draft_matches,
-        control: atm_pi_adapter::screen::observe_control_screen,
+        staged: |input, capture, expected| {
+            pi::staged_in_viewport(input, viewport(capture), expected)
+        },
+        control: |input, capture| match capture {
+            Some(capture) => pi::observe_control_viewport(input, viewport(capture)),
+            None => pi::observe_control_screen(input, None),
+        },
         inbox_paste: None,
         legacy_send_veto: None,
         legacy_submit_veto: None,
+        clear_veto: None,
+        model_commands: Some(pi::model_commands),
+        model_picker_miss: Some(pi::model_picker_miss),
         retract: None,
         hooks_valid: no_hook_list,
         version: |_| None,
@@ -167,11 +187,14 @@ static SCREENS: [AgentScreen; 3] = [
     AgentScreen {
         harness: Harness::Codex,
         policy: &atm_codex_adapter::screen::CONTROL_POLICY,
-        staged: atm_codex_adapter::screen::staged_draft_matches,
-        control: atm_codex_adapter::screen::observe_control_screen,
+        staged: |input, _, expected| codex::staged_draft_matches(input, expected),
+        control: |input, _| codex::observe_control_screen(input, None),
         inbox_paste: None,
         legacy_send_veto: None,
         legacy_submit_veto: None,
+        clear_veto: None,
+        model_commands: None,
+        model_picker_miss: None,
         retract: None,
         hooks_valid: atm_codex_adapter::screen::validate_hook_list,
         version: |_| None,
@@ -254,7 +277,7 @@ impl AgentScreen {
         baseline: &PaneBaseline,
         expected: &str,
     ) -> Option<bool> {
-        (self.staged)(self.harness_input(capture, baseline)?, expected)
+        (self.staged)(self.harness_input(capture, baseline)?, capture, expected)
     }
 
     /// Additional readiness only for bracketed paste of atm's inbox pointer.
@@ -267,11 +290,39 @@ impl AgentScreen {
                 .is_some_and(|(read, input)| read(input))
     }
 
+    /// Whether this harness has a state in which [`Self::clear_veto`] answers.
+    #[must_use]
+    pub(super) fn vetoes_clear(&self) -> bool {
+        self.clear_veto.is_some()
+    }
+
+    /// Why a clear must wait on this capture although its editor is safe; `None`
+    /// vetoes nothing and never permits a clear by itself.
+    #[must_use]
+    pub(super) fn clear_veto(
+        &self,
+        capture: &PaneCapture,
+        baseline: &PaneBaseline,
+    ) -> Option<&'static str> {
+        (self.clear_veto?)(self.harness_input(capture, baseline)?)
+    }
+
+    pub(super) fn model_miss(
+        &self,
+        capture: &PaneCapture,
+        baseline: &PaneBaseline,
+        model: &str,
+    ) -> bool {
+        self.model_picker_miss
+            .zip(self.harness_input(capture, baseline))
+            .is_some_and(|(read, input)| read(input, model))
+    }
+
     /// The default (everything Unknown) unless the harness is in the foreground.
     #[must_use]
     pub fn control(&self, capture: &PaneCapture, baseline: &PaneBaseline) -> ControlScreen {
         self.harness_input(capture, baseline)
-            .map(|input| (self.control)(input, None))
+            .map(|input| (self.control)(input, Some(capture)))
             .unwrap_or_default()
     }
 
@@ -297,7 +348,7 @@ impl AgentScreen {
             return None;
         }
         let input = self.input(capture)?;
-        Some((command.clone(), (self.control)(input, None)))
+        Some((command.clone(), (self.control)(input, Some(capture))))
     }
 
     /// Whether this harness's adapter recognises the capture as one of its
@@ -333,4 +384,13 @@ impl AgentScreen {
             .then(|| self.input(capture))
             .flatten()
     }
+}
+
+fn viewport(capture: &PaneCapture) -> (Option<ScreenCursor>, u16, u16) {
+    let p = &capture.inspection;
+    let cursor = ScreenCursor {
+        column: p.cursor_column,
+        row: p.cursor_row,
+    };
+    (Some(cursor), p.pane.width, p.pane.height)
 }

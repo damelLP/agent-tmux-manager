@@ -2,7 +2,7 @@
 
 use super::{
     department_directory::{DepartmentDirectory, DepartmentFiles},
-    tasks::{sequence, MutationResult, TaskError, TaskHandle},
+    tasks::{sequence, MutationResult, NoticeCursor, TaskError, TaskHandle},
     OrgHandle, OrgServiceError,
 };
 use crate::server::methods::{parse_params, MethodError, MethodRouter};
@@ -51,7 +51,16 @@ params!(AttachParams { pub task_id: TaskId, pub file: TaskFile, });
 params!(ReviewParams { pub task_id: TaskId, pub review_task: TaskId, });
 params!(VerdictParams { pub task_id: TaskId, pub verdict: TaskVerdict, pub review_task: Option<TaskId>, pub note: Option<String>, });
 params!(CarryBackParams { pub task_id: TaskId, pub fix_task: TaskId, pub review_task: TaskId, pub note: String, });
-params!(GetParams { pub task_id: TaskId, });
+params!(GetParams {
+    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "notice_cursor")]
+    pub notices_after: Option<NoticeCursor>,
+});
+fn notice_cursor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NoticeCursor>, D::Error> {
+    NoticeCursor::deserialize(deserializer).map(Some)
+}
 params!(ListParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
@@ -246,6 +255,7 @@ pub(crate) fn register_task_methods_with_reporting(
                     encode(tasks.mutate(caller, move |by| ($make)(p, by)).await?)
                 }
             })?;
+            router.mark_task_write($name)?;
         }};
     }
     let creating = tasks.clone();
@@ -305,6 +315,7 @@ pub(crate) fn register_task_methods_with_reporting(
             }
         },
     )?;
+    router.mark_task_write("task.create")?;
     mutation!(
         "task.assign",
         AssignParams,
@@ -427,7 +438,7 @@ pub(crate) fn register_task_methods_with_reporting(
             async move {
                 let p: GetParams = parse_params(params)?;
                 sequence(&p.task_id)?;
-                encode(tasks.get(caller, p).await?)
+                Ok(tasks.get(caller, p).await?)
             }
         },
     )?;
@@ -525,6 +536,53 @@ mod tests {
 
     fn request() -> Value {
         json!({"title":"Work","measure":{"kind":"owner"}})
+    }
+
+    #[tokio::test]
+    async fn explicit_start_get_returns_body_free_zero_and_rejects_malformed_cursor() {
+        let world = World::new().await;
+        let router = world.router();
+        let create = router
+            .call(caller(None), "task.create", request())
+            .await
+            .unwrap();
+        let id = &create["task_id"];
+        let regular = router
+            .call(caller(None), "task.get", json!({"task_id":id}))
+            .await
+            .unwrap();
+        assert_eq!(regular["task"]["task_id"], *id);
+        assert!(regular.get("notices").is_none());
+        let page = router
+            .call(
+                caller(None),
+                "task.get",
+                json!({"task_id":id,"notices_after":"start"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page,
+            json!({"task_id":id,"notices":{"owed":0,"rows":[],"omitted":0}})
+        );
+        for bad in [
+            json!(null),
+            json!("START"),
+            json!("5:3"),
+            json!({"fact":5}),
+            json!({"fact":5,"slot":0,"bogus":1}),
+            json!([5, 0]),
+        ] {
+            let error = router
+                .call(
+                    caller(None),
+                    "task.get",
+                    json!({"task_id":id,"notices_after":bad}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.0.code, error_code::INVALID_PARAMS, "{bad:?}");
+        }
     }
 
     fn legacy_reply(id: &Value) -> Value {
@@ -702,6 +760,33 @@ mod tests {
         p["project_id"] = json!("beta");
         let (reply, _) = create_and_check(&world, &router, None, p, Value::Null).await;
         assert_eq!(reply, legacy_reply(&reply["task_id"]));
+    }
+
+    // Break caught: deduplicating budget provenance when both limits share a source.
+    #[tokio::test]
+    async fn create_reports_both_budget_sources_when_one_department_supplies_both() {
+        let world = World::new().await;
+        world.project("alpha").await;
+        world.department(
+            "tools",
+            "alpha",
+            "report",
+            "[spend]\ntask_budget={turns=5,cost={microdollars=120000}}",
+        );
+        let mut p = request();
+        p["project_id"] = json!("alpha");
+        let (reply, _) = create_and_check(
+            &world,
+            &world.router(),
+            None,
+            p,
+            json!({"turns":5,"cost":{"microdollars":120000},"deadline":null}),
+        )
+        .await;
+        assert_eq!(
+            reply["default_budget_from"],
+            json!({"turns":"tools","cost":"tools"})
+        );
     }
 
     fn router_on_lane(org: OrgHandle, departments: DepartmentFiles) -> MethodRouter {

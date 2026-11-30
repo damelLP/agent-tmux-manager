@@ -5,7 +5,7 @@
 //! **Coordinator roles**: a separate private-server test checks set/clear,
 //! caller-pane targeting and missing panes without starting/contacting atmd.
 //! A relocated atm has a sibling-atmd trap (not just a PATH trap), and a
-//! listener catches even readiness probes. Copied executables retry ETXTBSY.
+//! listener catches even readiness probes. The relocated CLI is a hard link.
 //! The real-daemon scenario also checks JSON coordinator/null roles.
 //!
 //! 1. **Protocol-level e2e**: spawn `atmd` as a child, hand-roll a client over
@@ -88,7 +88,7 @@
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{symlink, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -104,6 +104,7 @@ use tempfile::TempDir;
 
 #[path = "support/role.rs"]
 mod role_support;
+use role_support::executable_fixture as executable;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
 /// Wait on SIGCHLD, not elapsed time. Subscribe before checking the child so
@@ -675,11 +676,7 @@ except Exception as e:
     sys.exit(1)
 "#
     );
-    std::fs::write(&path, body).expect("write claude shim");
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(&path).expect("stat shim").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod shim");
+    executable::write(&path, &body, 0o755);
     path
 }
 
@@ -874,6 +871,49 @@ impl Drop for PrivateTmux {
         if let Err(error) = try_command_output(tmux_command().args(["-S", socket, "kill-server"])) {
             eprintln!("private tmux cleanup: {error}");
         }
+    }
+}
+
+/// Run the real CLI with an inert sibling instead of letting a chat or
+/// sidebar detach a second daemon while the foreground fixture is down.
+struct WorkspaceClients(TempDir);
+
+impl WorkspaceClients {
+    fn new() -> Self {
+        let rig = role_support::rig();
+        let bin = rig.path().join("bin");
+        let tmux = std::path::absolute(tmux_on_path().unwrap()).unwrap();
+        symlink(tmux, bin.join("tmux")).unwrap();
+        // The recorded pi stand-in uses these in its pane.
+        for tool in ["cat", "mv"] {
+            symlink(Path::new("/bin").join(tool), bin.join(tool)).unwrap();
+        }
+        // tmux's login shell can reset PATH via /etc/profile. Use the same
+        // private bin for both interactive sidebars and new-window commands.
+        role_support::executable(
+            &bin.join("pane-shell"),
+            "#!/bin/sh\nPATH=${0%/*}\nexport PATH\nunset ENV BASH_ENV\nexec /bin/sh \"$@\"\n",
+        );
+        Self(rig)
+    }
+
+    fn env(&self) -> [(&'static str, PathBuf); 4] {
+        let home = self.0.path();
+        let bin = home.join("bin");
+        [
+            ("SHELL", bin.join("pane-shell")),
+            ("PATH", bin),
+            ("HOME", home.to_owned()),
+            ("ATM_STATE_DIR", home.join("events")),
+        ]
+    }
+
+    fn atm(&self) -> PathBuf {
+        self.0.path().join("bin/atm")
+    }
+
+    fn replacement_requested(&self) -> bool {
+        self.0.path().join("daemon-started").try_exists().unwrap()
     }
 }
 
@@ -1170,8 +1210,23 @@ impl Daemon {
     }
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
+impl Daemon {
+    fn finish_workspace(&mut self, server: PrivateTmux, clients: &WorkspaceClients) {
+        drop(server);
+        let exited = self.child.as_mut().unwrap().try_wait().unwrap();
+        if exited.is_some() {
+            // try_wait reaped the child; Drop must not signal its old PID.
+            self.child = None;
+        }
+        let replacement = clients.replacement_requested();
+        assert!(
+            exited.is_none() && !replacement,
+            "workspace daemon lost or replacement requested: exit={exited:?}, attempted={replacement}"
+        );
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
             if std::thread::panicking() {
                 eprintln!(
@@ -1194,6 +1249,12 @@ impl Drop for Daemon {
                 eprintln!("daemon shutdown: {error}");
             }
         }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1376,7 +1437,32 @@ fn staged_spawn_daemon(binary: &Path, label: &str, cwd: &Path) -> Daemon {
 
 #[test]
 fn daemon_largest_spawn_stages_complete_with_generated_hooks_and_foreign_ids() {
-    use std::os::unix::fs::PermissionsExt;
+    const TEST: &str = "daemon_largest_spawn_stages_complete_with_generated_hooks_and_foreign_ids";
+    const SCRIPT_DIR: &str = "ATM_TEST_SPAWN_HOOK_SCRIPT_DIR";
+    const LABEL: &str = "ATM_TEST_SPAWN_HOOK_LABEL";
+    if let Some(script_dir) = std::env::var_os(SCRIPT_DIR) {
+        let label = std::env::var(LABEL).unwrap();
+        assert!(label.starts_with("atm-e2e-"));
+        let hooks = atmd::control::workspace::WorkspaceHooks {
+            script_dir: script_dir.into(),
+            socket: Some(label.clone()),
+            tmux_prefix: format!("tmux -L {}", atmd::control::shell_quote(&label)),
+        };
+        let client = RealTmuxClient::with_socket(&label);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                atmd::control::workspace::install_resize_hooks(&client, "spawn-own", &hooks)
+                    .await
+                    .unwrap();
+                atmd::control::workspace::install_new_window_hook(&client, "spawn-own", &hooks)
+                    .await
+                    .unwrap();
+            });
+        return;
+    }
     if tmux_on_path().is_none() {
         eprintln!("SKIP: tmux not on PATH");
         return;
@@ -1481,8 +1567,7 @@ fn daemon_largest_spawn_stages_complete_with_generated_hooks_and_foreign_ids() {
     assert_eq!(target, foreign_target);
     let stub = data.path().join("bin");
     std::fs::create_dir(&stub).unwrap();
-    std::fs::write(stub.join("atm"), "#!/bin/sh\nexec /bin/cat\n").unwrap();
-    std::fs::set_permissions(stub.join("atm"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable::write(&stub.join("atm"), "#!/bin/sh\nexec /bin/cat\n", 0o700);
     tmux_stdout(
         own.label(),
         &[
@@ -1496,24 +1581,20 @@ fn daemon_largest_spawn_stages_complete_with_generated_hooks_and_foreign_ids() {
         own.label(),
         &["set-option", "-p", "-t", "%0", "@atm-sidebar", "1"],
     );
-    let hooks = atmd::control::workspace::WorkspaceHooks {
-        script_dir: data.path().join("hooks"),
-        socket: Some(own.label().into()),
-        tmux_prefix: format!("tmux -L {}", atmd::control::shell_quote(own.label())),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let client = RealTmuxClient::with_socket(own.label());
-    runtime.block_on(async {
-        atmd::control::workspace::install_resize_hooks(&client, "spawn-own", &hooks)
-            .await
-            .unwrap();
-        atmd::control::workspace::install_new_window_hook(&client, "spawn-own", &hooks)
-            .await
-            .unwrap();
-    });
+    // The real installers write the hook programs. Run them outside the
+    // parallel test process so its other forks cannot inherit their writers.
+    let installed = command_output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env(SCRIPT_DIR, data.path().join("hooks"))
+            .env(LABEL, own.label()),
+    );
+    assert!(
+        installed.status.success(),
+        "install workspace hooks: {installed:?}"
+    );
     for (hook, signal) in [
         ("after-new-window", "spawn-hook-new"),
         ("after-resize-window", "spawn-hook-window"),
@@ -2893,7 +2974,13 @@ fn workspace_pane_identity(label: &str, window: &str) -> String {
 
 /// A separate hook array entry fences the production hook, including no-ops.
 /// Each creation owns a distinct latched signal; no pane-count polling.
-fn workspace_chat_test_window(label: &str, session: &str, name: &str, detached: bool) -> String {
+fn workspace_chat_test_window(
+    clients: &WorkspaceClients,
+    label: &str,
+    session: &str,
+    name: &str,
+    detached: bool,
+) -> String {
     let signal = format!("chat-window-{}", next_private_sequence());
     tmux_stdout(
         label,
@@ -2921,16 +3008,9 @@ fn workspace_chat_test_window(label: &str, session: &str, name: &str, detached: 
             "/bin/sh"
         },
     ]);
-    // tmux takes PATH from this creating client, not just the server's env.
-    let binary = atm_binary().unwrap();
-    let path = format!(
-        "{}:{}",
-        binary.parent().unwrap().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let window = String::from_utf8(run_tmux_or_panic(
         tmux_command()
-            .env("PATH", path)
+            .envs(clients.env())
             .args(["-L", label])
             .args(args),
         "chat test new-window",
@@ -2947,9 +3027,11 @@ fn workspace_chat_test_window(label: &str, session: &str, name: &str, detached: 
 // checks the current window instead of its target, or overmatches chat's name.
 #[tokio::test(flavor = "current_thread")]
 async fn workspace_chat_window_has_no_sidebar() {
-    let Some(env) = E2eEnv::try_setup().await else {
+    let Some(mut env) = E2eEnv::try_setup().await else {
         return;
     };
+    let clients = WorkspaceClients::new();
+    env.atm_path = clients.atm();
     let session = private_session_name("chat-create");
     let data = awkward_data_dir();
     let config = tempfile::tempdir().unwrap();
@@ -2957,16 +3039,11 @@ async fn workspace_chat_window_has_no_sidebar() {
     let log = standin.path().join("pi.log");
     let pi = write_pi_standin(standin.path(), &log);
     write_pi_default_config(config.path(), &pi);
-    let path = format!(
-        "{}:{}",
-        env.atm_path.parent().unwrap().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let server = PrivateTmux {
         socket_label: format!("atm-{session}"),
     };
     let output = command_output(
-        workspace_create_command(&env, &session, config.path(), data.path()).env("PATH", &path),
+        workspace_create_command(&env, &session, config.path(), data.path()).envs(clients.env()),
     );
     assert!(output.status.success(), "create: {output:?}");
     let agent = top_non_sidebar_pane(server.label(), &session);
@@ -2978,7 +3055,7 @@ async fn workspace_chat_window_has_no_sidebar() {
     .trim()
     .to_owned();
     let work_before = workspace_pane_identity(server.label(), &work);
-    let chat = workspace_chat_test_window(server.label(), &session, "chat", false);
+    let chat = workspace_chat_test_window(&clients, server.label(), &session, "chat", false);
     let chat_before = workspace_pane_identity(server.label(), &chat);
     assert_eq!(chat_before.lines().count(), 1, "chat panes: {chat_before}");
     assert!(
@@ -3000,7 +3077,7 @@ async fn workspace_chat_window_has_no_sidebar() {
     );
     tmux_stdout(server.label(), &["select-window", "-t", &work]);
     let _client = ControlClient::attach(server.label(), &session);
-    let detached = workspace_chat_test_window(server.label(), &session, "chat", true);
+    let detached = workspace_chat_test_window(&clients, server.label(), &session, "chat", true);
     let panes = workspace_pane_identity(server.label(), &detached);
     assert_eq!(panes.lines().count(), 1, "detached chat panes: {panes}");
     assert!(
@@ -3025,7 +3102,7 @@ async fn workspace_chat_window_has_no_sidebar() {
         "detached creation must leave the attached client's work window current"
     );
     for name in ["Chat", "chat-notes", "work $(false) \"quoted\" spaces"] {
-        let window = workspace_chat_test_window(server.label(), &session, name, true);
+        let window = workspace_chat_test_window(&clients, server.label(), &session, name, true);
         let panes = workspace_pane_identity(server.label(), &window);
         assert_eq!(panes.lines().count(), 2, "ordinary {name:?}: {panes}");
         assert_eq!(
@@ -3034,28 +3111,28 @@ async fn workspace_chat_window_has_no_sidebar() {
             "ordinary {name:?}: {panes}"
         );
     }
+    drop(_client);
+    env.daemon.finish_workspace(server, &clients);
 }
 
 // Break caught: reattach injects into a clean reserved chat, fails to replace
 // stale scripts, or destroys an already-contaminated chat's retained panes.
 #[tokio::test(flavor = "current_thread")]
 async fn workspace_attach_preserves_chat_and_refreshes_hooks() {
-    let Some(env) = E2eEnv::try_setup().await else {
+    let Some(mut env) = E2eEnv::try_setup().await else {
         return;
     };
+    let clients = WorkspaceClients::new();
+    env.atm_path = clients.atm();
     let session = private_session_name("chat-attach");
     let data = awkward_data_dir();
     let server = PrivateTmux::start_with_label_session_env(
         &PrivateTmux::fresh_label(),
         &session,
-        [("ATM_SOCKET", env.daemon.socket_path.as_os_str())],
+        [("ATM_SOCKET", env.daemon.socket_path.clone())]
+            .into_iter()
+            .chain(clients.env()),
     );
-    let path = format!(
-        "{}:{}",
-        env.atm_path.parent().unwrap().display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    tmux_stdout(server.label(), &["set-environment", "-g", "PATH", &path]);
     tmux_stdout(
         server.label(),
         &["rename-window", "-t", &format!("={session}:"), "work"],
@@ -3064,11 +3141,11 @@ async fn workspace_attach_preserves_chat_and_refreshes_hooks() {
         .trim()
         .to_owned();
     // No production hook is installed yet: existing chat is a clean one-pane window.
-    let chat = workspace_chat_test_window(server.label(), &session, "chat", true);
+    let chat = workspace_chat_test_window(&clients, server.label(), &session, "chat", true);
     let chat_before = workspace_pane_identity(server.label(), &chat);
     assert_eq!(chat_before.lines().count(), 1);
     let ordinary = ["Chat", "chat-notes", "work $(false) \"quoted\" spaces"]
-        .map(|name| workspace_chat_test_window(server.label(), &session, name, true));
+        .map(|name| workspace_chat_test_window(&clients, server.label(), &session, name, true));
     let attach = || {
         let output = command_output(
             Command::new(&env.atm_path)
@@ -3080,7 +3157,7 @@ async fn workspace_attach_preserves_chat_and_refreshes_hooks() {
                 .env("ATM_NO_ATTACH", "1")
                 .env("XDG_DATA_HOME", data.path())
                 .env("XDG_STATE_HOME", &env.daemon.state_dir)
-                .env("PATH", &path),
+                .envs(clients.env()),
         );
         assert!(output.status.success(), "attach: {output:?}");
     };
@@ -3114,7 +3191,7 @@ async fn workspace_attach_preserves_chat_and_refreshes_hooks() {
     };
     let before = all_panes();
     let script = single_workspace_script(data.path(), &format!("inject-sidebar-{session}.sh"));
-    std::fs::write(&script, "#!/bin/sh\nexit 37\n").unwrap();
+    executable::write(&script, "#!/bin/sh\nexit 37\n", 0o755);
     attach();
     assert_eq!(
         all_panes(),
@@ -3157,13 +3234,14 @@ async fn workspace_attach_preserves_chat_and_refreshes_hooks() {
         server.label(),
         &["rename-window", "-t", &chat, "retained-chat"],
     );
-    let fresh = workspace_chat_test_window(server.label(), &session, "chat", true);
+    let fresh = workspace_chat_test_window(&clients, server.label(), &session, "chat", true);
     let panes = workspace_pane_identity(server.label(), &fresh);
     assert_eq!(panes.lines().count(), 1, "refreshed hook chat: {panes}");
     assert!(
         panes.trim().ends_with('|'),
         "refreshed hook added a sidebar: {panes}"
     );
+    env.daemon.finish_workspace(server, &clients);
 }
 
 /// Scenario 5a — `atm workspace create` should install the same long-lived
@@ -4510,10 +4588,7 @@ fn write_pi_standin(dir: &Path, log: &Path) -> PathBuf {
     let body = format!(
         "#!/bin/sh\nset -e\nprintf 'entered pid=%s pane=%s\\n' \"$$\" \"$TMUX_PANE\" > '{stages}'\nprintf '%s\\n%s\\n' \"$TMUX_PANE\" \"$*\" > '{log}.tmp'\nprintf 'record written\\n' >> '{stages}'\nmv '{log}.tmp' '{log}'\nprintf 'record renamed\\n' >> '{stages}'\n'{real_tmux}' -S \"${{TMUX%%,*}}\" wait-for -S pi-recorded\nprintf 'completion signalled\\n' >> '{stages}'\nexec cat >/dev/null\n"
     );
-    std::fs::write(&path, body).expect("write pi stand-in");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod pi stand-in");
+    executable::write(&path, &body, 0o755);
     path
 }
 
@@ -4589,11 +4664,7 @@ fn write_tmux_logging_wrapper(dir: &Path, log: &Path) {
          \x20 printf '%s swallowed\\n' \"${{line# }}\" >> '{log}'\n\x20 exit 0\nfi\n\
          printf '%s\\n' \"${{line# }}\" >> '{log}'\nexec '{real}' \"$@\"\n"
     );
-    let path = dir.join("tmux");
-    std::fs::write(&path, body).expect("write tmux wrapper");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod tmux wrapper");
+    executable::write(&dir.join("tmux"), &body, 0o755);
 }
 
 const PREVIEW_MARKERS: [&str; 3] = ["preview-marker-a", "preview-marker-b", "preview-marker-c"];

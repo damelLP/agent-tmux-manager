@@ -127,6 +127,42 @@ test('transfers a real Web Lock only after the old live request settles and repl
   expect(await next.locator('#posts .outbox').count()).toBe(0);
 }));
 
+test('a hidden writer yields the reply to the next Web Lock holder when its root read finishes',()=>withChat(browser,async(owner,server)=>{
+  const context=owner.context(), rootRead=Promise.withResolvers(), firstSend=Promise.withResolvers();
+  const {posts}=server.fake.call('channel.history',{channel:'demo',limit:100});
+  expect(posts.length).toBeGreaterThan(50);
+  const root=posts.at(-1);
+  const params={reply_to:root.id,body:'Reply from the visible writer',client_key:'restored-reply'};
+  await context.addInitScript(visible);
+  // The oldest root is outside the loaded suffix, so the restored reply needs a separate proof.
+  await owner.addInitScript(({key,tuple})=>localStorage.setItem(key,JSON.stringify([tuple])),{
+    key,tuple:['demo',params.client_key,params.body,params.reply_to,null,null,null,null],
+  });
+  const observe=(page,writer)=>page.routeWebSocket('**/ws',client=>{
+    const upstream=client.connectToServer();
+    upstream.onMessage(raw=>client.send(raw));
+    client.onMessage(raw=>{
+      const f=JSON.parse(String(raw));
+      if(writer==='old'&&f.method==='channel.history'&&f.params.thread===root.id&&f.params.limit===1) {
+        rootRead.resolve(()=>upstream.send(raw));return;
+      }
+      // Resolve on either tab's first write, so an early write fails an assertion, not a timeout.
+      if(f.method==='channel.post') firstSend.resolve({writer,params:f.params});
+      upstream.send(raw);
+    });
+  });
+  await observe(owner,'old');await owner.goto(server.origin);
+  const finishRead=await rootRead.promise, old=await holder(owner);expect(old).toBeTruthy();
+  const next=await context.newPage();await observe(next,'new');
+  await next.goto(server.origin);await dom(next,'#app[data-phase=live]');
+  expect(await next.evaluate(async name=>(await navigator.locks.query()).pending.some(lock=>lock.name===name),key)).toBe(true);
+  await owner.evaluate(()=>{window.fixtureVisibility='hidden';document.dispatchEvent(new Event('visibilitychange'));});
+  expect(await holder(next)).toBe(old);
+  finishRead();
+  expect(await firstSend.promise).toEqual({writer:'new',params});
+  const writer=await holder(next);expect(writer).toBeTruthy();expect(writer).not.toBe(old);
+}));
+
 test('a failed row action explains that it cannot be changed in the non-writer tab',()=>withChat(browser,async(owner,server)=>{
   const context=owner.context(), refused=Promise.withResolvers();
   await context.addInitScript(visible);

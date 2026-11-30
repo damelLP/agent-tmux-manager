@@ -54,7 +54,7 @@ test('shows pending text before the network accepts it and reconciles after relo
     expect(await page.locator('#posts .outbox .body').allTextContents()).toEqual([real,later]);
     const owner=()=>page.evaluate(async()=> (await navigator.locks.query()).held.find(l=>l.name==='atm-chat-outbox-1')?.clientId);
     const firstOwner=await owner();expect(firstOwner).toBeTruthy();
-    await page.reload();await waitFor(page,channel);await page.locator(channel).click();
+    await page.reload();await waitFor(page,'#app[data-phase=live][data-pane=channel]');
     expect(await replay.promise).toEqual(initial);
     expect(await owner()).toBeTruthy();expect(await owner()).not.toBe(firstOwner);
     const bodies=await page.evaluate(([a,b])=>new Promise(done=>{

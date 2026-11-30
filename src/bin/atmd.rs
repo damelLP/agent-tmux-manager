@@ -76,6 +76,15 @@ enum Command {
     Stop,
     /// Show daemon status
     Status,
+    /// Declare the first event number in a fresh organization journal (offline)
+    InitJournal {
+        /// Existing absolute state directory to start the daemon with later
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// First sequence number in this journal
+        #[arg(long)]
+        base: u64,
+    },
 }
 
 // Keep PID/log defaults aligned with crates/atm/src/daemon.rs, not the
@@ -376,10 +385,7 @@ fn stop_daemon(pid: u32) -> Result<()> {
     )
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-
-    let command = args.command.unwrap_or(Command::Start { daemon: false });
+fn daemon_state_dir() -> Result<PathBuf> {
     // Freeze relative overrides before daemonize changes cwd, but keep the
     // established dirs fallback byte-identical when no override is supplied.
     let override_dir = env::var("ATM_STATE_DIR")
@@ -388,10 +394,18 @@ fn main() -> Result<()> {
         .map(std::path::absolute)
         .transpose()
         .context("Failed to resolve the daemon state directory")?;
-    let state_dir = resolve_daemon_state_dir(override_dir, dirs::state_dir());
+    Ok(resolve_daemon_state_dir(override_dir, dirs::state_dir()))
+}
 
-    match command {
+fn main() -> Result<()> {
+    match Args::parse()
+        .command
+        .unwrap_or(Command::Start { daemon: false })
+    {
+        Command::InitJournal { state_dir, base } => atmd::eventlog::init_journal(&state_dir, base)
+            .context("Cannot initialize organization journal"),
         Command::Start { daemon } => {
+            let state_dir = daemon_state_dir()?;
             // daemonize() changes to `/`, so with -d a relative ATM_SOCKET is
             // made absolute first, to keep the lock and the bind on one path.
             // A foreground start uses it as given: lock and bind share the
@@ -431,6 +445,7 @@ fn main() -> Result<()> {
             result
         }
         Command::Stop => {
+            let state_dir = daemon_state_dir()?;
             if let Some(pid) = is_daemon_running(&state_dir) {
                 println!("Stopping daemon (PID {pid})...");
                 stop_daemon(pid)?;
@@ -443,6 +458,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Status => {
+            let state_dir = daemon_state_dir()?;
             if let Some(pid) = is_daemon_running(&state_dir) {
                 println!("Daemon is running (PID {pid})");
 
@@ -615,6 +631,15 @@ async fn run_daemon(socket_path: PathBuf, state_dir: PathBuf) -> Result<()> {
     // An invalid section never leaves the reminder on with guessed settings.
     services.reminder = reminder_from(config.reminder);
     let server = DaemonServer::with_services(&socket_path, services, cancel_token);
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    let server = match std::env::var_os("ATM_PEER_CONFIG") {
+        Some(path) => server.with_peer_config(path.into()),
+        None => server,
+    };
+    #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+    if std::env::var_os("ATM_PEER_CONFIG").is_some() {
+        warn!("ATM_PEER_CONFIG ignored: this daemon lacks Linux peer-directory support");
+    }
 
     info!(socket = %socket_path.display(), "Starting server");
 

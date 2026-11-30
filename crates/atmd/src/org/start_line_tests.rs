@@ -5,7 +5,8 @@ use super::message_delivery::inbox_reference;
 use super::message_evidence::{AttemptScope, MessageEvidence};
 use super::messages::{focus_notice, MessageClock};
 use super::start_line::{
-    delivery_line, is_start_line, resume_fits, start_line, start_line_due, start_reference,
+    delivery_line, is_start_line, resume_fits, resume_fits_after, start_line, start_line_due,
+    start_reference,
 };
 use crate::control::reservation::PaneId;
 use atm_core::{Harness, LifecycleEvent, SessionId};
@@ -47,6 +48,21 @@ fn resume_fit_reserves_chrome_and_an_id_digit() {
         assert!(!resume_fits(min - 1, id), "{id} at {} columns", min - 1);
         assert!(!resume_fits(0, id), "{id} with unknown width");
     }
+}
+
+#[test]
+fn declared_origin_start_line_width_uses_effective_next() {
+    use crate::eventlog::OrgSequence;
+    for (base, head, min) in [(1, 0, 79), (1, 8, 79), (1, 9, 80), (1_000_000_000, 0, 88)] {
+        let sequence = OrgSequence::new(base).unwrap();
+        assert!(resume_fits_after(min, sequence, head));
+        assert!(!resume_fits_after(min - 1, sequence, head));
+    }
+    assert!(!resume_fits_after(
+        100,
+        OrgSequence::default(),
+        OrgSequence::MAX
+    ));
 }
 
 #[test]
@@ -446,6 +462,7 @@ fn a_wake_row_is_never_a_start_line() {
 /// A post in project `demo` that wakes `to`; folded at sequence 4 by `state`.
 fn posted(to: &AgentId) -> OrgEvent {
     OrgEvent::ChannelPosted(atm_org::PostContent {
+        notice: None,
         channel: atm_org::ChannelId::Project("demo".parse().unwrap()),
         author: Address::Owner,
         session_id: None,

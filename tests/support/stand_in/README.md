@@ -491,7 +491,7 @@ are synthetic, not a complete vendor TUI.
 
 ## Captured screens and optional dialogs
 
-The runtime renders `screens.json`'s 78 source variants through the pure
+The runtime renders `screens.json`'s 84 source variants through the pure
 `screens.py` renderer and `scene.py` lifecycle mapping. Sources reuse adapter plain
 captures, 20 U5b SGR/cursor pairs, 16 sanitized P1 captures (provenance in
 `fixtures/screens/README.md`), and two Claude lead-shell styled/plain excerpts
@@ -505,9 +505,12 @@ post-turn `after-clear` fixtures. These scenes are snapshots, not transcript rep
 
 Native output preserves rows, NBSP and padding. Trusted SGR is validated against
 plain text; styled cursor spaces survive even when plain capture drops them.
-Cursor sidecars retain evidence for a later cursor-aware renderer/observer, but
-hardware cursor coordinates are not restored to those captures; current adapter
-conformance passes `None` for cursor. No cursor-placement fidelity is claimed.
+Raw source replays do not restore capture cursor sidecars. Claude and Codex
+runtime frames leave cursor placement unchanged. Synthetic: cursor per stock
+pi 1.5.2 renderer for runtime editor scenes, measured with private tmux 3.8.
+After painting, the pi stand-in places the cursor at the draft's end if there
+is a cell for it, without changing the viewport text. It does not model cursor
+editing, focus changes, or paint during resize.
 Absolute row positioning avoids bottom-row newline scrolling. Synthetic runtime
 drafts replace only the active editor slot and render control bytes visibly.
 Capture-specific draft styling is preserved for an exact captured draft; other
@@ -575,8 +578,8 @@ No frame/ready event is emitted after exit. Codex hook-review Esc and permission
 Pure source/scene/key tests run through the Cargo Python contract; private tmux
 integration tests cover native fresh replay, modal keys and retained shells.
 `stand_in_screens` calls all three real adapters, not copied parsers. It compares
-all 78 sources through private tmux with independent source text and pinned legacy
-`observe_screen` facts; 22 styled pairs compare dim/reverse attributes and cursor-space cells,
+all 84 sources through private tmux with independent source text and pinned legacy
+`observe_screen` facts; 28 styled pairs compare dim/reverse attributes and cursor-space cells,
 allowing tmux to normalize SGR encodings. Separate key-driven tests cover drafts,
 working/idle, each clear phase, repeated identical clear snapshots, interruptions,
 actual retained shells, trust, update, hook review/list, worktree and permission.

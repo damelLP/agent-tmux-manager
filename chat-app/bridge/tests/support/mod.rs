@@ -92,17 +92,31 @@ impl Rig {
     }
 
     pub async fn bridge_with(&self, socket: &Path, extra: &[&Path]) -> Bridge {
-        let mut child = self
-            .child(env!("CARGO_BIN_EXE_atm-chat-bridge"))
-            .args([
-                "--port",
-                "0",
-                "--owner-login",
-                OWNER,
-                "--public-origin",
-                ORIGIN,
-                "--socket",
-            ])
+        self.bridge_from(
+            Path::new(env!("CARGO_BIN_EXE_atm-chat-bridge")),
+            socket,
+            extra,
+        )
+        .await
+    }
+
+    pub async fn bridge_from(&self, binary: &Path, socket: &Path, extra: &[&Path]) -> Bridge {
+        self.bridge_command(
+            self.child(binary).args(["--public-origin", ORIGIN]),
+            socket,
+            extra,
+        )
+        .await
+    }
+
+    pub async fn bridge_command(
+        &self,
+        command: &mut Command,
+        socket: &Path,
+        extra: &[&Path],
+    ) -> Bridge {
+        let mut child = command
+            .args(["--port", "0", "--owner-login", OWNER, "--socket"])
             .arg(socket)
             .args(extra)
             .spawn()

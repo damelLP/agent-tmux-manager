@@ -40,7 +40,7 @@
 
 use crate::{
     Address, AgentId, DecisionId, DecisionRequest, DecisionResolutionEvent, DecisionWithdrawal,
-    MessageId, ProjectId, ProvisionalChoice, RoleSpec, TaskId,
+    MessageId, PaneRebind, ProjectId, ProvisionalChoice, ReleaseServer, RoleSpec, TaskId,
 };
 use atm_core::{Harness, Money, SessionId};
 use chrono::{DateTime, Utc};
@@ -91,9 +91,9 @@ impl DeliveryNotice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageContent {
-    pub from: Address,
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+pub struct MessageContent<Author = Address> {
+    pub from: Author,
     pub to: Address,
     pub kind: MessageKind,
     pub body: String,
@@ -108,11 +108,56 @@ pub struct MessageContent {
     pub post: Option<MessageId>,
 }
 
-impl MessageContent {
+impl<Author, Other> PartialEq<MessageContent<Other>> for MessageContent<Author>
+where
+    Author: PartialEq<Other>,
+{
+    fn eq(&self, other: &MessageContent<Other>) -> bool {
+        self.post == other.post && self.same_except_post(other)
+    }
+}
+
+impl MessageContent<crate::MessageAuthor> {
+    /// Convert only a genuinely local message back into a local command value.
+    #[must_use]
+    pub fn to_local(&self) -> Option<MessageContent> {
+        let from = self.from.local()?.clone();
+        Some(self.clone().map_author(|_| from))
+    }
+}
+
+impl<Author> MessageContent<Author> {
+    #[must_use]
+    pub fn map_author<T>(self, f: impl FnOnce(Author) -> T) -> MessageContent<T> {
+        let Self {
+            from,
+            to,
+            kind,
+            body,
+            attachments,
+            task,
+            delivery_notice,
+            post,
+        } = self;
+        MessageContent {
+            from: f(from),
+            to,
+            kind,
+            body,
+            attachments,
+            task,
+            delivery_notice,
+            post,
+        }
+    }
+
     /// Equal in everything but the `post` link. A notice that a later daemon
     /// sent as a wake row is the same notice, so "already sent" checks use this.
     #[must_use]
-    pub fn same_except_post(&self, other: &Self) -> bool {
+    pub fn same_except_post<Other>(&self, other: &MessageContent<Other>) -> bool
+    where
+        Author: PartialEq<Other>,
+    {
         // Exhaustive on purpose: a new field must say whether it counts.
         let Self {
             from,
@@ -189,11 +234,36 @@ pub struct ControlAudit {
     pub action: Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelection {
+    /// A complete model reference, not a display label.
+    pub id: String,
+    pub effort: String,
+}
+
+/// Audit of a confirmed live model or thinking switch; changes no role or binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChanged {
+    pub agent_id: AgentId,
+    pub session_id: SessionId,
+    pub from: ModelSelection,
+    pub to: ModelSelection,
+    pub by: Address,
+    pub reason: Option<String>,
+    pub outside_list: bool,
+}
+
 /// Events contain facts, not transition policy. Their body fields are the log
 /// format: newer readers must continue to accept older bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "body")]
 pub enum OrgEvent {
+    #[serde(rename = "journal.incarnation_set")]
+    JournalIncarnationSet { incarnation: crate::Incarnation },
+    #[serde(rename = "peer.bound")]
+    PeerBound(crate::PeerBound),
+    #[serde(rename = "peer.seats_installed")]
+    PeerSeatsInstalled(crate::PeerSeats),
     #[serde(rename = "project.registered")]
     ProjectRegistered { project_id: ProjectId, root: String },
     #[serde(rename = "agent.up_requested")]
@@ -219,10 +289,24 @@ pub enum OrgEvent {
     AgentRevalidationRequested { agent_id: AgentId },
     #[serde(rename = "agent.clear_requested")]
     AgentClearRequested { agent_id: AgentId },
+    #[serde(rename = "agent.model_changed")]
+    AgentModelChanged(ModelChanged),
     #[serde(rename = "agent.stuck")]
     AgentStuck { agent_id: AgentId, reason: String },
     #[serde(rename = "agent.down")]
     AgentDown { agent_id: AgentId, reason: String },
+    /// Revoke attribution before the daemon releases control of the pane.
+    #[serde(rename = "agent.pane_released")]
+    PaneReleased {
+        agent_id: AgentId,
+        pane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<ReleaseServer>,
+    },
+    #[serde(rename = "pane.server_retired")]
+    PaneServerRetired(ReleaseServer),
+    #[serde(rename = "pane.verified_rebind")]
+    PaneRebindVerified(PaneRebind),
     /// Audit of a handover: the agent was asked, by this message, to save
     /// its state. Changes no state.
     #[serde(rename = "agent.save_requested")]
@@ -239,6 +323,8 @@ pub enum OrgEvent {
     },
     #[serde(rename = "msg.sent")]
     MessageSent(MessageContent),
+    #[serde(rename = "msg.peer_received")]
+    PeerMessageReceived(crate::PeerMessage),
     #[serde(rename = "msg.delivery_attempted")]
     MessageDeliveryAttempted {
         message_id: MessageId,
@@ -330,6 +416,9 @@ impl OrgEvent {
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::JournalIncarnationSet { .. } => "journal.incarnation_set",
+            Self::PeerBound(_) => "peer.bound",
+            Self::PeerSeatsInstalled(_) => "peer.seats_installed",
             Self::ProjectRegistered { .. } => "project.registered",
             Self::AgentUpRequested { .. } => "agent.up_requested",
             Self::AgentPaneCreated { .. } => "agent.pane_created",
@@ -339,11 +428,16 @@ impl OrgEvent {
             Self::AgentEditorReady { .. } => "agent.editor_ready",
             Self::AgentRevalidationRequested { .. } => "agent.revalidation_requested",
             Self::AgentClearRequested { .. } => "agent.clear_requested",
+            Self::AgentModelChanged(_) => "agent.model_changed",
             Self::AgentStuck { .. } => "agent.stuck",
             Self::AgentDown { .. } => "agent.down",
+            Self::PaneReleased { .. } => "agent.pane_released",
+            Self::PaneServerRetired(_) => "pane.server_retired",
+            Self::PaneRebindVerified(_) => "pane.verified_rebind",
             Self::AgentSaveRequested { .. } => "agent.save_requested",
             Self::AgentSaved { .. } => "agent.saved",
             Self::MessageSent(_) => "msg.sent",
+            Self::PeerMessageReceived(_) => "msg.peer_received",
             Self::MessageDeliveryAttempted { .. } => "msg.delivery_attempted",
             Self::MessageDelivered { .. } => "msg.delivered",
             Self::MessageDeliveryFailed { .. } => "msg.delivery_failed",
@@ -399,7 +493,10 @@ impl OrgEvent {
     pub fn from_parts(kind: &str, body: &Value) -> Result<Option<Self>, OrgError> {
         if !matches!(
             kind,
-            "project.registered"
+            "journal.incarnation_set"
+                | "peer.bound"
+                | "peer.seats_installed"
+                | "project.registered"
                 | "agent.up_requested"
                 | "agent.pane_created"
                 | "agent.adopted"
@@ -408,11 +505,16 @@ impl OrgEvent {
                 | "agent.editor_ready"
                 | "agent.revalidation_requested"
                 | "agent.clear_requested"
+                | "agent.model_changed"
                 | "agent.stuck"
                 | "agent.down"
+                | "agent.pane_released"
+                | "pane.server_retired"
+                | "pane.verified_rebind"
                 | "agent.save_requested"
                 | "agent.saved"
                 | "msg.sent"
+                | "msg.peer_received"
                 | "msg.delivery_attempted"
                 | "msg.delivered"
                 | "msg.delivery_failed"
@@ -452,11 +554,26 @@ impl OrgEvent {
         ) {
             return Ok(None);
         }
+        let invalid = |source| OrgError::Body {
+            kind: kind.into(),
+            source,
+        };
+        // Serde derives also accept positional arrays for structs. These facts
+        // admit only named bodies, and a peer list has named entry objects.
+        if (matches!(
+            kind,
+            "journal.incarnation_set" | "peer.bound" | "peer.seats_installed"
+        ) && !body.is_object())
+            || (kind == "peer.seats_installed"
+                && body
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| entries.iter().any(|entry| !entry.is_object())))
+        {
+            return Err(invalid(serde::de::Error::custom("expected an object")));
+        }
         serde_json::from_value(json!({"kind":kind, "body":body}))
             .map(Some)
-            .map_err(|source| OrgError::Body {
-                kind: kind.into(),
-                source,
-            })
+            .map_err(invalid)
     }
 }

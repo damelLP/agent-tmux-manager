@@ -1,6 +1,6 @@
 use tracing::debug;
 
-use super::commands::AcceptedStart;
+use super::commands::{AcceptedStart, ObservedModel};
 use super::inputs::ProcessInfo;
 #[cfg(test)]
 use super::inputs::SystemProcessInfo;
@@ -25,6 +25,7 @@ pub(super) struct SessionInfrastructure {
     /// The latest untagged `SessionStart` applied to this row. It lives and
     /// dies with the row, and is not part of the session's view.
     pub(super) start: Option<AcceptedStart>,
+    pub(super) live_model: Option<ObservedModel>,
 }
 
 impl SessionInfrastructure {
@@ -34,6 +35,7 @@ impl SessionInfrastructure {
             pid: None,
             process_start_time: None,
             start: None,
+            live_model: None,
         }
     }
 

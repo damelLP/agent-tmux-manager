@@ -171,7 +171,7 @@ impl AttentionTracker {
                 self.in_attention.remove(session_id);
                 None
             }
-            SessionEvent::Updated { session } if session.status.needs_attention() => {
+            SessionEvent::Updated { session, .. } if session.status.needs_attention() => {
                 if self.in_attention.contains_key(&session.id) {
                     return None;
                 }
@@ -184,7 +184,7 @@ impl AttentionTracker {
                     message: notification_message(session),
                 })
             }
-            SessionEvent::Updated { session } => {
+            SessionEvent::Updated { session, .. } => {
                 self.in_attention.remove(&session.id);
                 None
             }
@@ -421,6 +421,7 @@ mod tests {
 
     fn update(session: SessionView) -> SessionEvent {
         SessionEvent::Updated {
+            sequence: 1,
             session: Box::new(session),
         }
     }

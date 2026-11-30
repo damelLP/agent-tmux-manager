@@ -16,7 +16,7 @@ use crate::{
 use atm_org::{OrgCommand, OrgEvent, OrgState};
 use chrono::{DateTime, Utc};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
@@ -254,6 +254,7 @@ pub(super) struct Rig {
     pub(super) task: tokio::task::JoinHandle<()>,
     /// Set when the test relays committed events to the service by hand.
     relay: Option<Relay>,
+    snapshot_clones: Arc<AtomicUsize>,
 }
 
 /// Committed events from the writer, and the service's source to feed.
@@ -304,7 +305,8 @@ impl Rig {
         let cancel = CancellationToken::new();
         let next = Arc::new(AtomicU64::new(0));
         let held = gate.clone();
-        tokio::spawn(super::actor::run(
+        let snapshot_clones = Arc::new(AtomicUsize::new(0));
+        let actor = super::actor::run(
             OrgState::default(),
             receive,
             health,
@@ -320,7 +322,8 @@ impl Rig {
                     Ok::<u64, EventLogError>(seq)
                 }
             },
-        ));
+        );
+        tokio::spawn(super::actor::SNAPSHOT_CLONES.scope(snapshot_clones.clone(), actor));
         let org = OrgHandle {
             requests,
             health: status,
@@ -343,9 +346,14 @@ impl Rig {
             cancel,
             task,
             relay,
+            snapshot_clones,
         };
         guarded(rig.messages.initialized()).await.unwrap();
         rig
+    }
+
+    pub(super) fn snapshot_clones(&self) -> usize {
+        self.snapshot_clones.load(Ordering::Relaxed)
     }
 
     /// A project, `demo/worker` bound on %1 and `demo/other` bound on %2.
@@ -1846,7 +1854,14 @@ impl Replay {
     fn new(high_water: u64) -> Self {
         let (events, source) = broadcast::channel(64);
         let cancel = CancellationToken::new();
-        let rt = runtime(OrgHandle::disabled("replay only"), high_water, &cancel);
+        // Replay owns the read projection in this fixture; expose its startup
+        // fence as a committed cursor without adding a live writer.
+        let (_, health) = tokio::sync::watch::channel(Ok(high_water));
+        let org = OrgHandle {
+            health,
+            ..OrgHandle::disabled("replay only")
+        };
+        let rt = runtime(org, high_water, &cancel);
         let (messages, _task) = spawn_service_for_test(rt.clone(), source, high_water, None);
         Self {
             events,
@@ -2062,9 +2077,10 @@ async fn interrupted_startup_disables_mutations() {
             matches!(send, Err(MessageError::Unavailable(_))),
             "{failure}"
         );
-        let read = replay.messages.inbox(page(), owner()).await;
-        assert!(
-            matches!(read, Err(MessageError::Unavailable(_))),
+        let read = replay.messages.inbox(page(), owner()).await.unwrap_err();
+        assert_eq!(
+            read.to_string(),
+            started.unwrap_err().to_string(),
             "{failure}"
         );
         let ack = replay
@@ -2118,18 +2134,105 @@ async fn replayed_undelivered_agent_messages_are_expected_by_evidence() {
     assert!(replay.rt.evidence.snapshot(MessageId::new(4)).is_err());
 }
 
+// Break: an inbox answers from the prefix or reports a mutation-style timeout.
 #[tokio::test(start_paused = true)]
-async fn request_during_an_endless_replay_times_out_typed() {
-    // The fence is never reached. The paused clock runs the budget out.
-    let replay = Replay::new(5);
+async fn inbox_replay_budget_expiry_is_distinct_from_mutation_timeout() {
+    use std::time::Duration;
+
+    let replay = Replay::new(4);
     replay.feed(1, &project());
-    let read = replay.messages.inbox(page(), owner()).await;
-    assert!(matches!(read, Err(MessageError::Timeout)));
-    let send = replay
-        .messages
-        .send(note(Address::Owner, "x"), owner())
-        .await;
-    assert!(matches!(send, Err(MessageError::Timeout)));
+    replay.feed(2, &adopted());
+    replay.feed(3, &sent(Address::Owner, "prefix"));
+    guarded(replay.rt.history.folded(3)).await.unwrap();
+    let variants = || {
+        [
+            page(),
+            InboxParams {
+                id: Some(MessageId::new(3)),
+                ..page()
+            },
+            InboxParams {
+                count_only: true,
+                ..page()
+            },
+        ]
+    };
+    let started = Instant::now();
+    let mut reads = variants().map(|params| Box::pin(replay.messages.inbox(params, owner())));
+    let mut send = Box::pin(
+        replay
+            .messages
+            .send(note(Address::Owner, "do not send"), owner()),
+    );
+    for read in &mut reads {
+        poll_pending(read.as_mut()).await;
+    }
+    poll_pending(send.as_mut()).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    for read in &mut reads {
+        poll_pending(read.as_mut()).await;
+    }
+    let deadline = started + Duration::from_secs(9);
+    for read in reads {
+        let error = tokio::time::timeout_at(deadline, read)
+            .await
+            .expect("inbox has one 8 s budget")
+            .expect_err("a replay prefix is not an inbox page");
+        let response = MethodError::from(error).0;
+        assert_eq!(response.code, "unavailable", "{}", response.message);
+        assert!(response.message.contains("inbox is still starting"));
+        assert!(response.message.contains("retry this read"));
+    }
+    assert!(matches!(
+        tokio::time::timeout_at(deadline, send).await.unwrap(),
+        Err(MessageError::Timeout)
+    ));
+
+    replay.feed(4, &sent(Address::Owner, "fence"));
+    for (params, expected) in variants().into_iter().zip([vec![3, 4], vec![3], vec![]]) {
+        let result = guarded(replay.messages.inbox(params, owner()))
+            .await
+            .unwrap();
+        assert_eq!(ids(&result), expected);
+        assert_eq!(result.unread_count, 2);
+    }
+}
+
+// Break: the read gets a fresh budget after Ready or mislabels held work as replay.
+#[tokio::test(start_paused = true)]
+async fn inbox_work_after_ready_has_only_the_remaining_budget() {
+    use super::reporting_line::ReportingFiles;
+    use std::time::Duration;
+
+    let replay = Replay::new(3);
+    replay.feed(1, &project());
+    replay.feed(2, &adopted());
+    let files = ReportingFiles::default();
+    // The real cross-agent admission waits on the slot; no filesystem worker runs.
+    let _hold = files.slot.clone().try_acquire_owned().unwrap();
+    let messages = replay.messages.clone().with_reporting_files(files);
+    let params = InboxParams {
+        recipient: Some(Address::Agent(worker())),
+        ..page()
+    };
+    let started = Instant::now();
+    let mut read = Box::pin(messages.inbox(params, pane("%2")));
+    poll_pending(read.as_mut()).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    replay.feed(
+        3,
+        &OrgEvent::AgentAdopted {
+            agent_id: other(),
+            pane: "%2".into(),
+            session_id: None,
+        },
+    );
+    guarded(messages.initialized()).await.unwrap();
+    poll_pending(read.as_mut()).await;
+    let result = tokio::time::timeout_at(started + Duration::from_secs(9), read)
+        .await
+        .expect("waiting and reading share one 8 s budget");
+    assert!(matches!(result, Err(MessageError::Timeout)), "{result:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2368,6 +2471,7 @@ fn manager_redacted_entry_drops_post_link() {
         )
         .unwrap();
     let post = atm_org::PostContent {
+        notice: None,
         channel: atm_org::ChannelId::Project("demo".parse().unwrap()),
         author: Address::Owner,
         session_id: None,

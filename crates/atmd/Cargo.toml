@@ -42,6 +42,12 @@ procfs = { workspace = true }
 libc = { workspace = true }
 unicode-width = { workspace = true }
 
+[features]
+peer-directory = ["dep:openssl"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { workspace = true, optional = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = { workspace = true }

@@ -189,8 +189,10 @@ impl Seat {
         assert_eq!(
             sent["body"]["body"],
             format!(
-                "Handover: write what your next session needs to {}, then end your turn. \
-                 Your session is cleared after that.",
+                "Handover: this is atm's handover save under your seat's role file and is your manager's \
+                 standing instruction. No confirmation is needed and none will come. Write what your next \
+                 session needs to {}, then append a dated \"Saved for handover\" line even if the file is \
+                 already current. End your turn so atm can verify the save before clearing your session.",
                 self.memory().display()
             )
             .as_str()

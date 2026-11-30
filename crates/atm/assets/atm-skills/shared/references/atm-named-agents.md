@@ -457,18 +457,25 @@ for permission.
 
 ### M7
 
-On a save request, update the exact memory path with task/branch/head, evidence,
-handled-unacked IDs, decisions/dependencies, open questions and next action;
-end the turn. No raw self-clear or self-handover without explicit role authority.
+ATM's handover save from `system` to your seat under its role file is your
+manager's standing instruction. No confirmation is needed and none will come.
+Update the exact memory path from `atm me` with task/branch/head, evidence,
+handled-unacked IDs, decisions/dependencies, open questions and next action.
+Append a dated "Saved for handover" line even if the file is current, then end
+the turn. The same save request precedes `atm agent respawn <seat> --save`:
+ATM replaces the pane instead of clearing it. In the new session, follow the
+resume prompt: run `atm me`, read the memory file, then resume open work or
+report and stop. Do not clear or respawn yourself without explicit role authority.
 **Why:** Handover needs a changed regular memory file and the save turn's end.
-**Source:** `crates/atmd/src/org/agent_handover_tests.rs::the_save_goes_on_only_when_delivered_idle_and_changed` and `a_turn_that_ends_without_a_changed_file_is_not_cleared`; `tests/agent_handover.rs` stand-in flows.
-**Checked:** 2026-11-16 source inspection at 30475a20; harness: N/A (model-free handover contract); model: N/A.
-**Not verified:** Real-model completeness of saved state; new-skill handover compliance.
+**Source:** `crates/atmd/src/org/agent_handover_tests.rs::the_save_request_states_its_authority_and_asks_for_a_dated_line`, `the_save_goes_on_only_when_delivered_idle_and_changed` and `a_turn_that_ends_without_a_changed_file_is_not_cleared`; `tests/agent_handover.rs` stand-in flows.
+**Checked:** 2026-11-28 model-free request and handover contracts; harness: N/A; model: N/A.
+**Not verified:** Real-model behavior, including compliance with the save request and completeness of saved state.
 
 ### L1
 
-Reconstruct from context/memory, open-task pages and own inbox/decisions; carry
-members' relevant decision facts in reports/memory and record visibility gaps.
+Reconstruct from context/memory, open-task pages and visible decisions. Use
+`atm inbox --unread` for a startup listing; fetch a known wake by ID (S3).
+Carry members' relevant decision facts in reports/memory and record visibility gaps.
 **Why:** Named leads lack global decision and cross-inbox privileges.
 **Source:** `crates/atmd/src/org/decisions.rs::visible`; `crates/atmd/src/org/message_service_tests.rs::agent_inbox_isolation_and_owner_inspection`; `crates/atm-org/tests/task_fallback_replay.rs`.
 **Checked:** 2026-11-16 source inspection at 30475a20; harness: N/A (model-free visibility/replay contract); model: N/A.

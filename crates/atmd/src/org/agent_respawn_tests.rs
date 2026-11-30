@@ -213,6 +213,42 @@ async fn respawn_kills_then_ups_in_one_reservation() {
     assert_eq!(starting.unread_all(), 0);
 }
 
+// A clean snapshot before the reserved kill is not enough. Change the
+// evidence during that action's file proof: neither rejection may kill,
+// record Down, or quarantine the old, still usable seat.
+#[tokio::test]
+async fn saved_respawn_rechecks_the_file_and_turn_at_the_reserved_kill() {
+    for worked in [false, true] {
+        let starting = Starting::ready(CLAUDE).await;
+        if PAUSED.replace(false) { tokio::time::resume(); }
+        starting.inspect("%0", None);
+        starting.inspect("%1", Some("q/lead"));
+        if worked {
+            starting.rig.client.script_tag_check(&Starting::inspection("%1", Some("q/lead"), "zsh")).unwrap();
+        }
+        let registry = starting.rig.registry.clone();
+        let rows = registry.subscribe();
+        let memory = Arc::new(move || -> crate::org::agent_handover::Answer<()> {
+            let registry = registry.clone();
+            Box::pin(async move {
+                if !worked { return Err(AgentError::Refused("memory vanished".into())); }
+                for event in [LifecycleEvent::WorkingStart, LifecycleEvent::Idle] {
+                    registry.apply_lifecycle_event("s1".into(), event, Harness::ClaudeCode, None, None).await.unwrap();
+                }
+                Ok(())
+            })
+        });
+        let saved = SavedSeat { agent: started(), pane: pane("%1"), session: "s1".into(), action: "killed", memory };
+        let result = starting.agents.replace(RespawnParams { agent: started(), caller_server: None }, caller(), Some((saved, rows))).await;
+        let error = result.unwrap_err().to_string();
+        let reason = if worked { "the session worked after it saved; nothing was killed" } else { "memory vanished" };
+        assert!(error.contains(reason), "{error}");
+        assert!(starting.effects().is_empty());
+        assert_eq!(starting.agent().await.unwrap().status, AgentStatus::Ready);
+        assert!(starting.rig.control.quarantines(tokio::time::Instant::now() + std::time::Duration::from_secs(30)).await.unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn respawn_waiter_after_kill_sees_ready_on_new_pane() {
     // Hold the Down append after the kill and admit a waiting reservation of
@@ -776,7 +812,7 @@ async fn a_start_that_ends_ready_queues_its_start_line() {
         let line = messages[0];
         assert_eq!(
             line.content,
-            crate::org::start_line::start_line(&started()),
+            crate::org::start_line::start_line(&started()).map_author(atm_org::MessageAuthor::Local),
             "{:?}",
             harness.0
         );
@@ -800,6 +836,209 @@ async fn a_respawn_reuses_a_start_line_that_is_still_open() {
     assert_eq!(start_lines(&starting).await, first);
     starting.settled().await;
     assert_eq!(starting.unread_all(), 0);
+}
+
+async fn queue_save_request(starting: &Starting) -> atm_org::MessageId {
+    starting.rig.queue_save(&started()).await
+}
+
+#[tokio::test]
+async fn a_respawn_fails_a_queued_save_request_before_the_kill() {
+    // Hold the cancellation append itself: a kill must not start until the
+    // queued note can no longer reach the replacement session.
+    let (gate, mut entered) = mpsc::channel(1);
+    let rig = Rig::gated(Some(("msg.delivery_failed", gate))).await;
+    let mut starting = Starting::ready_on(rig, CODEX).await;
+    let first = start_lines(&starting).await;
+    let save = queue_save_request(&starting).await;
+    script_codex_respawn(&starting);
+    let mut call = starting.respawning(None).await;
+    let release = tokio::select! {
+        release = entered.recv() => release.unwrap(),
+        result = &mut call => {
+            result.unwrap().unwrap();
+            let state = starting.rig.org.snapshot().await.unwrap();
+            panic!("respawn finished with save request {save} still {:?}", state.message(&save).unwrap().status);
+        }
+    };
+    assert!(starting.effects().is_empty(), "{:?}", starting.effects());
+    release.send(()).unwrap();
+    assert_eq!(call.await.unwrap().unwrap().pane, "%2");
+    let state = starting.rig.org.snapshot().await.unwrap();
+    let message = state.message(&save).unwrap();
+    assert_eq!(message.status, atm_org::DeliveryStatus::Failed);
+    assert_eq!(
+        message.failure.as_deref(),
+        Some("superseded: the seat was respawned")
+    );
+    assert_eq!(starting.effects(), starting.respawned());
+    assert_eq!(start_lines(&starting).await, first);
+    starting.settled().await;
+    assert_eq!(starting.unread_all(), 0);
+}
+
+#[tokio::test]
+async fn a_respawn_of_an_already_down_seat_fails_its_old_save_request() {
+    restart_with_queued_save(true).await;
+}
+
+#[tokio::test]
+async fn an_up_of_a_down_seat_fails_its_old_save_before_launch() {
+    restart_with_queued_save(false).await;
+}
+
+async fn restart_with_queued_save(respawn: bool) {
+    let mut starting = Starting::ready(CODEX).await;
+    let save = queue_save_request(&starting).await;
+    // Losing the pane retires the request, before either kind of restart can begin.
+    let mut committed = starting.rig.org.committed.subscribe();
+    starting
+        .rig
+        .command(OrgCommand::Down {
+            agent_id: started(),
+            reason: "its pane went away".into(),
+        })
+        .await;
+    assert_eq!(committed_kinds(&mut committed), ["msg.delivery_failed", "agent.down"]);
+    let state = starting.rig.org.snapshot().await.unwrap();
+    assert_eq!(state.message(&save).unwrap().failure.as_deref(), Some("superseded: the handover save belongs to a previous session"));
+    restart_down_seat(&mut starting, respawn).await;
+    let state = starting.rig.org.snapshot().await.unwrap();
+    assert_eq!(
+        state.message(&save).unwrap().status,
+        atm_org::DeliveryStatus::Failed
+    );
+    assert!(!committed_kinds(&mut committed).iter().any(|kind| kind == "msg.delivery_failed"));
+    starting.settled().await;
+    assert_eq!(starting.unread_all(), 0);
+}
+
+#[tokio::test]
+async fn a_respawn_of_a_legacy_down_seat_fails_its_old_save_request() {
+    restart_with_legacy_queued_save(true).await;
+}
+
+#[tokio::test]
+async fn an_up_of_a_legacy_down_seat_fails_its_old_save_before_launch() {
+    restart_with_legacy_queued_save(false).await;
+}
+
+async fn restart_with_legacy_queued_save(respawn: bool) {
+    use atm_org::{DeliveryStatus, OrgEvent, OrgState};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap().join("q");
+    let id = started();
+    let note = crate::org::agent_handover::save_request(&id, &root.join(".atm/memory/lead.md"));
+    // Replay what an older daemon could commit: the Down followed the save
+    // without a delivery failure. Do not pass it through today's writer hook.
+    let journal = [
+        OrgEvent::ProjectRegistered {
+            project_id: id.project.clone(),
+            root: root.to_str().unwrap().into(),
+        },
+        OrgEvent::AgentUpRequested {
+            agent_id: id.clone(),
+            role: atm_org::parse_role("lead", "+++\nharness='codex'\n+++\n").unwrap(),
+        },
+        OrgEvent::AgentPaneCreated {
+            agent_id: id.clone(),
+            pane: "%1".into(),
+        },
+        OrgEvent::AgentSessionBound {
+            agent_id: id.clone(),
+            session_id: SessionId::new("s1"),
+        },
+        OrgEvent::MessageSent(note),
+        OrgEvent::AgentDown {
+            agent_id: id,
+            reason: "its pane went away".into(),
+        },
+    ];
+    let mut state = OrgState::default();
+    let last_seq = journal.len() as u64;
+    let now = chrono::Utc::now();
+    for (seq, event) in (1..=last_seq).zip(journal) {
+        state.apply(seq, now, &event).unwrap();
+    }
+    let save = state.messages().next().unwrap().id;
+    let rig = Rig::with_replayed_state(state, last_seq).await;
+    let mut starting = Starting::on(rig, project, Harness::Codex, "").await;
+    assert_eq!(starting.agent().await.unwrap().status, AgentStatus::Down);
+    let before = starting.rig.org.snapshot().await.unwrap();
+    assert_eq!(before.message(&save).unwrap().status, DeliveryStatus::Queued);
+
+    let mut committed = starting.rig.org.committed.subscribe();
+    restart_down_seat(&mut starting, respawn).await;
+    starting.settled().await;
+    let state = starting.rig.org.snapshot().await.unwrap();
+    let message = state.message(&save).unwrap();
+    assert_eq!(
+        message.status,
+        DeliveryStatus::Failed,
+        "legacy save {save} was not cancelled"
+    );
+    let reason = if respawn {
+        "superseded: the seat was respawned"
+    } else {
+        "superseded: the seat was started again"
+    };
+    assert_eq!(message.failure.as_deref(), Some(reason));
+    let save_id = serde_json::json!(save);
+    let kinds: Vec<_> = std::iter::from_fn(|| committed.try_recv().ok())
+        .filter(|row| {
+            row.kind == "control.spawned"
+                || (row.kind == "msg.delivery_failed" && row.body["message_id"] == save_id)
+        })
+        .map(|row| row.kind.clone())
+        .collect();
+    assert_eq!(kinds, ["msg.delivery_failed", "control.spawned"]);
+    assert_eq!(starting.unread_all(), 0);
+}
+
+async fn restart_down_seat(starting: &mut Starting, respawn: bool) {
+    starting.inspect("%0", None);
+    if respawn {
+        starting.inspect("%0", None);
+    }
+    starting.rig.client.mock().set_next_pane_id("%2");
+    starting
+        .rig
+        .client
+        .script_tag_check(&Starting::inspection("%2", None, "zsh"))
+        .unwrap();
+    starting.script_launch_on_new();
+    starting.frame(Starting::moved(Starting::screen(CODEX_FRESH, "codex"), "%2"));
+    for _ in 0..2 {
+        starting.inspect("%2", Some("q/lead"));
+    }
+    let pane = if respawn {
+        starting.respawn().await.unwrap().pane
+    } else {
+        starting.up().await.unwrap().pane
+    };
+    assert_eq!(pane, "%2");
+    assert!(starting
+        .effects()
+        .iter()
+        .all(|effect| !effect.starts_with("kill ")));
+}
+
+#[tokio::test]
+async fn a_killing_take_down_names_take_down_on_its_failed_save_request() {
+    let starting = Starting::ready(CODEX).await;
+    let save = queue_save_request(&starting).await;
+    starting.inspect("%1", Some("q/lead"));
+    starting.rig.client
+        .script_tag_check(&Starting::inspection("%1", Some("q/lead"), "zsh"))
+        .unwrap();
+    starting.rig.client.script_inspect(&pane("%1"), None).unwrap();
+    starting.agents.down(DownParams { agent: started(), kill: true })
+        .await.unwrap();
+    let state = starting.rig.org.snapshot().await.unwrap();
+    let note = state.message(&save).unwrap();
+    assert_eq!(note.status, atm_org::DeliveryStatus::Failed);
+    assert_eq!(note.failure.as_deref(), Some("superseded: the seat was taken down"));
 }
 
 #[tokio::test]

@@ -325,6 +325,7 @@ fn note_1_assigning_the_agent_it_has_writes_nothing_and_another_starts_over() {
         assert_eq!(
             events,
             vec![OrgEvent::TaskAssigned(TaskAssigned {
+                owes: vec![],
                 task_id: case.task.clone(),
                 agent_id: agent(OTHER),
                 by: LEAD.parse().unwrap(),
@@ -361,6 +362,7 @@ fn note_2_waiting_and_blocked_need_a_reason_and_repeat_only_a_new_one() {
         assert_eq!(
             events,
             vec![OrgEvent::TaskStateChanged(TaskStateChanged {
+                owes: vec![],
                 task_id: case.task.clone(),
                 state,
                 reason: Some("second reason".into()),
@@ -431,6 +433,7 @@ fn submitting_attaches_the_files_once() {
     assert_eq!(
         events,
         vec![OrgEvent::TaskSubmitted(TaskSubmitted {
+            owes: vec![],
             task_id: case.task.clone(),
             what: TaskSubmission::Result,
             files: vec![file("brief.md", TaskFileKind::Report)],
@@ -549,6 +552,7 @@ fn back_to_open_removes_the_agent_and_cancel_keeps_a_reason() {
     assert_eq!(
         events,
         vec![OrgEvent::TaskStateChanged(TaskStateChanged {
+            owes: vec![],
             task_id: case.task.clone(),
             state: S::Open,
             reason: Some("the seat went away".into()),
@@ -826,6 +830,7 @@ fn rule_8_a_verdict_that_names_a_review_task_moves_the_judged_task_and_closes_th
                 events,
                 vec![
                     OrgEvent::TaskVerdict(TaskVerdictGiven {
+                        owes: vec![],
                         task_id: case.task.clone(),
                         verdict: given,
                         review_task: Some(review.clone()),
@@ -833,6 +838,7 @@ fn rule_8_a_verdict_that_names_a_review_task_moves_the_judged_task_and_closes_th
                         by: LEAD.parse().unwrap(),
                     }),
                     OrgEvent::TaskVerdict(TaskVerdictGiven {
+                        owes: vec![],
                         task_id: review.clone(),
                         verdict: TaskVerdict::Accepted,
                         review_task: None,

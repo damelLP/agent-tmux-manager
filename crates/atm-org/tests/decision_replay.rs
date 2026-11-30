@@ -211,7 +211,10 @@ fn refusal_name(refusal: &Refusal) -> &'static str {
         | Refusal::InvalidRecipient(_)
         | Refusal::Task(_)
         | Refusal::Away(_)
-        | Refusal::Channel(_) => "not a decision refusal",
+        | Refusal::Channel(_)
+        | Refusal::ReleasedPane
+        | Refusal::PeerIdentityConflict
+        | Refusal::PeerListConflict => "not a decision refusal",
     }
 }
 const REFUSALS: [&str; 10] = [

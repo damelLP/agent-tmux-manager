@@ -1,26 +1,30 @@
 import { canMutate, decisionBusy, decisionFailure, initial, isConversationPane, isOpen, matchesAction, maxPhotos, reduce, restoreView, roots, sameView, scopeKey, setEntry, threadHead, timeline, watchSeats } from './state.ts';
-import type { Answer, ChatInput, ChatState, DecisionAction, KeepAction, OutboxItem, Phase, PullSource, ViewRef } from './state.ts';
-import { beforeId, bodyError, connectFrame, daemonDown, decodeResult, openStatuses, parseFrame, pingFrame, postMethod, postMethods, refusal, requestFrame, requiredMethods, watchFrame } from './wire.ts';
-import type { Activity, DecisionId, DecisionRow, Frame, Method, PostId, PostMethod, PostParams, PostRow, Requests, Results, WakeFeedback } from './wire.ts';
+import type { Answer, Attempt, ChatInput, ChatState, DecisionAction, DetailsSelection, OutboxItem, Phase, PullSource, ViewRef } from './state.ts';
+import { agentId, beforeId, bodyError, connectFrame, daemonDown, decodeResult, dmId, openStatuses, ownerPeer, parseFrame, pingFrame, postMethod, postMethods, refusal, requestFrame, requiredMethods, watchFrame } from './wire.ts';
+import type { Activity, AgentRow, ChannelRow, DecisionId, DecisionRow, Frame, Method, PostId, PostMethod, PostParams, PostRow, Requests, Results, WakeFeedback } from './wire.ts';
 import type { fileHead } from './photos.ts';
+import type { Previews } from './previews.ts';
 
 export type SocketEvents = {open():void;message(raw:unknown):void;close():void};
 type Socket = {send(text:string):void;close():void};
 type Cancel = ()=>void;
 export type SessionIO = {
   socket(events:SocketEvents):Socket; timer(fn:()=>void,ms:number):Cancel;
-  online():boolean; foreground():boolean; probe(signal:AbortSignal):Promise<Phase>; uuid():string;
+  online():boolean; foreground():boolean; now():number; probe(signal:AbortSignal):Promise<Phase>; uuid():string;
   upload(blob:Blob,name:string,signal:AbortSignal):Promise<{path:string;size:number}>;
   fileHead(path:string):ReturnType<typeof fileHead>;
-  onNavigate?(view:ViewRef,post?:PostId):boolean;
+  previews?:Previews;
+  onNavigate?(view:ViewRef,post?:PostId,notice?:boolean):boolean;
   saveOutbox(items:readonly OutboxItem[]):boolean;
   purgeOutbox(owns:boolean):boolean; publishDenial?():void;
 };
 type PostChange = { [M in PostMethod]: {type:'post-change';method:M;params:Requests[M];onSent?:()=>void} }[PostMethod];
-export type UiInput = PostChange | {type:'select';channel:string} | {type:'restore';view:ViewRef} | {type:'thread';id:PostId} | {type:'settings'}
-  | {type:'open';id:DecisionId} | {type:'draft';key:string;text:string;start:number;end:number;share?:boolean}
+export type ChatActivation = 'chat' | 'touch';
+export type UiInput = PostChange | {type:'select';channel:string;recipient?:string;activation?:ChatActivation} | {type:'restore';view:ViewRef} | {type:'thread';id:PostId} | {type:'settings'}
+  | {type:'details';detail:DetailsSelection;replace?:boolean} | {type:'context-demand';wanted:boolean}
+  | {type:'wait-list'} | {type:'open';id:DecisionId} | {type:'draft';key:string;text:string;start:number;end:number;share?:boolean}
   | {type:'pick';key:string;name:string;blob:Blob;photo:boolean} | {type:'remove-photo';key:string;id:string} | {type:'photo-error';key:string;message:string}
-  | {type:'submit';key:string;retry?:boolean} | {type:'decision';action:DecisionAction} | {type:'keep-all';picks:readonly KeepAction[]}
+  | {type:'submit';key:string;retry?:boolean} | {type:'decision';action:DecisionAction}
   | {type:'outbox-open'|'outbox-sync';items:readonly OutboxItem[]} | {type:'outbox-close';release?:()=>void} | {type:'outbox-purge'}
   | {type:'outbox-retry'|'outbox-delete';id:string;onFailure?:()=>void}
   | {type:'visible';channel:string;through:PostId} | {type:'refresh';source:PullSource} | {type:'older'|'wake'};
@@ -46,7 +50,8 @@ type Link = {
   connected:boolean; watched:boolean; running:boolean; dirty:boolean; force:boolean; verifying?:boolean;
   questionRev:number; needQuestions:boolean; questions?:Promise<number|undefined>; postSeq?:number;
   shared?:boolean; heads:Set<PostId>; activity?:{wanted:boolean; reading?:boolean; sampled?:boolean};
-  fileHeads:Map<string,ReturnType<typeof fileHead>>;
+  fileHeads:Map<string,ReturnType<typeof fileHead>>; directory?:Promise<AgentRow[]>;
+  tree?:{next?:number;failed?:boolean}; // An unset deadline means a read is in flight.
 };
 const pageSize = 50, unreadPageCap = 3, expandedHistory = {include_shared_replies:true} as const;
 const unconfirmed = Symbol(), notSent = Symbol();
@@ -70,7 +75,7 @@ function opening(s:ChatState) {
   return row?.unread&&row.seen_through?{after:row.seen_through}:undefined;
 }
 
-export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = initial(io.online())) {
+export function createSession(io:SessionIO,render:(s:ChatState,activation?:ChatActivation)=>void,seed = initial(io.online())) {
   let s:ChatState = {...seed,opening:opening(seed)}, active:Link|undefined, cursor:number|undefined;
   let started=false, serial=0, delay=1000, decisionEpoch=0, feedbackRev=0, cachedList=seed.listSeq!==null;
   let retry:Cancel|undefined, banner:Cancel|undefined, probe:AbortController|undefined;
@@ -79,7 +84,8 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
   const postReads=new Set<PostId>();
   const live = (l:Link) => active === l;
   const ready=(l:Link)=>live(l)&&s.phase==='live';
-  let watched:string[]|undefined, workTick:Cancel|undefined;
+  let watched:string[]|undefined, workTick:Cancel|undefined, contextTick:Cancel|undefined;
+  let contextWanted=false, contextEpoch=0;
   let lease:{list?:Results['channel.list'];roots:WeakSet<PostRow>;release?:()=>void}|undefined;
   let feedbackKey:string|undefined, feedbackAt=0;
   const sending=new Map<string,{cancel?:Cancel}>();
@@ -89,11 +95,11 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
   }
   function clearSends() {for(const t of sending.values()) t.cancel?.();sending.clear();finishLease();}
   function forgetWatch() { watched=undefined; workTick?.(); workTick=undefined; }
-  function update(input:ChatInput) {
+  function update(input:ChatInput,activation?:ChatActivation) {
     let next=input.type==='reset'?resetForReplay(s,active?.heads):reduce(s,input);
     const changedView=!sameView(s,next), departed=changedView||input.type==='reset';
     const listed=input.type==='channels'&&next!==s;
-    if(changedView||(listed&&(s.listSeq===null||cachedList&&!s.opening))) {
+    if(changedView||(listed&&(s.listSeq===null||s.recipient&&!next.recipient||cachedList&&!s.opening))) {
       next.opening=opening(next); unreadPages=0;
     }
     if(listed) cachedList=false;
@@ -104,11 +110,17 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       if(active?.activity) active.activity.wanted=true;
       s={...next,activity:undefined};
     } else s=next;
-    render(s);
+    render(s,activation);
   }
   // Keep upload receipts with the pick until it is sent or removed.
   const blobs=new Map<string,{blob:Blob;path?:string;key?:string}>();
-  const reset = () => { hydrated.clear(); seen.clear(); postReads.clear(); cursor=undefined; jump=undefined; decisionEpoch++; update({type:'reset'}); };
+  const attachmentProof=new WeakSet<Attempt>(); // Proof belongs to this handoff, not to any reuse of its key.
+  const previewed=new Set<PostId>();
+  function previewSent(id:PostId,body:string) {
+    // An exact owner watch event and the receipt may both confirm the same send.
+    if(io.previews&&!previewed.has(id)) {previewed.add(id);void io.previews.write(id,body);}
+  }
+  const reset = () => { io.previews?.clear();previewed.clear();clearContext(); hydrated.clear(); seen.clear(); postReads.clear(); cursor=undefined; jump=undefined; decisionEpoch++; update({type:'reset'}); };
   const patch = (value:Partial<ChatState>) => update({type:'patch',value});
   const notice = (key:string,value?:string) => patch({notices:setEntry(s.notices,key,value)});
   function clearActivity() { forgetWatch(); if(s.activity) patch({activity:undefined}); }
@@ -117,20 +129,21 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     patch({outbox:[],outboxPurgeFailed:!ok});return ok;
   }
   function phase(value:Phase) {
+    if(value==='identity'||value==='origin') io.previews?.clear();
     if(value==='identity'&&!purgeQueue()) io.publishDenial?.();
-    if (s.phase !== value) patch({phase:value,prolonged:false,...(value==='identity'&&{pane:'home',channel:undefined,thread:undefined})});
+    if (s.phase !== value) patch({phase:value,prolonged:false,...(value==='identity'&&{pane:'home',channel:undefined,recipient:undefined,thread:undefined,detail:undefined})});
     else if (value==='live') render(s); // recheck visibility after the completed refresh
     if (value !== 'reconnecting') { banner?.(); banner=undefined; }
     else if (!banner && !s.prolonged) banner=io.timer(()=>{banner=undefined; patch({prolonged:true});},5000);
-    if (value === 'live') delay=1000;
+    if (value === 'live') {delay=1000;void sampleContext();}
   }
   function detach() {
-    const l=active; active=undefined;
+    const l=active; active=older=undefined;
     if(lease) {lease.list=undefined;lease.roots=new WeakSet();}
     clearSends();l?.handshake?.(); l?.heartbeat?.(); l?.beat?.finish(false);
     l?.requests.forEach(done=>done()); l?.ws?.close();
     seeing.clear(); seen.clear();
-    clearActivity(); clearRefresh();
+    clearContext(); clearActivity(); clearRefresh();
     if(s.seatIds) patch({seatIds:undefined});
   }
   function clearRefresh() {if(s.refreshing) patch({refreshing:undefined});}
@@ -178,6 +191,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       }
       for(const [id,settled] of s.mutating??[]) if(settled) postReads.add(id);
       if(f.methods.includes('agent.list')) l.activity={wanted:true};
+      if(f.methods.includes('org.tree')) l.tree={next:0};
       l.connected=true; l.handshake?.(); phase('reconnecting'); signal(l,true); return;
     }
     if (f.type === 'response') { l.requests.get(f.id)?.(f); return; }
@@ -185,10 +199,18 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     if (f.type === 'event' && l.watched && f.seq > (cursor ?? -1)) {
       cursor=f.seq;
       const p=f.posted;
+      if(p?.hasAttachments) {
+        const key=scopeKey(p.channel,p.thread), attempt=s.attempts.get(key);
+        if(attempt?.params.client_key===p.key) {
+          previewSent(p.id,attempt.params.body);
+          if(attempt.phase==='unknown') settleAttachment(key,attempt.revision);
+          else attachmentProof.add(attempt);
+        }
+      }
       if(p&&lease) {
         const row=s.outbox.find(o=>outboxId(o)===p.key&&o.channel===p.channel&&o.params.reply_to===p.thread&&
           o.floor!==undefined&&f.seq>o.floor&&(!o.id||o.id===p.id)&&!o.done);
-        if(row) changeQueue(p.key,{id:p.id,done:true,failed:undefined});
+        if(row) {previewSent(p.id,row.params.body);changeQueue(p.key,{id:p.id,done:true,failed:undefined});}
       }
       const method=postMethod(f.kind);
       if(method) {
@@ -205,7 +227,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     return new Promise((resolve,reject)=>{
       if (!live(l) || !l.ws || !l.connected) { reject(notSent); return; }
       const id=`r${++serial}`;
-      const required=method!=='agent.list';
+      const required=method!=='agent.list'&&method!=='org.tree';
       const timer=io.timer(()=>{done(); if(required) lose(l);},30_000);
       const done:Pending=reply=>{
         timer(); l.requests.delete(id);
@@ -218,6 +240,37 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       onSent?.();
     });
   }
+  function clearContext() {
+    contextEpoch++;contextTick?.();contextTick=undefined;
+    if(s.context) patch({context:undefined});
+  }
+  const canSample=(l:Link)=>contextWanted&&ready(l)&&io.foreground()&&io.online();
+  async function sampleContext() {
+    const l=active, tree=l?.tree;
+    if(!l||tree?.next===undefined||contextTick||!canSample(l)) return;
+    const wait=tree.next-io.now();
+    if(wait>0) {contextTick=io.timer(()=>{contextTick=undefined;void sampleContext();},wait);return;}
+    const epoch=contextEpoch;tree.next=undefined;
+    const context=await call(l,'org.tree',{}).catch(()=>undefined);
+    if(!live(l)) return;
+    // A hidden interval discards the sample, not its cooldown.
+    tree.next=io.now()+(context?60_000:tree.failed?300_000:120_000);
+    tree.failed=!context;
+    if(epoch===contextEpoch&&canSample(l)&&(context||s.context)) patch({context});
+    void sampleContext();
+  }
+  function directory(l:Link) {
+    if(!l.activity) return Promise.reject(unconfirmed);
+    return l.directory??=call(l,'agent.list',{}).finally(()=>{l.directory=undefined;});
+  }
+  async function addressable(l:Link,to:string,channel:string,rows:()=>readonly ChannelRow[]) {
+    if(!agentId(to)||dmId(to)!==channel) return false;
+    const listed=()=>{const row=rows().find(c=>c.id===channel);return row&&row.writable&&ownerPeer(row)===to;};
+    const known=listed();if(known!==undefined) return known;
+    if(!l.activity) throw 'unknown_method'; // This link cannot confirm an unlisted recipient.
+    const agents=await directory(l).catch(()=>{throw unconfirmed;});
+    return listed()??agents.some(a=>a.agent_id===to);
+  }
   async function readActivity(l:Link) {
     const a=l.activity;
     if(!a||!ready(l)||!io.foreground()) return;
@@ -229,7 +282,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     if(!seats.length&&(a.sampled||!isConversationPane(s.pane)||!s.channels.some(c=>c.id===s.channel&&c.writable))) return;
     // The array identity fences navigation and visibility round trips, even to the same seats.
     watched=seats; workTick?.(); workTick=undefined; a.reading=a.sampled=true;
-    const rows=await call(l,'agent.list',{}).catch(()=>undefined);
+    const rows=await directory(l).catch(()=>undefined);
     a.reading=false;
     if(!live(l)) return;
     const seatIds=rows?.map(row=>row.agent_id);
@@ -314,6 +367,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     if(tenure&&tenure===lease) for(const r of posts) if(!r.thread) tenure.roots.add(r);
     const old=roots(s,key).at(0)?.id;
     update({type:'history',key,seq:p.seq,rows:posts,...(extend && (!old || (last ? beforeId(last,old) : params.before === old)) && {older:p.more})});
+    void io.previews?.read(posts);
     return {more:p.more,last};
   }
   const history=(channel:string,thread?:PostId)=>s.histories.get(scopeKey(channel,thread))?.rows;
@@ -324,11 +378,16 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     if((s.heads.get(row.id)?.seq??-1)<=seq) patch({heads:setEntry(s.heads,row.id,{row,seq})});
   }
   async function readHead(l:Link,channel:string,thread:PostId) {
-    const tenure=lease, p=await call(l,'channel.history',{channel,thread,limit:1}).catch(()=>undefined);
-    const head=p?.posts.at(0);
-    if(p?.channel!==channel||!live(l)||head?.id!==thread||head.channel!==channel||head.thread) return false;
+    const tenure=lease, p=await call(l,'channel.history',{channel,thread,limit:1}).catch(error=>{
+      if(error!=='not_found'&&error!=='not_in_channel'&&error!=='unknown_channel') throw unconfirmed;
+    });
+    if(!p) return false;
+    const head=p.posts.at(0);
+    if(!live(l)||p.channel!==channel||!head||head.channel!==channel||head.thread) throw unconfirmed;
+    // The daemon can resolve a reply ID to a different, canonical root.
+    if(head.id!==thread) return false;
     if(tenure===lease) tenure?.roots.add(head);
-    rememberHead(head,p.seq);return true;
+    rememberHead(head,p.seq);void io.previews?.read([head]);return true;
   }
   async function loadHeads(l:Link,channel:string) {
     for (const {row:r} of entries(channel)) {
@@ -337,7 +396,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       if (!r.shared || !root || threadHead(s,channel,root) || l.heads.has(root)) continue;
       l.heads.add(root);
       // A failed lookup leaves the short label, not a broken timeline.
-      await readHead(l,channel,root);
+      await readHead(l,channel,root).catch(()=>false);
     }
   }
   async function range(l:Link,channel:string,thread?:PostId,count?:number) {
@@ -384,6 +443,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     if(p?.channel!==channel||p.posts.length!==1||next?.id!==id||next.channel!==channel||next.thread!==thread||next.shared!==r.shared) return false;
     if(key===undefined) rememberHead(next,p.seq);
     else update({type:'history',seq:p.seq,key,rows:[next]});
+    void io.previews?.read([next]);
     return true;
   }
   async function refreshPosts(l:Link) {
@@ -440,14 +500,15 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
         }
         const {channel,thread,opening:visit}=s;
         const histories = async ()=>{
-          if (!channel) return;
+          const row=list.channels.find(c=>c.id===channel);
+          if (!channel||!row) return;
           if (l.shared===undefined) await probeShared(l,channel);
-          const key=scopeKey(channel), row=list.channels.find(c=>c.id===channel), direct=row?.kind==='direct';
-          if (force || !s.histories.has(key) || old.get(channel) !== row?.activity_seq) {
+          const key=scopeKey(channel), direct=row.kind==='direct';
+          if (force || !s.histories.has(key) || old.get(channel) !== row.activity_seq) {
             await range(l,channel);
             if (thread && (!direct || !history(channel)?.has(thread)) && s.channel===channel && s.thread===thread) await range(l,channel,thread);
           }
-          if (older === channel) { older=undefined; await more(l,channel); }
+          if (older === channel) { await more(l,channel); if(live(l)&&older===channel) older=undefined; }
           // Bound the search per visit; don't put New at the start of a partial suffix.
           if(visit&&!visit.target&&!thread) while(live(l)&&s.opening===visit&&s.histories.get(key)?.older&&
             beforeId(visit.after,roots(s,key).at(0)?.id??visit.after)) {
@@ -489,11 +550,11 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       }
     }
   }
-  function select(view:ViewRef,user=false,post?:PostId) {
+  function select(view:ViewRef,user=false,post?:PostId,activation?:ChatActivation) {
     if(user&&io.onNavigate?.(view,post)===false) return;
-    const {pane,channel,thread}=view, refresh=isConversationPane(pane)||(pane==='home'&&channel!==s.channel);
-    jump=post&&channel?{channel,id:post,serial:++serial}:undefined; older=undefined;
-    patch({pane,channel,thread,focus:undefined});
+    const {pane,channel,thread,detail,recipient}=view, refresh=!recipient&&(isConversationPane(pane)||((pane==='home'||pane==='details')&&channel!==s.channel));
+    jump=post&&channel?{channel,id:post,serial:++serial}:undefined; if(older!==channel) older=undefined;
+    update({type:'patch',value:{pane,channel,thread,detail,recipient,focus:undefined}},activation);
     if(active&&refresh) signal(active,true,true);
   }
   function parkRolledBack(items:readonly OutboxItem[],seq:number) {
@@ -518,11 +579,16 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       const {channel,params}=item, id=outboxId(item), thread=params.reply_to;
       if(item.done||item.failed||sending.has(channel)) continue;
       const allowed=()=>tenure.list?.channels.some(c=>c.id===channel&&c.writable)&&(!params.also_in_chat||l.shared===true);
-      if(!allowed()) {changeQueue(id,{failed:true});continue;}
+      if(!params.to&&!allowed()) {changeQueue(id,{failed:true});continue;}
       const ticket:{cancel?:Cancel}={};sending.set(channel,ticket);
       void (async()=>{
         const current=()=>live(l)&&lease===tenure&&sending.get(channel)===ticket;
         try {
+          if(params.to) {
+            const valid=await addressable(l,params.to,channel,()=>tenure.list?.channels??[]);
+            if(!current()||!ready(l)||tenure.release||!s.outbox.some(row=>outboxId(row)===id&&!row.done)) return;
+            if(!valid) {changeQueue(id,{failed:true});return;}
+          }
           if(thread) {
             const root=threadHead(s,channel,thread);
             const proven=root&&tenure.roots.has(root)||await readHead(l,channel,thread);
@@ -536,6 +602,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
           if(!current()) return;
           const known=s.outbox.find(row=>outboxId(row)===id)?.id;
           if(r.channel!==channel||r.thread!==params.reply_to||known&&known!==r.post_id) throw unconfirmed;
+          previewSent(r.post_id,params.body);
           // A receipt can beat both the watch and history for this post.
           l.postSeq=Math.max(l.postSeq??0,postSeq(r.post_id));
           const text=feedbackKey===id&&feedbackAt===feedbackRev&&r.feedback&&wakeText(r.feedback);
@@ -558,17 +625,22 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     try {return (await io.upload(blob,name,ctl.signal)).path;}
     finally {cancel();}
   }
+  function settleAttachment(key:string,revision:number,text?:string) {
+    for (const {id} of s.photos.get(key)??[]) blobs.delete(id);
+    patch({attempts:setEntry(s.attempts,key,undefined),photos:setEntry(s.photos,key,undefined),
+      ...(text&&{wakeSummary:{key,text}}),...(s.drafts.get(key)?.revision === revision && {drafts:setEntry(s.drafts,key,undefined)})});
+  }
   async function submit(l:Link|undefined,key:string,retryPost:boolean) {
-    const {channel,thread,phase}=s, original=s.attempts.get(key), draft=s.drafts.get(key), photos=s.photos.get(key)??[];
-    const files=!!original||photos.length>0;
-    if (!channel || !s.channels.some(c=>c.id===channel&&c.writable) || phase==='identity'||phase==='origin'||
+    const {channel,thread,phase,recipient}=s, original=s.attempts.get(key), draft=s.drafts.get(key), photos=s.photos.get(key)??[];
+    const files=!!original||photos.length>0, listed=s.channels.find(c=>c.id===channel);
+    if (!channel || !(listed?.writable??recipient) || phase==='identity'||phase==='origin'||
       (key !== scopeKey(channel) && key !== scopeKey(channel,thread))) return;
     const share=original?original.params.also_in_chat:draft?.share;
     if ((original ? original.phase !== 'unknown' || !retryPost : retryPost) || (files&&(!l||!ready(l)||share&&!l.shared))) return;
     const body=draft?.text??'', problem=bodyError(body,files);
     if (!original && problem) { notice(key,problem === 'blank' ? 'Write a message first.' : 'Message is over 16 KiB.'); return; }
     const priorKey=photos.map(({id})=>blobs.get(id)?.key).find(Boolean);
-    const fresh={body,client_key:priorKey??io.uuid(),...(thread&&key===scopeKey(channel,thread)?
+    const fresh={body,client_key:priorKey??io.uuid(),...(recipient?{to:recipient}:thread&&key===scopeKey(channel,thread)?
       {reply_to:thread,...(share&&{also_in_chat:true as const})}:{channel})};
     const feedbackPatch={notices:setEntry(s.notices,key,undefined),wakeSummary:undefined};
     if(!files) {
@@ -584,7 +656,16 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     // Uploads and their explicit Retry stay outside the text FIFO, even in the same channel.
     let params:PostParams=original?.params??fresh;
     const revision=original?.revision ?? draft?.revision ?? 0, feedback=++feedbackRev;
-    patch({...feedbackPatch,attempts:setEntry(s.attempts,key,{params,revision,phase:'sending'})});
+    const pending:Attempt={params,revision,phase:'sending'};
+    patch({...feedbackPatch,attempts:setEntry(s.attempts,key,pending)});
+    if(params.to) {
+      const allowed=await addressable(l,params.to,channel,()=>s.channels).catch(()=>undefined);
+      if(!allowed||!ready(l)) {
+        if(original&&attachmentProof.has(pending)) return settleAttachment(key,revision);
+        patch({attempts:setEntry(s.attempts,key,original)});
+        notice(key,allowed===false?'Not sent. The recipient is not available.':'Directory unavailable. Try again.');return;
+      }
+    }
     if (!original && photos.length) {
       try {
         const attachments:string[]=[];
@@ -606,15 +687,14 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     try {
       const result=await call(l,'channel.post',params);
       if (!live(l) || result.channel !== channel || result.thread !== params.reply_to) throw unconfirmed;
-      for (const {id} of photos) blobs.delete(id);
-      const text=feedback===feedbackRev&&result.feedback&&wakeText(result.feedback);
-      patch({attempts:setEntry(s.attempts,key,undefined),photos:setEntry(s.photos,key,undefined),
-        ...(text&&{wakeSummary:{key,text}}),...(s.drafts.get(key)?.revision === revision && {drafts:setEntry(s.drafts,key,undefined)})});
+      previewSent(result.post_id,params.body);
+      settleAttachment(key,revision,feedback===feedbackRev&&result.feedback?wakeText(result.feedback):undefined);
       signal(l,true);
     } catch (error) {
       // An admission error on Retry cannot settle an earlier handoff.
       const failed=!original && (error === notSent || typeof error === 'string' &&
         ['invalid_params','unknown_channel','not_found','unknown_method'].includes(error));
+      if(!failed&&attachmentProof.has(pending)) return settleAttachment(key,revision);
       patch({attempts:setEntry(s.attempts,key,failed ? undefined : {params,revision,phase:'unknown'})});
       if (failed) notice(key,"Couldn't send this message.");
     }
@@ -631,6 +711,7 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     pending(false);if(s.notices.has(id)) notice(id);
     try {
       if((await call(l,method,params,change.onSent)).post_id!==id) throw unconfirmed;
+      if(change.method!=='channel.react') void io.previews?.write(id,change.method==='channel.edit'?change.params.body:'',row.body);
     } catch(e) {
       if(e===notSent||['invalid_params','not_found','refused','unknown_method'].some(code=>code===e)) {
         pending();notice(id,"Couldn't change this message.");return;
@@ -641,17 +722,16 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
   }
   function answerState(id:DecisionId,value?:Answer) { patch({answers:setEntry(s.answers,id,value)}); }
   const question=(id:DecisionId)=>s.decisions.find(d=>d.id===id&&isOpen(d));
-  async function mutateDecision(l:Link,action:DecisionAction,bulk=false):Promise<boolean> {
+  async function mutateDecision(l:Link,action:DecisionAction) {
     const {id,option,pick,reason}=action, prior=s.answers.get(id), epoch=decisionEpoch;
-    if(!ready(l) || !question(id)) return false;
-    if(prior && (bulk || prior.phase!=='unknown' || !sameDecision(prior.action,action))) return false;
-    if(!matchesAction(question(id),action)) { notice(id,decisionFailure(action)); return false; }
+    if(!ready(l) || !question(id)) return;
+    if(prior && (prior.phase!=='unknown' || !sameDecision(prior.action,action))) return;
+    if(!matchesAction(question(id),action)) { notice(id,decisionFailure(action)); return; }
     answerState(id,{action,phase:'checking'});
     let uncertain=!!prior, confirmed=false;
     try {
-      let rev=await questions(l);
-      if(bulk && ready(l) && epoch===decisionEpoch && rev!==l.questionRev) rev=await questions(l);
-      if(!ready(l) || epoch!==decisionEpoch || rev!==l.questionRev || !matchesAction(question(id),action)) return false;
+      const rev=await questions(l);
+      if(!ready(l) || epoch!==decisionEpoch || rev!==l.questionRev || !matchesAction(question(id),action)) return;
       answerState(id,{action,phase:'sending'}); uncertain=true;
       const result=option===undefined?await call(l,'decision.withdraw',{id,reason}):await call(l,'decision.resolve',{id,option});
       const expected=option===undefined?'withdrawn':pick!==undefined&&pick!==option?'overruled':'resolved';
@@ -670,22 +750,6 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
           notices:setEntry(s.notices,id,failed?decisionFailure(action):undefined)});
       }
     }
-    return confirmed;
-  }
-  async function keepAll(l:Link,picks:readonly KeepAction[]) {
-    const total=picks.length, epoch=decisionEpoch;
-    if(total<2 || !ready(l) || decisionBusy(s)) return;
-    let checked=0,kept=0;
-    const progress=(running:boolean)=>patch({keepAll:{checked,kept,total,running}});
-    progress(true);
-    for(const pick of picks) {
-      if(pick.option!==pick.pick) continue;
-      if(!ready(l)) { if(question(pick.id)) notice(pick.id,decisionFailure(pick)); continue; }
-      if(await mutateDecision(l,pick,true)) kept++;
-      if(epoch!==decisionEpoch) return;
-      checked++;progress(true);
-    }
-    progress(false);
   }
   async function mark(l:Link,channel:string,through:PostId) {
     if (!io.foreground() || s.phase !== 'live' || s.channel !== channel || seeing.has(channel)) return;
@@ -711,18 +775,24 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
   function wake() {
     if(s.outboxPurgeFailed) purgeQueue();
     if (!io.online()) { clearRetry(); detach(); phase('offline'); return; }
-    if (!io.foreground()) {clearActivity();return;}
+    if (!io.foreground()) {clearContext();clearActivity();return;}
     const l=active;
     if (!l) { dial(); return; }
     if (l.watched && s.phase === 'live') {
-      l.verifying=true; phase('reconnecting');
+      l.verifying=true; clearContext(); phase('reconnecting');
       void ping(l).then(()=>{if(live(l)) {l.verifying=false;dirtyQuestions(l);signal(l,true,true);}},()=>lose(l));
     }
   }
   return {
     start() { if (!started) { started=true; render(s); dial(); } },
-    stop() { started=false; clearRetry(); banner?.(); banner=undefined; detach(); },
+    stop() { started=false; clearRetry(); banner?.(); banner=undefined; io.previews?.clear();detach(); },
     photo:(id:string)=>blobs.get(id)?.blob,
+    async directory() {
+      const l=active;
+      if(!l||!ready(l)) return;
+      const rows=await directory(l).catch(()=>undefined);
+      if(ready(l)) return rows;
+    },
     fileHead(path:string):ReturnType<typeof fileHead> {
       const l=active;
       if(!l?.connected) return Promise.resolve({});
@@ -739,10 +809,12 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
     async openNotice(channel:string,thread?:PostId) {
       if(!s.channels.some(c=>c.id===channel)) return false;
       const l=active;
-      if(thread&&!threadHead(s,channel,thread)&&!(l&&ready(l)&&await readHead(l,channel,thread))) return false;
-      if(!thread||s.thread!==thread||s.channel!==channel) {
-        select({pane:'channel',channel},true);
-        if(thread) select({pane:'thread',channel,thread},true);
+      if(thread&&!threadHead(s,channel,thread)&&!(l&&ready(l)&&await readHead(l,channel,thread).catch(()=>false))) return false;
+      const chat={pane:'channel',channel} as const;
+      if(!thread) {
+        if(io.onNavigate?.(chat,undefined,true)!==false) select(chat,false,undefined,'chat');
+      } else if(s.thread!==thread||s.channel!==channel) {
+        select(chat,true);select({pane:'thread',channel,thread},true);
       }
       return true;
     },
@@ -750,20 +822,32 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
       const l=active;
       switch (input.type) {
         case 'wake': wake(); break;
+        case 'context-demand':
+          if(contextWanted!==input.wanted) {contextWanted=input.wanted;if(contextWanted) void sampleContext();else clearContext();}
+          break;
         case 'refresh':
           if(!l||!ready(l)||!io.online()) wake();
           else if(!s.refreshing) {patch({refreshing:input.source});l.needQuestions=true;signal(l,true);}
           break;
-        case 'select': if (s.channels.some(c=>c.id===input.channel)) select({pane:'channel',channel:input.channel},true); break;
+        case 'select': {
+          const {channel,recipient,activation}=input;
+          if(s.channels.some(c=>c.id===channel)) select({pane:'channel',channel},true,undefined,activation);
+          else if(agentId(recipient)&&dmId(recipient)===channel&&s.phase!=='identity'&&s.phase!=='origin')
+            select({pane:'channel',channel,recipient},true,undefined,activation);
+          break;
+        }
         case 'settings': if(s.pane==='home'&&s.phase!=='identity') select({pane:'settings',channel:s.channel},true); break;
+        case 'wait-list': select({pane:'channel'}); break;
         case 'restore': select(restoreView(s,input.view)); break;
+        case 'details': if(s.channel&&!s.thread&&s.channels.some(c=>c.id===s.channel)&&s.phase!=='identity')
+          select({pane:'details',channel:s.channel,detail:input.detail},!input.replace||s.pane!=='details');break;
         case 'thread': if (s.channel&&threadHead(s,s.channel,input.id)) select({pane:'thread',channel:s.channel,thread:input.id},true); break;
         case 'open': {
           const q=s.decisions.find(d=>d.id===input.id);
           if(q?.channel&&q.post_id&&s.channels.some(c=>c.id===q.channel)) select({pane:'channel',channel:q.channel},true,q.post_id);
           break;
         }
-        case 'older': if (l && s.channel && s.phase === 'live') { older=s.channel; signal(l); } break;
+        case 'older': if(l&&s.channel&&ready(l)&&older!==s.channel) {older=s.channel;signal(l);} break;
         case 'draft': {
           const prior=s.drafts.get(input.key);
           patch({drafts:setEntry(s.drafts,input.key,{text:input.text,start:input.start,end:input.end,
@@ -819,7 +903,6 @@ export function createSession(io:SessionIO,render:(s:ChatState)=>void,seed = ini
         case 'post-change': if(l) void changePost(l,input); break;
         case 'visible': if (l) void mark(l,input.channel,input.through); break;
         case 'decision': if(l&&!decisionBusy(s)) void mutateDecision(l,input.action); break;
-        case 'keep-all': if(l) void keepAll(l,input.picks); break;
       }
     },
   };

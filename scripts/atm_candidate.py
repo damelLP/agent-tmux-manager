@@ -32,6 +32,25 @@ def require(condition, reason):
         raise Refused(reason)
 
 
+PEER_FEATURE = 'peer-directory'
+PEER_PROFILE = 'release-' + PEER_FEATURE
+INSTALL_ID = re.compile(r'([0-9a-f]{40})-(release|debug|prebuilt|' + PEER_PROFILE + r')')
+
+
+def install_commit(name):
+    match = INSTALL_ID.fullmatch(name) if isinstance(name, str) else None
+    return match[1] if match else None
+
+
+def install_identity(sha, profile, features):
+    require(isinstance(sha, str) and re.fullmatch('[0-9a-f]{40}', sha), 'invalid install commit')
+    if features == [PEER_FEATURE] and profile == 'release':
+        return sha + '-' + PEER_PROFILE
+    require(features == [] and profile in ('release', 'debug', 'prebuilt'),
+            'unsupported install profile or features')
+    return sha + '-' + profile
+
+
 # The same number as STOP_WAIT_TIMEOUT in src/bin/atmd.rs, whose tests compare the
 # two: the daemon's 66 s of nominal shutdown (2 connections + 62 from the stop of
 # reserved work to the end of control and audits + 2 concurrent flushes) plus margin.
@@ -248,13 +267,18 @@ class Kit:
                 raise Refused('timeout waiting for kit lock; held by ' + lock_holders(self.lock)) from error
 
     def installation(self, name):
-        require(re.fullmatch(r'[0-9a-f]{40}-(release|debug|prebuilt)', name or '') is not None,
-                'invalid installed ID')
+        require(install_commit(name) is not None, 'invalid installed ID')
         path = self.installs / name
         private_dir(path)
         private_dir(path / 'bin')
         data = load(path / 'install.json')
-        require(data.get('id') == name, 'install identity mismatch')
+        features = data.get('features', [])
+        require(data.get('id') == name
+                and install_identity(data.get('sha'), data.get('profile'), features) == name,
+                'install identity mismatch')
+        if features:
+            require(data.get('prebuilt_provenance_unverified') is False,
+                    'peer-directory requires verified source provenance, not prebuilt')
         for exe in ('atm', 'atmd'):
             binary = path / 'bin' / exe
             require(binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK),
@@ -268,7 +292,8 @@ class Kit:
                   env=git_environment, cwd=repo)
         require(re.fullmatch('[0-9a-f]{40}', sha) is not None, 'not a commit SHA')
         profile = 'prebuilt' if args.prebuilt else 'debug' if args.debug else 'release'
-        name = sha + '-' + profile
+        features = [PEER_FEATURE] if args.peer_directory else []
+        name = install_identity(sha, profile, features)
         destination = self.installs / name
         require(not destination.exists(), 'immutable install already exists')
         assets = asset_manifest(repo, sha)  # refuse incompatible refs before any build
@@ -283,7 +308,7 @@ class Kit:
                 cargo = Path(run(['rustup', 'which', 'cargo'])).resolve(strict=True)
                 env = git_env(clean_env())
                 env['PATH'] = str(cargo.parent) + ':/usr/local/bin:/usr/bin:/bin'
-                target = self.build / 'target'
+                target = self.build / ('target-peer-directory' if features else 'target')
                 target.mkdir(mode=0o700, exist_ok=True)
                 private_dir(target)
                 env['CARGO_TARGET_DIR'] = str(target)
@@ -293,9 +318,16 @@ class Kit:
                 command = [cargo, 'build', '--locked', '--bin', 'atm', '--bin', 'atmd']
                 if not args.debug:
                     command.append('--release')
-                print(f'Building {sha} ({profile}) in {worktree}; target {env["CARGO_TARGET_DIR"]}', file=sys.stderr)
+                binaries = target / profile
+                if features:
+                    command.extend(['--features', PEER_FEATURE])
+                    # A redirected build must not publish stale top-level outputs.
+                    if binaries.exists():
+                        private_dir(binaries)
+                        for exe in ('atm', 'atmd'):
+                            (binaries / exe).unlink(missing_ok=True)
+                print(f'Building {sha} ({name[len(sha) + 1:]}) in {worktree}; target {target}', file=sys.stderr)
                 run(command, env=env, cwd=worktree, timeout=1800)
-                binaries = self.build / 'target' / profile
             (stage / 'bin').mkdir(mode=0o700)
             hashes = {}
             for exe in ('atm', 'atmd'):
@@ -306,6 +338,8 @@ class Kit:
             data = dict(id=name, sha=sha, profile=profile, toolchain=toolchain,
                         hashes=hashes, assets=assets,
                         prebuilt_provenance_unverified=bool(args.prebuilt))
+            if features:
+                data['features'] = features
             save(stage / 'install.json', data)
             stage.rename(destination)
             save(self.root / 'selected.json', {'id': name})
@@ -618,6 +652,8 @@ def main():
     mode = install.add_mutually_exclusive_group()
     mode.add_argument('--debug', action='store_true')
     mode.add_argument('--prebuilt', metavar='BIN_DIR', help='copy a prebuilt atm/atmd pair (provenance unverified)')
+    mode.add_argument('--peer-directory', action='store_true',
+                      help='build the release pair from source with peer-directory support')
     sub.add_parser('installs')
     sub.add_parser('start').add_argument('id', nargs='?')
     sub.add_parser('atm').add_argument('args', nargs=argparse.REMAINDER)

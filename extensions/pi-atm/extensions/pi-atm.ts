@@ -56,11 +56,13 @@ const FORWARDED_EVENTS = [
 	"session_start",
 	"session_shutdown",
 	"agent_start",
-	// pi 1.5.2+: agent_end may precede recovery or continuation.
+	// pi 1.5.2+: agent_end may precede recovery or continuation. Sent with
+	// the run's last reply's `stopReason` and, for an error, its class.
 	"agent_settled",
 	"tool_call",
 	"tool_execution_end",
 	"model_select",
+	"thinking_level_select",
 	"input",
 	"session_before_compact",
 	"session_compact",
@@ -262,6 +264,9 @@ type Usage = {
 };
 type SessionEntry = {
 	type?: string;
+	/** `context_edit` entries: the entry they change, and `null` to omit it. */
+	targetId?: string;
+	replacement?: unknown;
 	message?: { role?: string; stopReason?: string; usage?: Usage };
 };
 /** The parts of pi's extension ctx that `usageSnapshot` reads. */
@@ -333,8 +338,40 @@ function lastContextTokens(branch: SessionEntry[]): number | undefined {
 	return u && (u.totalTokens || sumTokens(u));
 }
 
+/**
+ * Sorts a failed reply's error text into a class, so atmd can tell a
+ * manager why a turn died while the text itself stays in pi. pi keeps no
+ * provider error code on the reply, only this text.
+ */
+function errorClass(text: unknown): string {
+	const t = typeof text === "string" ? text : "";
+	if (/flagged|content.?filter|content.?policy/i.test(t)) return "content_flag";
+	if (/usage.?limit|quota|billing/i.test(t)) return "limit";
+	if (/overloaded|rate.?limit|(?<![a-z0-9])(429|5\d\d)(?![a-z0-9])|timed? ?out|terminated|connection|socket|network|reset|unavailable|server.?error|retry/i.test(t)) return "transient";
+	return "other";
+}
+
+/**
+ * Whether pi had scheduled a retry for `reply`, session entry `id`, that
+ * never ran. pi omits a failed reply from the model's context (a
+ * `context_edit` with a null replacement) just before it waits to retry; when
+ * its retries run out, the last reply is not omitted. So an omitted last reply
+ * means the operator cancelled the wait (Escape), unless pi's overflow
+ * recovery omitted it. That recovery fires no event when it finds nothing to
+ * compact, but pi never retries a reply its own overflow test accepts. So the
+ * reply must fail that test, `isOverflow`; on a pi that does not offer the
+ * test, nothing counts as a cancelled retry. Never throws.
+ */
+function retryCancelled(ctx: UsageContext, id: string | undefined, reply: unknown, isOverflow: ((reply: unknown) => boolean) | undefined): boolean {
+	try {
+		return id !== undefined && isOverflow?.(reply) === false && ctx.sessionManager?.getEntries?.()?.some((e) => e.type === "context_edit" && e.targetId === id && e.replacement === null) === true;
+	} catch {
+		return false;
+	}
+}
+
 /** The fields of a pi Model that atmd reads. */
-type ModelSnapshot = { id: string; provider: string; contextWindow: number };
+type ModelSnapshot = { id: string; provider: string; contextWindow: number; thinkingLevel?: string };
 
 /**
  * Picks the fields atmd reads from a pi Model. Never forward a Model whole:
@@ -342,10 +379,10 @@ type ModelSnapshot = { id: string; provider: string; contextWindow: number };
  * resolve auth into them (`Authorization: Bearer <apiKey>` for a provider
  * with `authHeader`). A field atmd needs later is added here on purpose.
  */
-function pickModel(model: unknown): ModelSnapshot | undefined {
+function pickModel(model: unknown, thinkingLevel?: string): ModelSnapshot | undefined {
 	if (!model || typeof model !== "object") return undefined;
 	const { id, provider, contextWindow } = model as ModelSnapshot;
-	return { id, provider, contextWindow };
+	return { id, provider, contextWindow, thinkingLevel };
 }
 
 /**
@@ -413,7 +450,7 @@ type LiveContext = UsageContext & {
 	hasPendingMessages?: () => boolean;
 };
 
-export default function (pi: ExtensionAPI): void {
+export default function (pi: ExtensionAPI): Promise<void> {
 	logDebug(`pi-atm starting, socket=${SOCKET}`);
 
 	// pi's session id, read on every event: pi 0.50–0.64 switch sessions
@@ -431,13 +468,20 @@ export default function (pi: ExtensionAPI): void {
 	let nativeUiOpen = false;
 	let selectDepth = 0;
 	let inputPending = false;
+	// The run's last assistant reply, as its `turn_end` gave it. pi retries
+	// inside one run and settles once, so a recovered retry ends on "stop".
+	let lastStop: { stopReason?: string; errorClass?: string } | undefined;
+	let lastReplyId: string | undefined;
+	let lastReply: unknown;
+	// pi-ai's `isContextOverflow`, once loaded: see `retryCancelled`.
+	let piOverflow: ((reply: unknown) => boolean) | undefined;
 	const transport = createTransport(() => {
 		if (!alive || inputPending || nativeUiOpen || selectDepth > 0) return undefined;
 		const ctx = latestCtx;
 		if (ctx?.isIdle?.() !== true || ctx.hasPendingMessages?.() !== false) return undefined;
 		const id = ctx.sessionManager?.getSessionId?.();
 		if (typeof id !== "string" || id.length === 0 || id.startsWith("pending-")) return undefined;
-		return buildEnvelope("atm_idle", {}, id, pickModel(ctx.model));
+		return buildEnvelope("atm_idle", {}, id, pickModel(ctx.model, pi.getThinkingLevel?.()));
 	});
 	const selectObserver: SelectObserver = {
 		emit(event, payload) {
@@ -480,7 +524,7 @@ export default function (pi: ExtensionAPI): void {
 				// Only pi's model_select carries the model, and never at
 				// startup, so each event's frame snapshots it (atmd takes the
 				// context window from it).
-				const model = pickModel(ctxAny.model);
+				const model = pickModel(ctxAny.model, pi.getThinkingLevel?.());
 				if (!uiPatched) {
 					// Patch `ctx.ui.select` once, the first time we have a ctx
 					// with `ui` bound. Early events can fire before the runner
@@ -493,6 +537,19 @@ export default function (pi: ExtensionAPI): void {
 				const counted = eventName === "context" || eventName === "turn_end";
 				const compaction = eventName === "session_before_compact" || eventName === "session_compact" || eventName === "session_compact_failed";
 				const reason = (payload as { reason?: string } | null)?.reason;
+				const reply = eventName === "turn_end" ? (payload as { message?: { role?: string; stopReason?: string; errorMessage?: unknown } } | null)?.message : undefined;
+				if (reply?.role === "assistant") {
+					lastStop = { stopReason: reply.stopReason, errorClass: reply.stopReason === "error" ? errorClass(reply.errorMessage) : undefined };
+					lastReplyId = (payload as { messageEntryId?: string }).messageEntryId;
+					lastReply = reply;
+				}
+				// The operator's own stop is not a provider failure: pi's abort flag, or a
+				// cancelled retry. Only a transient error that pi does not take for an
+				// overflow counts as one: a failed overflow recovery leaves the seat stuck.
+				const stopped = eventName === "agent_settled" && lastStop?.errorClass !== undefined
+					&& ((payload as { aborted?: unknown } | null)?.aborted === true || (lastStop.errorClass === "transient" && retryCancelled(ctxAny, lastReplyId, lastReply, piOverflow)));
+				const settled = eventName === "agent_settled" ? (stopped ? { stopReason: "aborted" } : lastStop ?? {}) : undefined;
+				if (settled) lastStop = lastReplyId = lastReply = undefined;
 				// A queued turn can start before an earlier async failure handler finishes.
 				// Never let that old manual failure clear the newer running turn.
 				if (eventName === "session_compact_failed" && reason === "manual" && ctxAny.isIdle?.() === false) return;
@@ -501,7 +558,7 @@ export default function (pi: ExtensionAPI): void {
 					// Keep conversation/preparation/summary bodies in pi. Only
 					// manual compaction outcomes end work; auto outcomes await settled.
 					compaction ? { reason }
-						: counted || eventName === "agent_settled" ? {} : withPickedModels(eventName, payload),
+						: counted ? {} : settled ?? withPickedModels(eventName, payload),
 					cachedSessionId,
 					model,
 					counted ? usageSnapshot(ctxAny) : undefined,
@@ -526,4 +583,9 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	logDebug(`subscribed to ${FORWARDED_EVENTS.length} events`);
+	// pi awaits this; the handlers above are in place before it. A pi whose
+	// pi-ai cannot be imported, or has no such test, leaves `piOverflow` unset.
+	return import("@mariozechner/pi-ai").then((ai: { isContextOverflow?: unknown }) => {
+		if (typeof ai.isContextOverflow === "function") piOverflow = ai.isContextOverflow as typeof piOverflow;
+	}, () => undefined);
 }

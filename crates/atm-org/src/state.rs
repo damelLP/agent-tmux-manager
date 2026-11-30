@@ -5,8 +5,8 @@
 //! freezes the started impact, emits nothing for an exact repeat and refuses a
 //! changed answer, so it cannot produce such facts.
 
-use crate::*;
-use atm_core::{Money, SessionId};
+use crate::{peer_seats::ListUpdate, *};
+use atm_core::{HostId, Money, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,6 +26,22 @@ pub enum ApplyError {
     DuplicateMessage(MessageId),
     #[error("invalid delivery notice: {0}")]
     InvalidDeliveryNotice(&'static str),
+    #[error("invalid or duplicate peer note")]
+    InvalidPeerNote,
+    #[error("duplicate journal incarnation")]
+    DuplicateIncarnation,
+    #[error("peer binding precedes the journal incarnation")]
+    BindWithoutIncarnation,
+    #[error("duplicate peer binding")]
+    DuplicatePeerBind,
+    #[error("seat list is not from the bound peer")]
+    PeerSeatsWrongPeer,
+    #[error("invalid peer seat list")]
+    InvalidPeerSeats,
+    #[error("seat list contradicts the installed peer list")]
+    ConflictingPeerSeats,
+    #[error("seat list does not extend the installed peer list")]
+    AlreadyHeldPeerSeats,
     #[error("delivery notice already exists: {0:?}")]
     DuplicateDeliveryNotice(DeliveryNotice),
     #[error("unknown task {0}")]
@@ -34,6 +50,8 @@ pub enum ApplyError {
     DuplicateTask(TaskId),
     #[error("pane {pane} is held by {holder}")]
     PaneOccupied { pane: String, holder: AgentId },
+    #[error("pane {pane} is not held by {agent_id}")]
+    ReleaseUnbound { pane: String, agent_id: AgentId },
     #[error("unknown decision {0}")]
     UnknownDecision(DecisionId),
     #[error("decision {0} already exists")]
@@ -42,6 +60,8 @@ pub enum ApplyError {
     InvalidDigest(String),
     #[error("unknown post {0}")]
     UnknownPost(MessageId),
+    #[error("unknown task notice slot {0:?}")]
+    UnknownNoticeSlot(NoticeKey),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +135,8 @@ pub struct DeliveryReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub id: MessageId,
-    pub content: MessageContent,
+    pub content: MessageContent<MessageAuthor>,
+    pub origin: Option<PeerOrigin>,
     pub sent_at: DateTime<Utc>,
     pub status: DeliveryStatus,
     pub read_at: Option<DateTime<Utc>>,
@@ -127,13 +148,63 @@ pub struct Message {
     pub failed_at: Option<DateTime<Utc>>,
 }
 
+impl Message {
+    fn new(
+        id: MessageId,
+        sent_at: DateTime<Utc>,
+        content: MessageContent<MessageAuthor>,
+        origin: Option<PeerOrigin>,
+    ) -> Self {
+        let owner = content.to == Address::Owner;
+        Self {
+            id,
+            content,
+            origin,
+            sent_at,
+            status: if owner {
+                DeliveryStatus::Delivered
+            } else {
+                DeliveryStatus::Queued
+            },
+            read_at: None,
+            last_attempt: None,
+            last_attempt_at: None,
+            receipt: None,
+            delivered_at: owner.then_some(sent_at),
+            failure: None,
+            failed_at: None,
+        }
+    }
+}
+
+/// One daemon-observed tmux server incarnation, not caller metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReleaseServer {
+    pub pid: std::num::NonZeroU32,
+    pub started: std::num::NonZeroU64,
+}
+
+/// Evidence from a verified adopt of a previously released pane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRebind {
+    pub agent_id: AgentId,
+    pub pane: String,
+    pub server: ReleaseServer,
+}
+
 /// Unbounded in-memory state: every message and latest summary per session is
 /// retained. No compaction, clock, environment or I/O is involved.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrgState {
     projects: BTreeMap<ProjectId, Project>,
     agents: BTreeMap<AgentId, Agent>,
+    registrations: BTreeMap<u64, AgentId>,
+    incarnation: Option<Incarnation>,
+    bound_peer: Option<PeerBound>,
+    installed_peer_seats: Option<PeerSeats>,
+    released_panes: BTreeMap<String, Option<ReleaseServer>>,
     messages: BTreeMap<MessageId, Message>,
+    peer_messages: HashMap<(HostId, u64), MessageId>,
     pub(crate) tasks: BTreeMap<u64, Task>,
     // Evidence for the current accepted result, rebuilt from the old verdict rows.
     pub(crate) accepted_result_reviews: BTreeMap<TaskId, TaskId>,
@@ -147,6 +218,7 @@ pub struct OrgState {
     decisions: BTreeMap<DecisionId, Decision>,
     pub(crate) owner: OwnerState,
     pub(crate) channel: crate::channel::ChannelIndex,
+    pub(crate) notices: crate::task_notices::NoticeIndex,
 }
 impl OrgState {
     /// Choose an unregistered folder slug, then the first free -2, -3, ...
@@ -167,6 +239,46 @@ impl OrgState {
     }
 
     #[must_use]
+    pub fn incarnation(&self) -> Option<&Incarnation> {
+        self.incarnation.as_ref()
+    }
+
+    #[must_use]
+    pub fn bound_peer(&self) -> Option<&PeerBound> {
+        self.bound_peer.as_ref()
+    }
+
+    pub fn own_seat_entries(&self) -> impl Iterator<Item = (&AgentId, u64)> + '_ {
+        self.registrations
+            .iter()
+            .map(|(&number, name)| (name, number))
+    }
+
+    #[must_use]
+    pub fn installed_peer_seats(&self) -> Option<&PeerSeats> {
+        self.installed_peer_seats.as_ref()
+    }
+
+    #[must_use]
+    pub fn held_twice(&self, name: &AgentId) -> bool {
+        self.agents.contains_key(name)
+            && self
+                .installed_peer_seats()
+                .is_some_and(|list| list.entries.iter().any(|entry| entry.name == *name))
+    }
+
+    pub(crate) fn classify_peer_seats(&self, list: &PeerSeats) -> Result<ListUpdate, ApplyError> {
+        if self
+            .bound_peer()
+            .is_some_and(|peer| peer.incarnation == list.incarnation)
+        {
+            list.classify(self.installed_peer_seats())
+        } else {
+            Err(ApplyError::PeerSeatsWrongPeer)
+        }
+    }
+
+    #[must_use]
     pub fn project(&self, id: &ProjectId) -> Option<&Project> {
         self.projects.get(id)
     }
@@ -181,9 +293,30 @@ impl OrgState {
             .find(|a| a.pane.as_deref() == Some(pane))
     }
     #[must_use]
+    pub fn pane_is_released(&self, pane: &str) -> bool {
+        self.released_panes.contains_key(pane)
+    }
+    #[must_use]
+    pub fn released_panes(&self) -> &BTreeMap<String, Option<ReleaseServer>> {
+        &self.released_panes
+    }
+    pub(crate) fn rebind_matches(&self, proof: &PaneRebind) -> bool {
+        self.released_panes.get(&proof.pane) == Some(&Some(proof.server))
+            && self
+                .agent(&proof.agent_id)
+                .and_then(|agent| agent.pane.as_ref())
+                == Some(&proof.pane)
+    }
+    #[must_use]
     pub fn message(&self, id: &MessageId) -> Option<&Message> {
         self.messages.get(id)
     }
+    #[must_use]
+    pub fn peer_message(&self, origin: &PeerOrigin) -> Option<&Message> {
+        let id = self.peer_messages.get(&(origin.host.clone(), origin.id))?;
+        self.message(id)
+    }
+
     /// The retained committed note is the lifetime key, including after reads,
     /// source delivery changes and replay. There is no separate mark to lose.
     #[must_use]
@@ -226,19 +359,30 @@ impl OrgState {
     pub fn inbox(&self, who: &Address) -> Vec<&Message> {
         self.messages().filter(|m| &m.content.to == who).collect()
     }
+    fn summaries_for<'a, 'id>(
+        &'a self,
+        id: &'id AgentId,
+    ) -> impl Iterator<Item = &'a SessionSummary> + use<'a, 'id> {
+        self.summaries
+            .values()
+            .filter(move |s| s.agent_id.as_ref() == Some(id))
+    }
+    fn session_order(a: &SessionSummary, b: &SessionSummary) -> std::cmp::Ordering {
+        a.started
+            .cmp(&b.started)
+            .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+    }
     #[must_use]
     pub fn agent_sessions(&self, id: &AgentId) -> Vec<&SessionSummary> {
-        let mut sessions: Vec<_> = self
-            .summaries
-            .values()
-            .filter(|s| s.agent_id.as_ref() == Some(id))
-            .collect();
-        sessions.sort_by(|a, b| {
-            a.started
-                .cmp(&b.started)
-                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
-        });
+        let mut sessions: Vec<_> = self.summaries_for(id).collect();
+        sessions.sort_by(|a, b| Self::session_order(a, b));
         sessions
+    }
+    /// The same last summary as `agent_sessions`, without collecting or sorting.
+    #[must_use]
+    pub fn latest_agent_session(&self, id: &AgentId) -> Option<&SessionSummary> {
+        self.summaries_for(id)
+            .max_by(|a, b| Self::session_order(a, b))
     }
     /// Latest reported cost per session, summed once per session. None means no
     /// reported cost, not zero. Overflow follows core Money's saturating sum.
@@ -287,6 +431,24 @@ impl OrgState {
     /// Shared with decide so accepted events satisfy the fold's invariants.
     pub(crate) fn validate_event(&self, event: &OrgEvent) -> Result<(), ApplyError> {
         match event {
+            OrgEvent::JournalIncarnationSet { .. } => {
+                if self.incarnation().is_some() {
+                    return Err(ApplyError::DuplicateIncarnation);
+                }
+            }
+            OrgEvent::PeerBound(_) => {
+                if self.incarnation().is_none() {
+                    return Err(ApplyError::BindWithoutIncarnation);
+                }
+                if self.bound_peer().is_some() {
+                    return Err(ApplyError::DuplicatePeerBind);
+                }
+            }
+            OrgEvent::PeerSeatsInstalled(list) => {
+                if self.classify_peer_seats(list)? == ListUpdate::AlreadyHeld {
+                    return Err(ApplyError::AlreadyHeldPeerSeats);
+                }
+            }
             OrgEvent::ProjectRegistered { .. } => {}
             OrgEvent::AgentUpRequested { agent_id, role } => {
                 agent_id.validate()?;
@@ -316,6 +478,11 @@ impl OrgState {
                 self.require_agent(agent_id)?;
                 valid_external_id("session id", session_id.as_str())?;
             }
+            OrgEvent::AgentModelChanged(fact) => {
+                self.require_agent(&fact.agent_id)?;
+                self.validate_address(&fact.by)?;
+                valid_external_id("session id", fact.session_id.as_str())?;
+            }
             OrgEvent::AgentSessionLost { agent_id }
             | OrgEvent::AgentEditorReady { agent_id }
             | OrgEvent::AgentRevalidationRequested { agent_id }
@@ -323,6 +490,16 @@ impl OrgState {
             | OrgEvent::AgentStuck { agent_id, .. }
             | OrgEvent::AgentDown { agent_id, .. } => {
                 self.require_agent(agent_id)?;
+            }
+            OrgEvent::PaneServerRetired(_) | OrgEvent::PaneRebindVerified(_) => {}
+            OrgEvent::PaneReleased { agent_id, pane, .. } => {
+                let agent = self.require_agent(agent_id)?;
+                if agent.pane.as_ref() != Some(pane) {
+                    return Err(ApplyError::ReleaseUnbound {
+                        pane: pane.clone(),
+                        agent_id: agent_id.clone(),
+                    });
+                }
             }
             OrgEvent::MessageSent(content) => {
                 self.validate_address(&content.from)?;
@@ -348,6 +525,15 @@ impl OrgState {
                             "reason must not be empty",
                         ));
                     }
+                }
+            }
+            OrgEvent::PeerMessageReceived(note) => {
+                self.require_agent(&note.to)?;
+                if note.origin.id == 0
+                    || note.body.trim().is_empty()
+                    || self.peer_message(&note.origin).is_some()
+                {
+                    return Err(ApplyError::InvalidPeerNote);
                 }
             }
             OrgEvent::MessageDeliveryAttempted {
@@ -405,8 +591,12 @@ impl OrgState {
             }
             OrgEvent::ControlSent(_) | OrgEvent::ControlSpawned(_) | OrgEvent::ControlKilled(_) => {
             }
-            OrgEvent::ChannelPosted(_)
-            | OrgEvent::ChannelRouted(_)
+            OrgEvent::ChannelPosted(post) => {
+                if let Some(key) = post.notice {
+                    self.require_notice(key)?;
+                }
+            }
+            OrgEvent::ChannelRouted(_)
             | OrgEvent::ChannelSeen(_)
             | OrgEvent::ChannelPostEdited(_)
             | OrgEvent::ChannelPostRemoved(_)
@@ -535,7 +725,11 @@ impl OrgState {
         // Posts and messages share one id space: `m<seq>`.
         let id_taken = self.messages.contains_key(&MessageId::new(seq))
             || self.channel.posts.contains_key(&MessageId::new(seq));
-        if matches!(event, OrgEvent::ChannelPosted(_)) && id_taken {
+        if matches!(
+            event,
+            OrgEvent::ChannelPosted(_) | OrgEvent::PeerMessageReceived(_)
+        ) && id_taken
+        {
             return Err(ApplyError::DuplicateMessage(MessageId::new(seq)));
         }
         if let OrgEvent::MessageSent(content) = event {
@@ -558,7 +752,19 @@ impl OrgState {
         self.track_cost_transition(event, ts);
         self.track_redo_transition(event);
         self.track_accepted_result_review(event);
+        if let OrgEvent::AgentUpRequested { agent_id, .. }
+        | OrgEvent::AgentAdopted { agent_id, .. } = event
+        {
+            if !self.agents.contains_key(agent_id) {
+                self.registrations.insert(seq, agent_id.clone());
+            }
+        }
         match event {
+            OrgEvent::JournalIncarnationSet { incarnation } => {
+                self.incarnation = Some(incarnation.clone())
+            }
+            OrgEvent::PeerBound(peer) => self.bound_peer = Some(peer.clone()),
+            OrgEvent::PeerSeatsInstalled(list) => self.installed_peer_seats = Some(list.clone()),
             OrgEvent::ProjectRegistered { project_id, root } => {
                 self.projects.insert(
                     project_id.clone(),
@@ -658,29 +864,49 @@ impl OrgState {
                     agent.excluded_session_id = None;
                 }
             }
+            OrgEvent::PaneReleased { pane, server, .. } => {
+                // A retry is not a rebind. Conflicting or uncertain observations
+                // must never make an existing release easier to retire.
+                self.released_panes
+                    .entry(pane.clone())
+                    .and_modify(|previous| {
+                        if previous != server {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(*server);
+            }
+            OrgEvent::PaneServerRetired(server) => {
+                self.released_panes
+                    .retain(|_, mark| mark.as_ref() != Some(server));
+            }
+            OrgEvent::PaneRebindVerified(proof) => {
+                if self.rebind_matches(proof) {
+                    self.released_panes.remove(&proof.pane);
+                }
+            }
             OrgEvent::MessageSent(content) => {
-                let owner = content.to == Address::Owner;
                 let id = MessageId::new(seq);
-                self.messages.insert(
-                    id,
-                    Message {
-                        id,
-                        content: content.clone(),
-                        sent_at: ts,
-                        status: if owner {
-                            DeliveryStatus::Delivered
-                        } else {
-                            DeliveryStatus::Queued
-                        },
-                        read_at: None,
-                        last_attempt: None,
-                        last_attempt_at: None,
-                        receipt: None,
-                        delivered_at: owner.then_some(ts),
-                        failure: None,
-                        failed_at: None,
-                    },
-                );
+                let content = content.clone().map_author(MessageAuthor::Local);
+                self.messages
+                    .insert(id, Message::new(id, ts, content, None));
+            }
+            OrgEvent::PeerMessageReceived(note) => {
+                let id = MessageId::new(seq);
+                let content = MessageContent {
+                    from: note.origin.author(),
+                    to: Address::Agent(note.to.clone()),
+                    kind: MessageKind::Note,
+                    body: note.body.clone(),
+                    attachments: Vec::new(),
+                    task: None,
+                    delivery_notice: None,
+                    post: None,
+                };
+                self.peer_messages
+                    .insert((note.origin.host.clone(), note.origin.id), id);
+                self.messages
+                    .insert(id, Message::new(id, ts, content, Some(note.origin.clone())));
             }
             OrgEvent::MessageDeliveryAttempted {
                 message_id,
@@ -758,6 +984,7 @@ impl OrgState {
             | OrgEvent::ControlKilled(_)
             | OrgEvent::AgentSaveRequested { .. }
             | OrgEvent::AgentSaved { .. }
+            | OrgEvent::AgentModelChanged(_)
             | OrgEvent::ChannelPosted(_)
             | OrgEvent::ChannelRouted(_)
             | OrgEvent::ChannelSeen(_)
@@ -806,6 +1033,7 @@ impl OrgState {
             OrgEvent::OwnerDigestCreated(fact) => self.apply_digest(seq, fact.back_seq)?,
         }
         self.channel.apply(seq, ts, event);
+        self.apply_notices(seq, event);
         self.reports.apply(reporting);
         Ok(())
     }

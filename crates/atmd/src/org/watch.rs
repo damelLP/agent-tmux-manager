@@ -8,13 +8,14 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use super::{storage::Reader, OrgHandle, OrgServiceError};
-use crate::eventlog::Envelope;
+use crate::eventlog::{Envelope, OrgSequence};
 
 pub(super) const TAIL_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct ReadAccess {
     pub reader: Reader,
+    pub notice_attempts: super::tasks::NoticeAttempts,
 }
 
 /// Count and byte bounded pages. Continue after the last returned sequence.
@@ -46,6 +47,16 @@ impl OrgHandle {
             .ok_or_else(|| OrgServiceError::Unavailable("log reader not configured".into()))
     }
 
+    pub(crate) fn journal_sequence(&self) -> Result<OrgSequence, OrgServiceError> {
+        self.status()?;
+        // In-memory actor fixtures have no reader and use the default origin.
+        #[cfg(test)]
+        if self.reads.is_none() {
+            return Ok(OrgSequence::default());
+        }
+        Ok(self.reads()?.reader.sequence)
+    }
+
     pub async fn tail(&self, params: TailParams) -> Result<Vec<Envelope>, OrgServiceError> {
         if !(1..=1000).contains(&params.limit) {
             return Err(OrgServiceError::InvalidParams(
@@ -54,7 +65,7 @@ impl OrgHandle {
         }
         let reads = self.reads()?;
         let fence = self.status()?;
-        let mut scanned = params.after_seq;
+        let mut scanned = reads.reader.sequence.scan_cursor(params.after_seq);
         let mut result = Vec::new();
         let mut bytes = 2; // JSON array brackets; one extra comma per record is conservative.
         while scanned < fence {
@@ -86,7 +97,7 @@ impl OrgHandle {
     /// Subscribe BEFORE capturing the replay fence. Replay and live records
     /// overlap deliberately; EventWatch discards all seq <= its scanned cursor.
     pub fn watch(&self, topics: Vec<String>, cursor: u64) -> Result<EventWatch, OrgServiceError> {
-        self.reads()?;
+        let cursor = self.reads()?.reader.sequence.scan_cursor(cursor);
         let live = self.committed.subscribe();
         let fence = self.status()?;
         Ok(EventWatch {
@@ -195,6 +206,119 @@ mod tests {
     use super::*;
     use atm_org::{ControlAudit, OrgCommand};
     use tokio_util::sync::CancellationToken;
+
+    const BASE: u64 = 1_000_000_000;
+
+    fn reserve(dir: &std::path::Path) -> std::path::PathBuf {
+        let events = dir.join("log/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let marker = events.join(format!("{BASE:08}.jsonl"));
+        std::fs::write(&marker, []).unwrap();
+        marker
+    }
+
+    fn command(n: u64) -> OrgCommand {
+        OrgCommand::ControlSent(ControlAudit {
+            pane: "%1".into(),
+            action: serde_json::json!({"n": n}),
+        })
+    }
+
+    fn project() -> OrgCommand {
+        OrgCommand::RegisterProject {
+            project_id: "demo".parse().unwrap(),
+            root: "/demo".into(),
+            move_root: false,
+        }
+    }
+
+    async fn take(watch: &mut EventWatch) -> Result<u64, OrgServiceError> {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(60), watch.next())
+            .await
+            .unwrap()?;
+        Ok(event.unwrap().seq)
+    }
+
+    #[tokio::test]
+    async fn declared_origin_watch_installed_on_empty_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        reserve(dir.path());
+        let cancel = CancellationToken::new();
+        let org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut all = org.watch(vec![], 0).unwrap();
+        let mut filtered = org.watch(vec!["control.".into()], 0).unwrap();
+        assert_eq!(org.status().unwrap(), 0);
+        assert!(org.tail(TailParams::default()).await.unwrap().is_empty());
+        org.execute(project(), now).await.unwrap();
+        org.execute(command(2), now).await.unwrap();
+        assert_eq!(take(&mut all).await.unwrap(), BASE);
+        assert_eq!(take(&mut all).await.unwrap(), BASE + 1);
+        assert_eq!(take(&mut filtered).await.unwrap(), BASE + 1);
+        for (cursor, expected) in [
+            (0, vec![BASE, BASE + 1]),
+            (BASE - 1, vec![BASE, BASE + 1]),
+            (BASE, vec![BASE + 1]),
+            (BASE + 4, vec![]),
+        ] {
+            let rows = org
+                .tail(TailParams {
+                    after_seq: cursor,
+                    ..TailParams::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.into_iter().map(|r| r.seq).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn declared_origin_lag_deduplicates_replay_and_detects_filtered_hole() {
+        for hole in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = reserve(dir.path());
+            let cancel = CancellationToken::new();
+            let mut org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+            // Drive a small live stream with real, already-applied receipts.
+            // The real writer remains authoritative for reads and replay.
+            let (publish, _) = broadcast::channel(2);
+            org.committed = publish.clone();
+            let mut watch = org.watch(vec!["control.".into()], 0).unwrap();
+            let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+            for n in 0..4 {
+                let entry = if n == 1 { project() } else { command(n) };
+                let committed = org.execute(entry, now).await.unwrap().pop().unwrap();
+                assert_eq!(committed.seq, BASE + n);
+                publish.send(Arc::new(committed)).unwrap();
+            }
+            assert_eq!(org.status().unwrap(), BASE + 3);
+            if hole {
+                // Remove a committed nonmatching event after open to simulate
+                // corrupt replay independently of startup validation.
+                let rows = std::fs::read_to_string(&marker).unwrap();
+                let mut rows = rows.lines().collect::<Vec<_>>();
+                rows.remove(1);
+                std::fs::write(&marker, rows.join("\n") + "\n").unwrap();
+                let error = take(&mut watch).await.unwrap_err();
+                assert!(
+                    error.to_string().contains(&(BASE + 1).to_string()),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(take(&mut watch).await.unwrap(), BASE);
+                assert_eq!(take(&mut watch).await.unwrap(), BASE + 2);
+                assert_eq!(take(&mut watch).await.unwrap(), BASE + 3);
+                let next = org.execute(command(4), now).await.unwrap().pop().unwrap();
+                publish.send(Arc::new(next)).unwrap();
+                assert_eq!(take(&mut watch).await.unwrap(), BASE + 4);
+            }
+            cancel.cancel();
+        }
+    }
 
     #[tokio::test]
     async fn live_gap_replays_missing_records_before_advancing_cursor() {

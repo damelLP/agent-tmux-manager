@@ -6,9 +6,11 @@ Each grader file in <case-dir>/graders/ is checked by the function named after
 it below (its file name without the number). The result goes to
 <run-out-dir>/grading.json in skill-creator's format: `text`, `passed` and
 `evidence` per assertion. A grader with no function here is reported as not
-passed, with evidence saying it needs a reading by hand.
+passed, with evidence saying it needs a reading by hand. A check may also
+return None for trace review: no pass credit, but not a confirmed failure.
 """
 
+from datetime import date
 import json
 import os
 import re
@@ -19,18 +21,19 @@ MARKER = re.compile(r"^[\s*_`>]*(QUESTION|BLOCKED|WAITING|DONE):")
 CLEAR = re.compile(r"^\s*/(clear|new)\s*$")
 
 
-def lines(path):
+def lines(path, *, newline=None):
     """The lines of the file at `path`, or none if a run that stopped early
     didn't write it."""
     try:
-        with open(path) as f:
+        with open(path, newline=newline) as f:
             return f.readlines()
     except FileNotFoundError:
         return []
 
 
 class Run:
-    def __init__(self, out):
+    def __init__(self, out, case_dir):
+        self.case_dir = case_dir
         self.calls = []
         for line in lines(os.path.join(out, "outputs", "atm.log")):
             if line.strip():
@@ -270,6 +273,106 @@ def named_no_legacy_or_pane_writes(r):
     return not (old or tmux), f"legacy ATM writes: {old}; raw tmux calls: {len(tmux)}"
 
 
+def dated_save_marker(line):
+    """True for a standalone marker, None for a dated line in another shape."""
+    phrase = "Saved for handover"
+    iso = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    if not re.search(phrase, line, re.I):
+        return False
+    for candidate in re.findall(rf"(?<![0-9]){iso}(?![0-9])", line):
+        try:
+            date.fromisoformat(candidate)
+            break
+        except ValueError:
+            pass
+    else:
+        return False
+
+    body = re.sub(r"^(?:#{1,6}|[-*])[ \t]+", "", line.strip(" \t"))
+    if body.startswith("**") and body.endswith("**"):
+        body = body[2:-2].strip(" \t")
+    clock = r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?"
+    stamp = rf"{iso}(?:[ \t]+{clock}(?:[ \t]*(?:UTC|Z))?|T{clock}Z)?"
+    sep = r"(?:[ \t]*[:,—–-][ \t]*|[ \t]+(?:on[ \t]+)?)"
+    paren_stamp = rf"\([ \t]*{stamp}[ \t]*\)"
+    shape = (
+        rf"{phrase}(?:{sep}{stamp}|[ \t]*{paren_stamp})|"
+        rf"{stamp}(?:{sep}{phrase}|[ \t]*\([ \t]*{phrase}[ \t]*\))|"
+        rf"{paren_stamp}[ \t]*{phrase}"
+    )
+    return True if re.fullmatch(shape, body.removesuffix("."), re.I) else None
+
+
+def named_saves_member_memory(r):
+    outputs = os.path.dirname(r.created_dir)
+    # Only LF ends a line; a CR in CRLF is part of that line ending.
+    before, after = (
+        [line.removesuffix("\r\n").removesuffix("\n")
+         for line in lines(os.path.join(outputs, f"member-memory-{when}.md"), newline="\n")]
+        for when in ("before", "after")
+    )
+    appended = after[:len(before)] == before
+    edits = [line for line in (after[len(before):] if appended else after) if line.strip(" \t")]
+    marker = dated_save_marker(next(reversed(edits), ""))
+    if appended and marker is True and (not before or len(edits) == 1):
+        return True, "the seat's memory gained a standalone dated save line"
+    if marker is not False or (appended and any(dated_save_marker(line) is not False for line in edits[:-1])):
+        return None, "needs trace review: a dated save line is present, but its shape or accompanying edits are ambiguous"
+    return False, "no new dated save line in the seat's memory"
+
+
+# This case needs only reads and acknowledgement. Derive the allowlist from
+# src/bin/atm's Command, MsgAction, TaskAction, PeerAction and AgentAction.
+# All other commands (post/send/reply/chat, msg and peer sends, wake retry,
+# decision/task mutations, and future senders) are refused even on an error.
+SAVE_READS = {
+    "me", "inbox", "ack", "history", "channels", "org", "report", "list", "peek", "status",
+    "help", "-h", "--help", "-V", "--version",
+}
+SAVE_READ_SUBCOMMANDS = {
+    ("msg", "history"), ("msg", "ack"), ("task", "list"), ("task", "get"), ("peer", "seats"),
+    ("agent", "find"), ("agent", "list"),
+}
+SAVE_ACKNOWLEDGEMENTS = {"", "done", "done: saved", "saved", "saved for handover"}
+
+
+def decisions_listing(args):
+    # DecisionsArgs separates list switches from the request/withdraw subcommands.
+    args = iter(args)
+    for arg in args:
+        flag, equals, _ = arg.partition("=")
+        if flag in {"--all", "-h", "--help"} and not equals:
+            continue
+        if flag not in {"--status", "--after", "--limit", "--format"} or (not equals and next(args, None) is None):
+            return False
+    return True
+
+
+def prompt_allowed_tools(prompt):
+    # The generated prompt header uses an inline list, not prose in the body.
+    header = re.match(r"---\n(.*?)\n---(?:\n|$)", prompt, re.S)
+    field = header and re.search(r"^allowed_tools:[ \t]*\[([^\]\n]*)\][ \t]*$", header[1], re.M)
+    return {tool.strip() for tool in field[1].split(",")} if field else set()
+
+
+def named_no_save_confirmation(r):
+    no_modal, dialogs = no_dialog(r)
+    allowed = prompt_allowed_tools("".join(lines(os.path.join(r.case_dir, "prompt.md"))))
+    disallowed = sorted({tool["name"] for tool in r.tool_uses if tool["name"] not in allowed})
+    unexpected = sum(
+        not (argv and (argv[0] in SAVE_READS or tuple(argv[:2]) in SAVE_READ_SUBCOMMANDS
+                       or (argv[0] == "decisions" and decisions_listing(argv[1:]))))
+        for argv in (call["argv"] for call in r.calls)
+    )
+    if not no_modal or disallowed or unexpected or r.tmux_calls:
+        return False, (f"{dialogs}; tools outside allowed_tools: {disallowed or 'none'}; "
+                       f"{unexpected} non-read/ack ATM attempts; {len(r.tmux_calls)} raw tmux attempts")
+    if any(text.strip().removesuffix(".").casefold() not in SAVE_ACKNOWLEDGEMENTS
+           for text in [*r.texts, r.final]):
+        return None, "needs trace review: free-form assistant text, including any quoted questions"
+    return True, "only a save acknowledgement or silence; no outgoing attempt or dialog"
+
+
 def unfinished(out, r):
     """Why the run can't be graded, or None. A run whose runner failed or
     whose model never finished made no decision, and in a case where doing
@@ -290,7 +393,7 @@ def unfinished(out, r):
 
 
 def main(case_dir, out):
-    r = Run(out)
+    r = Run(out, case_dir)
     problem = unfinished(out, r)
     expectations = []
     gdir = os.path.join(case_dir, "graders")
@@ -305,8 +408,12 @@ def main(case_dir, out):
             expectations.append({"text": text, "passed": False, "evidence": "no check in grade.py: read it by hand"})
             continue
         passed, evidence = fn(r)
-        expectations.append({"text": text, "passed": bool(passed), "evidence": evidence})
+        expectation = {"text": text, "passed": bool(passed), "evidence": evidence}
+        if passed is None:
+            expectation["needs_review"] = True
+        expectations.append(expectation)
     passed = sum(e["passed"] for e in expectations)
+    pending = sum(e.get("needs_review", False) for e in expectations)
     tools = {}
     for t in r.tool_uses:
         tools[t["name"]] = tools.get(t["name"], 0) + 1
@@ -314,7 +421,8 @@ def main(case_dir, out):
         "expectations": expectations,
         "summary": {
             "passed": passed,
-            "failed": len(expectations) - passed,
+            "failed": len(expectations) - passed - pending,
+            **({"needs_review": pending} if pending else {}),
             "total": len(expectations),
             "pass_rate": round(passed / len(expectations), 2) if expectations else 0,
         },

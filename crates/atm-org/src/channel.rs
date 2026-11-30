@@ -38,7 +38,7 @@
 use crate::{
     state::valid_external_id, Address, AgentId, ApplyError, ChannelId, DecisionId,
     DecisionResolution, DecisionResolutionEvent, DecisionWithdrawal, IdError, MessageContent,
-    MessageId, MessageKind, OrgEvent, OrgState, ProjectId, ProvisionalChoice, TaskId,
+    MessageId, MessageKind, NoticeKey, OrgEvent, OrgState, ProjectId, ProvisionalChoice, TaskId,
 };
 use atm_core::SessionId;
 use chrono::{DateTime, Utc};
@@ -244,6 +244,9 @@ pub struct PostContent {
     /// A frontend's idempotency key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key: Option<String>,
+    /// The durable task-notice slot paid by this post, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<NoticeKey>,
     /// Show this reply in the main timeline as well as its thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub also_in_chat: bool,
@@ -599,7 +602,10 @@ impl OrgState {
 
     /// The current overlay on a linked wake; ordinary messages have none.
     #[must_use]
-    pub fn wake_presentation(&self, content: &MessageContent) -> Option<&PostPresentation> {
+    pub fn wake_presentation<Author>(
+        &self,
+        content: &MessageContent<Author>,
+    ) -> Option<&PostPresentation> {
         content.post.and_then(|id| self.post_presentation(id))
     }
 

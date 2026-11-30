@@ -5,7 +5,7 @@
 //! contain UTF-8 JSON envelopes, one per newline-terminated record, for example:
 //! `{"seq":1,"ts":"2023-11-14T22:13:20Z","kind":"started","body":{}}`.
 //! Segment names are their first sequence number, padded to at least eight digits
-//! and sorted numerically. Sequence numbers start at 1 independently per stream.
+//! and sorted numerically. Sequence numbers default to 1 independently per stream.
 //! An empty newest segment reserves its filename's sequence for the next append.
 //! The persistent `.lock` file is advisory-locked exclusively and never unlinked.
 //! `<state>/log/format` contains exactly `1` followed by a newline. Open creates
@@ -54,10 +54,10 @@
 //! # Daemon lifecycle
 //! Resolve a relative state directory to an absolute path before daemonization
 //! changes the working directory, but open the log only after `daemonize()`.
-//! The lock fd/handle is not fork-safe: a forked child inherits the lock and
-//! handles, but not the writer thread. Dropping the last handle releases the
-//! lock only when the writer ends, so an immediate reopen in the same process
-//! can briefly return `Locked`; a hung writer holds it until process exit.
+//! Log handles must not be used after fork: the child does not inherit the
+//! writer thread. The writer explicitly unlocks on drop despite inherited
+//! descriptors waiting for exec. Dropping the last handle is asynchronous,
+//! so reopening before the writer ends can still briefly return `Locked`.
 //! Append's deadline uses Tokio time. Tests using a paused clock must not use a
 //! real log: clock auto-advance races the real writer's filesystem I/O.
 //! Subscribers do not see `Closed` while any handle lives, even if the writer
@@ -72,6 +72,7 @@ mod writer;
 
 pub use reader::read_from;
 pub use state::state_dir;
+pub use writer::init_journal;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,42 @@ fn corrupt(path: &Path, line: u64, reason: impl ToString) -> EventLogError {
     }
 }
 
+/// Sequence policy of the organization journal, not of generic streams.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrgSequence(u64);
+
+impl OrgSequence {
+    pub(crate) const MAX: u64 = (1 << 53) - 1;
+
+    pub(crate) fn new(base: u64) -> Option<Self> {
+        (1..=Self::MAX).contains(&base).then_some(Self(base))
+    }
+
+    pub(crate) fn contains(self, seq: u64) -> bool {
+        (self.0..=Self::MAX).contains(&seq)
+    }
+
+    /// Normalize a scan position, not a committed high-water mark.
+    pub(crate) fn scan_cursor(self, after: u64) -> u64 {
+        after.max(self.0 - 1)
+    }
+
+    /// Zero means no committed record, even when the first number is high.
+    pub(crate) fn expected_next(self, last: u64) -> Option<u64> {
+        if last == 0 {
+            Some(self.0)
+        } else {
+            last.checked_add(1).filter(|&seq| seq <= Self::MAX)
+        }
+    }
+}
+
+impl Default for OrgSequence {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 struct Append {
     ts: DateTime<Utc>,
     kind: String,
@@ -184,6 +221,21 @@ impl EventLog {
     /// Opens a stream exclusively. Blocking, without an internal timeout.
     /// Async callers must use a detached thread, never `spawn_blocking`.
     pub fn open(state_dir: &Path, stream: Stream) -> Result<Self, EventLogError> {
+        Self::open_stream(state_dir, stream, false).map(|(log, _, _)| log)
+    }
+
+    pub(crate) fn open_organization(
+        state_dir: &Path,
+    ) -> Result<(Self, OrgSequence, Option<u64>), EventLogError> {
+        let (log, sequence, next) = Self::open_stream(state_dir, Stream::Events, true)?;
+        Ok((log, sequence.ok_or(EventLogError::Closed)?, next))
+    }
+
+    fn open_stream(
+        state_dir: &Path,
+        stream: Stream,
+        organization: bool,
+    ) -> Result<(Self, Option<OrgSequence>, Option<u64>), EventLogError> {
         let directory = stream.directory(state_dir);
         let (requests, mut receiver) = mpsc::channel::<Append>(1);
         let (events, _) = broadcast::channel(1024);
@@ -195,19 +247,22 @@ impl EventLog {
             .name(format!("atmd-log-{stream:?}"))
             .spawn(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    let mut writer = match writer::Writer::open(&thread_path, stream) {
+                    let mut writer = match writer::Writer::open(&thread_path, stream, organization)
+                    {
                         Ok(writer) => writer,
                         Err(error) => {
                             let _ = started.send(Err(error));
                             return;
                         }
                     };
-                    if started.send(Ok(())).is_err() {
+                    if started.send(Ok(writer.opening())).is_err() {
                         return;
                     }
                     while let Some(request) = receiver.blocking_recv() {
                         let result = writer.append(request.ts, request.kind, request.body);
-                        let failed = result.is_err();
+                        let failed = result.is_err()
+                            && !(organization
+                                && matches!(result, Err(EventLogError::SequenceExhausted)));
                         let result = result.map(|envelope| {
                             let seq = envelope.seq;
                             let _ = publish.send(Arc::new(envelope));
@@ -225,12 +280,16 @@ impl EventLog {
             })
             .map_err(|e| io_error(&directory, e))?;
         // std receive is safe even if open was mistakenly called inside Tokio.
-        ready.recv().map_err(|_| EventLogError::Closed)??;
-        Ok(Self {
-            requests,
-            slot: Arc::new(Semaphore::new(1)),
-            events,
-        })
+        let (sequence, next) = ready.recv().map_err(|_| EventLogError::Closed)??;
+        Ok((
+            Self {
+                requests,
+                slot: Arc::new(Semaphore::new(1)),
+                events,
+            },
+            sequence,
+            next,
+        ))
     }
 
     /// Persists an envelope, bounded by five seconds including admission.

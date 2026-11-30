@@ -208,6 +208,7 @@ impl RouteHandle {
             let mut presence = self.0.presence.lock().await;
             let state = self.0.org.snapshot().await.map_err(org_error)?;
             owner(&state, caller)?;
+            let pane = caller.from_pane.as_ref().map(|pane| pane.0.clone());
             let now = self.0.clock.now()?;
             let policy = presence.refresh(&self.0, now)?;
             let Presence::Attached {
@@ -258,6 +259,7 @@ impl RouteHandle {
                             reason,
                         },
                         now,
+                        pane,
                     )
                     .await
                     .map_err(route_error)?
@@ -273,7 +275,7 @@ impl RouteHandle {
                         ))
                     }
                     None => self
-                        .commit_stopgap(&state, id, now, "declined")
+                        .commit_stopgap(&state, id, now, "declined", pane)
                         .await
                         .map_err(route_error)?,
                 },
@@ -290,10 +292,15 @@ impl RouteHandle {
         &self,
         answer: PostRouted,
         now: DateTime<Utc>,
+        pane: Option<String>,
     ) -> Result<bool, OrgServiceError> {
         self.0
             .org
-            .execute(OrgCommand::Channel(ChannelCommand::Route(answer)), now)
+            .execute_command(
+                OrgCommand::Channel(ChannelCommand::Route(answer)),
+                now,
+                pane,
+            )
             .await
             .map(|events| !events.is_empty())
     }
@@ -304,6 +311,7 @@ impl RouteHandle {
         post: MessageId,
         now: DateTime<Utc>,
         cause: &'static str,
+        pane: Option<String>,
     ) -> Result<bool, OrgServiceError> {
         let answer = |wake| PostRouted {
             post,
@@ -313,10 +321,15 @@ impl RouteHandle {
             },
             reason: None,
         };
-        match self.commit(answer(stopgap_wake(state, post)), now).await {
-            Err(OrgServiceError::Refused(refusal)) if !already_routed(&refusal) => {
+        match self
+            .commit(answer(stopgap_wake(state, post)), now, pane.clone())
+            .await
+        {
+            Err(OrgServiceError::Refused(refusal))
+                if !matches!(refusal, Refusal::ReleasedPane) && !already_routed(&refusal) =>
+            {
                 tracing::error!(%post, %refusal, "Stopgap answer refused; recording an empty answer");
-                self.commit(answer(Vec::new()), now).await
+                self.commit(answer(Vec::new()), now, pane).await
             }
             result => result,
         }
@@ -350,7 +363,7 @@ impl RouteHandle {
             match route_step(at, now, &self.0.settings, policy) {
                 RouteStep::Wait(until) => first = first.min(until),
                 RouteStep::Stopgap(cause) => {
-                    let routed = match self.commit_stopgap(&state, id, now, cause).await {
+                    let routed = match self.commit_stopgap(&state, id, now, cause, None).await {
                         Ok(changed) => changed,
                         Err(OrgServiceError::Refused(refusal)) => {
                             if !already_routed(&refusal) {
@@ -397,8 +410,16 @@ impl RouteHandle {
                 match self.pass(&mut skip).await {
                     Ok(TimerPass::Rescan(post)) => {
                         if let Some(post) = post {
-                            if let Err(error) = self.write_wakes(post).await {
-                                tracing::warn!(%post, %error, "Route saved; remaining wakes left for repair");
+                            match self.write_wakes(post).await {
+                                Ok(()) => {}
+                                Err(MessageError::Organisation(
+                                    OrgServiceError::JournalExhausted,
+                                )) => {
+                                    return Ok(());
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%post, %error, "Route saved; remaining wakes left for repair");
+                                }
                             }
                         }
                     }
@@ -423,7 +444,10 @@ impl RouteHandle {
                         on_park(org.status()?, Some(retry));
                         sleep_until(retry).await;
                     }
-                    Err(error) => return Err::<(), _>(error),
+                    Err(MessageError::Organisation(OrgServiceError::JournalExhausted)) => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         };

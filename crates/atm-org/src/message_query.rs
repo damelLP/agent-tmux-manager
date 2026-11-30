@@ -129,20 +129,21 @@ fn matches_scope(message: &Message, p: &HistoryParams, scope: &HistoryScope) -> 
         HistoryScope::All => p
             .correspondent
             .as_ref()
-            .is_none_or(|other| &c.from == other || &c.to == other),
+            .is_none_or(|other| c.from.local() == Some(other) || &c.to == other),
         HistoryScope::Conversation { agent, .. } => {
             let who = Address::Agent(agent.clone());
             p.correspondent
                 .as_ref()
                 .map_or(c.from == who || c.to == who, |other| {
-                    (c.from == who && &c.to == other) || (&c.from == other && c.to == who)
+                    (c.from == who && &c.to == other)
+                        || (c.from.local() == Some(other) && c.to == who)
                 })
         }
         HistoryScope::DeliveryInbox { agent, .. } => {
             c.to == Address::Agent(agent.clone())
                 && p.correspondent
                     .as_ref()
-                    .is_none_or(|other| &c.from == other)
+                    .is_none_or(|other| c.from.local() == Some(other))
         }
     };
     addressed
@@ -152,7 +153,7 @@ fn matches_scope(message: &Message, p: &HistoryParams, scope: &HistoryScope) -> 
 
 fn matches_content(
     p: &HistoryParams,
-    content: &MessageContent,
+    content: &MessageContent<crate::MessageAuthor>,
     presentation: Option<&PostPresentation>,
 ) -> bool {
     p.task.as_ref().is_none_or(|task| {

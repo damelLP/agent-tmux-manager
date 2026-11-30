@@ -19,9 +19,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     assets::Assets,
+    dashboard::{Dashboard, CATALOG_ROUTE, PREFIX},
     files::{Failure, Store},
     notify::{self, Notifications},
-    relay,
+    preview, relay, sections,
 };
 
 pub(crate) struct AppState {
@@ -34,17 +35,20 @@ pub(crate) struct AppState {
 
 #[cfg(test)]
 pub(crate) fn router(state: AppState) -> Router {
-    router_with_features(state, None, None)
+    router_with_features(state, None, None, None)
 }
 
 pub(crate) fn router_with_features(
     state: AppState,
     store: Option<Store>,
     notifications: Option<Arc<Notifications>>,
+    dashboard: Option<Dashboard>,
 ) -> Router {
     let state = Arc::new(state);
     let has_files = store.is_some();
-    let mut router = Router::new()
+    let has_dashboard = dashboard.is_some();
+    let mut router = sections::routes()
+        .merge(preview::routes())
         .route("/ws", get(upgrade))
         .route("/health", get(health));
     if let Some(store) = store {
@@ -58,35 +62,44 @@ pub(crate) fn router_with_features(
     if let Some(notifications) = notifications {
         router = router.merge(notify::routes(notifications));
     }
+    if let Some(dashboard) = dashboard {
+        router = router.merge(dashboard.routes());
+    }
     router
         .fallback(get(page))
         .layer(middleware::from_fn_with_state(
-            (state.clone(), has_files),
+            (state.clone(), has_files, has_dashboard),
             authorize,
         ))
         .with_state(state)
 }
 
-fn single_match(headers: &HeaderMap, name: &str, expected: &HeaderValue) -> bool {
+pub(crate) fn single_match(headers: &HeaderMap, name: &str, expected: &HeaderValue) -> bool {
     let mut values = headers.get_all(name).iter();
     values.next() == Some(expected) && values.next().is_none()
 }
 
 async fn authorize(
-    State((state, has_files)): State<(Arc<AppState>, bool)>,
+    State((state, has_files, has_dashboard)): State<(Arc<AppState>, bool, bool)>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
     let is_file = has_files && path == "/file";
+    let settings = matches!(path, sections::PATH | sections::ARCHIVE);
+    let previews = matches!(path, preview::PATH | preview::IMAGE);
+    let private = is_file || settings || previews;
+    let same_origin_resource = private || (has_dashboard && path == CATALOG_ROUTE);
     let needs_origin = path == "/ws"
+        || (settings && req.method() == Method::PUT)
+        || (path == preview::PATH && matches!(*req.method(), Method::POST | Method::DELETE))
         || (has_files && path == "/upload")
         || (path == notify::SUBSCRIPTION && req.method() == Method::POST);
     let mut response = if !single_match(req.headers(), "tailscale-user-login", &state.login) {
         json_response(StatusCode::FORBIDDEN, r#"{"error":"identity"}"#)
     } else if needs_origin && !single_match(req.headers(), "origin", &state.origin) {
         json_response(StatusCode::FORBIDDEN, r#"{"error":"origin"}"#)
-    } else if is_file
+    } else if same_origin_resource
         && req
             .headers()
             .get_all("sec-fetch-site")
@@ -97,22 +110,29 @@ async fn authorize(
     } else {
         next.run(req).await
     };
-    if is_file {
+    if settings || previews {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if private {
         for (name, value) in [
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (
                 header::CONTENT_SECURITY_POLICY,
                 "sandbox; default-src 'none'",
             ),
-            (
-                header::HeaderName::from_static("cross-origin-resource-policy"),
-                "same-origin",
-            ),
         ] {
             response
                 .headers_mut()
                 .insert(name, HeaderValue::from_static(value));
         }
+    }
+    if same_origin_resource {
+        response.headers_mut().insert(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
     }
     response
 }
@@ -227,7 +247,7 @@ async fn page(State(state): State<Arc<AppState>>, req: Request) -> Response {
         "/" => "/index.html",
         path => path,
     };
-    match state.assets.get(path) {
+    let mut response = match state.assets.get(path) {
         Some((mime, data)) => (
             [
                 (header::CONTENT_TYPE, *mime),
@@ -237,8 +257,23 @@ async fn page(State(state): State<Arc<AppState>>, req: Request) -> Response {
             data.clone(),
         )
             .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if path == "/index.html" {
+        let policy = state.origin.to_str().ok().and_then(|origin| {
+            HeaderValue::from_str(&format!(
+                "frame-ancestors 'none'; frame-src {origin}{PREFIX}"
+            ))
+            .ok()
+        });
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            policy.unwrap_or_else(|| {
+                HeaderValue::from_static("frame-ancestors 'none'; frame-src 'none'")
+            }),
+        );
     }
+    response
 }
 
 async fn upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {

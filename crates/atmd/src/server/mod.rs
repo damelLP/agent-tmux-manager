@@ -40,6 +40,8 @@ mod connection;
 pub(crate) mod health;
 pub mod methods;
 pub mod stop;
+#[cfg(test)]
+mod task_admission_tests;
 
 pub use connection::{
     parse_status_line, ConnectionError, ConnectionHandler, Subscriber, SubscriberWriter,
@@ -90,6 +92,12 @@ pub struct DaemonServer {
     /// Cloneable method dependencies, injectable without changing callers.
     method_services: methods::MethodServices,
 
+    #[cfg(test)]
+    task_probe: Option<task_admission_tests::Probe>,
+
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    peer_config: Option<PathBuf>,
+
     /// Cancellation token for graceful shutdown
     cancel_token: CancellationToken,
 
@@ -130,10 +138,22 @@ impl DaemonServer {
             socket_path: socket_path.into(),
             registry: services.registry.clone(),
             method_services: services,
+            #[cfg(test)]
+            task_probe: None,
+            #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+            peer_config: None,
             cancel_token,
             connection_counter: AtomicU64::new(0),
             subscribers: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Opt into the independent peer directory with a separate configuration file.
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    #[must_use]
+    pub fn with_peer_config(mut self, path: PathBuf) -> Self {
+        self.peer_config = Some(path);
+        self
     }
 
     /// Runs the server.
@@ -322,7 +342,36 @@ impl DaemonServer {
         services: methods::MethodServices,
         routes: crate::org::channel_route::RouteHandle,
     ) -> Result<(), ServerError> {
-        let methods = Arc::new(methods::router_with_routes(services.clone(), routes)?);
+        #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+        let (peer, _peer_guard) = if let Some(path) = &self.peer_config {
+            let cancel = self.cancel_token.child_token();
+            let guard = cancel.clone().drop_guard();
+            (Some((path.clone(), cancel)), Some(guard))
+        } else {
+            (None, None)
+        };
+        use crate::org::task_notice_recovery::{self, Pass};
+        let (notice_pass, task_gate) = tokio::sync::watch::channel(Pass::Pending);
+        #[cfg(test)]
+        let pass = task_gate.clone();
+        let methods = methods::router_with_routes(
+            services.clone(),
+            routes,
+            Some(task_gate),
+            #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+            peer,
+            #[cfg(not(all(target_os = "linux", feature = "peer-directory")))]
+            std::env::var_os("ATM_PEER_CONFIG").is_some(),
+        )?;
+        #[cfg(test)]
+        let methods = {
+            let mut methods = methods;
+            if let Some(probe) = &self.task_probe {
+                methods.task_admissions = Some(probe.admissions.clone());
+            }
+            methods
+        };
+        let methods = Arc::new(methods);
         // Remove existing socket file if present
         if self.socket_path.exists() {
             std::fs::remove_file(&self.socket_path).map_err(|e| ServerError::SocketSetup {
@@ -353,8 +402,20 @@ impl DaemonServer {
             "Daemon server listening"
         );
 
-        // Connection handlers, each cancelled with the server
+        // Join recovery in the existing bounded drain, without blocking accept.
         let mut connections = JoinSet::new();
+        let notice_org = services.org.clone();
+        #[cfg(test)]
+        let notice_org = self.task_probe.as_ref().map_or(notice_org, |probe| {
+            let _ = probe.started.send((methods.clone(), pass));
+            probe.recovery.clone()
+        });
+        let notice_cancel = self.cancel_token.child_token();
+        let ready_at = tokio::time::Instant::now();
+        connections.spawn(async move {
+            let outcome = task_notice_recovery::run(notice_org, ready_at, notice_cancel).await;
+            notice_pass.send_replace(outcome);
+        });
 
         // Accept connections until cancelled
         loop {
@@ -412,6 +473,8 @@ impl DaemonServer {
         let raw = services.raw.clone();
         let org = services.org.clone();
         let (evidence, history) = services.message_tap.clone().unzip();
+        #[cfg(test)]
+        let task_closed = self.task_probe.as_ref().map(|probe| probe.closed.clone());
 
         connections.spawn(async move {
             let handler = ConnectionHandler::new(
@@ -436,6 +499,10 @@ impl DaemonServer {
 
             // Run the handler and get the client_id when done
             let client_id = handler.run().await;
+            #[cfg(test)]
+            if let (Some(closed), Some(caller)) = (task_closed, client_id.as_ref()) {
+                let _ = closed.send(caller.clone());
+            }
 
             // Remove from subscribers if was subscribed
             let mut subs = subscribers.write().await;
@@ -510,9 +577,15 @@ fn start_messages(
             let control = services.control.clone().ok_or_else(|| {
                 MessageError::Unavailable("control service not configured".into())
             })?;
+            let sequence = services.org.journal_sequence()?;
             let high_water = services.org.status()?;
             let clock = MessageClock::new(tokio::time::Instant::now(), chrono::Utc::now());
-            let history = MessageHistoryHandle::new(high_water, clock.now()?, policy.clone())?;
+            let history = MessageHistoryHandle::with_sequence(
+                sequence,
+                high_water,
+                clock.now()?,
+                policy.clone(),
+            );
             let evidence = MessageEvidence::new(clock);
             let runtime = MessageRuntime::new(
                 services.org.clone(),
@@ -1060,6 +1133,15 @@ mod tests {
 
     #[tokio::test]
     async fn started_messages_hold_and_expect_an_attempt_of_the_previous_process() {
+        restart_with_attempt(1).await;
+    }
+
+    #[tokio::test]
+    async fn journal_message_restart_high_reads_and_holds_the_previous_attempt() {
+        restart_with_attempt(1_000_000_000).await;
+    }
+
+    async fn restart_with_attempt(base: u64) {
         use crate::org::messages::{Address, InboxParams, MessageContent, MessageId, MessageKind};
         use atm_org::delivery::{next_delivery, DeliveryPolicy, DeliveryStep, FailureReason};
         use atm_org::{DeliveryStatus, OrgCommand};
@@ -1069,6 +1151,18 @@ mod tests {
         // The previous process: a message to a bound agent, attempted on its
         // pane and never confirmed.
         let before = tempfile::tempdir().unwrap();
+        if base > 1 {
+            let events = before.path().join("log/events");
+            std::fs::create_dir_all(&events).unwrap();
+            let unknown = serde_json::json!({
+                "seq": base, "ts": "2023-11-14T22:13:20Z", "kind": "future.event", "body": {}
+            });
+            std::fs::write(
+                events.join(format!("{base:08}.jsonl")),
+                format!("{unknown}\n"),
+            )
+            .unwrap();
+        }
         let previous = CancellationToken::new();
         let org = crate::org::OrgHandle::open(before.path().into(), previous.clone()).await;
         let run = |command| {
@@ -1114,7 +1208,7 @@ mod tests {
         }))
         .await;
         let id = MessageId::new(sent);
-        run(OrgCommand::DeliveryAttempted {
+        let attempted = run(OrgCommand::DeliveryAttempted {
             message_id: id,
             attempt: 1,
             pane: "%1".into(),
@@ -1198,6 +1292,28 @@ mod tests {
             evidence.receipt(id).unwrap().unwrap().session_id.as_str(),
             "s1"
         );
+        if base > 1 {
+            assert_eq!(services.org.status().unwrap(), attempted);
+            let router = methods::router(services.clone()).unwrap();
+            let caller = methods::CallContext {
+                client_id: methods::CallerId("test".into()),
+                from_pane: None,
+            };
+            let sent = timeout(
+                hang,
+                router.call(
+                    caller,
+                    "msg.send",
+                    serde_json::json!({
+                        "to": "owner", "body": "after restart"
+                    }),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(sent["message_id"], format!("m{}", attempted + 1));
+        }
         // Messages stop while the writer they commit to is still there.
         stop.cancel();
         timeout(hang, task).await.unwrap().unwrap();

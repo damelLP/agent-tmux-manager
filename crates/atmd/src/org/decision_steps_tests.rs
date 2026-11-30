@@ -105,7 +105,7 @@ impl World {
         self.state
             .messages()
             .filter(|m| m.content.post == Some(post.id))
-            .map(|m| m.content.clone())
+            .map(|m| m.content.to_local().unwrap())
             .collect()
     }
 }

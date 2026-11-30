@@ -56,6 +56,8 @@ fn row(id: &str, pid: Option<u32>, start: Option<u64>) -> PaneSession {
         process_start: start,
         start: None,
         harness_version: None,
+        live_model: None,
+        context_used: 0,
     }
 }
 
@@ -77,7 +79,7 @@ fn matched<'a>(
     rows: &'a [PaneSession],
     clock: Option<ProcessClock>,
 ) -> Option<&'a str> {
-    process_confirmed(agent, recorded, Harness::ClaudeCode, rows, clock)
+    process_confirmed(&agent.into(), recorded, Harness::ClaudeCode, rows, clock)
         .map(|row| row.view.id.as_str())
 }
 

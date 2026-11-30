@@ -162,6 +162,68 @@ mod hiring {
         router.call(caller, "agent.up", params).await
     }
 
+    fn hiring_check(f: &Fixture, departments: Option<std::path::PathBuf>) -> (
+        crate::org::agent_hire::Hiring, PreparedAgent, CallContext,
+    ) {
+        let root = f.root();
+        let role = atm_org::parse_role("lead", &std::fs::read_to_string(f.role_path()).unwrap()).unwrap();
+        let prepared = PreparedAgent { agent_id: started(), cwd: root.clone(), root, role, trust_dirs: vec![] };
+        let context = CallContext { from_pane: Some(CallerPane(MANAGER.into())), ..caller() };
+        let hiring = crate::org::agent_hire::Hiring {
+            departments: crate::org::department_directory::DepartmentFiles::new(departments),
+            reporting: f.reporting.clone(),
+        };
+        (hiring, prepared, context)
+    }
+
+    fn manager_release() -> OrgCommand {
+        OrgCommand::ReleasePane { agent_id: "ops/manager".parse().unwrap(), pane: MANAGER.into(), server: None }
+    }
+
+    #[tokio::test]
+    async fn hiring_checks_release_without_department_enforcement() {
+        let f = Fixture::new(Rig::new().await).await;
+        let org = &f.start.rig.org;
+        let (hiring, prepared, context) = hiring_check(&f, None);
+        assert_eq!(hiring.check(org, &prepared, &context, None).await.unwrap(), None);
+        f.start.rig.command(manager_release()).await;
+        let seq = org.status().unwrap();
+        let result = hiring.check(org, &prepared, &context, None).await;
+        assert!(matches!(result, Err(AgentError::Refused(reason)) if reason.contains("this pane was released")));
+        assert_eq!(org.status().unwrap(), seq);
+        assert_eq!(f.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn hiring_writer_rechecks_a_release_after_admission() {
+        use crate::org::Request;
+        let f = Fixture::new(Rig::new().await).await;
+        let (hiring, prepared, context) = hiring_check(&f, Some(f.dir.clone()));
+        f.start.rig.command(OrgCommand::RegisterProject {
+            project_id: "q".parse().unwrap(), root: f.root().to_str().unwrap().into(), move_root: false,
+        }).await;
+        let mut proxy = f.start.rig.org.clone();
+        let actor = proxy.clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        proxy.requests = tx;
+        let relay = tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                if matches!(&request, Request::Execute { command, .. }
+                    if matches!(command.as_ref(), OrgCommand::Decision(DecisionCommand::Request(_)))) {
+                    actor.execute(manager_release(), chrono::Utc::now()).await.unwrap();
+                }
+                actor.requests.send(request).await.unwrap();
+            }
+        });
+        let mut committed = proxy.committed.subscribe();
+        let result = hiring.check(&proxy, &prepared, &context, None).await;
+        drop(proxy);
+        relay.await.unwrap();
+        assert_eq!(committed_kinds(&mut committed), ["agent.pane_released"]);
+        assert!(matches!(result, Err(AgentError::Refused(reason)) if reason.contains("this pane was released")));
+        assert_eq!(f.count().await, 0);
+    }
+
     // Break caught: placement reads or a lifecycle write happen on a refusal,
     // or the durable decision loses its effective role/caller on registration.
     #[tokio::test]
@@ -230,6 +292,35 @@ mod hiring {
         assert_eq!(committed_kinds(&mut log), ["project.registered", "decision.requested"]);
         assert!(state.agent(&started()).is_none());
         assert!(f.start.rig.client.mock().calls().is_empty());
+    }
+
+    // Break caught: demanding every model pattern match instead of accepting one.
+    #[tokio::test]
+    async fn hire_starts_a_rostered_seat_when_a_later_model_pattern_matches() {
+        let mut f = Fixture::new(Rig::new().await).await;
+        std::fs::write(
+            f.dir.join("enforce.toml"),
+            "title='Hiring'\nprojects=['q']\nroster=['q/lead']\n[hire]\nmode='enforce'\n\
+             [spend]\nmodels=['test-lite*','(default)']\n",
+        ).unwrap();
+        f.start.script_launch();
+        f.start.frame(f.start.staged());
+        f.start.frame(Starting::screen(CODEX_FRESH, "codex"));
+        f.start.follow_up();
+        f.start.follow_up();
+        let mut request = tokio::spawn(up(f.router(), f.root(), Some(MANAGER), None));
+        let reply = tokio::select! {
+            biased;
+            () = progress(&mut f.start.events, "up_prepared", Some("q/lead")) => {
+                tokio::time::pause();
+                let reply = request.await.unwrap();
+                tokio::time::resume();
+                reply
+            }
+            reply = &mut request => reply.unwrap(),
+        };
+        assert_eq!(reply.unwrap(), json!({"agent_id":"q/lead","pane":"%1","state":"ready"}));
+        assert_eq!(f.count().await, 0, "an admitted start needs no hire card");
     }
 
     // Break caught: a large but readable policy or long escaped model makes
@@ -603,6 +694,9 @@ impl Starting {
         let text = body(text);
         let mut inspection = Self::inspection("%1", Some("q/lead"), command);
         inspection.pane.height = text.lines().count() as u16;
+        if command == "pi" {
+            crate::org::agent_screen_tests::replay_pi_metadata(text, &mut inspection);
+        }
         PaneCapture::new(text.into(), inspection, CaptureFormat::Ansi).with_focus(Some(false))
     }
 

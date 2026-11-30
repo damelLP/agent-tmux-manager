@@ -13,6 +13,7 @@ pub mod error;
 pub mod harness;
 pub mod harness_control;
 pub mod harness_registry;
+mod host_id;
 pub mod lifecycle;
 pub mod model;
 pub mod session;
@@ -34,6 +35,7 @@ pub use harness_registry::{
     builtin_harness_ids_display, builtin_harnesses, default_harness_definition,
     find_harness_definition, ArgvExclude, HarnessDefinition, ProcessMatcher, PromptMode,
 };
+pub use host_id::HostId;
 pub use lifecycle::{
     BackgroundActivity, ChildAgent, ChildAlias, ChildRef, LifecycleContext, LifecycleEvent,
     NeedsInputReason, NotificationKind,

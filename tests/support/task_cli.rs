@@ -1,4 +1,5 @@
 //! Private task CLI peers and committed-state fixtures. No harness is launched.
+use crate::executable;
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -12,18 +13,15 @@ use tokio::{
 };
 
 pub fn command(dir: &Path, args: &[&str], pane: Option<&str>) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for name in ["home", "bin", "state", "config", "tmux"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();
     }
     for name in ["atmd", "tmux"] {
-        let path = dir.join("bin").join(name);
-        std::fs::write(
-            &path,
+        executable::write(
+            &dir.join("bin").join(name),
             "#!/bin/sh\nprintf fallback >> \"$ATM_TASK_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_atm"));
     command

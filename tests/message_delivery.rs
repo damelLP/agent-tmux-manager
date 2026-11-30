@@ -278,6 +278,88 @@ mod recovery_render_hold_delivers_source_then_follower {
     }
 }
 
+/// An ack after paste closes the source but leaves the harness editor alone.
+/// Even on a harness with a retract key, only the pane owner discards it.
+mod closed_reference_blocks_until_manual_discard {
+    use super::*;
+
+    fn run(mode: StandInMode) {
+        let mut rig = MessageRig::start(Confirmation::Default);
+        let agent = rig.ready_agent("lead", mode);
+        let pane = &agent.pane;
+        let t = &rig.test.rig;
+        let mut watch = rig.watch();
+        let cursor = t.event_cursor(pane);
+        assert!(t.control(pane, json!({"command":"hold_next_render"}))["error"].is_null());
+        let source = rig.send(None, &agent.id, "old note");
+        let line = reference(&source);
+        t.wait_event(pane, cursor, |e| {
+            e["kind"] == "render_held" && e["draft"] == line.as_str()
+        });
+        watch.wait(
+            "original attempt held",
+            notice(&format!("{source} blocked: ")),
+        );
+        assert_eq!(
+            rig.atm_json(Some(pane), &["msg", "ack", &source, "--format", "json"])["count"],
+            1
+        );
+        let failed = watch.wait("source closed", about("msg.delivery_failed", &source));
+        assert_eq!(failed["body"]["final"], true);
+        assert!(t.control(pane, json!({"command":"release_render"}))["error"].is_null());
+        t.wait_event(pane, cursor, drafted(&line));
+        let head = rig.send(None, &agent.id, "first later note");
+        let follower = rig.send(None, &agent.id, "second later note");
+        let notified = watch.wait("closed reference notice", |e| {
+            e["kind"] == "msg.sent"
+                && e["body"]["delivery_notice"]["source_message_id"] == head.as_str()
+                && e["body"]["delivery_notice"]["reason"] == "blocked.closed_reference"
+        });
+        let entry = rig.inbox_entry(None, Some(&agent.id), &head);
+        let why = entry["delivery"]["reason"].as_str().unwrap();
+        assert!(
+            why.contains(&source) && why.contains(&pane.pane_id) && why.contains("do not submit")
+        );
+        assert!(notified["body"]["body"].as_str().unwrap().contains(why));
+        assert_eq!(entry["delivery"]["phase"], "blocked");
+        assert_eq!(entry["delivery"]["attempt"], 0);
+        let later = rig.inbox_entry(None, Some(&agent.id), &follower);
+        assert_eq!(later["delivery"]["attempt"], 0);
+        assert_eq!(later["delivery"]["blocked_by"], head.as_str());
+        assert!(rig.accepted_since(pane, cursor).is_empty());
+        assert!(t.capture(pane).contains(&line));
+        t.key(pane, "C-u"); // manual discard in the synthetic editor; never submit the closed source
+        let mut last = seq(&notified);
+        for id in [&head, &follower] {
+            let attempt = watch.wait("follower attempted", about("msg.delivery_attempted", id));
+            assert!(seq(&attempt) > last);
+            assert_eq!(attempt["body"]["attempt"], 1);
+            let receipt = watch.wait("follower delivered", about("msg.delivered", id));
+            last = seq(&receipt);
+            rig.finish_turn(pane);
+        }
+        watch.catch_up(&rig);
+        assert!(watch
+            .all(|e| e["kind"] == "control.sent" && e["body"]["action"]["method"] == "msg.retract")
+            .is_empty());
+        assert!(watch.all(about("msg.delivered", &source)).is_empty());
+        assert_eq!(
+            rig.accepted_since(pane, cursor),
+            [reference(&head), reference(&follower)]
+        );
+        rig.test.rig.close();
+    }
+
+    #[test]
+    fn claude() {
+        run(StandInMode::Claude);
+    }
+    #[test]
+    fn pi() {
+        run(StandInMode::Pi);
+    }
+}
+
 /// An attempt whose paste is proven not to have been sent is failed and
 /// retried on the policy's delays, with increasing attempt numbers.
 ///

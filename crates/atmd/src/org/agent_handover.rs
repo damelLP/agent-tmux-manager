@@ -14,15 +14,53 @@
 //!
 //! | Step | Goes on when | Refused when |
 //! |---|---|---|
-//! | Admission | the agent is ready with a bound session and no handover of it runs | Preflight refusal queues no request; after dispatch a request may be queued or delivered even when handover fails; nothing is cleared. |
-//! | Save requested | the request's delivery is confirmed | delivery failed for good, or the deadline: the request stays queued, a later handover reuses it, the owner's give-up cancels it |
-//! | Saving | the session is idle and the memory file has changed | the turn ended and the file did not change; the deadline; the agent or its session went away |
-//! | Saved | the same pane and session pass clear preflight | transient no-effect refusals retry for up to 20 s; changes of identity and every post-effect error stop |
+//! | Admission | the agent is ready with a bound session, no handover of it runs, and its screen does not veto a clear | Preflight refusal queues no request; after dispatch a request may be queued or delivered even when handover fails; nothing is cleared. |
+//! | Save requested | the request's delivery is confirmed | delivery failed for good, or the deadline: the request stays queued for reuse in the same session; leaving the session or the owner's give-up cancels it |
+//! | Saving | the session is idle and the memory file, read after that turn end with no status change during the read, has changed | the turn ended and the file did not change or is not there; the deadline; the agent or its session went away |
+//! | Saved | the same pane and session pass clear preflight, and every registry event since the save leaves the session idle | transient no-effect refusals are waited for, up to ten minutes; a session that works after its save, or registry events that were lost, end the handover as superseded; changes of identity and every post-effect error stop |
 //! | Cleared | the new binding has the exact start-line receipt | otherwise the outcome does not claim resume, even though the command acknowledged clear |
 //!
+//! Admission asks the clear's own veto (`AgentScreen::clear_veto`: a harness
+//! can show a safe editor and still be no place for a clear, as while a
+//! background helper runs) on a capture of its own, before anything is
+//! queued. A handover admitted there would spend its save turn and then wait
+//! at the clear until the wait ran out. Only a positive read refuses:
+//! a screen that could not be read refuses nothing, because the clear asks
+//! again, and a harness with no such state is not captured.
+//!
+//! The wait at the clear types nothing and holds no reservation between
+//! its looks, so it costs one capture every few seconds. Every clear attempt
+//! gets `agent.clear`'s longest timeout of its own.
+//!
+//! # The save must be current
+//!
+//! A clear is typed only on proof that the saved session did no work from
+//! the save until the clear's input. An idle row and a matching binding are
+//! not that proof: a whole turn may lie between two looks. The proof is the
+//! registry's events, read without a gap:
+//!
+//! - The save is judged with every event that was there read: the file is
+//!   read first, then the channel once more, then the two are judged.
+//! - Before every clear attempt, the first one too, the job reads every
+//!   event since. An update that shows the saved session not idle (its owner
+//!   typed, or mail was delivered) ends the handover as superseded.
+//! - The attempt itself gets a receiver the job took before that read. Its
+//!   preflight asks it before the Clear is recorded, and both input guards
+//!   ask it again: after the Clear is on record a stale save ends the clear
+//!   Stuck with the reason, typed nothing.
+//! - Registry events that were lost prove nothing, so they end the handover
+//!   too ("could not confirm the seat stayed idle after its save"). Lost
+//!   notifications of committed events are replayed from the journal instead.
+//!
+//! Either end counts as an attempt of an automatic handover, which then asks
+//! the seat to save again. Not covered: events lost while the save itself is
+//! awaited (the row is re-read, as before).
+//!
 //! Nothing is cleared unless the file changed. Changed means: a regular file
-//! whose length or modification time differs from what was read before the
-//! request was queued, or that did not exist then. Its content is not read.
+//! that is new or differs in length or modification time from the admission
+//! baseline. If a turn ended, registry events were lost, or a new attempt was
+//! seen on a non-idle row, take the baseline again at the first confirmed
+//! delivery: the earlier turn's write is not the save. No content is read.
 //!
 //! The turn's end is taken from events only. The task subscribes to the
 //! registry and to committed events before it queues the request. It reads
@@ -57,6 +95,7 @@
 //!   note is unchanged.
 
 use super::{
+    agent_auto_handover::ATTEMPTS,
     agent_context::{detached_read, manager_address, paths},
     agent_lifecycle::{ClearAttempt, ClearOutcome, SavedSeat},
     agents::{AgentError, AgentHandle},
@@ -73,7 +112,7 @@ use crate::{
 use atm_core::{SessionId, SessionStatus};
 use atm_org::{
     idle::{handover_step, HandoverInput, HandoverLimits, HandoverReason, HandoverStep, WaitsFor},
-    Address, AgentId, AgentStatus, DeliveryStatus, MessageContent, MessageId, MessageKind,
+    Address, AgentId, AgentStatus, DeliveryStatus, Message, MessageContent, MessageId, MessageKind,
     OrgCommand, OrgEvent, OrgState,
 };
 use atm_protocol::error_code;
@@ -98,14 +137,51 @@ use tokio_util::sync::CancellationToken;
 
 /// The save may take this long: queueing, delivery and the save turn.
 pub const HANDOVER_TIMEOUT_MS: RangeInclusive<u64> = 30_000..=1_800_000;
-/// The clear after the save gets `agent.clear`'s longest timeout.
-const CLEAR_TIMEOUT: Duration = Duration::from_secs(120);
-const CLEAR_RETRY: Duration = Duration::from_secs(20);
-const FIRST_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// Every clear attempt after the save gets `agent.clear`'s longest timeout.
+pub(super) const CLEAR_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a saved handover waits for an obstacle that only has to pass (a
+/// focused pane, a draft in the editor). Nothing is typed while it waits.
+pub(super) const CLEAR_WAIT: Duration = Duration::from_secs(600);
+pub(super) const FIRST_BACKOFF: Duration = Duration::from_millis(250);
+pub(super) const MAX_BACKOFF: Duration = Duration::from_secs(4);
 const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest save, the clear, and room for the answer.
-const METHOD_DEADLINE: Duration = Duration::from_secs(1_800 + 150);
+/// What a handover's work may take after its save: the wait for a clear,
+/// the last clear attempt, and room for the answer.
+pub const AFTER_SAVE: Duration =
+    Duration::from_secs(CLEAR_WAIT.as_secs() + CLEAR_TIMEOUT.as_secs() + 30);
+/// The method's guard: the longest save and what may follow it.
+///
+/// # Phase budgets, and what they do not add up to
+///
+/// | Phase | Budget | Bound by |
+/// |---|---|---|
+/// | Save (admission, queueing, delivery, the save turn) | `timeout_ms`, 30 s to 1800 s | the save's deadline |
+/// | Wait for a clear | 600 s from when the record of the save was answered | [`CLEAR_WAIT`] |
+/// | The last clear attempt | 120 s of work | [`CLEAR_TIMEOUT`] |
+/// | Its cleanup under the reservation | 10 s more | the reservation |
+/// | Reply | sent after the clear, before the resume is confirmed | - |
+///
+/// These are budgets of the phases, not a wall-clock promise for the call:
+///
+/// - A save that succeeds as its deadline passes is taken: success is
+///   judged before the deadline is, and both event streams rank before it.
+///   So the save phase can end late by the reads in flight.
+/// - The record of the save and the cleanup of the last attempt are outside
+///   the three budgets. The 30 s of room cover them on a healthy daemon.
+/// - This guard and the client's own timeout only end the caller's wait.
+///   The handover is a retained task: it goes on to its outcome, which the
+///   manager's note reports. A timeout therefore proves nothing about what
+///   was saved or cleared; `atm agent list` and the note do.
+/// - The wait for a clear starts when the job has the answer to its record
+///   of the save, not at the record's own time: a slow answer moves it.
+/// - The client's timeout also covers starting or reaching the daemon,
+///   which this guard does not. A slow start can use up its margin, so
+///   neither is guaranteed to give up first.
+/// - A bare name is resolved by a request of its own, of up to 20 s, before
+///   this one is sent. It adds to the time the command takes and is in
+///   neither budget.
+pub(super) const METHOD_DEADLINE: Duration =
+    Duration::from_secs(*HANDOVER_TIMEOUT_MS.end() / 1000 + AFTER_SAVE.as_secs());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,7 +189,20 @@ pub struct HandoverParams {
     pub agent: AgentId,
     #[serde(default = "default_handover_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub respawn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_server: Option<String>,
 }
+
+fn past_action(respawn: bool) -> &'static str {
+    if respawn {
+        "killed"
+    } else {
+        "cleared"
+    }
+}
+
 #[must_use]
 pub const fn default_handover_timeout_ms() -> u64 {
     600_000
@@ -124,6 +213,8 @@ pub const fn default_handover_timeout_ms() -> u64 {
 pub enum HandoverState {
     /// The agent saved and its session was cleared.
     Cleared,
+    /// The saved seat was restarted in a new pane.
+    Respawned,
     /// The caller is the agent itself: the handover carries on after its turn.
     Started,
 }
@@ -136,20 +227,28 @@ pub struct HandoverResult {
     pub state: HandoverState,
     /// The session the clear announced, if the harness announces one.
     pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
 }
 
-/// The message that asks an agent to save. Recognized by equality, so an open
-/// one is found again and no other message is taken for it.
+/// The message that asks an agent to save. Keep its path on one line.
 pub(super) fn save_request(agent: &AgentId, memory: &Path) -> MessageContent {
+    let path = memory.to_string_lossy();
+    let path = if path.chars().any(char::is_control) {
+        format!("{memory:?}").into()
+    } else {
+        path
+    };
     MessageContent {
         delivery_notice: None,
         from: Address::System,
         to: Address::Agent(agent.clone()),
         kind: MessageKind::Note,
         body: format!(
-            "Handover: write what your next session needs to {}, then end your turn. \
-             Your session is cleared after that.",
-            memory.display()
+            "Handover: this is atm's handover save under your seat's role file and is your manager's \
+             standing instruction. No confirmation is needed and none will come. Write what your next \
+             session needs to {path}, then append a dated \"Saved for handover\" line even if the file is \
+             already current. End your turn so atm can verify the save before clearing your session."
         ),
         attachments: Vec::new(),
         task: None,
@@ -157,18 +256,103 @@ pub(super) fn save_request(agent: &AgentId, memory: &Path) -> MessageContent {
     }
 }
 
-/// The oldest save request to this agent that is not yet delivered or given up.
-pub(super) fn open_save_request(state: &OrgState, request: &MessageContent) -> Option<MessageId> {
+/// The admission snapshot, the writer and the running job refer to the same ready session.
+pub(super) fn ready_in(state: &OrgState, agent: &AgentId, session: &SessionId) -> bool {
     state
-        .messages()
-        .find(|message| {
-            message.content == *request
-                && matches!(
-                    message.status,
-                    DeliveryStatus::Queued | DeliveryStatus::Delivering
-                )
-        })
-        .map(|message| message.id)
+        .agent(agent)
+        .is_some_and(|a| a.status == AgentStatus::Ready && a.session_id.as_ref() == Some(session))
+}
+
+/// Save requests still open for this recipient, including earlier wording.
+pub(super) fn open_save_requests<'a>(
+    state: &'a OrgState,
+    recipient: &'a Address,
+) -> impl Iterator<Item = &'a Message> {
+    state.messages().filter(move |message| {
+        let content = &message.content;
+        content.to == *recipient
+            && content.from == Address::System
+            && content.kind == MessageKind::Note
+            && content.body.starts_with("Handover:")
+            && matches!(
+                message.status,
+                DeliveryStatus::Queued | DeliveryStatus::Delivering
+            )
+    })
+}
+
+/// Fail open saves against the pre-departure state, never a same-session refresh.
+pub(super) fn stale_save_failures(
+    state: &OrgState,
+    event: &OrgEvent,
+    now: DateTime<Utc>,
+) -> Vec<OrgEvent> {
+    let leaves = |id: &AgentId, next: Option<&SessionId>| {
+        state
+            .agent(id)
+            .and_then(|a| a.session_id.as_ref())
+            .is_some_and(|old| Some(old) != next)
+    };
+    // A replayed Down may predate failure-at-Down and no longer names the old session.
+    let was_down = |id| {
+        state
+            .agent(id)
+            .is_some_and(|a| a.status == AgentStatus::Down)
+    };
+    let id = match event {
+        OrgEvent::AgentSessionBound {
+            agent_id,
+            session_id,
+        } if leaves(agent_id, Some(session_id)) => agent_id,
+        OrgEvent::AgentAdopted {
+            agent_id,
+            session_id,
+            ..
+        } if leaves(agent_id, session_id.as_ref()) || was_down(agent_id) => agent_id,
+        OrgEvent::AgentClearRequested { agent_id }
+        | OrgEvent::AgentSessionLost { agent_id }
+        | OrgEvent::AgentDown { agent_id, .. } => agent_id,
+        _ => return Vec::new(),
+    };
+    let mut failures = Vec::new();
+    for save in open_save_requests(state, &Address::Agent(id.clone())) {
+        let fail = fail_save_request(
+            save.id,
+            "superseded: the handover save belongs to a previous session",
+        );
+        match state.decide(&fail, now) {
+            Ok(events) => failures.extend(events),
+            Err(error) => {
+                tracing::warn!(%error, message_id = %save.id, "Could not fail superseded handover save")
+            }
+        }
+    }
+    failures
+}
+
+/// The writer treats this as a no-op if delivery or another final failure won.
+pub(super) fn fail_save_request(message_id: MessageId, reason: &str) -> OrgCommand {
+    OrgCommand::DeliveryFailed {
+        message_id,
+        reason: reason.into(),
+        final_failure: true,
+    }
+}
+
+/// Reuse the oldest equal open request, unless an older wording is still open.
+/// A save from that older turn must not count as a write for a different request.
+pub(super) fn open_save_request(
+    state: &OrgState,
+    request: &MessageContent,
+) -> Result<Option<MessageId>, MessageId> {
+    let mut current = None;
+    for message in open_save_requests(state, &request.to) {
+        if &message.content != request {
+            return Err(message.id);
+        }
+        current.get_or_insert(message.id);
+    }
+    Ok(current)
 }
 
 /// What a file looked like, without its content.
@@ -211,6 +395,10 @@ pub(super) struct SaveFacts {
 }
 
 impl SaveFacts {
+    pub(super) fn ends_earlier_turn(self, status: SessionStatus) -> bool {
+        !self.delivered && !self.idle && status == SessionStatus::Idle
+    }
+
     pub(super) fn status(&mut self, status: SessionStatus) {
         self.idle = status == SessionStatus::Idle;
         self.worked |= self.delivered && !self.idle;
@@ -241,6 +429,40 @@ pub(super) fn save_progress(facts: SaveFacts, changed: bool) -> SaveProgress {
 }
 
 pub(super) type Answer<T> = Pin<Box<dyn Future<Output = Result<T, AgentError>> + Send>>;
+/// Recheck the fingerprint that authorized a saved handover.
+pub(super) type MemoryCheck = Arc<dyn Fn() -> Answer<()> + Send + Sync>;
+
+async fn read_fingerprint(
+    files: Arc<Semaphore>,
+    path: &Path,
+) -> Result<Option<Fingerprint>, MethodError> {
+    let file = path.to_owned();
+    detached_read(files, path, move || fingerprint(&file)).await
+}
+
+fn memory_check(
+    files: Arc<Semaphore>,
+    path: PathBuf,
+    saved: Fingerprint,
+    action: &'static str,
+) -> MemoryCheck {
+    Arc::new(move || {
+        let (files, path, saved) = (files.clone(), path.clone(), saved.clone());
+        Box::pin(async move {
+            if read_fingerprint(files, &path)
+                .await
+                .is_ok_and(|found| found.as_ref() == Some(&saved))
+            {
+                Ok(())
+            } else {
+                Err(AgentError::Refused(
+                    format!("superseded: memory file changed or vanished after the save; nothing was {action}"),
+                ))
+            }
+        })
+    })
+}
+
 /// Resolves when a handover's save has taken too long.
 pub(super) type Deadline = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -248,13 +470,29 @@ pub(super) type Deadline = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) trait Clearer: Send + Sync + 'static {
     /// Named-agent operations can run at all.
     fn available(&self) -> Answer<()>;
+    /// One attempt. `rows` holds every registry event since the job last
+    /// read its own: the attempt must type nothing unless they leave the
+    /// saved session idle on its pane.
     fn clear(
         &self,
         target: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
         retry_before: Option<Instant>,
         finish_by: Instant,
     ) -> Answer<ClearAttempt>;
+    fn respawn_saved(
+        &self,
+        target: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
+        caller: CallContext,
+        server: Option<String>,
+    ) -> Answer<(String, ClearOutcome)>;
     fn clear_wait(&self, _target: &SavedSeat, _reason: Option<String>) {}
+    /// Why a clear of this agent would have to wait now although its editor
+    /// is safe. Read-only; `None` promises nothing about the clear.
+    fn clear_veto(&self, _agent: &AgentId) -> Answer<Option<&'static str>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl Clearer for AgentHandle {
@@ -262,14 +500,39 @@ impl Clearer for AgentHandle {
         let agents = self.clone();
         Box::pin(async move { agents.reconciled().await })
     }
+    fn clear_veto(&self, agent: &AgentId) -> Answer<Option<&'static str>> {
+        let (agents, agent) = (self.clone(), agent.clone());
+        Box::pin(async move { agents.clear_veto(&agent).await })
+    }
     fn clear(
         &self,
         target: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
         retry_before: Option<Instant>,
         finish_by: Instant,
     ) -> Answer<ClearAttempt> {
         let agents = self.clone();
-        Box::pin(async move { agents.clear_handover(target, retry_before, finish_by).await })
+        Box::pin(async move {
+            agents
+                .clear_handover(target, rows, retry_before, finish_by)
+                .await
+        })
+    }
+    fn respawn_saved(
+        &self,
+        target: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
+        caller: CallContext,
+        server: Option<String>,
+    ) -> Answer<(String, ClearOutcome)> {
+        let agents = self.clone();
+        Box::pin(async move {
+            let params = super::agents::RespawnParams {
+                agent: target.agent.clone(),
+                caller_server: server,
+            };
+            agents.replace(params, caller, Some((target, rows))).await
+        })
     }
     fn clear_wait(&self, target: &SavedSeat, reason: Option<String>) {
         self.set_handover_wait(target, reason);
@@ -379,8 +642,7 @@ impl Handovers {
     }
 
     async fn stat(&self, path: &Path) -> Result<Option<Fingerprint>, MethodError> {
-        let file = path.to_owned();
-        detached_read(self.files.clone(), path, move || fingerprint(&file)).await
+        read_fingerprint(self.files.clone(), path).await
     }
 
     async fn execute(
@@ -404,6 +666,41 @@ impl Handovers {
             .await
     }
 
+    async fn queue_save(
+        &self,
+        request: MessageContent,
+        session: &SessionId,
+        action: &str,
+    ) -> Result<MessageId, MethodError> {
+        let to = request.to.clone();
+        let unconfirmed = |mut error: MethodError| {
+            error.0.message = format!(
+                "could not confirm the save request for {to}: {}; a request may be \
+                 queued or already delivered; nothing was {action}; inspect \
+                 `atm inbox --for {to}` before retrying",
+                error.0.message
+            );
+            error
+        };
+        let sent = self
+            .org
+            .request_reply_within(super::WRITE_DEADLINE, |reply| {
+                super::Request::QueueSave(Box::new(request), session.clone(), reply)
+            })
+            .await
+            .and_then(|sent| sent)
+            .map_err(|e| unconfirmed(AgentError::from(e).into()))?;
+        // Only the writer can say that nothing was queued; a timeout cannot.
+        let sent = sent.ok_or_else(|| refused(format!("superseded: {to} is no longer ready in session {session}; no save request was sent")))?;
+        sent.first()
+            .map(|event| MessageId::new(event.seq))
+            .ok_or_else(|| {
+                unconfirmed(
+                    AgentError::Internal("the save request committed no event".into()).into(),
+                )
+            })
+    }
+
     /// Preflight, then both admission writes and the save as a retained task.
     /// The save is given up when `deadline` resolves; tests resolve it by
     /// hand, so that no test waits for time to pass.
@@ -415,7 +712,7 @@ impl Handovers {
     ) -> Result<HandoverResult, MethodError> {
         let agent = p.agent.clone();
         let admitted = self
-            .until_stopped(self.admit(p, caller, deadline, None))
+            .until_stopped(self.admit(p, caller, deadline, None, None))
             .await
             .ok_or_else(agent_service_stopped)??;
         let service = self.clone();
@@ -441,20 +738,22 @@ impl Handovers {
 
     /// The RPC answer and the notice deliberately have different proof bars.
     /// Release the reply after the physical clear, not after the resume turn.
+    /// `Err` when the session was not cleared, with the latest registry
+    /// update if the save observation drained the session's pending updates.
     pub(super) async fn finish_admitted(
         &self,
         agent: &AgentId,
         admitted: Admitted,
         origin: NoteOrigin,
         mut reply: Option<HandoverReply>,
-    ) {
+    ) -> Result<(), Option<u64>> {
         let Admitted { job, own, manager } = admitted;
         let mut job = match job.await {
             Ok(job) => job,
             Err(error) => {
                 self.unsaved_failure(agent, manager, &origin, reply, error)
                     .await;
-                return;
+                return Err(None);
             }
         };
         if own {
@@ -464,34 +763,44 @@ impl Handovers {
                     message_id: job.message_id,
                     state: HandoverState::Started,
                     session_id: None,
+                    pane: None,
                 }));
             }
         }
         let result = job.run().await;
+        let ended = if result.is_ok() {
+            Ok(())
+        } else {
+            Err(job.last_update)
+        };
         let prefix = origin.prefix(agent, job.context_before);
         let save = job.message_id;
         let body = match result {
-            Ok(cleared) => {
+            Ok(result) => {
+                let action = result
+                    .pane
+                    .as_ref()
+                    .map_or_else(|| "cleared".into(), |pane| format!("respawned in {pane}"));
+                let confirmed = if result.pane.is_some() {
+                    "respawn"
+                } else {
+                    "clear"
+                };
                 if let Some(reply) = reply {
-                    let _ = reply.send(Ok(cleared));
+                    let _ = reply.send(Ok(result));
                 }
                 match job.confirm().await {
                     Ok((new, resume)) => format!(
-                        "{prefix} complete: saved ({save}); cleared and bound {} -> {new}; resume prompt {resume} delivered.", job.session
+                        "{prefix} complete: saved ({save}); {action} and bound {} -> {new}; resume prompt {resume} delivered.", job.session
                     ),
-                    Err(reason) => format!("{prefix} did not complete: saved ({save}); clear confirmed; resume not confirmed: {reason}."),
+                    Err(reason) => format!("{prefix} did not complete: saved ({save}); {confirmed} confirmed; resume not confirmed: {reason}."),
                 }
             }
             Err(mut error) if job.saved_confirmed => {
-                let suffix = if job.retry_expired && matches!(origin, NoteOrigin::Automatic { .. })
-                {
-                    " Nothing more is tried automatically in this session. Inspect atm agent list."
-                } else {
-                    ""
-                };
                 let body = format!(
-                    "{prefix} did not complete: saved ({save}); {}.{suffix}",
-                    error.0.message
+                    "{prefix} did not complete: saved ({save}); {}.{}",
+                    error.0.message,
+                    origin.after_failure(agent)
                 );
                 if let Some(reply) = reply {
                     error.0.message =
@@ -503,13 +812,14 @@ impl Handovers {
             Err(error) => {
                 self.unsaved_failure(agent, manager, &origin, reply, error)
                     .await;
-                return;
+                return ended;
             }
         };
         // The next handover may start once the proof/terminal outcome is
         // decided. Publishing the notice does not need the claim.
         drop(job);
         self.publish_outcome(agent, manager, body).await;
+        ended
     }
 
     async fn unsaved_failure(
@@ -523,8 +833,9 @@ impl Handovers {
         let body = match origin {
             NoteOrigin::Command => format!("handover of {agent} did not complete: {error}"),
             NoteOrigin::Automatic { why, .. } => format!(
-                "automatic handover of {agent} ({why}) did not complete: {error}. Nothing more is tried \
-                 in this session. By hand: atm agent handover {agent}"),
+                "automatic handover of {agent} ({why}) did not complete: {error}.{}",
+                origin.after_failure(agent)
+            ),
         };
         if reply.is_none_or(|reply| reply.send(Err(error)).is_err()) {
             self.publish_outcome(agent, manager, body).await;
@@ -564,12 +875,30 @@ impl Handovers {
         caller: CallContext,
         deadline: Deadline,
         expected: Option<&SessionId>,
+        rows: Option<broadcast::Receiver<SessionEvent>>,
     ) -> Result<Admitted, MethodError> {
         self.clearer.available().await?;
+        // Asked first: its capture is paced, and what is read below must not
+        // go stale meanwhile.
+        match self.clearer.clear_veto(&p.agent).await {
+            // The clear would only wait for this: no save turn is spent on it.
+            Ok(Some(reason)) => {
+                return Err(refused(format!(
+                    "agent {} was not handed over: {reason}; no save request was sent",
+                    p.agent
+                )))
+            }
+            Ok(None) => {}
+            // A screen that was not read refuses nothing here: the clear asks again.
+            Err(error) => {
+                tracing::debug!(agent = %p.agent, %error, "Handover admission did not read the screen");
+            }
+        }
         // Subscribed before anything is read or sent: what follows is an
         // event, and what is read below is what was there before.
         let committed = self.org.committed.subscribe();
-        let rows = self.registry.subscribe();
+        // The watcher subscribes at the look, before admission can wait.
+        let rows = rows.unwrap_or_else(|| self.registry.subscribe());
         let state = self.org.snapshot().await.map_err(AgentError::from)?;
         let agent = state
             .agent(&p.agent)
@@ -598,13 +927,29 @@ impl Handovers {
             .from_pane
             .as_ref()
             .is_some_and(|pane| agent.pane.as_deref() == Some(pane.0.as_str()));
+        if p.respawn && own {
+            return Err(refused(format!(
+                "cannot respawn {} from its own pane; run it from another pane; nothing was queued or killed",
+                p.agent
+            )));
+        }
         let manager = manager_address(&agent.id, agent.role.as_ref()).unwrap_or(Address::Owner);
         let running = Running::claim(&self.running, &p.agent)?;
-        let before = self.stat(&memory).await?;
         let request = save_request(&p.agent, &memory);
-        let open = open_save_request(&state, &request);
-        let pane = agent.pane.clone();
-        let context_before = if expected.is_none() {
+        let action = past_action(p.respawn);
+        let open = open_save_request(&state, &request).map_err(|id| {
+            refused(format!(
+                "an earlier handover request {id} (older wording or another memory path) is still waiting for {}; \
+                 let the seat answer it and end its turn, then run handover again; \
+                 nothing was queued or {action}",
+                p.agent
+            ))
+        })?;
+        let automatic = expected.is_some();
+        let mut facts = SaveFacts::default();
+        let context_before = if automatic {
+            None
+        } else {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 self.registry.get_session(session.clone()),
@@ -612,37 +957,21 @@ impl Handovers {
             .await
             .ok()
             .flatten()
-            .map(|row| row.context_percentage)
+            .map(|row| {
+                facts.status(row.status);
+                row.context_percentage
+            })
             .filter(|share| share.is_finite() && *share > 0.)
-        } else {
-            None
         };
+        let before = self.stat(&memory).await?;
+        let pane = agent.pane.clone();
         let service = self.clone();
         // Unpolled until a retained owner exists: caller loss cannot land
         // between a queued request and ownership of the remaining work.
         let job = Box::pin(async move {
             let message_id = match open {
                 Some(open) => open,
-                None => service
-                    .execute(OrgCommand::SendMessage(request))
-                    .await
-                    .and_then(|sent| {
-                        sent.first()
-                            .map(|event| MessageId::new(event.seq))
-                            .ok_or_else(|| {
-                                AgentError::Internal("the save request committed no event".into())
-                                    .into()
-                            })
-                    })
-                    .map_err(|mut error| {
-                        error.0.message = format!(
-                            "could not confirm the save request for {}: {}; a request may be \
-                             queued or already delivered; nothing was cleared; inspect \
-                             `atm inbox --for {}` before retrying",
-                            p.agent, error.0.message, p.agent
-                        );
-                        error
-                    })?,
+                None => service.queue_save(request, &session, action).await?,
             };
             service
                 .execute(OrgCommand::SaveRequested {
@@ -654,24 +983,31 @@ impl Handovers {
                     error.0.message = format!(
                         "the save request {message_id} for {} exists, but its handover record was \
                      not confirmed: {}; the request may be queued or already delivered; \
-                     nothing was cleared; inspect `atm inbox --for {} --id {message_id}`; \
+                     nothing was {action}; inspect `atm inbox --for {} --id {message_id}`; \
                      a later handover reuses it while queued or delivering; \
                      `atm wake give-up {message_id}` cancels an undelivered request",
                         p.agent, error.0.message, p.agent
                     );
                     error
                 })?;
-            let mut facts = SaveFacts::default();
-            if let Some(row) = service.registry.get_session(session.clone()).await {
-                facts.status(row.status);
+            // The watcher has its own pre-admission row subscription; keep
+            // its initial status read on the retained side of the audit.
+            if automatic {
+                if let Some(row) = service.registry.get_session(session.clone()).await {
+                    facts.status(row.status);
+                }
             }
             Ok(Job {
                 service,
+                respawn: p.respawn.then_some((caller, p.caller_server)),
+                action,
                 agent: p.agent,
                 pane,
                 session,
                 memory,
                 before,
+                baseline_stale: false,
+                last_attempt: None,
                 message_id,
                 deadline,
                 seconds: p.timeout_ms / 1000,
@@ -679,9 +1015,10 @@ impl Handovers {
                 rows,
                 facts,
                 needs_input: false,
+                last_update: None,
+                changes: 0,
                 context_before,
                 saved_confirmed: false,
-                retry_expired: false,
                 completion: None,
                 _running: running,
             })
@@ -697,6 +1034,8 @@ pub(super) enum NoteOrigin {
     Automatic {
         why: String,
         idle_share: Option<f64>,
+        /// Which of its session's [`ATTEMPTS`] this is.
+        attempt: u32,
     },
 }
 
@@ -707,12 +1046,30 @@ impl NoteOrigin {
                 Some(share) => format!("handover of {agent} (context {share:.0}%)"),
                 None => format!("handover of {agent}"),
             },
-            Self::Automatic { why, idle_share } => match idle_share {
+            Self::Automatic {
+                why, idle_share, ..
+            } => match idle_share {
                 Some(share) => {
                     format!("automatic handover of {agent} ({why}; context {share:.0}%)")
                 }
                 None => format!("automatic handover of {agent} ({why})"),
             },
+        }
+    }
+
+    /// What a failure's note ends with: for the daemon's own handover, which
+    /// attempt it was, and whether the daemon tries again.
+    fn after_failure(&self, agent: &AgentId) -> String {
+        match self {
+            Self::Command => String::new(),
+            Self::Automatic { attempt, .. } if *attempt < ATTEMPTS => format!(
+                " Attempt {attempt} of {ATTEMPTS}; if a handover is still due, atm tries again \
+                 at its next turn end, or after a minute if it stays idle."
+            ),
+            Self::Automatic { attempt, .. } => format!(
+                " Attempt {attempt} of {ATTEMPTS}. Nothing more is tried automatically in this \
+                 session. By hand: atm agent handover {agent}"
+            ),
         }
     }
 }
@@ -729,12 +1086,17 @@ pub(super) struct Admitted {
 /// One handover from its save request on.
 pub(super) struct Job {
     service: Handovers,
+    respawn: Option<(CallContext, Option<String>)>,
+    action: &'static str,
     agent: AgentId,
     pane: Option<String>,
     /// The session that was asked to save.
     session: SessionId,
     memory: PathBuf,
     before: Option<Fingerprint>,
+    /// An earlier turn could have written since `before` was sampled.
+    baseline_stale: bool,
+    last_attempt: Option<u32>,
     pub(super) message_id: MessageId,
     deadline: Deadline,
     seconds: u64,
@@ -743,16 +1105,20 @@ pub(super) struct Job {
     facts: SaveFacts,
     /// The session's last status was "needs input": a dialog holds the turn.
     needs_input: bool,
+    /// A retry needs a newer turn end than the last update seen during the save.
+    last_update: Option<u64>,
+    /// Moves whenever the session turns idle or stops being idle, and when
+    /// registry events were lost: a file read across a move is an old one.
+    changes: u64,
     context_before: Option<f64>,
     saved_confirmed: bool,
-    retry_expired: bool,
     completion: Option<ClearOutcome>,
     _running: Running,
 }
 
 impl Job {
     pub(super) async fn run(&mut self) -> Result<HandoverResult, MethodError> {
-        self.saved().await?;
+        let memory = self.saved().await?;
         let saved = self
             .service
             .execute(OrgCommand::Saved {
@@ -765,14 +1131,47 @@ impl Job {
             .ok_or_else(|| AgentError::Internal("the saved audit committed no event".into()))?
             .seq;
         self.saved_confirmed = true;
-        let cleared = self.clear_saved(saved_seq).await?;
-        let session_id = cleared.result.session_id.clone();
-        self.completion = Some(cleared);
+        let target =
+            SavedSeat {
+                agent: self.agent.clone(),
+                pane: PaneId::parse(self.pane.clone().ok_or_else(|| {
+                    AgentError::Refused(format!("agent {} has no pane", self.agent))
+                })?)
+                .map_err(AgentError::from)?,
+                session: self.session.clone(),
+                memory: memory_check(
+                    self.service.files.clone(),
+                    self.memory.clone(),
+                    memory,
+                    self.action,
+                ),
+                action: self.action,
+            };
+        let (state, pane, ready) = match self.respawn.take() {
+            Some((caller, server)) => {
+                let since = self.rows.resubscribe();
+                self.drain_clear_rows(&target)?;
+                let (pane, ready) = self
+                    .service
+                    .clearer
+                    .respawn_saved(target, since, caller, server)
+                    .await?;
+                (HandoverState::Respawned, Some(pane), ready)
+            }
+            None => (
+                HandoverState::Cleared,
+                None,
+                self.clear_saved(saved_seq, target).await?,
+            ),
+        };
+        let session_id = ready.result.session_id.clone();
+        self.completion = Some(ready);
         Ok(HandoverResult {
             agent_id: self.agent.clone(),
             message_id: self.message_id,
-            state: HandoverState::Cleared,
+            state,
             session_id,
+            pane,
         })
     }
 
@@ -821,37 +1220,43 @@ impl Job {
         }
     }
 
-    async fn clear_saved(&mut self, saved_seq: u64) -> Result<ClearOutcome, MethodError> {
-        let target =
-            SavedSeat {
-                agent: self.agent.clone(),
-                pane: PaneId::parse(self.pane.clone().ok_or_else(|| {
-                    AgentError::Refused(format!("agent {} has no pane", self.agent))
-                })?)
-                .map_err(AgentError::from)?,
-                session: self.session.clone(),
-            };
+    async fn clear_saved(
+        &mut self,
+        saved_seq: u64,
+        target: SavedSeat,
+    ) -> Result<ClearOutcome, MethodError> {
         let clearer = self.service.clearer.clone();
         let _reset = ClearWait {
             clearer: clearer.as_ref(),
             target: &target,
         };
-        let finish_by = Instant::now() + CLEAR_TIMEOUT;
+        let wait_until = Instant::now() + CLEAR_WAIT;
         let mut cutoff = None;
         let mut last = "the editor is not empty and idle";
+        let mut logged = None;
         let mut delay = FIRST_BACKOFF;
         loop {
-            match clearer.clear(target.clone(), cutoff, finish_by).await? {
+            let finish_by = Instant::now() + CLEAR_TIMEOUT;
+            // The attempt's fence reads from here on; what came before it,
+            // back to the save, is read now. Nothing falls between the two.
+            let since = self.rows.resubscribe();
+            self.drain_clear_rows(&target)?;
+            match clearer
+                .clear(target.clone(), since, cutoff, finish_by)
+                .await?
+            {
                 ClearAttempt::Cleared(result) => return Ok(result),
                 ClearAttempt::Expired => break,
                 ClearAttempt::Blocked(reason) => last = reason,
             }
             let now = Instant::now();
-            let at = *cutoff.get_or_insert_with(|| {
-                tracing::debug!(agent=%target.agent, pane=%target.pane, session=%target.session,
+            let at = *cutoff.get_or_insert(wait_until);
+            // Every change of the reason, so the log shows what held a clear
+            // and for how long.
+            if logged.replace(last) != Some(last) {
+                tracing::info!(agent=%target.agent, pane=%target.pane, session=%target.session,
                     save=%self.message_id, refusal=last, "Handover clear waiting");
-                (now + CLEAR_RETRY).min(finish_by)
-            });
+            }
             clearer.clear_wait(
                 &target,
                 Some(format!(
@@ -874,7 +1279,6 @@ impl Job {
             }
             delay = (delay * 2).min(MAX_BACKOFF);
         }
-        self.retry_expired = true;
         Err(retry_expired(&target, last).into())
     }
 
@@ -901,11 +1305,13 @@ impl Job {
                 row = self.rows.recv() => match row {
                     Ok(row) if target.row_wake(&row)? => false,
                     Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => true,
+                    // What was lost may have been a whole turn of the seat.
+                    Err(broadcast::error::RecvError::Lagged(_)) => return Err(target.unproven()),
                     Err(error) => return Err(AgentError::Unavailable(format!("session registry evidence: {error}"))),
                 },
             };
-            if !lagged && !self.drain_clear_rows(target)? {
+            // The next attempt reads the rest of the registry's events.
+            if !lagged {
                 return Ok(Instant::now() < cutoff);
             }
             match tokio::time::timeout_at(cutoff, self.reread_saved_seat(target, saved_seq)).await {
@@ -915,16 +1321,20 @@ impl Job {
         }
     }
 
-    fn drain_clear_rows(&mut self, target: &SavedSeat) -> Result<bool, AgentError> {
+    /// Everything the registry reported since the save, up to now: the seat
+    /// is unchanged and its session did no work.
+    fn drain_clear_rows(&mut self, target: &SavedSeat) -> Result<(), AgentError> {
         // Coalesce only after inspecting the backlog, including when the
-        // timer won. A move or removal still matters if the row came back.
+        // timer won. A move, a removal or a turn still matters if the idle
+        // row came back.
         for _ in 0..=self.rows.len() {
             match self.rows.try_recv() {
                 Ok(row) => {
                     target.row_wake(&row)?;
                 }
                 Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => return Ok(true),
+                // What was lost may have been a whole turn of the seat.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => return Err(target.unproven()),
                 Err(error) => {
                     return Err(AgentError::Unavailable(format!(
                         "session registry evidence: {error}"
@@ -932,13 +1342,12 @@ impl Job {
                 }
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    /// A committed lifecycle change still counts if the saved tuple came back.
-    /// A registry-only disappearance and restoration of the same id and pane,
-    /// with both notices lost and no org transition, cannot be reconstructed.
-    /// The current row may then proceed to the usual reserved clear checks.
+    /// After lost notifications of committed events: the journal replays
+    /// them, and a committed lifecycle change still counts if the saved tuple
+    /// came back. Lost registry events cannot be replayed; they end the job.
     async fn reread_saved_seat(&mut self, seat: &SavedSeat, saved: u64) -> Result<(), AgentError> {
         let registry = &self.service.registry;
         let rows = registry.pane_sessions(seat.pane.as_str()).await;
@@ -967,22 +1376,55 @@ impl Job {
     }
 
     /// Returns once the save turn has ended with the memory file changed.
-    async fn saved(&mut self) -> Result<(), MethodError> {
+    async fn saved(&mut self) -> Result<Fingerprint, MethodError> {
         // The request may have been delivered before this task looked.
         self.refresh().await?;
         loop {
             if self.facts.delivered && self.facts.idle {
-                let after = self.service.stat(&self.memory).await?;
-                match save_progress(self.facts, changed(self.before.as_ref(), after.as_ref())) {
-                    SaveProgress::Saved => return Ok(()),
-                    SaveProgress::Unchanged => {
-                        return Err(refused(format!(
-                            "{} ended its save turn and {} did not change; nothing was cleared",
-                            self.agent,
-                            self.memory.display()
-                        )))
+                let sampled_at = self.changes;
+                let after = tokio::select! {
+                    biased;
+                    after = self.service.stat(&self.memory) => after,
+                    () = &mut self.deadline => Err(self.timed_out()),
+                }
+                .map_err(|error| self.unobserved(error))?;
+                #[cfg(test)]
+                super::agent_handover_tests::sampled(&self.memory).await;
+                // Reading the file took time. Judge it with the status as it
+                // is now: an idle from before the save turn's start must not
+                // pass for its end, nor that start for work after the save.
+                self.read_rows().await?;
+                if self.changes != sampled_at {
+                    // The session moved on meanwhile, so the file as it was
+                    // read is older than a status it would be judged with:
+                    // read it again only while there is still time. A
+                    // settled sample, unlike this one, wins at the deadline.
+                    tokio::select! {
+                        biased;
+                        () = &mut self.deadline => return Err(self.timed_out()),
+                        () = std::future::ready(()) => {}
                     }
-                    SaveProgress::Wait => {}
+                    continue;
+                }
+                let progress =
+                    save_progress(self.facts, changed(self.before.as_ref(), after.as_ref()));
+                match (progress, after) {
+                    (SaveProgress::Saved, Some(after)) => return Ok(after),
+                    (SaveProgress::Unchanged, after) => {
+                        let (agent, file, action) =
+                            (&self.agent, self.memory.display(), self.action);
+                        return Err(refused(match after {
+                            Some(_) => format!(
+                                "{agent} ended its save turn and {file} did not change; \
+                                 nothing was {action}"
+                            ),
+                            None => format!(
+                                "{agent} ended its save turn and there is no memory file at \
+                                 {file}; nothing was {action}"
+                            ),
+                        }));
+                    }
+                    _ => {}
                 }
             }
             tokio::select! {
@@ -991,9 +1433,9 @@ impl Job {
                 // must be read before it.
                 biased;
                 row = self.rows.recv() => match row {
-                    Ok(event) => self.row(event)?,
+                    Ok(event) => self.row(event).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => self.reread_row().await,
-                    Err(broadcast::error::RecvError::Closed) => return Err(registry_stopped()),
+                    Err(broadcast::error::RecvError::Closed) => return Err(self.unobserved(registry_stopped())),
                 },
                 event = self.committed.recv() => match event {
                     Ok(event) if !self.concerns(&event) => {}
@@ -1008,6 +1450,8 @@ impl Job {
     }
 
     fn observe(&mut self, status: SessionStatus) {
+        self.baseline_stale |= self.facts.ends_earlier_turn(status);
+        self.changes += u64::from(self.facts.idle != (status == SessionStatus::Idle));
         self.facts.status(status);
         self.needs_input = status == SessionStatus::AttentionNeeded;
     }
@@ -1022,16 +1466,20 @@ impl Job {
     }
 
     /// One registry event: this session's status, or its end.
-    fn row(&mut self, event: SessionEvent) -> Result<(), MethodError> {
+    async fn row(&mut self, event: SessionEvent) -> Result<(), MethodError> {
         match event {
-            SessionEvent::Updated { session } if session.id == self.session => {
+            SessionEvent::Updated { session, sequence } if session.id == self.session => {
+                self.last_update = Some(sequence);
                 self.observe(session.status);
             }
             SessionEvent::Removed { session_id, .. } if session_id == self.session => {
-                return Err(refused(format!(
-                    "{}'s session ended before it had saved; nothing was cleared",
-                    self.agent
-                )));
+                self.last_update = None;
+                return self
+                    .refuse_stale(format!(
+                        "{}'s session ended before it had saved; nothing was {}",
+                        self.agent, self.action
+                    ))
+                    .await;
             }
             _ => {}
         }
@@ -1040,9 +1488,26 @@ impl Job {
 
     /// After missed registry events: the session's row as it is now.
     async fn reread_row(&mut self) {
+        self.baseline_stale |= !self.facts.delivered;
+        self.last_update = None;
+        self.changes += 1;
         let row = self.service.registry.get_session(self.session.clone());
         if let Some(row) = row.await {
             self.observe(row.status);
+        }
+    }
+
+    /// Every registry event that is already there.
+    async fn read_rows(&mut self) -> Result<(), MethodError> {
+        loop {
+            match self.rows.try_recv() {
+                Ok(event) => self.row(event).await?,
+                Err(broadcast::error::TryRecvError::Empty) => return Ok(()),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => self.reread_row().await,
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    return Err(self.unobserved(registry_stopped()))
+                }
+            }
         }
     }
 
@@ -1060,40 +1525,72 @@ impl Job {
             .org
             .snapshot()
             .await
-            .map_err(AgentError::from)?;
-        loop {
-            match self.rows.try_recv() {
-                Ok(event) => self.row(event)?,
-                Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => self.reread_row().await,
-                Err(broadcast::error::TryRecvError::Closed) => return Err(registry_stopped()),
-            }
-        }
+            .map_err(|error| self.unobserved(AgentError::from(error).into()))?;
+        self.read_rows().await?;
         let message = state.message(&self.message_id).ok_or_else(|| {
             AgentError::Internal(format!("save request {} was not found", self.message_id))
         })?;
+        let attempt = message.last_attempt.as_ref().map(|last| last.attempt);
+        if self.last_attempt != attempt {
+            // A stale non-idle row can receive a paste without ever reporting
+            // the previous turn's end. Judge each attempt only once.
+            self.baseline_stale |= !self.facts.delivered && !self.facts.idle;
+            self.last_attempt = attempt;
+        }
         match message.status {
-            DeliveryStatus::Delivered if !self.facts.delivered => self.facts.mark_delivered(),
+            DeliveryStatus::Delivered if !self.facts.delivered => {
+                if self.baseline_stale {
+                    self.before = self
+                        .service
+                        .stat(&self.memory)
+                        .await
+                        .map_err(|error| self.unobserved(error))?;
+                    #[cfg(test)]
+                    super::agent_handover_tests::sampled(&self.memory).await;
+                }
+                self.facts.mark_delivered();
+            }
             DeliveryStatus::Failed => {
                 return Err(refused(format!(
-                    "the save request {} could not be delivered to {}: {}; nothing was cleared",
+                    "the save request {} could not be delivered to {}: {}; nothing was {}",
                     self.message_id,
                     self.agent,
-                    message.failure.as_deref().unwrap_or("no reason recorded")
+                    message.failure.as_deref().unwrap_or("no reason recorded"),
+                    self.action
                 )))
             }
             _ => {}
         }
-        let still = state.agent(&self.agent).filter(|agent| {
-            agent.status == AgentStatus::Ready && agent.session_id.as_ref() == Some(&self.session)
-        });
-        if still.is_none() {
-            return Err(refused(format!(
-                "{} is no longer ready in the session it was asked to save in; nothing was cleared",
-                self.agent
-            )));
+        if !ready_in(&state, &self.agent, &self.session) {
+            return self
+                .refuse_stale(format!(
+                    "{} is no longer ready in the session it was asked to save in; nothing was {}",
+                    self.agent, self.action
+                ))
+                .await;
         }
         Ok(())
+    }
+
+    /// This job's session is gone or no longer ready. Unlike a timeout,
+    /// leaving the request queued could spend a save turn in another session.
+    async fn refuse_stale(&mut self, reason: String) -> Result<(), MethodError> {
+        if !self.facts.delivered {
+            self.service
+                .execute(fail_save_request(
+                    self.message_id,
+                    "superseded: the seat is no longer ready in its original session",
+                ))
+                .await?;
+        }
+        Err(refused(reason))
+    }
+
+    /// A failed observation did not drain the registry. An unread turn end
+    /// could be the save's own, so only the minute may unlock this retry.
+    fn unobserved(&mut self, error: MethodError) -> MethodError {
+        self.last_update = None;
+        error
     }
 
     fn timed_out(&self) -> MethodError {
@@ -1118,7 +1615,7 @@ impl Job {
         };
         MethodError::new(
             error_code::TIMEOUT,
-            format!("{reason}; nothing was cleared"),
+            format!("{reason}; nothing was {}", self.action),
         )
     }
 }

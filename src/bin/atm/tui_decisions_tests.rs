@@ -1105,21 +1105,55 @@ mod real_daemon {
                 };
                 review_input(app, work, owner, input, now); kind.into()
             }
-            event = rig._events.recv() => {
-                let Event::Control(notice) = event.unwrap() else { return "session.event".into() };
-                let kind = match &notice {
-                    ControlNotice::Event(DaemonMessage::Event {kind, ..}) => kind.clone(),
-                    _ => "control.notice".into(),
-                };
-                owner.notice(&notice);
-                let input = match notice {
-                    ControlNotice::Capabilities {methods, ..} => Some(WorkInput::Capabilities {methods, watch: true}),
-                    ControlNotice::Event(DaemonMessage::Event {seq, kind, ..}) => Some(WorkInput::WatchEvent {seq, kind}),
-                    ControlNotice::WatchFailed(error) => panic!("unexpected watch failure: {error:?}"),
-                    _ => None,
-                };
-                if let Some(input) = input { review_input(app, work, owner, input, now); }
-                kind
+            event = rig._events.recv() => review_event(app, work, owner, event.unwrap(), now),
+        }
+    }
+    fn review_event(
+        app: &mut App,
+        work: &mut WorkController,
+        owner: &mut DecisionController,
+        event: Event,
+        now: u64,
+    ) -> String {
+        let Event::Control(notice) = event else {
+            return "session.event".into();
+        };
+        let kind = match &notice {
+            ControlNotice::Event(DaemonMessage::Event { kind, .. }) => kind.clone(),
+            _ => "control.notice".into(),
+        };
+        owner.notice(&notice);
+        let input = match notice {
+            ControlNotice::Capabilities { methods, .. } => Some(WorkInput::Capabilities {
+                methods,
+                watch: true,
+            }),
+            ControlNotice::Event(DaemonMessage::Event { seq, kind, .. }) => {
+                Some(WorkInput::WatchEvent { seq, kind })
+            }
+            ControlNotice::WatchFailed(error) => panic!("unexpected watch failure: {error:?}"),
+            _ => None,
+        };
+        if let Some(input) = input {
+            review_input(app, work, owner, input, now);
+        }
+        kind
+    }
+    // Awaits one event from the watch alone; replies stay queued until it arrives.
+    // Applying a decision snapshot re-watches from its cursor, so a read served after
+    // the commit covers the event and rightly drops it if it is still in flight.
+    async fn review_until(
+        rig: &mut ServerRig,
+        app: &mut App,
+        work: &mut WorkController,
+        owner: &mut DecisionController,
+        now: u64,
+        kind: &str,
+    ) {
+        loop {
+            let event = guarded(rig._events.recv()).await.unwrap();
+            if review_event(app, work, owner, event, now) == kind {
+                break;
             }
         }
     }
@@ -1343,13 +1377,15 @@ mod real_daemon {
             ))
             .await
             .unwrap();
-            loop {
-                if guarded(review_step(rig, &mut app, &mut work, &mut owner, 15)).await
-                    == "decision.resolved"
-                {
-                    break;
-                }
-            }
+            review_until(
+                rig,
+                &mut app,
+                &mut work,
+                &mut owner,
+                15,
+                "decision.resolved",
+            )
+            .await;
             while !review_popup_ready(&mut owner, DecisionStatus::Resolved) {
                 guarded(review_step(rig, &mut app, &mut work, &mut owner, 15)).await;
             }
@@ -1368,13 +1404,7 @@ mod real_daemon {
             ))
             .await
             .unwrap();
-            loop {
-                if guarded(review_step(rig, &mut app, &mut work, &mut owner, 15)).await
-                    == "agent.down"
-                {
-                    break;
-                }
-            }
+            review_until(rig, &mut app, &mut work, &mut owner, 15, "agent.down").await;
             while app.work.org().unwrap().seq.unwrap() <= old_seq {
                 guarded(review_step(rig, &mut app, &mut work, &mut owner, 15)).await;
             }

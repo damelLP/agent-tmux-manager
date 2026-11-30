@@ -30,7 +30,12 @@ const current = page=>dom(page,'#app[data-phase="live"]');
 const note = (page,selector,text) => dom(page,`${selector} article`,text);
 function calls(method) {return server.frames.filter(f=>f.method===method).map(f=>f.params);}
 const choose=(scope,name)=>scope.getByRole('button',{name,exact:true});
-const findCard=(page,id)=>page.locator(`#cards [data-key="${id}"]`);
+const inlinePost=id=>`#posts article[data-post-id="${id}"]`;
+async function decisionNotice(page,id) {
+  // A saved projection is written after the live decision list has been applied.
+  await page.waitForFunction(id=>JSON.parse(localStorage.getItem('atm-chat-display-1')??'null')?.decisions.some(q=>q.id===id&&q.post_id),id);
+  await page.evaluate(id=>navigator.serviceWorker.dispatchEvent(new MessageEvent('message',{data:{notice:`d=${id}`}})),id);
+}
 const modal=page=>page.getByRole('dialog');
 const closed=page=>dom(page,'dialog:not([open])');
 const actionTrigger=row=>choose(row,'Message actions');
@@ -39,7 +44,7 @@ async function messageActions(page,row) {await actionTrigger(row).press('Enter')
 const pane = page=>page.locator('#app').getAttribute('data-pane');
 const depth = page=>page.evaluate(()=>history.state?.depth);
 async function home(page) {
-  assert.equal(await pane(page),'home','ordinary reload must start at Home');
+  assert.equal(await pane(page),'home','expected Home');
   await page.evaluate(()=>history.state?.depth===0 || new Promise(resolve=>addEventListener('popstate',()=>resolve(true),{once:true})));
   assert.equal(await depth(page),0,'Home belongs at the bottom of the app history');
 }
@@ -114,21 +119,23 @@ async function historySmoke() {
     }
     await page.goBack();
     const linked=server.fake.inject('demo','Same-channel linked question',{kind:'question'});
-    const card=server.fake.ask('Open in the current channel',false,{channel:'demo',post_id:linked.id});
-    const open=findCard(page,card).getByRole('button',{name:'Open conversation'});
-    await open.waitFor();
+    const decision=server.fake.ask('Open in the current channel',false,{channel:'demo',post_id:linked.id});
+    await dom(page,`${inlinePost(linked.id)} .opts`);
     const beforeLink=await interior(page,'channel-log',anchor,true);
-    await open.click();await dom(page,`#posts [data-post-id="${linked.id}"][data-focus=true]`);
+    await decisionNotice(page,decision);await dom(page,`${inlinePost(linked.id)}[data-focus=true]`);
     assert.equal(await depth(page),2,'same-channel Open is an entry with its own anchor');
     await page.goBack();await frame(page);
     assert.equal(await pane(page),'channel');
     assert.ok(Math.abs(await interior(page,'channel-log',anchor)-beforeLink)<=2,'Back lost the pre-link anchor');
     await activation(page,openThread);await note(page,'#thread-log','Thread reply 70.');
-    await page.reload();await current(page);await home(page);
-    await page.goForward();await home(page);
-    await page.goBack();assert.equal(page.url(),prior,'reload must not leave old views in the Back path');
+    await page.reload();await current(page);await note(page,'#thread-log','Thread reply 70.');
+    assert.equal(await pane(page),'thread');assert.equal(await depth(page),2);
+    await page.goBack();assert.equal(await pane(page),'channel');
+    await page.goBack();await home(page);
+    await page.goBack();assert.equal(page.url(),prior,'Back from Home leaves after a reload');
     await page.goForward();await current(page);await home(page);
-    await demo.tap();
+    // Settings still rewinds on regular reload; freeze that path to exercise queued taps.
+    await page.locator('#open-settings').tap();
     await page.addInitScript(()=>{
       const go=history.go.bind(history);
       history.go=steps=>{window.finishRewind=()=>go(steps);};
@@ -496,27 +503,31 @@ async function fineThreadAction() {
 }
 
 async function chat(page) {
+  const question=(title,taken)=>{
+    const {id:post}=server.fake.inject('demo',title,{kind:'question'});
+    return {post,id:server.fake.ask(title,taken,{channel:'demo',post_id:post})};
+  };
+  const pending=question('Which linked sample should we use?',false), provisional=question('Confirm the linked provisional sample?',true);
   await page.goto(server.origin);
   assert.equal(await page.locator('#app').count(),1,'built app shell is missing');
   await current(page); await frame(page);
   assert.equal(await page.locator('#app').getAttribute('data-pane'),'home');
   assert.equal(calls('channel.seen').length,0,'hidden initial log must not mark anything read');
-  const sections=await page.locator('#channels h2').allTextContents();
-  assert.deepEqual(sections,['Chief of staff','Leads','Channels','Direct messages']);
-  assert.equal(await page.locator('#cards .open').count(),0);
-  const titled = title => page.locator('#cards article',{hasText:title});
-  const pending=titled('Which sample should we use?'), provisional=titled('Confirm the provisional sample?');
-  const [pendingId,provisionalId]=await Promise.all([pending,provisional].map(q=>q.getAttribute('data-key')));
-  assert.deepEqual(await provisional.locator('button').allTextContents(),['Keep First sample','Overrule: Second sample']);
-  assert.equal(await pending.getByRole('button',{name:'Withdraw',exact:true}).count(),1);
-  await pending.getByRole('button',{name:'Second sample',exact:true}).click();
-  await dom(page,'#needs-title','(1)');
-  await provisional.getByRole('button',{name:'Keep First sample',exact:true}).click();
-  await dom(page,'#needs .empty','Nothing needs you right now.');
-  const answers=[{id:pendingId,option:'Second sample'},{id:provisionalId,option:'First sample'}];
+  assert.equal(await page.locator('#channels h2').count(),0);
+  assert.deepEqual(await page.locator('#channels button[data-channel]:visible').evaluateAll(rows=>rows.map(row=>row.dataset.channel)),
+    ['demo','owner+system','demo/lead+owner','demo/chief+owner']);
+  assert.equal(await page.getByRole('heading',{name:/Needs you/}).count(),0);
+  await page.locator('#channels button[data-channel="demo"]').click();
+  const pendingRow=page.locator(inlinePost(pending.post)), provisionalRow=page.locator(inlinePost(provisional.post));
+  assert.deepEqual(await provisionalRow.locator('.opts button').allTextContents(),['Keep First sample','Overrule: Second sample']);
+  assert.equal(await choose(pendingRow,'Withdraw').count(),1);
+  await choose(pendingRow,'Second sample').click();
+  await dom(page,`${inlinePost(pending.post)}:not(:has(.opts))`);
+  await choose(provisionalRow,'Keep First sample').click();
+  await dom(page,`${inlinePost(provisional.post)}:not(:has(.opts))`);
+  const answers=[{id:pending.id,option:'Second sample'},{id:provisional.id,option:'First sample'}];
   assert.deepEqual(calls('decision.resolve'),answers);
   assert.equal(calls('channel.post').length,0);
-  await page.locator('#channels button[data-channel="demo"]').click();
   await note(page,'#channel-log','Literal <b>sample</b>');
   await page.locator('#older').click();
   await note(page,'#channel-log','Build notes: sample thread');
@@ -582,11 +593,9 @@ async function chat(page) {
       return {same:textarea===window.smokeDraft&&log===window.smokeLog,text:textarea.value,caret:[textarea.selectionStart,textarea.selectionEnd],
         panes:[...document.querySelectorAll('#app > .pane')].filter(e=>e.getBoundingClientRect().width>0).length,
         row:offset(log,replyId), channel:chan.getBoundingClientRect().height ? offset(chan,channelId) : null,
-        bounds:[chan.scrollTop,chan.scrollHeight,chan.clientHeight],
-        needs:document.querySelector('#needs').parentElement.id, overflow:document.documentElement.scrollWidth>innerWidth};
+        bounds:[chan.scrollTop,chan.scrollHeight,chan.clientHeight],overflow:document.documentElement.scrollWidth>innerWidth};
     },[replyId,channelId]);
-    assert.equal(view.panes,[1,2,3,4,1][i]);
-    assert.equal(view.needs,width>=2200?'needs-wide':'needs-home');
+    assert.equal(view.panes,[1,2,3,3,1][i]);
     assert.equal(view.same,true); assert.equal(view.text,'Draft survives folding'); assert.deepEqual(view.caret,[4,10]);
     assert.ok(Math.abs(view.row-anchor)<=2,`thread anchor changed at ${width}: ${anchor} → ${view.row}`);
     if(view.channel!==null) assert.ok(Math.abs(view.channel-channelAnchor)<=2,`channel anchor changed at ${width}: ${channelAnchor} → ${view.channel}; top/extent/view ${view.bounds}`);
@@ -607,7 +616,7 @@ async function chat(page) {
   assert.equal(await page.locator('#channel-log article',{hasText:'A post committed while disconnected.'}).count(),1);
   assert.equal(await ta.inputValue(),'Draft survives folding');
   assert.equal(calls('channel.post').length,1);
-  console.log('chat smoke: 412/840/1897/3840 CSS px, unlinked decisions, canonical thread replies, fold draft/caret/anchors, reconnect');
+  console.log('chat smoke: 412/840/1897/3840 CSS px, inline decisions, canonical thread replies, fold draft/caret/anchors, reconnect');
 }
 
 async function decisionActions() {
@@ -617,11 +626,11 @@ async function decisionActions() {
       const page=await context.newPage();await online(context,page);
       const root=server.fake.inject('demo',`Linked overrule ${width}`,{kind:'question'});
       const id=server.fake.ask(`Linked overrule ${width}`,true,{channel:'demo',post_id:root.id});
-      const pending=server.fake.ask(`Pending withdrawal ${width}`,false);
+      const pendingPost=server.fake.inject('demo',`Pending withdrawal ${width}`,{kind:'question'});
+      const pending=server.fake.ask(pendingPost.body,false,{channel:'demo',post_id:pendingPost.id});
       await page.goto(server.origin);await current(page);
-      const linked=findCard(page,id), outer=choose(linked,'Overrule: Second sample');
-      const post=page.locator(`#posts [data-post-id="${root.id}"]`);
-      await choose(linked,'Open conversation').click();await dom(page,`#posts [data-post-id="${root.id}"][data-focus=true]`);
+      const post=page.locator(inlinePost(root.id));
+      await page.locator('#channels [data-channel="demo"]').click();
       const at=calls('decision.resolve').length, posts=calls('channel.post').length;
       const over=choose(post,'Overrule: Second sample');
       if(touch) await over.tap(); else await over.press('Enter');
@@ -632,81 +641,38 @@ async function decisionActions() {
       assert.equal(await page.locator('#decision-title').textContent(),'');
       assert.equal(await over.evaluate(b=>b===document.activeElement),true);
       await over.click();await choose(modal(page),'Confirm overrule').click();
-      await dom(page,`#posts [data-post-id="${root.id}"]:not(:has(.opts))`);
+      await dom(page,`${inlinePost(root.id)}:not(:has(.opts))`);
       assert.deepEqual(calls('decision.resolve').slice(at),[{id,option:'Second sample'}]);
-      assert.equal(calls('channel.post').length,posts);assert.equal(await outer.count(),0);
-      if(touch) await page.locator('#home-back').tap();
-      await choose(findCard(page,pending),'Withdraw').click();
+      assert.equal(calls('channel.post').length,posts);
+      await choose(page.locator(inlinePost(pendingPost.id)),'Withdraw').click();
       const reason=modal(page).getByLabel('Reason (optional)');
       await reason.fill('  Fixture is stale  ');
-      const added=server.fake.ask(`Unrelated option listing ${width}`,false);
-      await dom(page,`#cards [data-key="${added}"]`);assert.equal(await reason.inputValue(),'  Fixture is stale  ');
+      const added=server.fake.inject('demo',`Unrelated option listing ${width}`,{kind:'question'});
+      server.fake.ask(added.body,false,{channel:'demo',post_id:added.id});
+      await dom(page,`${inlinePost(added.id)} .opts`);assert.equal(await reason.inputValue(),'  Fixture is stale  ');
       let receipt;
       server.control.drop=(f,result)=>f.method==='decision.withdraw'&&f.params.id===pending&&!!(receipt=result);
       await choose(modal(page),'Confirm withdrawal').click();
       await dom(page,'#app[data-phase="reconnecting"]');
       assert.equal(receipt.decision.status,'withdrawn');delete server.control.drop;
       await page.evaluate(()=>dispatchEvent(new Event('online')));await current(page);
-      assert.equal(await findCard(page,pending).count(),0);
+      await dom(page,`${inlinePost(pendingPost.id)}:not(:has(.opts))`);
       assert.deepEqual(calls('decision.withdraw').filter(p=>p.id===pending),[{id:pending,reason:'Fixture is stale'}]);
     } finally {delete server.control.drop;await context.close();}
   }
   console.log('decision actions: linked controls, cancel/focus, literal copy, withdrawal result lost and not replayed');
 }
 
-async function decisionBatch() {
-  const context=await browser.newContext({viewport:{width:412,height:915},hasTouch:true});
-  try {
-    const [a,b,c]=['A','B','C'].map(letter=>server.fake.ask(`Bulk fixture ${letter}`,true));
-    const pending=server.fake.ask('Pending control for bulk',false), page=await context.newPage();await online(context,page);
-    const checked=[], held=Promise.withResolvers(), release=Promise.withResolvers();
-    await page.routeWebSocket('**/ws',route=>{
-      const ws=route.connectToServer();let first;
-      route.onMessage(raw=>{
-        const f=JSON.parse(String(raw));
-        if(f.method==='decision.resolve') {
-          checked.push(f.params);
-          if(f.params.id===a) first=f.id;
-          if(f.params.id===b) {route.send(JSON.stringify({type:'response',id:f.id,error:{code:'refused',message:'Fixture refusal'}}));return;}
-        }
-        ws.send(raw);
-      });
-      ws.onMessage(raw=>{
-        const f=JSON.parse(String(raw));
-        if(f.id&&f.id===first&&f.result) {held.resolve();void release.promise.then(()=>route.send(raw));}
-        else route.send(raw);
-      });
-    });
-    await page.goto(server.origin);await current(page);
-    const bulk=choose(page,"Keep all agents' picks (3)");
-    assert.equal(await bulk.count(),1,'Needs you must offer the three eligible picks');
-    await bulk.tap();assert.match(await modal(page).innerText(),/This confirms 3 provisional picks\./);
-    await choose(modal(page),'Cancel').tap();await closed(page);assert.deepEqual(checked,[]);
-    await bulk.tap();await choose(modal(page),'Keep all 3 picks').tap();await held.promise;
-    await dom(page,'#needs','Keeping agents\' picks: 0 of 3 checked.');
-    assert.equal(await choose(findCard(page,pending),'Withdraw').isDisabled(),true);
-    assert.deepEqual(checked,[{id:a,option:'First sample'}]);release.resolve();
-    await dom(page,'#needs','Kept 2 of 3 picks.');
-    assert.deepEqual(checked,[a,b,c].map(id=>({id,option:'First sample'})));
-    assert.equal(await findCard(page,a).count(),0);assert.equal(await findCard(page,c).count(),0);
-    assert.match(await findCard(page,b).innerText(),/Couldn't confirm that answer\./);
-    assert.equal(await findCard(page,pending).count(),1);
-    assert.equal(await choose(page,/^Keep all agents' picks/).count(),0);
-  } finally {await context.close();}
-  console.log('decision batch: 3 serial writes, 2 kept, refusal still open, pending untouched');
-}
-
 const directId='demo/lead+owner';
 const directRoot='We have <b>options</b>   for tomorrow.';
 const directLast='Second direct reply.';
-const directQuote='In reply to demo lead: We have <b>options</b> for tomorrow.';
 async function openDirect(page) {
   await page.locator('#home-back').tap();
   await page.locator(`#channels [data-channel="${directId}"]`).tap();
   await dom(page,'#posts .body',directRoot);
   // On reload Live is the list/Watch/history barrier, not just a row arriving mid-refresh.
-  await page.reload();await current(page);await home(page);
-  await page.locator(`#channels [data-channel="${directId}"]`).tap();
+  await page.reload();await current(page);
+  assert.equal(await pane(page),'channel');assert.equal(await page.evaluate(()=>history.state.view.channel),directId);
 }
 async function workingSmoke(page) {
   server.fake.setActivity('demo/lead','idle'); // Opt this connection into the optional RPC.
@@ -731,15 +697,13 @@ async function workingSmoke(page) {
 async function directChat(page) {
   await page.locator('#thread-back').tap();await openDirect(page);
   assert.deepEqual(await page.locator('#posts .body').allTextContents(),
-    [directRoot,'First direct reply.','An ordinary direct message.',directLast]);
-  assert.deepEqual(await page.locator('#posts .quote').allTextContents(),[directQuote,directQuote]);
-  assert.equal(await page.locator('#posts blockquote b').count(),0);
+    [directRoot,'An ordinary direct message.']);
   const root=page.locator('#posts article').filter({has:page.locator('.body',{hasText:directRoot})});
   const rootId=await root.getAttribute('data-post-id');
-  const sheet=await messageActions(page,page.locator('#posts article',{hasText:directLast}));
-  assert.equal(await choose(sheet,'Reply in thread').count(),0);await page.keyboard.press('Escape');
   await root.getByRole('button',{name:/^2 replies/}).tap();
   await note(page,'#thread-log',directLast);
+  const sheet=await messageActions(page,page.locator('#replies article',{hasText:directLast}));
+  assert.equal(await choose(sheet,'Reply in thread').count(),0);await page.keyboard.press('Escape');
   await page.locator('#thread-form textarea').fill('Separate DM thread draft');
   await page.locator('#thread-back').tap();
   assert.equal(await page.locator('#channel-form textarea').inputValue(),'');
@@ -757,8 +721,8 @@ async function directChat(page) {
   const question=server.fake.inject(linkedChannel,'Older linked question',{kind:'question'});
   for(let i=0;i<51;i++) server.fake.inject(linkedChannel,`Direct buffer ${i}`);
   const id=server.fake.ask('A linked decision',false,{channel:linkedChannel,post_id:question.id});
-  const card=page.locator(`#cards [data-key="${id}"]`), at=calls('channel.history').length;
-  await card.getByRole('button',{name:'Open conversation'}).tap();
+  const at=calls('channel.history').length;
+  await decisionNotice(page,id);
   const target=`#posts [data-post-id="${question.id}"]`;
   await dom(page,`${target}[data-focus=true]`);
   assert.equal(await page.locator(target).evaluate(e=>e===document.activeElement),true);
@@ -768,6 +732,7 @@ async function directChat(page) {
 
 async function sidebar(page) {
   const {second,cross,seatSystem,target}=server.fake.sidebar();
+  await page.locator('#home-back').tap();await home(page);
   await page.reload();await current(page);await home(page);
   const nav=page.locator('#channels'), item=id=>nav.locator(`[data-channel="${id}"]`);
   assert.deepEqual(await nav.locator('summary').allTextContents(),['Behind the scenes · #beta','Behind the scenes · #demo']);
@@ -784,7 +749,7 @@ async function sidebar(page) {
   assert.equal(await page.locator('#channel-readonly').isVisible(),true);
   await page.locator('#home-back').tap();
   const id=server.fake.ask('Linked hidden conversation',false,{channel:seatSystem,post_id:target.id});
-  await page.locator(`#cards [data-key="${id}"]`).getByRole('button',{name:'Open conversation'}).tap();
+  await decisionNotice(page,id);
   await dom(page,`#posts [data-post-id="${target.id}"][data-focus=true]`);
   assert.equal(await page.locator('#channel-readonly').isVisible(),true);
   await page.setViewportSize({width:1897,height:1100});await frame(page);
@@ -850,8 +815,7 @@ async function pwa(context,page) {
   const edited=await editSample(page);
   await context.setOffline(true);server.disconnect();
   await dom(page,'#app[data-phase="offline"]');await page.reload();
-  await dom(page,'#connection-banner:not([hidden])',"You're offline");await home(page);
-  await page.locator('#channels button[data-channel="demo"]').tap();
+  await dom(page,'#connection-banner:not([hidden])',"You're offline");assert.equal(await pane(page),'channel');
   await note(page,'#channel-log','Literal <b>sample</b>');
   assert.equal(await fixturePost(page,edited).locator('.post-status').textContent(),'edited');
   assert.equal(await choose(fixturePost(page,edited),'Edit').count(),0);
@@ -861,7 +825,8 @@ async function pwa(context,page) {
   assert.ok(cached.flat().includes('/index.html'));
   assert.ok(cached.flat().every(path=>path!=='/ws'&&path!=='/health'));
   await page.evaluate(()=>localStorage.clear());await page.reload();
-  await dom(page,'#app[data-phase="offline"]');assert.equal(await page.locator('#channel-log article').count(),0);
+  await dom(page,'#app[data-phase="offline"]');await home(page);
+  assert.equal(await page.locator('#channel-log article').count(),0);
   await context.setOffline(false);
   server.fake.inject('demo','A fresh canonical post after offline reload.');
   await current(page);await note(page,'#channel-log','A fresh canonical post after offline reload.');
@@ -898,24 +863,25 @@ async function pwa(context,page) {
     assert.equal(await page.evaluate(async()=>(await caches.keys()).filter(k=>k.startsWith('atm-chat-shell-')).length),1);
   } finally { rmSync(revision,{recursive:true,force:true}); }
   await openDirect(page);
-  assert.deepEqual(await page.locator('#posts .quote').allTextContents(),[directQuote,directQuote]);
+  assert.equal(await page.locator('#posts .body').filter({hasText:directLast}).count(),0);
   await context.setOffline(true);server.disconnect();
   await dom(page,'#app[data-phase="offline"]');await page.reload();
-  await dom(page,'#app[data-phase="offline"]');await home(page);
-  await page.locator(`#channels [data-channel="${directId}"]`).tap();
-  assert.deepEqual(await page.locator('#posts .quote').allTextContents(),[directQuote,directQuote]);
-  assert.equal(await composerButton(page).isDisabled(),true);
+  await dom(page,'#app[data-phase="offline"][data-pane="channel"]');
+  assert.equal(await page.locator('#posts .body').filter({hasText:directLast}).count(),0);
+  await page.locator('#posts .reply-count').filter({hasText:'2 replies'}).tap();await note(page,'#thread-log',directLast);
+  await page.locator('#thread-back').tap();assert.equal(await composerButton(page).isDisabled(),true);
   await context.setOffline(false);await page.evaluate(()=>dispatchEvent(new Event('online')));await current(page);
   await page.locator('#home-back').tap();
-  const id=server.fake.ask('Identity purge fixture?',false);
-  await dom(page,`#cards [data-key="${id}"]`);
-  await choose(findCard(page,id),'Withdraw').tap();
+  const question=server.fake.inject(directId,'Identity purge fixture?',{kind:'question'});
+  const id=server.fake.ask(question.body,false,{channel:directId,post_id:question.id});
+  await decisionNotice(page,id);
+  await choose(page.locator(inlinePost(question.id)),'Withdraw').tap();
   await modal(page).getByLabel('Reason (optional)').fill('private fixture reason');
   server.control.health='identity';server.control.refusal='identity';server.disconnect();
   await dom(page,'#app[data-phase="identity"]');
   assert.equal(await modal(page).count(),0);
   assert.equal(await page.locator('#decision-input').inputValue(),'');
-  assert.equal(await findCard(page,id).count(),0);
+  assert.equal(await page.locator(inlinePost(question.id)).count(),0);
   assert.equal(calls('decision.withdraw').some(p=>p.id===id),false);
   assert.equal(await page.locator('#posts .quote').count(),0);
   assert.equal(await page.locator('#channel-log article').count(),0);
@@ -949,7 +915,7 @@ try {
   else if(process.argv.includes('--composer-state')) await composerStateSmoke();
   else if(process.argv.includes('--composer-keys')) await composerKeys();
   else if(process.argv.includes('--working')) await workingSmoke(page);
-  else {await chat(page);await fineThreadAction();await directChat(page);await sidebar(page);await decisionActions();await decisionBatch();await historySmoke();await pullSmoke();await composerSmoke();await composerStateSmoke();await composerKeys();await workingSmoke(page);await postMutationSmoke(page);}
+  else {await chat(page);await fineThreadAction();await directChat(page);await sidebar(page);await decisionActions();await historySmoke();await pullSmoke();await composerSmoke();await composerStateSmoke();await composerKeys();await workingSmoke(page);await postMutationSmoke(page);}
   assert.deepEqual(external,[]);
   assert.deepEqual(policyViolations,[]);
   console.log(`Chromium ${browser.version()} loopback only`);

@@ -33,6 +33,19 @@ async function fingerAt(page,target) {
     cancel:()=>send('touchCancel',[]), second:()=>send('touchStart',[finger,{x:x+22,y:y+10,id:2}]),
     drag:options=>touchDrag(cdp,x,y,0,100,options)};
 }
+async function armRendererEvent(locator,type,pointerId) {
+  const event=await locator.evaluateHandle((el,{type,pointerId})=>({done:new Promise(resolve=>{
+    el.addEventListener(type,function received(e) {
+      if(pointerId!==undefined&&e.pointerId!==pointerId) return;
+      el.removeEventListener(type,received);
+      resolve(e.pointerId);
+    });
+  })}),{type,pointerId});
+  return async()=>{
+    try {return await event.evaluate(({done})=>done);}
+    finally {await event.dispose();}
+  };
+}
 const shot=async(page,name)=>{
   if(process.env.ATM_CHAT_TEST_SHOTS) await page.screenshot({path:join(process.env.ATM_CHAT_TEST_SHOTS,`${name}.png`)});
 };
@@ -185,11 +198,22 @@ it('cancels on drag, second finger, cancel, row replacement and view change',()=
   const tick=()=>page.clock.runFor(500);
   const closed=async()=>expect(await actions(page).count()).toBe(0);
   await finger.start();await finger.end();await tick();await closed();
-  await finger.drag({beforeEnd:async()=>{await tick();await closed();}});
-  finger=await fingerAt(page,target); // The real scroll changed which row is under the old coordinates.
+  let scrolled;
+  await finger.drag({beforeEnd:async()=>{
+    await tick();await closed();
+    scrolled=await armRendererEvent(page.locator('#channel-log'),'scrollend');
+  }});
+  // Fling can move the row after touchEnd replies. Measure only once it has stopped.
+  await scrolled();finger=await fingerAt(page,target);
   await finger.start();await finger.second();await tick();await closed();await finger.end();
-  await finger.start();await finger.cancel();await tick();await closed();
-  await finger.start();
+  const startOnTarget=async()=>{
+    const down=await armRendererEvent(target,'pointerdown');
+    await finger.start();return down();
+  };
+  const canceled=await armRendererEvent(target,'pointercancel',await startOnTarget());
+  // A CDP reply can precede the renderer's cancel of this contact.
+  await finger.cancel();await canceled();await tick();await closed();
+  await startOnTarget();
   server.fake.reactAs(item.id,'👀','demo/worker');
   await dom(page,`${postSelector(item.id)} button[aria-label="Eyes, 1"]`);
   await tick();await closed();await finger.end();
@@ -248,11 +272,19 @@ it('leaves link holds and existing selection native, while eligible right-click 
 },mobile));
 
 it('copies current body including literal markup, and announces clipboard denial',()=>withChat(browser,async(page,server)=>{
-  const body='Copy **the body**, not the UI', item=server.fake.inject('demo',body);
+  const body='Copy **the body**, ~~ask @owner about [this](https://example.test/)~~ and `~~code~~`';
+  const item=server.fake.inject('demo',body,{author:'owner',mentions:['owner']});
   await page.context().grantPermissions(['clipboard-read','clipboard-write'],{origin:server.origin});
   await openChannel(page,server);
-  const row=await waitForPost(page,item.id), menu=await openActions(page,row);
-  await button(menu,'Copy text').click();
+  const row=await waitForPost(page,item.id), struck=row.locator('.body s');
+  expect(await struck.allTextContents()).toEqual(['ask @owner about this']);
+  expect(await struck.locator('.mention').allTextContents()).toEqual(['@owner']);
+  expect(await struck.getByRole('link').getAttribute('href')).toBe('https://example.test/');
+  expect(await row.locator('.body code').textContent()).toBe('~~code~~');
+  await button(await openActions(page,row),'Edit').click();
+  expect(await row.getByRole('textbox',{name:'Edit message'}).inputValue()).toBe(body);
+  await button(row,'Cancel').click();
+  await button(await openActions(page,row),'Copy text').click();
   await dom(page,'dialog[aria-label="Message actions"]:not([open])');
   expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe(body);
   await page.evaluate(()=>Object.defineProperty(navigator.clipboard,'writeText',{value:()=>Promise.reject(new DOMException('Denied','NotAllowedError'))}));

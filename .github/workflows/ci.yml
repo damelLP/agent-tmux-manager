@@ -56,7 +56,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Install hook transport
-        run: sudo apt-get update && sudo apt-get install -y socat
+        run: command -v socat >/dev/null || (sudo apt-get update && sudo apt-get install -y socat)
 
       - name: cargo test
         run: cargo test --workspace

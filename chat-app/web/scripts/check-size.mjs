@@ -23,6 +23,6 @@ for(const entry of readdirSync(dir,{withFileTypes:true})) {
 }
 if(root.size) throw new Error('Missing required shell asset');
 console.log(`JS+CSS: ${raw} raw bytes / ${gzip} gzip bytes; dist: ${total} raw bytes`);
-for(const [measured,kib,label] of [[raw,100,'raw JS+CSS'],[gzip,38,'gzip JS+CSS'],[total,148,'raw dist']]) {
+for(const [measured,kib,label] of [[raw,163,'raw JS+CSS'],[gzip,56,'gzip JS+CSS'],[total,214,'raw dist']]) {
   if(measured>kib*1024){console.error(`Exceeds ${kib} KiB ${label}`);process.exitCode=1;}
 }

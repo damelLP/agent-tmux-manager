@@ -271,8 +271,8 @@ fn router_on_department_lane(org: OrgHandle, departments: DepartmentFiles) -> Me
     router
 }
 
-// Break caught: dropping the department shape/title, aggregating only the task
-// page, or rewriting any legacy field or ledger row to produce the view.
+// Break caught: dropping department rows, aggregating only the task page,
+// treating `until` as inclusive, or rewriting legacy fields or ledger rows.
 #[tokio::test]
 async fn golden_department_report_adds_only_scoped_cost_lines() {
     let (dir, org, cancel) = fixture(source()).await;
@@ -302,6 +302,40 @@ async fn golden_department_report_adds_only_scoped_cost_lines() {
         assert_eq!(page["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(page["tasks"][0]["task_id"], task);
     }
+    let past_end = router
+        .call(caller(None), "org.report", json!({"after":"t14","limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(past_end["tasks"], json!([]));
+    assert_eq!(past_end.get("next_after"), Some(&Value::Null));
+    assert_eq!(
+        past_end["projects"], expected["result"]["projects"],
+        "a past-end cursor must not narrow the project scope"
+    );
+    assert_eq!(past_end["departments"], expected["result"]["departments"]);
+
+    // At the first task's creation, the exclusive upper bound empties the scope.
+    let empty_scope = router
+        .call(
+            caller(None),
+            "org.report",
+            json!({"until":"2026-01-01T00:00:00Z"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_scope["tasks"],
+        json!([]),
+        "the upper bound is exclusive"
+    );
+    assert_eq!(empty_scope["projects"], json!([]));
+    assert_eq!(
+        empty_scope["departments"],
+        json!([
+            {"id":"apps","title":"App delivery","cost":null,"cost_unknown_tasks":0},
+            {"id":"tools","title":"Agent tools","cost":null,"cost_unknown_tasks":0}
+        ])
+    );
     assert_eq!(org.status().unwrap(), 15);
     assert_eq!(
         org.tail(crate::org::TailParams::default())
@@ -374,10 +408,8 @@ async fn department_costs_follow_report_visibility_and_filters() {
     records[13]["body"]["creator"] = json!("beta/review");
     records[13]["body"]["project_id"] = json!("beta");
     let (dir, org, cancel) = fixture(records).await;
-    let router = router_on_department_lane(
-        org,
-        DepartmentFiles::new(Some(department_dir(dir.path(), true, false))),
-    );
+    let departments = department_dir(dir.path(), true, false);
+    let router = router_on_department_lane(org, DepartmentFiles::new(Some(departments.clone())));
     let beta = json!([
         {"id":"apps","title":"App delivery","cost":null,"cost_unknown_tasks":1},
         {"id":"tools","title":"Agent tools","cost":null,"cost_unknown_tasks":0}
@@ -401,6 +433,51 @@ async fn department_costs_follow_report_visibility_and_filters() {
         assert_eq!(result["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(result["tasks"][0]["task_id"], task);
     }
+
+    // Catch stale membership on a second read of the same historical window.
+    // Beta keeps both files valid without contributing to the scoped report.
+    let historical_scope = json!({
+        "project_id":"alpha",
+        "since":"2026-01-01T00:00:00Z",
+        "until":"2026-01-01T00:00:07Z"
+    });
+    let owner = caller(None);
+    let tools_path = departments.join("tools.toml");
+    std::fs::write(&tools_path, "title='Agent tools'\nprojects=['beta']\n").unwrap();
+    let before = router
+        .call(owner.clone(), "org.report", historical_scope.clone())
+        .await
+        .unwrap();
+    let mut apps_only = alpha.clone();
+    apps_only[1]["cost"] = Value::Null;
+    assert_eq!(before["departments"], apps_only);
+    assert_eq!(before["projects"][0]["project_id"], "alpha");
+    assert_eq!(
+        before["projects"][0]["cost"],
+        json!({"microdollars":300000})
+    );
+
+    std::fs::write(
+        departments.join("apps.toml"),
+        "title='App delivery'\nprojects=['beta']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &tools_path,
+        "title='Agent tools'\nprojects=['alpha','beta']\n",
+    )
+    .unwrap();
+    let after = router
+        .call(owner, "org.report", historical_scope)
+        .await
+        .unwrap();
+    let mut tools_only = alpha;
+    tools_only[0]["cost"] = Value::Null;
+    assert_eq!(
+        after["departments"], tools_only,
+        "the same historical report must use current department membership"
+    );
+    assert_eq!(after["projects"], before["projects"]);
     cancel.cancel();
 }
 

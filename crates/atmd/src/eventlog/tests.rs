@@ -100,6 +100,28 @@ async fn gone_writer_is_closed_not_a_timeout() {
 }
 
 #[tokio::test]
+async fn journal_origin_does_not_cap_generic_raw_or_peer_events() {
+    let base = 1 << 53;
+    for (subdir, stream) in [("daemon", Stream::Raw), ("peer", Stream::Events)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(subdir);
+        let journal = stream.directory(&state);
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join(format!("{base:08}.jsonl")), []).unwrap();
+        let log = EventLog::open(&state, stream).unwrap();
+        let seq = log
+            .append(ts(), "test", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(seq, base);
+        assert_eq!(
+            read_from(&state, stream, 0).next().unwrap().unwrap().seq,
+            base
+        );
+    }
+}
+
+#[tokio::test]
 async fn concurrent_clones_publish_in_disk_order_and_lag_can_replay() {
     let dir = tempfile::tempdir().unwrap();
     let log = EventLog::open(dir.path(), Stream::Raw).unwrap();

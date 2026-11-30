@@ -1,0 +1,41 @@
+Captured: Claude Code 2.1.332, 2026-11-27, private fake-API tmux 3.8 viewport capture-pane -p -e -N; 100x40 cursor=2,37 cursor_flag=0 copy=0 alt=1 foreground=2.1.332; fixture project and log paths replaced with same-width placeholders.
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.332[39m                   
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · API Usage Billing[39m         
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/ppppppppppppppppppppppppppppppppppppppp[39m                                                 
+
+[2m▎[0m [38;5;246mDebug mode enabled · logging to /lllllllllllllllllllllllllllllllllllllllll[39m                        
+
+[38;5;246m[48;5;237m❯ [38;5;231mFixture cache seed[39m                                                                                
+
+[38;5;231m[49m●[39m Fixture cache seeded.  
+
+[38;5;246m✻[39m [38;5;246mCooked for 53m 58s · done 8:26 AM[39m               
+
+[38;5;246m●[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically — Claude checks each tool [39m          
+  [38;5;246mcall for risky actions and prompt injection before executing. Actions Claude identifies as[39m        
+  [38;5;246msafe are executed, while actions Claude identifies as risky are blocked and Claude may [39m           
+  [38;5;246mtry a different approach. Ideal for long-running tasks. Sessions are slightly more [39m               
+  [38;5;246mexpensive. Claude can make mistakes that allow harmful commands to run, it's recommended [39m         
+  [38;5;246mto only use in isolated environments. Shift+Tab to change mode.[39m                                   
+
+[38;5;246m●[39m [38;5;246mCompacted while idle, before the prompt cache expired · turn off with "idleCompaction": [39m          
+  [38;5;246mfalse in settings.json[39m 
+
+[38;5;246m[48;5;237m❯ [38;5;231mFixture next turn[39m                                                                                 
+
+[38;5;231m[49m●[39m Fixture response.      
+
+[38;5;246m✻[39m [38;5;246mCogitated for 0s · done 8:26 AM[39m                 
+
+
+
+
+
+
+
+                                                                                [38;5;246m◐ medium · /effort[39m  
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7m [0m                      
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · ← for agents[39m                                               

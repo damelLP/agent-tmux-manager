@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real-process contract tests. A failed assertion still stops owned resources."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -486,6 +487,60 @@ class CandidateKit(unittest.TestCase):
         for path in (cargo, rustup, git):
             path.chmod(0o700)
         return dict(self.env, PATH=str(tools) + ':' + self.env['PATH'])
+
+    def test_peer_directory_source_release_keeps_default_and_peer_at_one_sha(self):
+        repo, _ = self.fixture_repo()
+        sha = self.git(repo, 'rev-parse', 'HEAD')
+        env = self.build_fault_tools('build-error')
+        trace = self.root / 'cargo.jsonl'
+        cargo = self.root / 'tools/cargo'
+        cargo.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print('fixture cargo')
+    sys.exit(0)
+with Path(os.environ['TEST_CARGO_TRACE']).open('a') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\\n')
+release = Path(os.environ['CARGO_TARGET_DIR']) / 'release'
+release.mkdir(exist_ok=True)
+for name in ('atm', 'atmd'):
+    binary = release / name
+    binary.write_text('#!/bin/sh\\nexit 0\\n# ' + name + ' ' + str(sys.argv[1:]))
+    binary.chmod(0o755)
+''')
+        env['TEST_CARGO_TRACE'] = str(trace)
+        base = self.call('install', 'HEAD', env=env).stdout.strip()
+        peer = self.call('install', 'HEAD', '--peer-directory', env=env).stdout.strip()
+        self.assertEqual(base, sha + '-release')
+        self.assertEqual(peer, sha + '-release-peer-directory')
+        expected = ['build', '--locked', '--bin', 'atm', '--bin', 'atmd', '--release']
+        self.assertEqual([json.loads(line) for line in trace.read_text().splitlines()],
+                         [expected, expected + ['--features', 'peer-directory']])
+        installs = json.loads(self.call('installs').stdout)
+        self.assertEqual([install['id'] for install in installs], [base, peer])
+        self.assertNotIn('features', installs[0])  # legacy/default bytes stay compatible
+        self.assertEqual(installs[1]['features'], ['peer-directory'])
+        self.assertEqual(installs[1]['profile'], 'release')
+        self.assertFalse(installs[1]['prebuilt_provenance_unverified'])
+        for manifest in installs:
+            for name, digest in manifest['hashes'].items():
+                path = self.root / 'kit/installs' / manifest['id'] / 'bin' / name
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        self.assertTrue(all(installs[0]['hashes'][name] != installs[1]['hashes'][name]
+                            for name in ('atm', 'atmd')))
+        before = trace.read_bytes()
+        for flags in ((), ('--peer-directory',)):
+            failure = self.call('install', 'HEAD', *flags, env=env, ok=False)
+            self.assertIn('immutable install already exists', failure.stderr)
+        self.assertEqual(trace.read_bytes(), before)
+
+    def test_peer_directory_cannot_claim_prebuilt_or_debug_provenance(self):
+        for other in (('--prebuilt', self.bin), ('--debug',)):
+            with self.subTest(other=other):
+                out = self.call('install', 'HEAD', '--peer-directory', *other, ok=False)
+                self.assertIn('not allowed with', out.stderr)
+        self.assertFalse((self.root / 'kit').exists())
 
     # worktree add can register its tree before timeout/interrupt is reported.
     def test_interrupted_add_removes_registered_worktree(self):

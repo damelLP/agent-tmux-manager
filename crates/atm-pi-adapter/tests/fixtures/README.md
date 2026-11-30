@@ -316,10 +316,10 @@ wrapped rows; a draft imitating dialog action words conservatively holds too.
 
 A synthetic draft ending in a full-width rule plus an empty row must not read
 Empty. In Styled input every earlier same-width rule must belong to a complete
-update notice with its captured faint-label or bold-title proof (see below). An otherwise
+update notice with its captured faint-label or bold-title proof (see below), or
+be the lone clipped leading rule proven outside editor capacity. An otherwise
 valid startup region never excuses an unexplained rule. Plain retains its
-legacy startup-only exception: it cannot supply that attribute proof. Other
-historical full-width rules remain ambiguous and conservatively refuse.
+legacy startup-only exception: it cannot supply either Styled proof.
 
 Styled also refuses a same-width Working border anywhere above the chosen editor
 top. Otherwise a running turn's queued draft ending in a pane-wide rule and a
@@ -338,6 +338,39 @@ and staged matching never accepts Plain.
 
 No RPC method is added. Captured success and synthetic refusal tests cover
 parser conformance; static clear/launch policy has exact-value tests.
+
+## Clipped historical rule (restart revalidation)
+
+Captured: pi version not recorded (eff-build-1 %355), 2026-11-24, tmux capture-pane -p -e by org/chief.
+`screen_pi_clipped_history_version-not-recorded.styled.txt` is 177×34. Transcript,
+CWD, usage values and model are masked; the rules, editor cursor/padding, SGR
+runs and footer layout are preserved. The source renderer of the orphan rule
+was not captured.
+
+`tests/clipped_history_rule.rs` replays the real frame and Synthetic twins:
+stock pi 1.5.2 single staged row, varied widths/heights and the inclusive body
+cap, intervening rules or Working/scroll borders, interior orphan, multiline
+or wrapped drafts, menus, and invalid/Plain captures. Offline renderer checks
+used stock `CustomEditor` (1.5.2), not a live session. The leading rule would
+need 30 body rows in this frame; the stock bound is 10. Only one full-width
+rule that far from the editor at the top edge is excepted. Other simultaneous
+borders, working states and missing footer proof remain refused; the exception
+never supplies Fresh evidence. Daemon tests replay the same capture with both
+a pending row and a same-session Idle registration, keeping root, tag, and
+copy-mode checks in atmd.
+
+Synthetic: `screen_clipped_search_{empty,draft}_1.5.2.styled.txt` are offline
+stock pi 1.5.2 renderer frames with synthetic history/footer and Find in
+transcript focused (80×24, cursor 49,2). The blank-editor capture stayed
+byte-identical when widened to 100 columns before repaint. The daemon tests
+exercise all three combinations against a bound seat and same-session Idle row.
+
+Synthetic: `screen_draft_height_shrink{,_main}_1.5.2.styled.txt` are private
+tmux captures after resizing offline stock pi 1.5.2 editors from 80×40 to
+80×24 without repaint. The unsent multiline draft contains an 80-cell separator
+and a final blank line. The alternate screen lost its footer; the main screen
+retained both borders, cursor and footer. Both renderers wrapped the separator
+at 79 cells, leaving it distinct from the 80-cell editor border.
 
 ## Startup conversation evidence (U8i)
 

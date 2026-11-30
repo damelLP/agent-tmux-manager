@@ -886,7 +886,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     reservation::{
         jobs::{Command, Jobs},
-        ReservationError,
+        PaneId, ReservationError,
     },
     windows, ControlError, ReplyOutcome, SpawnContext,
 };
@@ -989,6 +989,7 @@ enum Request {
         reply: Reply<Vec<String>>,
     },
     Windows(windows::Flight),
+    ReleaseServer(PaneId, Reply<String>),
     Panes {
         session_name: String,
         reply: Reply<HashSet<String>>,
@@ -1234,6 +1235,11 @@ impl ControlHandle {
             reply,
         })
         .await
+    }
+
+    pub(crate) async fn release_server(&self, pane: PaneId) -> Result<String, ServiceError> {
+        self.request(|reply| Request::ReleaseServer(pane, reply))
+            .await
     }
 
     /// Caller-independent facts, single-flight across every clone of this actor's handle.
@@ -1733,6 +1739,7 @@ async fn execute(client: &dyn TmuxClient, pending: Pending) -> Option<Audit> {
     let caller = pending.caller.as_ref();
     let abandoned = match &pending.request {
         Request::Panes { reply, .. } | Request::Roles { reply } => reply.is_closed(),
+        Request::ReleaseServer(_, reply) => reply.is_closed(),
         Request::RoleSet { reply, .. } => reply.is_closed(),
         Request::PrepareLargest { reply, .. } => reply.is_closed(),
         _ => false,
@@ -1784,6 +1791,26 @@ async fn execute(client: &dyn TmuxClient, pending: Pending) -> Option<Audit> {
     let audit = match pending.request {
         #[cfg(test)]
         Request::FlushAudit(reply) => return Some(Audit::Barrier(reply)),
+        Request::ReleaseServer(pane, reply) => {
+            let format = "#{pane_id}\t#{pane_pid}\t#{pid}\t#{start_time}";
+            let result = outcome(
+                deadline.min(Instant::now() + Duration::from_secs(2)),
+                async {
+                    client
+                        .raw_command("display-message", &["-p", "-t", pane.as_str(), format])
+                        .await
+                        .map_err(|source| {
+                            ControlError::Tmux {
+                                context: "Read release server".into(),
+                                source,
+                            }
+                            .into()
+                        })
+                },
+            )
+            .await;
+            respond(reply, result, |_| None)
+        }
         Request::Panes {
             session_name,
             reply,

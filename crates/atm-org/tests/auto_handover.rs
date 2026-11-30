@@ -103,6 +103,7 @@ impl History {
 
     fn assign(&mut self, task: &TaskId, to: &AgentId) {
         self.push(OrgEvent::TaskAssigned(TaskAssigned {
+            owes: vec![],
             task_id: task.clone(),
             agent_id: to.clone(),
             by: Address::Owner,
@@ -111,6 +112,7 @@ impl History {
 
     fn set(&mut self, task: &TaskId, state: TaskState) {
         self.push(OrgEvent::TaskStateChanged(TaskStateChanged {
+            owes: vec![],
             task_id: task.clone(),
             state,
             reason: Some("why".into()),
@@ -491,24 +493,33 @@ fn without_a_turn_end_on_record_nothing_is_done() {
 }
 
 #[test]
-fn background_work_and_an_earlier_attempt_each_stop_everything() {
+fn background_work_flags_only_at_or_above_the_line_and_never_hands_over() {
     let history = History::new();
     let (worker, session) = (worker(), session());
-    // Off, so that at the line the answer would otherwise be a flag.
     for settings in [both(), HandoverSettings::default()] {
-        let base = look(&history, &settings, &worker, &session, 90.0);
-        let background = AutoInput {
-            background: true,
-            ..base
-        };
-        let attempted = AutoInput {
-            attempted: true,
-            ..base
-        };
-        for input in [background, attempted] {
+        for (share, expected) in [(59.99, AutoStep::Nothing), (60.0, FLAG), (90.0, FLAG)] {
+            let input = AutoInput {
+                background: true,
+                ..look(&history, &settings, &worker, &session, share)
+            };
             for secs in [0, IDLE_LIMIT] {
-                assert_eq!(auto_step(&input, after(secs)), AutoStep::Nothing);
+                assert_eq!(auto_step(&input, after(secs)), expected, "share {share}");
             }
+        }
+    }
+}
+
+#[test]
+fn an_earlier_attempt_still_stops_a_session_without_background_work() {
+    let history = History::new();
+    let (worker, session) = (worker(), session());
+    for settings in [both(), HandoverSettings::default()] {
+        let input = AutoInput {
+            attempted: true,
+            ..look(&history, &settings, &worker, &session, 90.0)
+        };
+        for secs in [0, IDLE_LIMIT] {
+            assert_eq!(auto_step(&input, after(secs)), AutoStep::Nothing);
         }
     }
 }

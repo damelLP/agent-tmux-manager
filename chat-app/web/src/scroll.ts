@@ -9,9 +9,10 @@ export function preserveScroll(scroller:HTMLElement, defaultBottom=true, saved?:
   let key = '', dimensions = '', entry:string|undefined;
   const size = () => `${scroller.clientWidth}:${scroller.clientHeight}`;
   const rows = () => [...scroller.querySelectorAll<HTMLElement>('[data-scroll-id]')];
+  const atBottom=()=>scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<=2;
   function save() {
     if (!key || !scroller.clientHeight || dimensions !== size()) return;
-    if (defaultBottom && scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight <= 2) { remember('bottom'); return; }
+    if (defaultBottom && atBottom()) { remember('bottom'); return; }
     const top=scroller.getBoundingClientRect().top;
     const first=rows().find(r=>r.getBoundingClientRect().bottom>top);
     if (first?.dataset.scrollId) remember({id:first.dataset.scrollId,offset:first.getBoundingClientRect().top-top});
@@ -31,7 +32,9 @@ export function preserveScroll(scroller:HTMLElement, defaultBottom=true, saved?:
   const onResize = new ResizeObserver(restore);
   onResize.observe(scroller);
   scroller.addEventListener('scroll',save,{passive:true});
-  return {beforePatch:save,afterPatch(next:string,id?:number){key=next;entry=id===undefined?undefined:`${id}:${next}`;restore();},
+  return {atBottom,beforePatch:save,afterPatch(next:string,id?:number){key=next;entry=id===undefined?undefined:`${id}:${next}`;restore();},
+    // Deliberate scroll after a focus-driven resize uses the new viewport, not the old bookmark.
+    saveCurrent(){dimensions=size();save();},
     clear(){key='';marks.clear();entries.clear();},marks(){save();return [...marks];},
     dispose(){onResize.disconnect();scroller.removeEventListener('scroll',save);}};
 }

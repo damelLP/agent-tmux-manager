@@ -1,6 +1,6 @@
 // Loopback-only test stand-in for Tailscale Serve, NOT a deployable proxy.
 // Set the fixture identity on every HTTP request and Upgrade. Do not touch Origin
-// or any other header. POST /upload alone can carry a Content-Length body.
+// or any other header. Only uploads and settings PUTs carry Content-Length bodies.
 import {createServer} from 'node:tls';
 import {createConnection} from 'node:net';
 import {once} from 'node:events';
@@ -8,7 +8,8 @@ import {once} from 'node:events';
 const limit=32*1024, delimiter='\r\n\r\n';
 function requestHead(bytes,login) {
   const [line,...headers]=bytes.toString('latin1').split('\r\n');
-  if(!/^(GET|HEAD|POST) \S+ HTTP\/1\.1$/.test(line)) throw new Error('Unsupported fixture request');
+  const settings=['PUT /settings/sections HTTP/1.1','PUT /settings/archive HTTP/1.1'].includes(line);
+  if(!/^(GET|HEAD|POST) \S+ HTTP\/1\.1$/.test(line)&&!settings) throw new Error('Unsupported fixture request');
   let upgrade=false, length;
   const kept=headers.filter(value=>{
     const match=/^([\w-]+):[ \t]*(.*)$/.exec(value);
@@ -22,7 +23,8 @@ function requestHead(bytes,login) {
     if(name==='upgrade'&&body==='websocket') upgrade=true;
     return name!=='tailscale-user-login';
   });
-  if(length && (!line.startsWith('POST /upload?') || length>32*1024*1024)) throw new Error('Unsupported fixture request body');
+  const bodyLimit=settings?32*1024:line.startsWith('POST /upload?')?32*1024*1024:0;
+  if(length>bodyLimit) throw new Error('Unsupported fixture request body');
   return {upgrade,length:length??0,wire:Buffer.from([line,...kept,`Tailscale-User-Login: ${login}`].join('\r\n')+delimiter,'latin1')};
 }
 

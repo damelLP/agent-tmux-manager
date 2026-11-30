@@ -283,26 +283,133 @@ mod tests {
         assert!(!problems.contains(root.to_str().unwrap()));
     }
 
-    // Break caught: unbounded enumeration or nondeterministic truncated results.
+    // Breaks caught: a diagnostic uses another file's name or line, invents a
+    // line for a semantic error, or causes a valid neighbor to disappear.
+    #[test]
+    fn roster_diagnostics_keep_their_file_and_source_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut locations = Vec::new();
+        for padding in [0, 3, 11] {
+            let header = format!(
+                "title='Équipe'\nprojects=['alpha']\n{}",
+                "# pad\n".repeat(padding)
+            );
+            for (kind, body, line) in [
+                (
+                    "inline",
+                    "roster=[\n 'alpha/lead',\n {seats='alpha/build-*',unexpected=1},\n]\n",
+                    5,
+                ),
+                (
+                    "table",
+                    "[[roster]]\nseats='alpha/build-*'\nmax=3\nunexpected=1\n",
+                    6,
+                ),
+            ] {
+                let name = format!("{kind}-{padding}.toml");
+                fs::write(root.join(&name), format!("{header}{body}")).unwrap();
+                locations.push((name, line + padding));
+            }
+        }
+        fs::write(root.join("healthy.toml"), APPS).unwrap();
+        fs::write(
+            root.join("model.toml"),
+            format!("{APPS}[spend]\nmodels=['mo*del']\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("seat.toml"),
+            APPS.replace("alpha/lead", "alpha/le*ad"),
+        )
+        .unwrap();
+
+        let result = read_directory(root);
+        assert_eq!(result.departments.len(), 1);
+        assert_eq!(result.departments[0].id.as_str(), "healthy");
+        assert_eq!(result.problems.len(), locations.len() + 2);
+        for (name, line) in locations {
+            let prefix = format!("{name} line {line}:");
+            assert!(
+                result.problems.iter().any(|problem| problem
+                    .strip_prefix(&prefix)
+                    .is_some_and(|message| message.contains("unknown field `unexpected`"))),
+                "missing {prefix} in {:?}",
+                result.problems
+            );
+        }
+        for (name, key) in [
+            ("model.toml:", "spend.models:"),
+            ("seat.toml:", "roster.seats:"),
+        ] {
+            assert!(
+                result.problems.iter().any(|problem| problem
+                    .strip_prefix(name)
+                    .is_some_and(|message| message.trim_start().starts_with(key))),
+                "missing {name} {key} in {:?}",
+                result.problems
+            );
+        }
+    }
+
+    // Breaks caught: off-by-one caps, truncating before sorting, or backfilling a rejected file.
     #[tokio::test]
     async fn department_directory_caps_files_and_entries() {
         let dir = tempfile::tempdir().unwrap();
-        for n in (0..33).rev() {
+        for n in (1..=32).rev() {
             fs::write(dir.path().join(format!("dept-{n:02}.toml")), APPS).unwrap();
         }
         let files = DepartmentFiles::new(Some(dir.path().into()));
         let read = files.read().await;
         assert_eq!(read.departments.len(), 32);
-        assert_eq!(read.departments.first().unwrap().id.as_str(), "dept-00");
-        assert_eq!(read.departments.last().unwrap().id.as_str(), "dept-31");
-        assert_eq!(read.problems.len(), 1);
-        assert!(read.problems[0].contains("32"));
-        for n in 33..257 {
+        assert!(read.problems.is_empty(), "at 32 files: {:?}", read.problems);
+
+        fs::write(dir.path().join("dept-00.toml"), APPS).unwrap();
+        // 33 TOMLs and 223 ignored files make exactly 256 entries.
+        for n in 33..256 {
             fs::write(dir.path().join(format!("ignored-{n}.txt")), "").unwrap();
         }
+        let selected: Vec<_> = (0..32).map(|n| format!("dept-{n:02}")).collect();
+        let ids = |read: &DepartmentDirectory| {
+            read.departments
+                .iter()
+                .map(|d| d.id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let file_limit = "departments: file limit of 32 ";
+        let rejected = dir.path().join("dept-15.toml");
+        fs::write(&rejected, format!("{APPS}key = !\n")).unwrap();
+        let read = files.read().await;
+        assert_eq!(
+            ids(&read),
+            selected
+                .iter()
+                .filter(|id| id.as_str() != "dept-15")
+                .cloned()
+                .collect::<Vec<_>>(),
+            "a rejected candidate must not be replaced by dept-32"
+        );
+        assert_eq!(read.problems.len(), 2, "{:?}", read.problems);
+        for prefix in [file_limit, "dept-15.toml line 4:"] {
+            assert!(
+                read.problems
+                    .iter()
+                    .any(|problem| problem.starts_with(prefix)),
+                "missing {prefix:?} in {:?}",
+                read.problems
+            );
+        }
+
+        fs::write(&rejected, APPS).unwrap();
+        let read = files.read().await;
+        assert_eq!(ids(&read), selected, "at 256 entries after repair");
+        assert_eq!(read.problems.len(), 1);
+        assert!(read.problems[0].starts_with(file_limit));
+
+        fs::write(dir.path().join("ignored-256.txt"), "").unwrap();
         let read = files.read().await;
         assert!(read.departments.is_empty());
         assert_eq!(read.problems.len(), 1);
-        assert!(read.problems[0].contains("256"));
+        assert!(read.problems[0].contains("scan limit of 256"));
     }
 }

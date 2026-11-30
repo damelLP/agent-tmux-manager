@@ -503,6 +503,7 @@ fn return_digest_redo_budget_includes_the_existing_decision() {
                 seq,
                 now,
                 &OrgEvent::TaskAssigned(TaskAssigned {
+                    owes: vec![],
                     task_id: id,
                     agent_id: "alpha/builder".parse().unwrap(),
                     by: Address::Owner,

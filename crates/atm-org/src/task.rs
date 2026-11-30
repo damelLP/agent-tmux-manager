@@ -114,8 +114,8 @@
 
 use crate::command::nonempty;
 use crate::{
-    Address, AgentId, AgentStatus, ApplyError, DecisionId, IdError, OrgEvent, OrgState, ProjectId,
-    Refusal, TaskId,
+    Address, AgentId, AgentStatus, ApplyError, DecisionId, IdError, MessageKind, OrgEvent,
+    OrgState, ProjectId, Refusal, TaskId,
 };
 use atm_core::Money;
 use chrono::{DateTime, Utc};
@@ -273,11 +273,38 @@ pub struct TaskCreated {
     /// The provisional decision this task is built on; existence is not checked.
     pub rests_on: Option<DecisionId>,
 }
+/// Actual journal sequence of a task fact and zero-based ordinal of its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeKey {
+    pub fact: u64,
+    pub slot: u64,
+}
+
+/// A task fact's stored recovery payload; its sender is the fact's `by`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedNotice {
+    pub to: Address,
+    pub purpose: String,
+    pub kind: MessageKind,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub task: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TaskState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<AgentId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskAssigned {
     pub task_id: TaskId,
     pub agent_id: AgentId,
     pub by: Address,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<OwedNotice>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStateChanged {
@@ -285,6 +312,8 @@ pub struct TaskStateChanged {
     pub state: TaskState,
     pub reason: Option<String>,
     pub by: Address,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<OwedNotice>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSubmitted {
@@ -292,6 +321,8 @@ pub struct TaskSubmitted {
     pub what: TaskSubmission,
     pub files: Vec<TaskFile>,
     pub by: Address,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<OwedNotice>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskReviewStarted {
@@ -306,6 +337,8 @@ pub struct TaskVerdictGiven {
     pub review_task: Option<TaskId>,
     pub note: Option<String>,
     pub by: Address,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owes: Vec<OwedNotice>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskAttached {
@@ -544,6 +577,7 @@ impl TaskCommand {
                 task_id,
                 agent_id,
                 by: by.who,
+                owes: vec![],
             }),
             Self::SetState {
                 task_id,
@@ -555,6 +589,7 @@ impl TaskCommand {
                 state,
                 reason,
                 by: by.who,
+                owes: vec![],
             }),
             Self::Submit {
                 task_id,
@@ -566,6 +601,7 @@ impl TaskCommand {
                 what,
                 files,
                 by: by.who,
+                owes: vec![],
             }),
             Self::StartReview {
                 task_id,
@@ -588,6 +624,7 @@ impl TaskCommand {
                 review_task,
                 note,
                 by: by.who,
+                owes: vec![],
             }),
             Self::CarryBack {
                 task_id,
@@ -604,6 +641,7 @@ impl TaskCommand {
                     note.trim()
                 )),
                 by: by.who,
+                owes: vec![],
             }),
             Self::Attach { task_id, file, by } => OrgEvent::TaskAttached(TaskAttached {
                 task_id,
@@ -1048,6 +1086,7 @@ impl OrgState {
                         review_task: None,
                         note: None,
                         by: by.who.clone(),
+                        owes: vec![],
                     })
                 }));
                 return Ok(events);
@@ -1183,6 +1222,63 @@ impl TaskCreated {
         Ok(())
     }
 }
+/// Stamp-only view of the first task fact, with an owned after-image of the
+/// one affected task. A linked review and other tasks are still borrowed.
+#[derive(Debug)]
+pub struct TaskNoticeAfter<'a> {
+    current: Task,
+    state: &'a OrgState,
+}
+
+impl TaskNoticeAfter<'_> {
+    #[must_use]
+    pub fn task(&self, id: &TaskId) -> Option<&Task> {
+        if *id == self.current.id {
+            Some(&self.current)
+        } else {
+            self.state.task(id)
+        }
+    }
+}
+
+impl OrgState {
+    /// Speculate on a decided first task fact for notice stamping only. This
+    /// neither allocates an event sequence nor changes the real fold.
+    pub fn task_notice_after(
+        &self,
+        fact: &OrgEvent,
+        at: DateTime<Utc>,
+    ) -> Result<Option<TaskNoticeAfter<'_>>, ApplyError> {
+        let current = match fact {
+            OrgEvent::TaskAssigned(e) => {
+                let mut task = self.require_task(&e.task_id)?.clone();
+                e.fold(&mut task, at);
+                task
+            }
+            OrgEvent::TaskSubmitted(e) => {
+                let mut task = self.require_task(&e.task_id)?.clone();
+                e.fold(&mut task, at);
+                task
+            }
+            OrgEvent::TaskVerdict(e) => {
+                let mut task = self.require_task(&e.task_id)?.clone();
+                e.fold(&mut task, at);
+                task
+            }
+            OrgEvent::TaskStateChanged(e) => {
+                let mut task = self.require_task(&e.task_id)?.clone();
+                e.fold(&mut task, at);
+                task
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(TaskNoticeAfter {
+            current,
+            state: self,
+        }))
+    }
+}
+
 impl TaskAssigned {
     pub(crate) fn check(&self, state: &OrgState) -> Result<(), ApplyError> {
         state.require_task(&self.task_id)?;

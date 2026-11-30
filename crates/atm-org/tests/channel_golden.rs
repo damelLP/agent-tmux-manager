@@ -149,6 +149,7 @@ fn bytes(value: &impl serde::Serialize) -> String {
 
 fn lead_post() -> PostContent {
     PostContent {
+        notice: None,
         channel: channel("atm"),
         author: address("atm/lead"),
         session_id: Some(atm_core::SessionId::new("s-41")),
@@ -186,6 +187,7 @@ fn post_body_golden_full_and_minimal() {
 
     // Optional facts are null; `decision` and `client_key` are omitted.
     let minimal = PostContent {
+        notice: None,
         channel: channel("atm"),
         author: Address::Owner,
         session_id: None,

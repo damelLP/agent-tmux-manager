@@ -34,7 +34,7 @@ pub fn resolve_post(state: &OrgState, id: MessageId) -> Option<MessageId> {
     let message = state.message(&id)?;
     match message.content.post {
         Some(post) => Some(post),
-        None => (message.content.from != message.content.to).then_some(id),
+        None => (message.content.from.local()? != &message.content.to).then_some(id),
     }
 }
 
@@ -54,7 +54,8 @@ pub fn wake_for(state: &OrgState, post: MessageId, reader: &Address) -> Option<M
         return state.channel.wakes.get(&(post, reader.clone())).copied();
     }
     let message = state.message(&post)?;
-    let legacy = message.content.post.is_none() && message.content.from != message.content.to;
+    let legacy =
+        message.content.post.is_none() && message.content.from.local()? != &message.content.to;
     (legacy && &message.content.to == reader).then_some(post)
 }
 
@@ -111,35 +112,36 @@ pub fn client_key_post(state: &OrgState, author: &Address, key: &str) -> Option<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelPost<'a> {
     Native(&'a Post),
-    Legacy(&'a Message),
+    Legacy(&'a Message, &'a Address),
 }
 impl<'a> ChannelPost<'a> {
     #[must_use]
     pub fn id(&self) -> MessageId {
         match self {
             Self::Native(post) => post.id,
-            Self::Legacy(message) => message.id,
+            Self::Legacy(message, _) => message.id,
         }
     }
     #[must_use]
     pub fn author(&self) -> &'a Address {
         match self {
             Self::Native(post) => &post.content.author,
-            Self::Legacy(message) => &message.content.from,
+            Self::Legacy(_, author) => author,
         }
     }
     #[must_use]
     pub fn at(&self) -> DateTime<Utc> {
         match self {
             Self::Native(post) => post.posted_at,
-            Self::Legacy(message) => message.sent_at,
+            Self::Legacy(message, _) => message.sent_at,
         }
     }
 }
 fn channel_post(state: &OrgState, id: MessageId) -> Option<ChannelPost<'_>> {
-    post(state, id)
-        .map(ChannelPost::Native)
-        .or_else(|| state.message(&id).map(ChannelPost::Legacy))
+    post(state, id).map(ChannelPost::Native).or_else(|| {
+        let message = state.message(&id)?;
+        Some(ChannelPost::Legacy(message, message.content.from.local()?))
+    })
 }
 
 /// One page of a channel. Without `thread`: top-level posts (and, on opt-in,

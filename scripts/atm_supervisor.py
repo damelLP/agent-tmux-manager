@@ -28,7 +28,8 @@ import threading
 import time
 import uuid
 
-from atm_candidate import Kit, Refused as KitRefused, clean_env, git_env, identity, load, lock_holders, process_env, run, save
+from atm_candidate import (Kit, Refused as KitRefused, clean_env, git_env, identity,
+                           install_commit, load, lock_holders, process_env, run, save)
 from atm_promotion import NAMES, Refused, checked_path, directory, pair, previous, regular, require
 from atm_rollout import NeedsYou, fingerprint, listening
 
@@ -108,8 +109,7 @@ def validate_record(record):
     require(isinstance(record, dict), 'invalid slot record')
     commit = record.get('commit')
     require(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit), 'invalid slot commit')
-    require(record.get('install') in (commit + '-' + profile for profile in ('release', 'debug', 'prebuilt')),
-            'slot install identity disagrees with commit')
+    require(install_commit(record.get('install')) == commit, 'slot install identity disagrees with commit')
     binaries = record.get('pair')
     require(isinstance(binaries, dict) and set(binaries) == set(NAMES), 'invalid slot pair')
     for binary in binaries.values():
@@ -725,7 +725,6 @@ class Supervisor:
             report.update(commit=commit, pair=binaries, install_manifest_sha256=manifest_hash)
             require(manifest.get('prebuilt_provenance_unverified') is False
                     and manifest.get('profile') in ('release', 'debug'), 'prebuilt provenance is unverified')
-            require(name == str(commit) + '-' + manifest.get('profile'), 'install commit/profile mismatch')
             require(not any(item.get('commit') == commit and item.get('pair') == binaries
                             for item in slots.get('rejected')), 'candidate is rejected')
             step.update(result=dict(commit=commit, pair=binaries, install_manifest_sha256=manifest_hash))
@@ -758,9 +757,10 @@ class Supervisor:
                 with gate_worktree(repo, root / 'source', commit) as source:
                     require(run(['git', 'rev-parse', 'HEAD'], env=git_env(environment), cwd=source) == commit,
                             'gate worktree is not the candidate commit')
+                    feature_args = ['--features', *manifest['features']] if manifest.get('features') else []
                     for name_filter in ('replay', 'frame_proof'):
                         step = gate_step(steps, name_filter,
-                                         [cargo, 'test', '-p', 'atmd', '--lib', name_filter])
+                                         [cargo, 'test', '-p', 'atmd', '--lib', *feature_args, name_filter])
                         step.update(unset_env=['ATM_RECORD_REGISTRY_REPLAY'])
                         result = gate_call(step, environment, source, 1800)
                         summaries = re.findall(r'^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed;[^\n]*$',

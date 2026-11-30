@@ -1,4 +1,5 @@
 use super::push::{self, Endpoint};
+use crate::tests::unexpected_tls_eof;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use openssl::{
     asn1::Asn1Time,
@@ -139,7 +140,8 @@ async fn curl_sends_only_empty_web_push_and_reaps_when_cancelled() {
                     let mut byte = [0];
                     match stream.read(&mut byte) {
                         Ok(0) => {},
-                        Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {},
+                        Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset)
+                            || unexpected_tls_eof(&e) => {},
                         other => panic!("curl did not hang up: {other:?}"),
                     }
                 } else {

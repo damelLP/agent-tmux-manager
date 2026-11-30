@@ -1,16 +1,22 @@
 mod assets;
+mod dashboard;
 mod files;
 mod http;
 mod notify;
 mod policy;
+mod preview;
 mod relay;
+mod sections;
 #[cfg(test)]
 mod tests;
 
 use std::{io::Write, net::Ipv4Addr, path::PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use axum::http::{HeaderValue, Uri};
+use axum::{
+    http::{HeaderValue, Uri},
+    Extension,
+};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +43,15 @@ struct Args {
     /// Opt in to phone push; store private notification state outside served directories.
     #[arg(long)]
     notify_dir: Option<PathBuf>,
+    /// Store sidebar sections in an existing private directory outside served roots.
+    #[arg(long)]
+    sections_dir: Option<PathBuf>,
+    /// Enable static Dashboard snapshots from a separate, quota-backed store.
+    #[arg(long)]
+    dashboard_dir: Option<PathBuf>,
+    /// Enable link previews with a private store outside served roots.
+    #[arg(long)]
+    previews_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -49,15 +64,27 @@ async fn main() -> Result<()> {
     );
     ensure!(!args.socket.as_os_str().is_empty(), "empty socket path");
     let stop = CancellationToken::new();
-    let notifications = if let Some(dir) = args.notify_dir {
-        let mut excluded = args.serve_roots.clone();
-        excluded.extend(args.files_dir.iter().cloned());
-        excluded.extend(args.page_dir.clone().or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .map(|p| p.with_file_name("web").join("dist"))
-        }));
-        match notify::Notifications::start(dir, excluded, args.socket.clone(), stop.clone()).await {
+    let mut excluded = args.serve_roots.clone();
+    excluded.extend(args.files_dir.iter().cloned());
+    match args.page_dir.clone().map_or_else(assets::default_dir, Ok) {
+        Ok(dir) => excluded.push(dir),
+        Err(error) if args.dashboard_dir.is_some() => {
+            return Err(error).context("resolve default shell directory for Dashboard preflight");
+        }
+        Err(_) => {}
+    }
+    if let Some(dir) = args.dashboard_dir.clone() {
+        let mut others = excluded.clone();
+        others.extend(args.notify_dir.iter().chain(&args.sections_dir).cloned());
+        let job = files::detached(move || dashboard::check_roots(&dir, others))?;
+        tokio::time::timeout(relay::IO, job)
+            .await
+            .context("Dashboard root preflight timed out")???;
+    }
+    let notifications = if let Some(dir) = args.notify_dir.clone() {
+        match notify::Notifications::start(dir, excluded.clone(), args.socket.clone(), stop.clone())
+            .await
+        {
             Ok(n) => Some(n),
             Err(error) => {
                 eprintln!("Chat notifications disabled: {error:#}");
@@ -83,7 +110,47 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let app = http::router_with_features(state, store, notifications);
+    let dashboard = if let Some(dir) = args.dashboard_dir {
+        excluded.push(dir.clone());
+        match dashboard::Dashboard::start(dir, stop.clone()).await {
+            Ok(dashboard) => Some(dashboard),
+            Err(error) => {
+                eprintln!("Chat Dashboard disabled: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut app = http::router_with_features(state, store, notifications, dashboard);
+    if let Some(dir) = args.previews_dir {
+        if let Some(host) = preview_host(&args.public_origin) {
+            let mut roots = excluded.clone();
+            roots.extend(args.notify_dir.iter().chain(&args.sections_dir).cloned());
+            let previews = preview::Previews::prepare(
+                dir,
+                roots,
+                args.owner_login.clone(),
+                host,
+                stop.clone(),
+            )
+            .await;
+            if let Err(error) = &previews {
+                eprintln!("Chat link previews unavailable: {error}");
+            }
+            app = app.layer(Extension(previews.ok()));
+        } else {
+            eprintln!("Chat link previews off: public origin needs a DNS hostname");
+        }
+    }
+    if let Some(dir) = args.sections_dir {
+        excluded.extend(args.notify_dir);
+        let settings = sections::Store::prepare(dir, excluded, args.owner_login).await;
+        if settings.is_err() {
+            eprintln!("Chat sections unavailable: use a private directory outside served roots");
+        }
+        app = app.layer(Extension(settings.ok()));
+    }
     let bind = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port));
     let listener = tokio::time::timeout(relay::IO, bind).await??;
     let addr = listener.local_addr()?;
@@ -99,6 +166,23 @@ async fn main() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+fn preview_host(origin: &str) -> Option<String> {
+    origin
+        .parse::<Uri>()
+        .ok()?
+        .host()
+        .and_then(preview::own_host)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_setup_normalizes_mixed_case_and_the_final_dot() {
+    assert_eq!(
+        preview_host("https://CHAT.fixture.invalid.").as_deref(),
+        Some("chat.fixture.invalid")
+    );
 }
 
 fn origin_port(origin: &str) -> Result<u16> {

@@ -1,6 +1,9 @@
 //! Stdout-only failure policy over real pipes and private scripted daemon peers.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/executable.rs"]
+mod executable;
+
 use serde_json::{json, Value};
 use std::{
     io,
@@ -53,15 +56,12 @@ enum Sink {
 }
 
 fn command(dir: &Path, args: &[&str], backtrace: bool) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for sub in ["home", "state", "config", "tmp", "tmux", "bin"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for name in ["atmd", "git", "tmux"] {
-        let file = dir.join("bin").join(name);
         // Legacy list JSON asks tmux for coordinator metadata. Never a real server.
-        std::fs::write(&file, "#!/bin/sh\nexit 99\n").unwrap();
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        executable::write(&dir.join("bin").join(name), "#!/bin/sh\nexit 99\n", 0o700);
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atm"));
     cmd.args(args)

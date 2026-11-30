@@ -18,6 +18,9 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
+#[path = "support/executable.rs"]
+mod executable;
+
 const HOOK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/atm/scripts/atm-hook");
 
 struct Capture {
@@ -71,9 +74,11 @@ fn run_hook_with_pane(
     }
     // Forward to jq at its original path so wrappers retain their $0, and keep
     // the caller's PATH behind our transport stub for wrapper companions.
-    let jq_forwarder = bin.join("jq");
-    fs::write(&jq_forwarder, "#!/bin/sh\nexec \"$ATM_TEST_JQ\" \"$@\"\n").unwrap();
-    fs::set_permissions(jq_forwarder, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write(
+        &bin.join("jq"),
+        "#!/bin/sh\nexec \"$ATM_TEST_JQ\" \"$@\"\n",
+        0o755,
+    );
     let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
@@ -105,9 +110,11 @@ exit "$rc"
     let messages_path = dir.path().join("messages.jsonl");
     let socket_path = dir.path().join("atm.sock");
     let _socket = UnixListener::bind(&socket_path).unwrap();
-    let socat = bin.join("socat");
-    fs::write(&socat, "#!/bin/sh\ncat > \"$ATM_TEST_MESSAGES\"\n").unwrap();
-    fs::set_permissions(&socat, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write(
+        &bin.join("socat"),
+        "#!/bin/sh\ncat > \"$ATM_TEST_MESSAGES\"\n",
+        0o755,
+    );
 
     let mut nodes = vec![("claude".to_owned(), "outside-fixture".to_owned())];
     nodes.extend((0..15).map(|i| ("sh".to_owned(), format!("guard-{i}"))));
@@ -244,9 +251,7 @@ fn assert_jq_wrapper(wrapper: &str) {
             ),
         ),
     ] {
-        let path = dir.path().join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::write(&dir.path().join(name), &script, 0o755);
     }
     let path = std::env::join_paths(
         std::iter::once(dir.path().to_path_buf())

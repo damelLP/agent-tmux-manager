@@ -206,6 +206,32 @@ async fn legacy_send_checks_the_fresh_survey_frame_before_paste_or_enter() {
 }
 
 #[tokio::test]
+async fn legacy_survey_capture_timeout_is_not_a_refusal() {
+    let mock = MockTmuxClient::new();
+    mock.set_next_error(atm_tmux::TmuxError::Timeout {
+        command: "capture-pane".into(),
+        timeout: Duration::from_secs(10),
+    });
+    // The failed compound read supplies no frame. Its diagnostic read still
+    // sees the target, so the caller should get the original tmux timeout.
+    mock.set_next_raw_output("");
+    mock.set_next_raw_output("ATM-PANE-v1\t%1\tprivate\t0\t123\t80\t24\t1\t0\t0\t1\t0\t0\n");
+    let pane = PaneId::parse("%1").unwrap();
+    let error = legacy_input::guard_legacy_input(&mock, &pane, "send to", |_| {
+        panic!("a failed capture must not reach the veto")
+    })
+    .await
+    .unwrap_err();
+    let error = crate::server::methods::control_error(error).0;
+    assert_eq!(error.code, "timeout", "{}", error.message);
+    assert!(
+        error.message.contains("capture viewport"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
 async fn reservation_raw_send_and_spawn_refused_during_clear_via_router() {
     let (_dir, org, cancel) = healthy().await;
     let mock = MockTmuxClient::new();
@@ -588,6 +614,67 @@ async fn reservation_durable_clearing_and_excluded_rows_survive_actor_restart() 
         control.send("%2".into(), "dialog".into()).await,
         Err(ServiceError::Control(ControlError::SendRefused { .. }))
     ));
+    cancel.cancel();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn reservation_excludes_only_the_old_session_not_a_reused_prefix() {
+    let (_dir, org, cancel) = healthy().await;
+    ready(&org).await;
+    clear(&org).await;
+    org.execute(
+        OrgCommand::EditorReady {
+            agent_id: "p/a".parse().unwrap(),
+        },
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let registry = crate::registry::spawn_registry();
+    registry
+        .register(SessionDomain {
+            id: SessionId::new("old-session"),
+            tmux_pane: Some("%1".into()),
+            status: SessionStatus::AttentionNeeded,
+            ..SessionDomain::default()
+        })
+        .await
+        .unwrap();
+    let mock = MockTmuxClient::new();
+    let (control, actor) = spawn_control(
+        Box::new(mock.clone()),
+        registry.clone(),
+        org,
+        cancel.clone(),
+    );
+    assert!(matches!(
+        control.send("old-sess".into(), "obsolete".into()).await,
+        Err(ServiceError::Control(ControlError::NoSession { .. }))
+    ));
+    registry
+        .register(SessionDomain {
+            id: SessionId::new("old-session-replacement"),
+            tmux_pane: Some("%1".into()),
+            ..SessionDomain::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control.send("old-sess".into(), "ambiguous".into()).await,
+        Err(ServiceError::Control(ControlError::AmbiguousTarget { .. }))
+    ));
+    assert!(input_calls(&mock).is_empty());
+    mock.set_next_raw_output("0 1");
+    mock_shell(&mock, "%1");
+    assert_eq!(
+        control
+            .send("old-session-replacement".into(), "current".into())
+            .await
+            .unwrap(),
+        "%1"
+    );
+    assert_eq!(input_calls(&mock).len(), 2);
     cancel.cancel();
     actor.await.unwrap();
 }

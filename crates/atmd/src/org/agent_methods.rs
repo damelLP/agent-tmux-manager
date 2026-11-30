@@ -1,8 +1,8 @@
 //! Agent RPC registration; schemas and service effects stay separate.
 
 use super::agents::{
-    AdoptParams, AgentError, AgentHandle, ClearParams, DownParams, ListParams, RespawnParams,
-    UpParams,
+    AdoptParams, AgentError, AgentHandle, ClearParams, DownParams, ListParams, ModelParams,
+    RespawnParams, UpParams,
 };
 use crate::control::reservation::{PaneId, ReservationError};
 use crate::server::methods::{control_error, parse_params, MethodError, MethodRouter};
@@ -62,7 +62,9 @@ impl From<AgentError> for MethodError {
                 ReservationError::Control(control) => return control_error(control.into()),
             },
             AgentError::Organisation(org) => match org {
-                OrgServiceError::Unavailable(_) => error_code::UNAVAILABLE,
+                OrgServiceError::Unavailable(_) | OrgServiceError::JournalExhausted => {
+                    error_code::UNAVAILABLE
+                }
                 OrgServiceError::Timeout => error_code::TIMEOUT,
                 OrgServiceError::InvalidParams(_) => error_code::INVALID_PARAMS,
                 OrgServiceError::Oversized(_) => error_code::REFUSED,
@@ -146,6 +148,14 @@ pub fn register_agent_methods(
     register!("agent.clear", 135, clear; p: ClearParams => {
         if !(5_000..=120_000).contains(&p.timeout_ms) {
             return Err(AgentError::InvalidParams("timeout_ms must be in 5000..=120000".into()).into());
+        }
+    });
+    register!("agent.model", 135, model, caller; p: ModelParams => {
+        if !(5_000..=120_000).contains(&p.timeout_ms) {
+            return Err(AgentError::InvalidParams("timeout_ms must be in 5000..=120000".into()).into());
+        }
+        if p.reason.as_ref().is_some_and(|reason| reason.len() > 4096) {
+            return Err(AgentError::InvalidParams("reason exceeds 4096 bytes".into()).into());
         }
     });
     register!("agent.respawn", 75, respawn, caller; p: RespawnParams => {});

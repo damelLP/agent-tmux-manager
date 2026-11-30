@@ -76,14 +76,14 @@ test('failed local rows offer Retry/Delete by keyboard and touch and recover foc
   const row=page.locator('#posts .outbox').filter({hasText:'Definitely refused'});
   expect(await row.locator('.post-status').textContent()).toBe('Not sent');
   expect(await trigger(row).count()).toBe(1);
-  await trigger(row).press('Enter');expect(await names(page)).toEqual(['Retry','Delete','Copy text','Close']);
+  await trigger(row).press('Enter');expect(await names(page)).toEqual(['Retry','Copy text','Delete','Close']);
   await page.keyboard.press('Escape');
   const at=row.locator('.body');await at.scrollIntoViewIfNeeded();
   const rect=await at.boundingBox(), cdp=await page.context().newCDPSession(page);
   await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:rect.x+5,y:rect.y+5,id:1}]});
   await page.clock.runFor(500);
   await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-  expect(await names(page)).toEqual(['Retry','Delete','Copy text','Close']);
+  expect(await names(page)).toEqual(['Retry','Copy text','Delete','Close']);
   await page.clock.resume();
   await sheet(page).getByRole('button',{name:'Delete',exact:true}).tap();
   expect(await row.count()).toBe(0);expect(await sheet(page).count()).toBe(0);
@@ -118,13 +118,13 @@ test('an inaccessible refused target has a local copy and delete path at Home',(
   const recovery=page.getByText('1 message not sent',{exact:true});
   expect(await recovery.count()).toBe(1);
   await recovery.press('Enter');
-  const row=page.locator('#needs .outbox').filter({hasText:body});
+  const row=page.locator('#side-log .outbox').filter({hasText:body});
   expect(await row.getByText('#demo',{exact:true}).count()).toBe(1);
-  await trigger(row).press('Enter');expect(await names(page)).toEqual(['Delete','Copy text','Close']);
+  await trigger(row).press('Enter');expect(await names(page)).toEqual(['Copy text','Delete','Close']);
   await sheet(page).getByRole('button',{name:'Delete',exact:true}).press('Enter');
   expect(await recovery.isVisible()).toBe(false);
   expect(await page.evaluate(()=>localStorage.getItem('atm-chat-outbox-1'))).toBeNull();
-  expect(await page.locator('#needs-title').evaluate(n=>n===document.activeElement)).toBe(true);
+  expect(await page.locator('#open-settings').evaluate(n=>n===document.activeElement)).toBe(true);
 }));
 
 test('Home lists even reachable parked rows and names a same-body reply separately',()=>withChat(browser,async(page,server)=>{
@@ -135,7 +135,7 @@ test('Home lists even reachable parked rows and names a same-body reply separate
     ['demo','second','Same queued text',id,null,null,null,true],
   ])),root.id);
   await page.goto(server.origin);await dom(page,`#app[data-phase=live] #posts [data-post-id="${root.id}"]`);
-  const recovery=page.locator('#needs details').filter({has:page.getByText(/messages? not sent$/)});
+  const recovery=page.locator('#side-log details').filter({has:page.getByText(/messages? not sent$/)});
   expect(await recovery.isVisible()).toBe(true);
   expect(await recovery.locator('summary').textContent()).toBe('2 messages not sent');
   await recovery.locator('summary').press('Enter');
@@ -144,7 +144,7 @@ test('Home lists even reachable parked rows and names a same-body reply separate
   expect(await rows.getByText('#demo',{exact:true}).count()).toBe(1);
   expect(await rows.getByText('Reply in #demo',{exact:true}).count()).toBe(1);
   await trigger(rows.filter({hasText:'Reply in #demo'})).press('Enter');
-  expect(await names(page)).toEqual(['Delete','Copy text','Close']);
+  expect(await names(page)).toEqual(['Copy text','Delete','Close']);
   await sheet(page).getByRole('button',{name:'Delete',exact:true}).press('Enter');
   expect(await rows.count()).toBe(1);
   expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('atm-chat-outbox-1')).map(row=>row[1]))).toEqual(['first']);

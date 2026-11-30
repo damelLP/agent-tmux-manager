@@ -329,10 +329,16 @@ pub(super) fn missing_resolution_messages(state: &OrgState) -> Vec<MessageConten
 }
 
 #[derive(Clone, Debug)]
+enum BridgeStop {
+    ReadOnly,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug)]
 pub struct DecisionHandle {
     pub(super) org: OrgHandle,
     pub(super) clock: MessageClock,
-    health: watch::Receiver<Result<bool, String>>,
+    health: watch::Receiver<Result<bool, BridgeStop>>,
     requests: Arc<Semaphore>,
     /// The away switch's own configuration lane; None while disabled.
     pub(super) projects: Option<AgentProjects>,
@@ -341,7 +347,7 @@ pub struct DecisionHandle {
 impl DecisionHandle {
     pub fn disabled(reason: impl Into<String>) -> Self {
         let reason = reason.into();
-        let (_, health) = watch::channel(Err(reason.clone()));
+        let (_, health) = watch::channel(Err(BridgeStop::Unavailable(reason.clone())));
         Self {
             org: OrgHandle::disabled(reason),
             clock: MessageClock::new(tokio::time::Instant::now(), Utc::now()),
@@ -364,10 +370,12 @@ impl DecisionHandle {
             .wait_for(|state| !matches!(state, Ok(false)))
             .await
             .map_err(|_| DecisionError::Unavailable("answer bridge stopped".into()))?;
-        state
-            .clone()
-            .map(|_| ())
-            .map_err(DecisionError::Unavailable)
+        state.clone().map(|_| ()).map_err(|stop| {
+            DecisionError::Unavailable(match stop {
+                BridgeStop::ReadOnly => OrgServiceError::JournalExhausted.to_string(),
+                BridgeStop::Unavailable(reason) => reason,
+            })
+        })
     }
     pub(super) async fn call<T>(
         &self,
@@ -403,7 +411,7 @@ impl DecisionHandle {
                 }
                 let events = self
                     .org
-                    .execute(
+                    .execute_as(
                         OrgCommand::Decision(DecisionCommand::Request(DecisionRequest {
                             requester,
                             kind: p.kind,
@@ -417,6 +425,7 @@ impl DecisionHandle {
                             deadline: p.deadline,
                         })),
                         self.clock.now()?,
+                        &caller,
                     )
                     .await?;
                 let record = events
@@ -857,10 +866,13 @@ pub fn spawn_decisions(
         let result =
             tokio::select! { biased; () = cancel.cancelled() => Ok(()), result = work => result };
         let reason = match result {
-            Ok(()) => "answer bridge stopped".into(),
+            Ok(()) => BridgeStop::Unavailable("answer bridge stopped".into()),
+            Err(DecisionError::Organisation(OrgServiceError::JournalExhausted)) => {
+                BridgeStop::ReadOnly
+            }
             Err(error) => {
                 tracing::warn!(%error, "Decision answer bridge stopped; restart to recover");
-                error.to_string()
+                BridgeStop::Unavailable(error.to_string())
             }
         };
         let _ = health.send_replace(Err(reason));

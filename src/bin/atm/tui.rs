@@ -10,7 +10,10 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    Terminal,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -611,8 +614,8 @@ fn session_panes(app: &App) -> HashMap<atm_core::SessionId, Option<String>> {
 }
 
 #[allow(clippy::too_many_arguments)] // Existing TUI channels plus their shared control handle.
-pub(super) async fn run_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+pub(super) async fn run_event_loop<B: Backend>(
+    terminal: &mut Terminal<B>,
     app: &mut App,
     event_rx: &mut mpsc::UnboundedReceiver<Event>,
     command_tx: &mpsc::UnboundedSender<ClientCommand>,
@@ -1197,6 +1200,154 @@ pub(super) fn spawn_role_task(
 }
 
 #[cfg(test)]
+pub(super) mod test_terminal {
+    use ratatui::{backend::CrosstermBackend, layout::Rect, Terminal, TerminalOptions, Viewport};
+    use std::{
+        cell::Cell,
+        io::{self, Write},
+    };
+
+    // A fixed viewport keeps byte-oriented probes off real terminal size I/O too.
+    pub(crate) fn with_writer<W: Write>(
+        writer: W,
+        width: u16,
+        height: u16,
+    ) -> Terminal<CrosstermBackend<W>> {
+        Terminal::with_options(
+            CrosstermBackend::new(writer),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+            },
+        )
+        .unwrap()
+    }
+
+    pub(crate) struct FallibleWriter<'a> {
+        failed: &'a Cell<bool>,
+        captured: Vec<u8>,
+    }
+
+    impl<'a> FallibleWriter<'a> {
+        pub(crate) fn new(failed: &'a Cell<bool>) -> Self {
+            Self {
+                failed,
+                captured: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for FallibleWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.failed.get() {
+                return Err(io::Error::other("injected render failure"));
+            }
+            self.captured.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::Path,
+        time::Duration,
+    };
+
+    async fn run_tui_tests(root: &Path, args: &[&str]) -> String {
+        // The compiled libtest binary is already available; don't invoke Cargo recursively.
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "tui::",
+                "tui_decisions_tests::",
+                "--skip",
+                "tui::output_tests::",
+                "--format",
+                "pretty",
+                "--color",
+                "never",
+                "--test-threads",
+                "4",
+            ])
+            .args(args)
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .env_remove("ATM_AGENT")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("ATM_TMUX_SOCKET")
+            .env("TMUX_TMPDIR", root)
+            .env("ATM_SOCKET", root.join("atm.sock"))
+            .env("ATM_STATE_DIR", root)
+            .env("XDG_CONFIG_HOME", root)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), child.output())
+            .await
+            .expect("TUI test subprocess hung")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "TUI test subprocess failed: stdout={:?}, stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (stream, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+            let control = bytes
+                .iter()
+                .position(|&b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t'));
+            assert_eq!(control, None, "terminal control byte on {stream}");
+        }
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn names(list: &str) -> impl Iterator<Item = &str> {
+        list.lines().filter_map(|line| line.strip_suffix(": test"))
+    }
+
+    // Break caught: direct terminal writes bypass libtest capture and obscure verdicts.
+    #[tokio::test]
+    async fn test_results_are_intact_without_terminal_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let listed = run_tui_tests(root.path(), &["--list"]).await;
+        let ignored = run_tui_tests(root.path(), &["--list", "--ignored"]).await;
+        let ignored: BTreeSet<_> = names(&ignored).collect();
+        let mut missing: BTreeMap<_, _> = names(&listed)
+            .map(|name| {
+                (
+                    name,
+                    if ignored.contains(name) {
+                        "ignored"
+                    } else {
+                        "ok"
+                    },
+                )
+            })
+            .collect();
+        assert!(!missing.is_empty(), "no TUI tests listed");
+        let receipt = run_tui_tests(root.path(), &[]).await;
+        for line in receipt.lines() {
+            let Some((name, verdict)) = line
+                .strip_prefix("test ")
+                .and_then(|line| line.split_once(" ... "))
+            else {
+                continue;
+            };
+            let verdict = if verdict.starts_with("ignored, ") {
+                "ignored"
+            } else {
+                verdict
+            };
+            assert_eq!(missing.remove(name), Some(verdict), "{line}");
+        }
+        assert!(missing.is_empty(), "missing intact verdicts: {missing:?}");
+    }
+}
+
+#[cfg(test)]
 mod kill_action_tests {
     use super::super::rpc::CallerContext;
     use super::*;
@@ -1206,6 +1357,7 @@ mod kill_action_tests {
         client::{DaemonClient, DaemonConfig},
         daemon::ControlHandle,
     };
+    use ratatui::backend::TestBackend;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::{
@@ -1626,13 +1778,7 @@ mod kill_action_tests {
     async fn kill_stall_keeps_navigation_discover_and_quit_live() {
         let (logs, _guard) = Logs::capture();
         let (mut rig, mut peer) = Rig::start(1, &["session.kill"]).await;
-        let mut terminal = Terminal::with_options(
-            CrosstermBackend::new(io::stdout()),
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-            },
-        )
-        .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut app = selected_app(Some("%42"));
         let (capture, _capture_rx) = tokio::sync::watch::channel(None);
         let (beads, _beads_rx) = tokio::sync::watch::channel(None);
@@ -2108,13 +2254,7 @@ mod kill_action_tests {
         async fn role_stall_keeps_optimism_navigation_discover_and_quit_live() {
             let (logs, _guard) = Logs::capture();
             let (mut rig, mut peer) = Rig::start(1, &["session.role_set"]).await;
-            let mut terminal = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-                },
-            )
-            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let mut app = selected_app(Some("%42"));
             let (capture, _capture_rx) = tokio::sync::watch::channel(None);
             let (beads, _beads_rx) = tokio::sync::watch::channel(None);
@@ -3093,20 +3233,9 @@ mod kill_action_tests {
                 );
                 return;
             }
-            use std::os::fd::AsRawFd;
-            let saved_stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
-            assert!(saved_stdout >= 0);
-            let full = std::fs::OpenOptions::new()
-                .write(true)
-                .open("/dev/full")
-                .unwrap();
-            let mut terminal = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-                },
-            )
-            .unwrap();
+            let failed = std::cell::Cell::new(false);
+            let mut terminal =
+                test_terminal::with_writer(test_terminal::FallibleWriter::new(&failed), 80, 24);
             let (commands, mut requests) = mpsc::unbounded_channel();
             let control = ControlHandle::new(commands.clone());
             let (input, mut events) = mpsc::unbounded_channel();
@@ -3122,8 +3251,7 @@ mod kill_action_tests {
             };
             input.send(key('o')).unwrap();
             input.send(key('j')).unwrap();
-            // Only in-memory channels await under the paused clock; stdio writes
-            // are synchronous and the parent's process I/O clock is not paused.
+            // The backend and channels are in-memory under the paused clock.
             tokio::time::pause();
             let script = async {
                 let queued = [
@@ -3153,10 +3281,7 @@ mod kill_action_tests {
                         "session.spawn_prepare_largest".to_owned()
                     ])
                 );
-                assert_eq!(
-                    unsafe { libc::dup2(full.as_raw_fd(), libc::STDOUT_FILENO) },
-                    libc::STDOUT_FILENO
-                );
+                failed.set(true);
                 input.send(key('?')).unwrap();
                 queued
             };
@@ -3173,13 +3298,7 @@ mod kill_action_tests {
                 ),
                 script
             );
-            assert_eq!(
-                unsafe { libc::dup2(saved_stdout, libc::STDOUT_FILENO) },
-                libc::STDOUT_FILENO
-            );
-            unsafe {
-                libc::close(saved_stdout);
-            }
+            failed.set(false); // Let ratatui restore the virtual cursor on drop.
             assert!(result.is_err(), "render failure must escape the event loop");
             let stopped_at = tokio::time::Instant::now();
             drop(control);
@@ -3220,15 +3339,7 @@ mod kill_action_tests {
             for held_stage in 0..3 {
                 let (logs, finished, _guard) = spawn_logs();
                 let (mut rig, mut peer) = Rig::start(1, &METHODS).await;
-                let mut terminal = Terminal::with_options(
-                    CrosstermBackend::new(io::stdout()),
-                    ratatui::TerminalOptions {
-                        viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
-                            0, 0, 80, 24,
-                        )),
-                    },
-                )
-                .unwrap();
+                let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
                 let mut app = selected_app(Some("%42"));
                 let (capture, _) = tokio::sync::watch::channel(None);
                 let (beads, _) = tokio::sync::watch::channel(None);
@@ -3590,13 +3701,7 @@ mod kill_action_tests {
         #[tokio::test]
         async fn capture_stall_keeps_navigation_discover_and_quit_live() {
             let (mut rig, mut peer) = Rig::start(1, &["session.capture"]).await;
-            let mut terminal = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-                },
-            )
-            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let mut app = selected_app(Some("%42"));
             let (target, target_rx) = tokio::sync::watch::channel(None);
             let (beads, _beads_rx) = tokio::sync::watch::channel(None);
@@ -3884,13 +3989,7 @@ mod kill_action_tests {
         async fn interrupt_stall_keeps_navigation_discover_and_quit_live() {
             let (logs, _guard) = Logs::capture();
             let (mut rig, mut peer) = Rig::start(1, &["session.interrupt"]).await;
-            let mut terminal = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-                },
-            )
-            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let mut app = selected_app(Some("%42"));
             let (capture, _capture_rx) = tokio::sync::watch::channel(None);
             let (beads, _beads_rx) = tokio::sync::watch::channel(None);
@@ -4252,13 +4351,7 @@ mod kill_action_tests {
                 rig.cancel.clone(),
                 || Ok(caller()),
             );
-            let mut terminal = Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
-                },
-            )
-            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             let mut app = selected_app(Some("%42"));
             let (capture, _capture_rx) = tokio::sync::watch::channel(None);
             let (beads, _beads_rx) = tokio::sync::watch::channel(None);

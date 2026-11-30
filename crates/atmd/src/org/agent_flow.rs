@@ -724,6 +724,7 @@ pub(super) fn safe_to_paste(
 ) -> bool {
     input_refusal(screen, capture, baseline, tag).is_none()
         && clear_refusal(screen.policy(), &screen.control(capture, baseline)).is_none()
+        && screen.clear_veto(capture, baseline).is_none()
 }
 
 /// Rule for the Enter that submits a pasted command, over what one capture
@@ -755,7 +756,7 @@ pub(super) fn decide_submit(
 }
 
 /// [`decide_submit`] on one capture: `expected` must be staged exactly,
-/// leading whitespace included.
+/// leading whitespace included, and that capture must not veto the clear.
 #[must_use]
 pub(super) fn submit_step(
     screen: &AgentScreen,
@@ -765,7 +766,8 @@ pub(super) fn submit_step(
     expected: &str,
 ) -> Step {
     decide_submit(
-        input_refusal(screen, capture, baseline, tag),
+        input_refusal(screen, capture, baseline, tag)
+            .or_else(|| screen.clear_veto(capture, baseline)),
         screen.staged(capture, baseline, expected),
         &screen.control(capture, baseline).dialog,
     )

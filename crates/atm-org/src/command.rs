@@ -1,6 +1,6 @@
 //! Command policy. Reports are commands too: decide, append, then apply.
 
-use crate::*;
+use crate::{peer_seats::ListUpdate, *};
 use atm_core::SessionId;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
@@ -8,6 +8,9 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrgCommand {
+    SetJournalIncarnation(Incarnation),
+    BindPeer(PeerBound),
+    InstallPeerSeats(PeerSeats),
     RegisterProject {
         project_id: ProjectId,
         root: String,
@@ -30,6 +33,13 @@ pub enum OrgCommand {
         agent_id: AgentId,
         reason: String,
     },
+    ReleasePane {
+        agent_id: AgentId,
+        pane: String,
+        server: Option<ReleaseServer>,
+    },
+    RetirePaneServer(ReleaseServer),
+    VerifyPaneRebind(PaneRebind),
     Respawn {
         agent_id: AgentId,
         role: RoleSpec,
@@ -107,6 +117,7 @@ pub enum OrgCommand {
         agent_id: AgentId,
         message_id: MessageId,
     },
+    ModelChanged(crate::ModelChanged),
     /// Posts, routing answers and markers: see the channel policy.
     Channel(ChannelCommand),
 }
@@ -115,6 +126,10 @@ pub enum OrgCommand {
 pub enum Refusal {
     #[error(transparent)]
     Invariant(#[from] ApplyError),
+    #[error("journal or peer identity does not match")]
+    PeerIdentityConflict,
+    #[error("invalid or contradictory peer seat list")]
+    PeerListConflict,
     #[error("project {project_id} is registered at {registered:?}, not {requested:?}")]
     ProjectRootConflict {
         project_id: ProjectId,
@@ -144,6 +159,8 @@ pub enum Refusal {
     WrongRecipient { message_id: MessageId, who: Address },
     #[error("invalid recipient {0}")]
     InvalidRecipient(Address),
+    #[error("this pane was released from a seat and cannot act for the organization")]
+    ReleasedPane,
     #[error(transparent)]
     Task(#[from] TaskRefusal),
     #[error("invalid {field}: {reason}")]
@@ -158,8 +175,7 @@ pub enum Refusal {
 
 impl OrgCommand {
     // The candidate shares validation with apply before policy can emit it.
-    // None for a channel command: its facts depend on state, and the channel
-    // policy checks each one as it builds it.
+    // None for commands answered separately against the fold.
     fn event(&self) -> Option<OrgEvent> {
         Some(match self.clone() {
             Self::RegisterProject {
@@ -179,6 +195,17 @@ impl OrgCommand {
             },
             Self::Clear { agent_id } => OrgEvent::AgentClearRequested { agent_id },
             Self::Down { agent_id, reason } => OrgEvent::AgentDown { agent_id, reason },
+            Self::ReleasePane {
+                agent_id,
+                pane,
+                server,
+            } => OrgEvent::PaneReleased {
+                agent_id,
+                pane,
+                server,
+            },
+            Self::RetirePaneServer(server) => OrgEvent::PaneServerRetired(server),
+            Self::VerifyPaneRebind(proof) => OrgEvent::PaneRebindVerified(proof),
             Self::PaneCreated { agent_id, pane } => OrgEvent::AgentPaneCreated { agent_id, pane },
             Self::SessionBound {
                 agent_id,
@@ -223,6 +250,7 @@ impl OrgCommand {
             Self::Task(command) => command.event(),
             Self::ObserveTaskUsage(input) => input.event(None),
             Self::RecordSummary(summary) => OrgEvent::SessionSummary(summary),
+            Self::ModelChanged(fact) => OrgEvent::AgentModelChanged(fact),
             Self::RecordProcess(process) => OrgEvent::SessionProcess(process),
             Self::ControlSent(audit) => OrgEvent::ControlSent(audit),
             Self::ControlSpawned(audit) => OrgEvent::ControlSpawned(audit),
@@ -243,7 +271,10 @@ impl OrgCommand {
                 agent_id,
                 message_id,
             },
-            Self::Channel(_) => return None,
+            Self::Channel(_)
+            | Self::SetJournalIncarnation(_)
+            | Self::BindPeer(_)
+            | Self::InstallPeerSeats(_) => return None,
         })
     }
 }
@@ -260,6 +291,32 @@ impl OrgState {
         let resolved;
         let command = match command {
             OrgCommand::Channel(command) => return self.decide_channel(command, now),
+            OrgCommand::SetJournalIncarnation(incarnation) => {
+                return match self.incarnation() {
+                    None => Ok(vec![OrgEvent::JournalIncarnationSet {
+                        incarnation: incarnation.clone(),
+                    }]),
+                    Some(current) if current == incarnation => Ok(vec![]),
+                    Some(_) => Err(Refusal::PeerIdentityConflict),
+                }
+            }
+            OrgCommand::BindPeer(peer) => {
+                return match self.bound_peer() {
+                    None if self.incarnation().is_some() => {
+                        Ok(vec![OrgEvent::PeerBound(peer.clone())])
+                    }
+                    Some(current) if current == peer => Ok(vec![]),
+                    _ => Err(Refusal::PeerIdentityConflict),
+                }
+            }
+            OrgCommand::InstallPeerSeats(list) => {
+                return match self.classify_peer_seats(list) {
+                    Ok(ListUpdate::Install) => Ok(vec![OrgEvent::PeerSeatsInstalled(list.clone())]),
+                    Ok(ListUpdate::AlreadyHeld) => Ok(vec![]),
+                    Err(ApplyError::PeerSeatsWrongPeer) => Err(Refusal::PeerIdentityConflict),
+                    Err(_) => Err(Refusal::PeerListConflict),
+                }
+            }
             // A post id becomes the reader's own row before today's checks run.
             OrgCommand::ReadMessages { who, message_ids } => {
                 resolved = OrgCommand::ReadMessages {
@@ -271,7 +328,7 @@ impl OrgState {
             command => command,
         };
         let Some(event) = command.event() else {
-            return Ok(vec![]); // Only channel commands, answered above.
+            return Ok(vec![]); // Answered above.
         };
         self.validate_event(&event)?;
         let changed = match command {
@@ -389,6 +446,15 @@ impl OrgState {
             OrgCommand::Down { agent_id, .. } => {
                 self.require_agent(agent_id)?.status != AgentStatus::Down
             }
+            OrgCommand::ReleasePane { pane, server, .. } => self
+                .released_panes()
+                .get(pane)
+                .is_none_or(|previous| previous.is_some() && previous != server),
+            OrgCommand::RetirePaneServer(server) => self
+                .released_panes()
+                .values()
+                .any(|mark| mark.as_ref() == Some(server)),
+            OrgCommand::VerifyPaneRebind(proof) => self.rebind_matches(proof),
             OrgCommand::Respawn {
                 agent_id,
                 role,
@@ -506,6 +572,16 @@ impl OrgState {
             }
             OrgCommand::Task(command) => return self.decide_task(command, event),
             OrgCommand::ObserveTaskUsage(input) => return self.decide_usage(input),
+            OrgCommand::ModelChanged(fact) => {
+                let agent = self.require_agent(&fact.agent_id)?;
+                self.validate_address(&fact.by)?;
+                if agent.status != AgentStatus::Ready
+                    || agent.session_id.as_ref() != Some(&fact.session_id)
+                {
+                    return Err(agent_refusal(agent, "record a model change"));
+                }
+                true
+            }
             OrgCommand::RecordSummary(summary) => {
                 self.session_summary(&summary.session_id) != Some(summary)
             }
@@ -532,7 +608,10 @@ impl OrgState {
                 self.require_message(message_id)?;
                 true
             }
-            OrgCommand::Channel(_) => false, // Answered above.
+            OrgCommand::Channel(_)
+            | OrgCommand::SetJournalIncarnation(_)
+            | OrgCommand::BindPeer(_)
+            | OrgCommand::InstallPeerSeats(_) => false, // Answered above.
         };
         Ok(if changed { vec![event] } else { vec![] })
     }

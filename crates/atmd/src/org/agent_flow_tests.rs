@@ -6,7 +6,7 @@
 
 use super::agent_flow::*;
 use super::agent_screen::{agent_screen, PaneBaseline};
-use super::agent_screen_tests::{capture, pinned, ROOT};
+use super::agent_screen_tests::{capture, pinned, replay_pi, CLAUDE_HELPER_RUNNING, ROOT};
 use crate::control::reservation::{CaptureFormat, PaneKey};
 use atm_core::harness_control::{ControlDialog, ControlKey, ControlPolicy, ControlScreen};
 use atm_core::{Harness, SessionId};
@@ -55,16 +55,18 @@ fn policy(harness: Harness) -> &'static ControlPolicy {
     agent_screen(harness).unwrap().policy()
 }
 
+fn harness_frame(harness: Harness, fixture: &str, command: &str) -> PaneCapture {
+    replay_pi(
+        capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some(command)),
+        harness,
+    )
+}
+
 /// The control screen the dispatch reads from a real capture with the pinned
 /// harness in the foreground.
 fn screen(harness: Harness, fixture: &str) -> ControlScreen {
     agent_screen(harness).unwrap().control(
-        &capture(
-            fixture,
-            CaptureFormat::Ansi,
-            Some(ROOT),
-            Some(name(harness)),
-        ),
+        &harness_frame(harness, fixture, name(harness)),
         &pinned(name(harness)),
     )
 }
@@ -769,12 +771,7 @@ fn harness_command_pinned_at_first_recognised_screen() {
         (Harness::Pi, pi!("screen_styled_p1_A-ready-120x40")),
     ] {
         let dispatch = agent_screen(harness).unwrap();
-        let frame = capture(
-            fixture,
-            CaptureFormat::Ansi,
-            Some(ROOT),
-            Some(name(harness)),
-        );
+        let frame = harness_frame(harness, fixture, name(harness));
         match start_view(dispatch, &frame, &shell()) {
             StartView::Pin { baseline, control } => {
                 assert_eq!(baseline.harness_command(), Some(name(harness)));
@@ -804,12 +801,7 @@ fn node_frames_pin_nothing_then_harness_name_pins() {
             start_view(dispatch, &launching, &shell()),
             StartView::Wait("no harness screen was recognised")
         );
-        let ready = capture(
-            fixture,
-            CaptureFormat::Ansi,
-            Some(ROOT),
-            Some(name(harness)),
-        );
+        let ready = harness_frame(harness, fixture, name(harness));
         assert!(matches!(
             start_view(dispatch, &ready, &shell()),
             StartView::Pin { baseline, .. } if baseline.harness_command() == Some(name(harness))
@@ -823,12 +815,7 @@ fn foreground_name_change_after_pin_is_stuck() {
     // still `node`. Then `node` is pinned and `pi` is another program: nothing
     // is read or sent, and the wait's reason is what the deadline reports.
     let dispatch = agent_screen(Harness::Pi).unwrap();
-    let early = capture(
-        pi!("screen_styled_p1_A-ready-120x40"),
-        CaptureFormat::Ansi,
-        Some(ROOT),
-        Some("node"),
-    );
+    let early = harness_frame(Harness::Pi, pi!("screen_styled_p1_A-ready-120x40"), "node");
     let StartView::Pin { baseline, .. } = start_view(dispatch, &early, &shell()) else {
         panic!("a recognised screen pins the command in front");
     };
@@ -2010,13 +1997,7 @@ const STAGED_COMMANDS: [(Harness, &str, [&str; 3]); 3] = [
 /// A real frame as a guard captures it when the pane itself allows input:
 /// the agent's tag, the pinned harness in front, no client focused on it.
 fn unfocused(harness: Harness, fixture: &str) -> PaneCapture {
-    capture(
-        fixture,
-        CaptureFormat::Ansi,
-        Some(ROOT),
-        Some(name(harness)),
-    )
-    .with_focus(Some(false))
+    harness_frame(harness, fixture, name(harness)).with_focus(Some(false))
 }
 
 fn submit(harness: Harness, fixture: &str, expected: &str) -> Step {
@@ -2165,6 +2146,42 @@ fn clear_needs_a_safe_editor_and_a_conversation_where_the_screen_is_the_proof() 
         &pinned("pi"),
         TAG
     ));
+}
+
+// Claude Code 2.1.330 seats whose main turn has ended while a helper runs
+// under its list (each frame's `Captured:` line is in the adapter's fixture
+// README). A message may be typed there. A clear may not: `/clear` leaves the
+// helper running, and its result then starts a turn in the cleared session.
+#[test]
+fn a_clear_is_not_pasted_beside_a_running_helper() {
+    let screen = agent_screen(Harness::ClaudeCode).unwrap();
+    let baseline = pinned("claude");
+    const RUNNING: &str = "a background agent is still running";
+    for fixture in CLAUDE_HELPER_RUNNING {
+        let frame = unfocused(Harness::ClaudeCode, fixture);
+        // What delivery reads on this frame is unchanged: a safe editor in a
+        // pane that allows input.
+        assert!(safe_editor(&screen.control(&frame, &baseline)));
+        assert_eq!(input_refusal(screen, &frame, &baseline, TAG), None);
+        assert!(!safe_to_paste(screen, &frame, &baseline, TAG));
+        assert_eq!(screen.clear_veto(&frame, &baseline), Some(RUNNING));
+        // Like every read, the veto needs the harness in the pane's foreground.
+        let shell = capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some("zsh"));
+        assert_eq!(screen.clear_veto(&shell, &baseline), None);
+    }
+    // No list on screen: nothing is vetoed, and the clear's own rules decide.
+    let conversation = unfocused(Harness::ClaudeCode, CLAUDE_CONVERSATION);
+    assert_eq!(screen.clear_veto(&conversation, &baseline), None);
+    assert!(safe_to_paste(screen, &conversation, &baseline, TAG));
+    // The other harnesses draw no such list.
+    for (harness, fixture) in [
+        (Harness::Codex, CODEX_CONVERSATION),
+        (Harness::Pi, PI_CONVERSATION),
+    ] {
+        let frame = unfocused(harness, fixture);
+        let screen = agent_screen(harness).unwrap();
+        assert_eq!(screen.clear_veto(&frame, &pinned(name(harness))), None);
+    }
 }
 
 #[test]
@@ -2429,6 +2446,8 @@ fn pane_row(id: &str, harness: Harness, start: Option<Option<&str>>) -> PaneSess
         pid: Some(4242),
         process_start: None,
         harness_version: None,
+        live_model: None,
+        context_used: 0,
         start: start.map(|source| AcceptedStart {
             source: source.map(Into::into),
         }),

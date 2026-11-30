@@ -94,6 +94,7 @@ harness ──hook/extension──▶ atmd (daemon) ◀──unix socket── a
 | `atm-core` | Vendor-neutral domain types | nothing internal |
 | `atm-org` | Pure organisation configuration, events and state | `atm-core` |
 | `atm-comms` | Vendor-neutral durable message rows (types only) | `atm-core`, `atm-org` |
+| `atm-external-channels` | Pure external note and reply policy; no provider or transport | nothing internal |
 | `atm-protocol` | Vendor-neutral wire messages and protocol versioning | `atm-core` |
 | `atm-<vendor>-adapter` | **All** knowledge of one harness: event vocabulary, payload shapes, mapping to core types | `atm-core` only |
 | `atm-tmux` | Thin async wrapper over the tmux CLI (`TmuxClient` trait + `MockTmuxClient`) | no internal crates |

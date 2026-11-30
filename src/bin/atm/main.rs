@@ -51,7 +51,9 @@ mod me;
 mod msg;
 mod org;
 mod output;
+mod peer;
 mod post;
+mod post_files;
 mod relay;
 mod report;
 pub mod rpc;
@@ -326,6 +328,11 @@ enum Command {
     Me(me::MeArgs),
     /// Show the organisation, reporting lines, open work and what needs you
     Org(org::OrgArgs),
+    /// List host-qualified seats in the opt-in peer directory
+    Peer {
+        #[command(subcommand)]
+        action: peer::PeerAction,
+    },
     /// Evaluate task outcomes, time, owner step-ins, cost and change trends
     Report(report::ReportArgs),
     /// Create, assign, inspect and review durable tasks
@@ -608,6 +615,7 @@ async fn run() -> Result<()> {
     match args.command {
         Some(Command::Me(args)) => return me::cmd_me(args).await,
         Some(Command::Org(args)) => return org::cmd_org(args).await,
+        Some(Command::Peer { action }) => return peer::cmd_peer(action).await,
         Some(Command::Report(args)) => return report::cmd_report(args).await,
         Some(Command::Task(args)) => return task::cmd_task(args).await,
         Some(Command::Decide(args)) => return decide::cmd_decide(args).await,

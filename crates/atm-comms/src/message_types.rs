@@ -8,7 +8,8 @@
 use atm_core::SessionId;
 use atm_org::ChannelId;
 pub use atm_org::{
-    Address, AgentId, DeliveryStatus, MessageContent, MessageId, MessageKind, TaskId,
+    Address, AgentId, DeliveryStatus, MessageAuthor, MessageContent, MessageId, MessageKind,
+    PeerOrigin, TaskId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -93,7 +94,9 @@ pub struct PostContext {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboxEntry {
     pub message_id: MessageId,
-    pub content: MessageContent,
+    pub content: MessageContent<MessageAuthor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PeerOrigin>,
     pub sent_at: DateTime<Utc>,
     pub status: DeliveryStatus,
     pub read_at: Option<DateTime<Utc>>,

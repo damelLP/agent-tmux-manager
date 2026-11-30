@@ -767,6 +767,7 @@ fn applying_a_fact_does_not_enforce_the_policy() {
     // when it is already in a log: a later policy may have allowed it.
     let mut state = until(12);
     let event = OrgEvent::TaskVerdict(TaskVerdictGiven {
+        owes: vec![],
         task_id: tid(12),
         verdict: TaskVerdict::Accepted,
         review_task: None,

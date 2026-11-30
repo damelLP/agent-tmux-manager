@@ -13,6 +13,7 @@ mod support;
 #[allow(dead_code)]
 #[path = "support/task_cli.rs"]
 mod task_cli;
+use stand_in::control_support::role::executable_fixture as executable;
 
 use serde_json::{json, Value};
 use std::{path::Path, process::Output};
@@ -1128,7 +1129,11 @@ async fn plain_partial_and_redacted_inbox_bytes_are_unchanged() {
         (plain, None, "task: t7\nattach: brief.md\n  ready\n"),
         (linked, None, "task: t7\nattach: brief.md\n  ready\n"),
         (joined, None, "task: t7\nattach: brief.md\n  ready\n"),
-        (redacted, Some("alpha/build-2"), "  \n"),
+        (
+            redacted,
+            Some("alpha/build-2"),
+            "(no message content shown)\n",
+        ),
     ] {
         let mut params = inbox_params();
         params["for"] = json!(show);

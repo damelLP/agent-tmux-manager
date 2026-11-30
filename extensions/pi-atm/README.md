@@ -104,7 +104,7 @@ Only events that drive `LifecycleEvent` translation are forwarded
 | `atm_idle` (extension-generated) | → `LifecycleEvent::Idle`, real identity only after handshake and queued frames drain |
 | `session_shutdown`      | → `LifecycleEvent::SessionEnd`                        |
 | `agent_start`           | → `LifecycleEvent::WorkingStart`                      |
-| `agent_settled`         | → `LifecycleEvent::WorkingEnd`, after automatic continuation/recovery finishes (payload cut to `{}`) |
+| `agent_settled`         | → `LifecycleEvent::WorkingEnd`, after automatic continuation/recovery finishes (payload: the last reply's `stopReason` and error class only) |
 | `tool_call`             | → `LifecycleEvent::ToolCallStart` (or `NeedsInput` when amplike's permission gate triggers via `ctx.ui.select`) |
 | `tool_execution_end`    | → `LifecycleEvent::ToolCallEnd`                       |
 | `model_select`          | → `LifecycleEvent::ProviderModelChange` (`model` and `previousModel` cut to `{id, provider, contextWindow}`) |
@@ -127,8 +127,32 @@ so atm takes the session's cost from this snapshot, not from a message.
 
 `context` and `turn_end` send `{}` instead of conversation messages,
 replies and tool results, which can exceed atmd's 1 MiB line limit and
-close the connection. `agent_settled` also sends `{}`: the adapter needs
-only the event name, not its aborted flag. Compaction events retain only
+close the connection. `agent_settled` sends only `{stopReason, errorClass}`
+of the run's last reply, as its `turn_end` gave it: pi retries inside one
+run and settles once, so a recovered retry settles on `stop`. For an
+`error` stop, `errorClass` is `content_flag`, `limit`, `transient` or
+`other`, sorted from pi's error text by a few patterns; the text itself
+never leaves pi. atmd uses it to tell the seat's manager that a turn died
+on a provider error. The operator's own stop is sent as `aborted`, with
+no class: pi's `aborted` flag on the settle, or Escape during pi's retry
+wait. pi fires no event for the second, but it has already omitted the
+failed reply from the model's context (a `context_edit` entry), which it
+does not do when its retries run out. pi's overflow recovery omits a
+failed reply too, and fires no event when it finds nothing to compact. So
+the reply must also fail pi's own overflow test (`isContextOverflow`,
+imported from pi-ai): pi never retries a reply that test accepts, so a
+failed overflow recovery is always sent as the error it is. On a pi whose
+pi-ai does not offer the test, an omitted reply is never read as a
+cancelled retry.
+
+Only an error classed `transient` counts as a cancelled retry, and pi
+retries more errors than that. Escape during pi's retry of an error classed
+`limit` or `other` (seen with `429: usage limit reached for the minute` and
+with `ResourceExhausted`) is sent as that error, and the seat's manager gets
+a note for a stop the operator made. This false wake is a known limit; the
+classes are not widened to follow pi's retry rules.
+
+Compaction events retain only
 `{reason}`, omitting preparation, history, summaries and error text.
 The envelope keeps session identity, pid, pane and model, plus `usage`
 on `context`/`turn_end`. Older extension frames remain supported.

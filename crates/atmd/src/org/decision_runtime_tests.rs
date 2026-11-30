@@ -209,6 +209,7 @@ fn decision_overrule_wakes_bridge_without_another_decision_event() {
             committed,
             reads: Some(crate::org::watch::ReadAccess {
                 reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
+                notice_attempts: Default::default(),
             }),
         };
         let (handle, bridge) = spawn_decisions(
@@ -456,7 +457,7 @@ async fn reconciled_messages(org: &OrgHandle) -> Vec<MessageContent> {
         .await
         .unwrap()
         .messages()
-        .map(|message| message.content.clone())
+        .map(|message| message.content.to_local().unwrap())
         .collect();
     cancel.cancel();
     guarded(task).await.unwrap();
@@ -553,7 +554,22 @@ async fn retry_timeout(execute_timeout: bool) {
                 crate::org::Request::Snapshot(_) | crate::org::Request::SnapshotAt(_) => {
                     !execute_timeout
                 }
-                crate::org::Request::ReportSnapshot(_) => false,
+                crate::org::Request::AccountingAck(_)
+                | crate::org::Request::QueueSave(..)
+                | crate::org::Request::RouteEntries(_)
+                | crate::org::Request::FindRegistration(..)
+                | crate::org::Request::RecipientAt(..)
+                | crate::org::Request::HealthyFence(_)
+                | crate::org::Request::NoticeBatch { .. }
+                | crate::org::Request::ReportSnapshot(_)
+                | crate::org::Request::PaneAdmissions(_)
+                | crate::org::Request::ReleaseServers(_) => false,
+                #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                crate::org::Request::PeerDiagnostic(..)
+                | crate::org::Request::OwnPeerSeats(..)
+                | crate::org::Request::PeerHello(..)
+                | crate::org::Request::PeerSeat(..)
+                | crate::org::Request::ReceivePeer(..) => false,
                 crate::org::Request::Execute { command, .. } => {
                     execute_timeout && matches!(**command, OrgCommand::SendMessage(_))
                 }
@@ -563,7 +579,26 @@ async fn retry_timeout(execute_timeout: bool) {
                 match &mut request {
                     crate::org::Request::Snapshot(reply) => reply.closed().await,
                     crate::org::Request::SnapshotAt(reply) => reply.closed().await,
+                    crate::org::Request::RouteEntries(reply) => reply.closed().await,
+                    crate::org::Request::RecipientAt(_, reply) => reply.closed().await,
+                    crate::org::Request::AccountingAck(reply) => reply.closed().await,
+                    crate::org::Request::FindRegistration(_, _, reply) => reply.closed().await,
+                    crate::org::Request::HealthyFence(reply) => reply.closed().await,
+                    crate::org::Request::NoticeBatch { reply, .. } => reply.closed().await,
                     crate::org::Request::ReportSnapshot(reply) => reply.closed().await,
+                    crate::org::Request::PaneAdmissions(reply) => reply.closed().await,
+                    crate::org::Request::ReleaseServers(reply) => reply.closed().await,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    crate::org::Request::PeerDiagnostic(_, reply) => reply.closed().await,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    crate::org::Request::OwnPeerSeats(_, reply) => reply.closed().await,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    crate::org::Request::PeerHello(reply) => reply.closed().await,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    crate::org::Request::PeerSeat(_, _, reply) => reply.closed().await,
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    crate::org::Request::ReceivePeer(_, reply) => reply.closed().await,
+                    crate::org::Request::QueueSave(_, _, reply) => reply.closed().await,
                     crate::org::Request::Execute { reply, .. } => reply.closed().await,
                 }
                 timed_out.take().unwrap().send(()).unwrap();
@@ -747,7 +782,7 @@ async fn decision_bridge_failure_refuses_mutations_but_retains_reads() {
 struct RelayConfirmRig {
     _dir: tempfile::TempDir,
     _stop: tokio_util::sync::DropGuard,
-    _ready: watch::Sender<Result<bool, String>>,
+    _ready: watch::Sender<Result<bool, BridgeStop>>,
     org: OrgHandle,
     methods: MethodRouter,
 }
@@ -1053,6 +1088,7 @@ async fn relay_confirm_accepts_a_system_take() {
 /// A system post in project `p`, as a later daemon writes a decision step.
 fn system_post() -> OrgEvent {
     OrgEvent::ChannelPosted(atm_org::PostContent {
+        notice: None,
         channel: atm_org::ChannelId::Project("p".parse().unwrap()),
         author: Address::System,
         session_id: None,
@@ -1161,6 +1197,68 @@ async fn restart_native(dir: &Path) -> (MessageId, Vec<MessageId>, CancellationT
         })
         .collect();
     (reply, rows, cancel)
+}
+
+#[tokio::test]
+async fn journal_message_decision_bridge_watches_an_empty_high_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("log/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("1000000000.jsonl"), []).unwrap();
+    let cancel = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+    let bridge = cancel.child_token();
+    let (handle, task) = spawn_decisions(
+        org.clone(),
+        MessageClock::new(tokio::time::Instant::now(), now()),
+        bridge.clone(),
+    );
+    guarded(handle.initialized()).await.unwrap();
+    assert_eq!(org.status().unwrap(), 0);
+    for command in commands() {
+        org.execute(command, now()).await.unwrap();
+    }
+    let decision_id = DecisionId::new(1_000_000_002);
+    let mut wakes = org.watch(vec!["msg.sent".into()], 0).unwrap();
+    org.execute(
+        OrgCommand::Decision(DecisionCommand::Resolve(DecisionResolution {
+            decision_id,
+            ..answer()
+        })),
+        now(),
+    )
+    .await
+    .unwrap();
+    let row = guarded(async {
+        loop {
+            let row = wakes.next().await.unwrap().unwrap();
+            if row.body["to"] == "p/worker" {
+                break row;
+            }
+        }
+    })
+    .await;
+    bridge.cancel();
+    guarded(task).await.unwrap();
+    let state = org.snapshot().await.unwrap();
+    let asked = decision_post(&state, decision_id, "asked").unwrap();
+    let reply = decision_post(&state, decision_id, "resolved").unwrap();
+    assert_eq!(row.body["post"], reply.to_string());
+    assert_eq!(
+        atm_org::channel_query::post(&state, reply)
+            .unwrap()
+            .content
+            .thread,
+        Some(asked)
+    );
+    assert_eq!(
+        state
+            .messages()
+            .filter(|m| m.content.post == Some(reply))
+            .count(),
+        1
+    );
+    cancel.cancel();
 }
 
 // Break caught: a restart after the answer leaves it unsaid, says it twice,
@@ -1317,6 +1415,7 @@ fn expiry_timer_expires_at_the_deadline_and_wakes_the_asker() {
             committed,
             reads: Some(crate::org::watch::ReadAccess {
                 reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
+                notice_attempts: Default::default(),
             }),
         };
         let mut expired = org
@@ -1502,6 +1601,7 @@ fn a_committed_request_returns_its_id_however_slow_its_question_is() {
             committed,
             reads: Some(crate::org::watch::ReadAccess {
                 reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
+                notice_attempts: Default::default(),
             }),
         };
         let (handle, bridge) = spawn_decisions(

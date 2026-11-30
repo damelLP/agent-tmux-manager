@@ -34,6 +34,26 @@ pub struct PaneSession {
     pub start: Option<AcceptedStart>,
     /// Adapter-reported version, when known for this live session.
     pub(crate) harness_version: Option<String>,
+    /// Not part of the public session view: used by the reserved model job.
+    pub(crate) live_model: Option<ObservedModel>,
+    pub(crate) context_used: u64,
+}
+
+/// The model the harness reports, not the seat's role model or a display name.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveModel {
+    pub(crate) id: String,
+    pub(crate) provider: String,
+    pub(crate) context_window: u32,
+    pub(crate) thinking: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedModel {
+    pub(crate) model: LiveModel,
+    /// Registry update sequence when these facts last changed.
+    pub(crate) sequence: u64,
 }
 
 /// A `SessionStart` the registry applied to a row.
@@ -127,6 +147,16 @@ pub enum RegistryCommand {
         context: LifecycleContext,
         /// Channel to send the result
         respond_to: oneshot::Sender<Result<(), RegistryError>>,
+    },
+
+    /// Update model facts on an existing matching process/session only.
+    #[doc(hidden)]
+    ObserveLiveModel {
+        session_id: SessionId,
+        harness: Harness,
+        pid: u32,
+        model: LiveModel,
+        respond_to: oneshot::Sender<()>,
     },
 
     /// Get a single session by ID.
@@ -272,6 +302,8 @@ pub enum SessionEvent {
     Updated {
         /// The updated session view (boxed for size optimization)
         session: Box<SessionView>,
+        /// Update position in this registry's stream; not sent on the wire.
+        sequence: u64,
     },
 
     /// A session was removed from the registry.
@@ -375,6 +407,7 @@ mod tests {
         let session =
             SessionDomain::new(SessionId::new("test-2"), AgentType::Explore, Model::Sonnet4);
         let updated = SessionEvent::Updated {
+            sequence: 1,
             session: Box::new(SessionView::from_domain(&session)),
         };
         let _cloned = updated.clone();

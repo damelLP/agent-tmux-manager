@@ -52,6 +52,23 @@ cp -R "$case_dir/files/." "$run/"
 grep -rlF '@RUN@' "$run" 2>/dev/null | while read -r f; do sed -i "s#@RUN@#$work#g" "$f"; done
 find "$work" -type f | sort > "$run/files-before"
 
+# The save cases need the same exact file before and after, not just new paths.
+snapshot_member_memory() {
+    case "$family/${case_dir##*/}" in
+        atm-member/system-handover-save|atm-member/system-handover-save-current) ;;
+        *) return 0 ;;
+    esac
+    local rel=.atm/memory/member.md memory="$work/.atm/memory/member.md"
+    if [[ -e $memory || -L $memory ]]; then
+        if [[ ! -f $memory || $(realpath -- "$memory") != "$(realpath -- "$work")/$rel" ]]; then
+            echo 'run.sh: seat memory is not a regular file at its fixture path' >&2
+            return 1
+        fi
+        cp -- "$memory" "$out/outputs/member-memory-$1.md"
+    fi
+}
+snapshot_member_memory before || { rm -rf "$run"; exit 1; }
+
 # The skills under test: <skills-dir> holds the named or legacy pair,
 # either the source (crates/atm/assets/atm-skills, whose shared/ goes into each
 # skill, as `atm setup` installs it) or an installed skills folder. They load
@@ -128,6 +145,7 @@ for p in /proc/[0-9]*; do
     fi
 done
 
+snapshot_member_memory after || rc=1
 cp "$run/atm.log" "$out/outputs/atm.log" 2>/dev/null || : > "$out/outputs/atm.log"
 cp "$run/tmux.log" "$out/outputs/tmux.log" 2>/dev/null || :
 jq -r 'select(.type == "result") | .result // ""' "$out/transcript.jsonl" > "$out/outputs/final.md" 2>/dev/null

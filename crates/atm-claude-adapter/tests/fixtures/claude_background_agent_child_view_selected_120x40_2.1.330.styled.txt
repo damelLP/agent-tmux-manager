@@ -1,0 +1,41 @@
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40, sanitized.
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.330[39m                             
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · API Usage Billing[39m                   
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/fixture/xxxxxxxxxxxxxxxxx/proj[39m                  
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m   
+[38;5;174m▎[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and [39m    
+[38;5;174m▎[39m [38;5;246mprompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.[39m                      
+[38;5;174m▎[39m [38;5;246m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[39m]8;;\          
+
+[38;5;246m›[39m [38;5;246mFrom main[39m                   
+[38;5;246m[48;5;237m❯ [38;5;231mRIG-CHILD-PROMPT: reply with the single word done.[39m                                                                    
+
+
+
+
+[49m                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+
+                              
+
+                                                            
+
+                                                                                                                        
+                              
+                              
+[38;5;174m✶[39m [38;5;174mAccomp[38;5;216mlis[38;5;174mhing… [38;5;246m(43s · ↓[39m [38;5;246m4.8k tokens)[39m                                                                                  
+[38;5;246m  ⎿  Tip: Use /btw to ask a side question without interrupting Claude[39m                                                   
+                                                                                                                        
+[38;5;37m──────────────────────────────────────────────────────────────────────────────────────────────────[38;5;16m[48;5;37m Fixture helper task [38;5;37m[49m─
+[39m❯ [2mMessage @general-purpose…[0m                                                                                             
+[38;5;37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [38;5;246m↑/↓ to select[39m                                                                                                         
+                                                                                                                        
+  [38;5;246m◯ main[39m                      
+[38;5;153m❯[39m [1m[38;5;153m● general-purpose[0m  [1m[38;5;153mFixture helper task[0m                                                           [1m43s · ↑ 4.8k tokens[0m  

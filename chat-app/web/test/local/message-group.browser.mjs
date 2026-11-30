@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { dom, frame, launch, openChannel, openThread, postSelector, waitForPost, withChat } from './message-rig.mjs';
 
@@ -122,6 +124,40 @@ test('thread links show reply counts and the age of the last reply',()=>withChat
   expect(Math.min(width,height)).toBeGreaterThanOrEqual(44);
 },{viewport:{width:360,height:787},deviceScaleFactor:3,hasTouch:true,isMobile:true,locale:'en-US'}));
 
+test('a nonfinite last reply time leaves only the reply count',()=>withChat(browser,async(page,server)=>{
+  // Wire and cache decoding filter these timestamps. Exercise the real view directly.
+  const {build}=await import('vite');
+  const bundles=await build({configFile:false,logLevel:'silent',build:{write:false,lib:{
+    entry:{view:'src/view.ts',state:'src/state.ts'},formats:['es'],
+  }}});
+  const [{output}]=[bundles].flat();
+  const shell=readFileSync(join(process.env.ATM_CHAT_TEST_DIST??'dist','index.html'),'utf8')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
+  const render=`
+    import {mount} from './view.js';
+    import {initial,reduce,scopeKey} from './state.js';
+    const channel={id:'demo',kind:'project',section:'channel',writable:true,activity_seq:1,unread:0,members:[],former:[]};
+    const root={id:'m1',channel:'demo',kind:'note',author:'demo/lead',body:'Fixture',attachments:[],mentions:[],
+      replies:2,posted_at:${JSON.stringify(baseTime)},last_reply_at:'not a date'};
+    let state=reduce({...initial(),pane:'channel',phase:'live',channel:'demo'},{type:'channels',rows:[channel],seq:1});
+    state=reduce(state,{type:'history',key:scopeKey('demo'),rows:[root],seq:1});
+    const view=mount(document.getElementById('app'),()=>{},undefined,()=>undefined,async()=>({}),undefined,undefined,{get:()=>undefined});
+    view.render(state);view.dispose();`;
+  const modules=new Map(output.filter(chunk=>chunk.type==='chunk').map(chunk=>[chunk.fileName,chunk.code]));
+  modules.set('render.js',render);
+  await page.route(`${server.origin}/view-unit/**`,route=>{
+    const file=new URL(route.request().url()).pathname.slice('/view-unit/'.length);
+    if(file==='index.html') return route.fulfill({contentType:'text/html',body:shell});
+    const body=modules.get(file);
+    return body?route.fulfill({contentType:'text/javascript',body}):route.abort();
+  });
+  await page.goto(`${server.origin}/view-unit/index.html`);
+  await page.addScriptTag({url:'/view-unit/render.js',type:'module'});
+  const link=page.locator('#posts .reply-count');
+  expect(await link.textContent()).toBe('2 replies');
+  expect(await link.locator('time').count()).toBe(0);
+}));
+
 test('a thread link ages in place on render and comes back to the same scroll anchor',()=>withChat(browser,async(page,server)=>{
   const note=(body,seconds,fields)=>server.fake.inject('demo',body,{posted_at:at(seconds),...fields});
   const root=note('Build notes',-480);
@@ -147,8 +183,8 @@ test('a thread link ages in place on render and comes back to the same scroll an
   expect(Math.abs(await localOffset(page,root.id)-anchor)).toBeLessThanOrEqual(2);
 },{viewport:{width:360,height:787},deviceScaleFactor:3,hasTouch:true,isMobile:true}));
 
-test('an inline DM quote breaks both sides of a same-author run',()=>withChat(browser,async(page,server)=>{
-  const direct='demo/lead+owner', add=(body,thread)=>server.fake.inject(direct,body,{thread:thread??null,posted_at:at(0)});
+test('a shared DM reply breaks both sides of a same-author run',()=>withChat(browser,async(page,server)=>{
+  const direct='demo/lead+owner', add=(body,thread)=>server.fake.inject(direct,body,{thread:thread??null,...(thread&&{also_in_chat:true}),posted_at:at(0)});
   const root=add('Quote source'), before=add('Ordinary DM'), inline=add('Inline reply',root.id);
   const after=add('DM after the quote'), cont=add('Same group after the quote');
   await openChannel(page,server,direct);
@@ -250,6 +286,61 @@ test('only a visible continuation sentinel sends its own seen ID, even with open
   expect(request.params).toEqual({channel:'demo',through:report.id});
 }));
 
+function longThread(server,label) {
+  const root=server.fake.inject('demo',label);
+  const replies=Array.from({length:32},(_,i)=>server.fake.inject('demo',`${label} reply ${i}. This message wraps onto another line on a phone.`,{thread:root.id}));
+  return {root,anchor:replies[7],tail:replies.at(-1)};
+}
+const latest=page=>page.getByRole('button',{name:'Latest reply',exact:true});
+const threadOffset=row=>row.evaluate(el=>el.getBoundingClientRect().top-el.closest('.log').getBoundingClientRect().top);
+async function readAbove(page,thread) {
+  await openThread(page,thread.root.id);await waitForPost(page,thread.tail.id,'replies');await frame(page);
+  expect(await latest(page).count()).toBe(0);
+  const anchor=page.locator(postSelector(thread.anchor.id,'replies'));
+  await anchor.evaluate(el=>el.scrollIntoView({block:'start'}));await frame(page);
+  expect(Math.abs(await threadOffset(anchor))).toBeLessThanOrEqual(1);
+  return anchor;
+}
+
+test('Latest reply leaves a phone reader anchored until tapped and then reveals the peer reply',()=>withChat(browser,async(page,server)=>{
+  const thread=longThread(server,'Current thread');
+  await captureRequests(page);await openChannel(page,server);
+  const anchor=await readAbove(page,thread), before=await threadOffset(anchor);
+  const reply=server.fake.inject('demo','A new reply from the peer',{thread:thread.root.id});
+  const row=await waitForPost(page,reply.id,'replies');await frame(page);
+  expect(await threadOffset(anchor)).toBe(before);
+  expect(await row.evaluate(el=>el.getBoundingClientRect().top>=el.closest('.log').getBoundingClientRect().bottom)).toBe(true);
+  expect(await seen(page,reply.id)).toBe(false);
+  expect(await latest(page).isVisible()).toBe(true);
+  await latest(page).tap();await frame(page);
+  expect(await row.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest('.log').getBoundingClientRect().bottom)).toBe(true);
+  expect(await latest(page).count()).toBe(0);
+  await waitRequest(page,'channel.seen',reply.id);
+},{hasTouch:true}));
+
+test('Latest reply does not jump or advance seen from a hidden or previous thread',()=>withChat(browser,async(page,server)=>{
+  const old=longThread(server,'Previous thread'), current=longThread(server,'Another thread');
+  let hold=false;
+  const {held}=await holdHistory(page,p=>hold&&p.thread===old.root.id);
+  await captureRequests(page);await openChannel(page,server);await readAbove(page,old);
+  expect(await latest(page).isVisible()).toBe(true);
+  hold=true;
+  const delayed=server.fake.inject('demo','Arrives after leaving',{thread:old.root.id});
+  const release=await held;hold=false;
+  await page.goBack();await dom(page,'#app[data-pane="channel"]');
+  const since=await page.evaluate(()=>window.messageRequests.length);
+  release();await waitRequest(page,'channel.list',undefined,since);await frame(page);
+  expect(await latest(page).count()).toBe(0);expect(await seen(page,delayed.id)).toBe(false);
+  const anchor=await readAbove(page,current), before=await threadOffset(anchor);
+  const previous=server.fake.inject('demo','Inactive root activity',{thread:old.root.id});
+  const next=server.fake.inject('demo','Current root activity',{thread:current.root.id});
+  await waitForPost(page,next.id,'replies');await frame(page);
+  expect(await threadOffset(anchor)).toBe(before);
+  expect(await page.locator(postSelector(previous.id,'replies')).count()).toBe(0);
+  for(const id of [delayed.id,previous.id,next.id]) expect(await seen(page,id)).toBe(false);
+  await latest(page).tap();await waitRequest(page,'channel.seen',next.id);
+},{hasTouch:true}));
+
 test('a held thread page does not mark a reply seen while the thread is hidden',()=>withChat(browser,async(page,server)=>{
   const root=server.fake.inject('demo','Held thread',{posted_at:at(0)});
   server.fake.inject('demo','First reply',{thread:root.id,posted_at:at(1)});
@@ -266,3 +357,63 @@ test('a held thread page does not mark a reply seen while the thread is hidden',
   expect(await meta(page,reply.id,'replies').isVisible()).toBe(false);
   expect((await waitRequest(page,'channel.seen',reply.id)).params.through).toBe(reply.id);
 }));
+
+const datePhone={viewport:{width:412,height:915},deviceScaleFactor:2,hasTouch:true,isMobile:true,locale:'en-US',timezoneId:'America/Los_Angeles'};
+// Both samples are Jan 2 in UTC, but straddle midnight in Los Angeles.
+const beforeMidnight='2031-01-02T07:59:00Z', afterMidnight='2031-01-02T08:01:00Z';
+const dayLines=(page,box='posts')=>page.locator(`#${box} > .day-line`).allTextContents();
+const precedes=(row,copy)=>row.evaluate((el,copy)=>{
+  const prev=el.previousElementSibling;
+  return (prev?.matches('.new-line')?prev.previousElementSibling:prev)?.textContent===copy;
+},copy);
+
+test('a local date line moves to prepended history without disturbing the keyed row or New',()=>withChat(browser,async(page,server)=>{
+  server.fake.sidebar();
+  const note=(text,posted_at)=>server.fake.inject('beta',text,{author:'beta/lead',posted_at});
+  const older=note('Same-day earlier page','2031-01-02T07:58:00Z');
+  const first=note('Just before midnight',beforeMidnight);
+  const next=note('Just after midnight',afterMidnight);
+  const firstUnread=note('The New marker starts after the date boundary',afterMidnight);
+  let tail;
+  for(let i=0;i<47;i++) tail=note(`Following post ${i}`,afterMidnight);
+  server.fake.call('channel.seen',{channel:'beta',through:next.id});
+  await captureRequests(page);await openChannel(page,server,'beta');
+  const firstRow=await waitForPost(page,first.id), nextRow=await waitForPost(page,next.id);
+  await waitForPost(page,tail.id);await frame(page);
+  expect(await dayLines(page)).toEqual(['Jan 1, 2031','Jan 2, 2031']);
+  expect(await precedes(firstRow,'Jan 1, 2031')).toBe(true);
+  expect(await precedes(nextRow,'Jan 2, 2031')).toBe(true);
+  expect(await meta(page,next.id).isVisible()).toBe(true);
+  const marker=page.locator('#posts > .new-line');
+  const newTarget=()=>marker.evaluate(el=>el.nextElementSibling?.dataset.postId);
+  expect(await newTarget()).toBe(firstUnread.id);
+  expect(await page.locator(postSelector(older.id)).count()).toBe(0);
+  await localOffset(page,first.id,40);await frame(page);
+  const before=await localOffset(page,first.id);
+  await firstRow.evaluate(el=>{window.firstDateRow=el;el.focus({preventScroll:true});});
+  await page.locator('#older').evaluate(el=>el.click());
+  const olderRow=await waitForPost(page,older.id);await frame(page);
+  expect(await dayLines(page)).toEqual(['Jan 1, 2031','Jan 2, 2031']);
+  expect(await precedes(olderRow,'Jan 1, 2031')).toBe(true);
+  expect(await precedes(firstRow,'Jan 1, 2031')).toBe(false);
+  expect(await newTarget()).toBe(firstUnread.id);
+  expect(await firstRow.evaluate(el=>el===window.firstDateRow&&document.activeElement===el)).toBe(true);
+  expect(Math.abs(await localOffset(page,first.id)-before)).toBeLessThanOrEqual(2);
+  const incoming=note('Not read at the current scroll anchor',afterMidnight);
+  const unread=await waitForPost(page,incoming.id);await frame(page);
+  expect(await unread.locator('[data-end]').evaluate(el=>el.getBoundingClientRect().top>document.getElementById('channel-log').getBoundingClientRect().bottom)).toBe(true);
+  expect(await seen(page,incoming.id)).toBe(false);
+  await page.locator('#channel-log').evaluate(el=>{el.scrollTop=el.scrollHeight;});
+  expect((await waitRequest(page,'channel.seen',incoming.id)).params).toEqual({channel:'beta',through:incoming.id});
+},datePhone));
+
+test('local dates distinguish an overnight DM and its thread',()=>withChat(browser,async(page,server)=>{
+  const dm='demo/lead+owner';
+  const root=server.fake.inject(dm,'Before midnight in the DM',{posted_at:beforeMidnight});
+  const reply=server.fake.inject(dm,'After local midnight',{thread:root.id,also_in_chat:true,posted_at:afterMidnight});
+  await openChannel(page,server,dm);
+  await waitForPost(page,reply.id);
+  expect((await dayLines(page)).slice(-2)).toEqual(['Jan 1, 2031','Jan 2, 2031']);
+  await openThread(page,root.id);await waitForPost(page,reply.id,'replies');
+  expect(await dayLines(page,'replies')).toEqual(['Jan 1, 2031','Jan 2, 2031']);
+},datePhone));

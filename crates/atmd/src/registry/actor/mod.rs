@@ -37,7 +37,7 @@ use tracing::{info, warn};
 
 use atm_core::{ChildRef, SessionDomain, SessionId, SessionView};
 
-use super::commands::{PaneSession, RegistryCommand, RemovalReason, SessionEvent};
+use super::commands::{ObservedModel, PaneSession, RegistryCommand, RemovalReason, SessionEvent};
 use super::git::{GitContext, GitLookups, GitResult};
 use super::infra::SessionInfrastructure;
 use super::inputs::{Clock, ProcessInfo, SystemClock, SystemProcessInfo};
@@ -88,6 +88,7 @@ pub struct RegistryActor {
 
     /// Event publisher for real-time updates to TUI clients
     event_publisher: broadcast::Sender<SessionEvent>,
+    update_sequence: u64,
 
     /// Parent-scoped child references mapped to the child session ids they
     /// resolved to, learned from aliases.
@@ -135,6 +136,7 @@ impl RegistryActor {
             sessions_by_pid: HashMap::new(),
             session_id_to_pid: HashMap::new(),
             event_publisher,
+            update_sequence: 0,
             child_refs: HashMap::new(),
             ended_sessions: HashMap::new(),
             git_lookups,
@@ -228,6 +230,31 @@ impl RegistryActor {
                 );
                 let _ = respond_to.send(result);
             }
+            RegistryCommand::ObserveLiveModel {
+                session_id,
+                harness,
+                pid,
+                model,
+                respond_to,
+            } => {
+                if let Some((session, infra)) = self.sessions_by_pid.get_mut(&pid) {
+                    if session.id == session_id
+                        && !session_id.is_pending()
+                        && session.harness == harness
+                        && !infra
+                            .live_model
+                            .as_ref()
+                            .is_some_and(|previous| previous.model == model)
+                    {
+                        infra.live_model = Some(ObservedModel {
+                            model,
+                            sequence: self.update_sequence.saturating_add(1),
+                        });
+                        self.publish_updated(pid);
+                    }
+                }
+                let _ = respond_to.send(());
+            }
             RegistryCommand::GetSession {
                 session_id,
                 respond_to,
@@ -275,9 +302,11 @@ impl RegistryActor {
     // ========================================================================
 
     /// Publishes the current view of the session stored under `pid`.
-    fn publish_updated(&self, pid: u32) {
+    fn publish_updated(&mut self, pid: u32) {
         if let Some((session, _)) = self.sessions_by_pid.get(&pid) {
+            self.update_sequence = self.update_sequence.saturating_add(1);
             let _ = self.event_publisher.send(SessionEvent::Updated {
+                sequence: self.update_sequence,
                 session: Box::new(SessionView::from_domain_at(session, self.clock.utc_now())),
             });
         }
@@ -319,6 +348,8 @@ impl RegistryActor {
                 harness_version: crate::org::agents::agent_screen(session.harness)
                     .and_then(|screen| (screen.version)(session))
                     .map(str::to_owned),
+                live_model: infra.live_model.clone(),
+                context_used: session.context.context_tokens().as_u64(),
             })
             .collect()
     }

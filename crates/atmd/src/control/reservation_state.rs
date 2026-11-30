@@ -56,7 +56,10 @@ pub(super) fn validate(request: &ReservationRequest, now: Instant) -> Result<(),
     if request.pane.is_none()
         && matches!(
             request.kind,
-            ReservationKind::Clear | ReservationKind::Delivery | ReservationKind::Adopt
+            ReservationKind::Clear
+                | ReservationKind::Model
+                | ReservationKind::Delivery
+                | ReservationKind::Adopt
         )
     {
         return Err(ReservationError::InvalidRequest {

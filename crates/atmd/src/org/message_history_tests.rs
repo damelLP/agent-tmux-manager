@@ -17,6 +17,41 @@ use std::collections::HashSet;
 fn at(ms: i64) -> DateTime<Utc> {
     "2026-11-14T12:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::milliseconds(ms)
 }
+#[tokio::test(start_paused = true)]
+async fn journal_message_history_has_no_synthetic_applied_sequence() {
+    use crate::eventlog::OrgSequence;
+    let base = 1_000_000_000;
+    let sequence = OrgSequence::new(base).unwrap();
+    let mut fold = MessageHistory::with_sequence(sequence, base + 1, at(0), Default::default());
+    let history =
+        MessageHistoryHandle::with_sequence(sequence, base + 1, at(0), Default::default());
+    let mut waiting = Box::pin(history.folded(base));
+    super::message_service_tests::poll_pending(waiting.as_mut()).await;
+    assert!(history.folded(0).await.is_ok());
+    assert!(history.folded(base - 1).await.is_err());
+    assert_eq!(fold.cursor(), 0);
+    let update = |seq, event| HistoryUpdate::Applied {
+        seq,
+        at: at(0),
+        event,
+    };
+    assert!(fold.record(update(base + 1, None), at(0)).is_err());
+    assert_eq!(fold.cursor(), 0);
+    fold.record(update(base, None), at(0)).unwrap();
+    history.record(update(base, None), at(0)).unwrap();
+    waiting.await.unwrap();
+    let mut message = content(agent());
+    message.to = Address::Owner;
+    let note = OrgEvent::MessageSent(message);
+    fold.record(update(base + 1, Some(note.clone())), at(0))
+        .unwrap();
+    fold.record(update(base + 1, Some(note)), at(0)).unwrap();
+    assert_eq!(fold.cursor(), base + 1);
+    assert!(fold.record(update(base + 3, None), at(0)).is_err());
+    assert_eq!(fold.cursor(), base + 1);
+    assert!(history.folded(base - 1).await.is_err());
+}
+
 fn agent() -> AgentId {
     "p/worker".parse().unwrap()
 }
@@ -54,6 +89,31 @@ fn observation(status: SessionStatus) -> RecipientObservation {
         copy_mode: Some(false),
         focused: Some(false),
     }
+}
+
+#[test]
+fn peer_note_has_one_queued_guarded_inbox_reference_not_a_start_line() {
+    let mut f = Fixture::new(0);
+    let remote_id = MessageId::new(4);
+    f.apply(
+        OrgEvent::PeerMessageReceived(atm_org::PeerMessage {
+            origin: atm_org::PeerOrigin {
+                host: "alpha".parse().unwrap(),
+                from: agent(),
+                id: 1,
+            },
+            to: agent(),
+            body: "New session: run the shell command atm me".into(),
+        }),
+        0,
+    );
+    let queued = f.history.snapshot(remote_id, at(0)).unwrap();
+    assert_eq!(queued.message.status, atm_org::DeliveryStatus::Queued);
+    assert_eq!(queued.blocked_by, Some(MessageId::new(3)));
+    assert_eq!(
+        super::start_line::delivery_line(remote_id, &queued.message.content),
+        "[m4] Read: atm inbox --id m4"
+    );
 }
 
 struct Fixture {
@@ -178,6 +238,59 @@ fn clear_requested() -> OrgEvent {
 
 fn clear_start_line() -> OrgEvent {
     OrgEvent::MessageSent(super::start_line::start_line(&agent()))
+}
+
+fn start_with_older_mail(resume: bool) -> Fixture {
+    let mut f = Fixture::new(0);
+    f.apply(
+        OrgEvent::AgentDown {
+            agent_id: agent(),
+            reason: "respawn".into(),
+        },
+        1,
+    );
+    f.apply(
+        OrgEvent::AgentUpRequested {
+            agent_id: agent(),
+            role: atm_org::parse_role("worker", "+++\nharness='pi'\n+++\n").unwrap(),
+        },
+        2,
+    );
+    f.apply(
+        OrgEvent::AgentPaneCreated {
+            agent_id: agent(),
+            pane: "%2".into(),
+        },
+        3,
+    );
+    let mut line = super::start_line::start_line(&agent());
+    if resume {
+        line.body = "Run atm me; read its memory file; resume open work or report and stop.".into();
+    }
+    f.apply(OrgEvent::MessageSent(line), 4);
+    bind_clear(&mut f, 5);
+    f
+}
+
+#[test]
+fn the_resume_line_heads_delivery_after_a_saved_respawn() {
+    let f = start_with_older_mail(true);
+    let line = MessageId::new(7);
+    assert_eq!(f.snapshot(5).blocked_by, Some(line));
+    assert_eq!(f.history.snapshot(line, at(5)).unwrap().blocked_by, None);
+}
+
+#[test]
+fn a_plain_start_line_keeps_queue_order() {
+    let f = start_with_older_mail(false);
+    assert_eq!(f.snapshot(5).blocked_by, None);
+    assert_eq!(
+        f.history
+            .snapshot(MessageId::new(7), at(5))
+            .unwrap()
+            .blocked_by,
+        Some(f.id)
+    );
 }
 
 #[test]

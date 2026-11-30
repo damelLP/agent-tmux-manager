@@ -6,9 +6,26 @@ use atm_org::{OrgCommand, TaskCreated, TaskMeasure, TaskVerdict, TaskVerdictGive
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+#[path = "task_worker_durable_tests.rs"]
+mod durable;
+
 // Each independent worker probe gets a reader; shared-slot behavior is tested
 // through TaskHandle clones above the same real retained mutation worker.
 async fn execute_mutation<F, E, EF>(
+    org: OrgHandle,
+    caller: CallContext,
+    make: F,
+    mut send: E,
+) -> Result<MutationResult, TaskError>
+where
+    F: FnOnce(TaskActor) -> TaskCommand,
+    E: FnMut(MessageContent) -> EF,
+    EF: Future<Output = Result<MessageId, TaskError>>,
+{
+    execute_mutation_keyed(org, caller, make, move |content, _| send(content)).await
+}
+
+async fn execute_mutation_keyed<F, E, EF>(
     org: OrgHandle,
     caller: CallContext,
     make: F,
@@ -16,7 +33,7 @@ async fn execute_mutation<F, E, EF>(
 ) -> Result<MutationResult, TaskError>
 where
     F: FnOnce(TaskActor) -> TaskCommand,
-    E: FnMut(MessageContent) -> EF,
+    E: FnMut(MessageContent, Option<NoticeKey>) -> EF,
     EF: Future<Output = Result<MessageId, TaskError>>,
 {
     super::execute_mutation(org, caller, ReportingFiles::default(), make, send).await
@@ -118,6 +135,7 @@ async fn manager_grant_does_not_follow_reassignment() {
                     })),
                     now: chrono::Utc::now(),
                     caller_pane: None,
+                    stamp_notices: false,
                     reply,
                 })
                 .unwrap();
@@ -288,7 +306,17 @@ fn created(title: String) -> TaskCreated {
     }
 }
 async fn org() -> (tempfile::TempDir, OrgHandle, CancellationToken) {
+    let (dir, org, cancel, _) = org_with_origin(None).await;
+    (dir, org, cancel)
+}
+
+async fn org_with_origin(
+    base: Option<u64>,
+) -> (tempfile::TempDir, OrgHandle, CancellationToken, TaskId) {
     let dir = tempfile::tempdir().unwrap();
+    if let Some(base) = base {
+        crate::eventlog::init_journal(dir.path(), base).unwrap();
+    }
     std::fs::create_dir_all(dir.path().join(".atm/roles")).unwrap();
     std::fs::write(
         dir.path().join(".atm/roles/worker.md"),
@@ -308,11 +336,20 @@ async fn org() -> (tempfile::TempDir, OrgHandle, CancellationToken) {
             pane: "%1".into(),
             session_id: None,
         },
-        OrgCommand::Task(TaskCommand::Create(created("Work".into()))),
     ] {
         org.execute(command, chrono::Utc::now()).await.unwrap();
     }
-    (dir, org, cancel)
+    let committed = org
+        .execute(
+            OrgCommand::Task(TaskCommand::Create(created("Work".into()))),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let task = format!("t{}", committed.first().unwrap().seq)
+        .parse()
+        .unwrap();
+    (dir, org, cancel, task)
 }
 fn assign(_: TaskActor) -> TaskCommand {
     TaskCommand::Assign {
@@ -385,34 +422,35 @@ fn verdict_snapshot(wanted: TaskState, assigned: bool) -> OrgState {
         state.apply(seq as u64 + 1, now, &event).unwrap();
     }
     if assigned {
-        state
-            .apply(
-                4,
-                now,
-                &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
-                    task_id: "t3".parse().unwrap(),
-                    agent_id: "p/worker".parse().unwrap(),
-                    by: Address::Owner,
-                }),
-            )
-            .unwrap();
-    }
-    state
-        .apply(
-            5,
+        fold_composer_prefix(
+            &mut state,
+            4,
             now,
-            &OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+                owes: vec![],
                 task_id: "t3".parse().unwrap(),
-                state: wanted,
-                reason: None,
+                agent_id: "p/worker".parse().unwrap(),
                 by: Address::Owner,
             }),
-        )
-        .unwrap();
+        );
+    }
+    fold_composer_prefix(
+        &mut state,
+        5,
+        now,
+        &OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            owes: vec![],
+            task_id: "t3".parse().unwrap(),
+            state: wanted,
+            reason: None,
+            by: Address::Owner,
+        }),
+    );
     state
 }
 fn verdict_fact(verdict: TaskVerdict) -> TaskVerdictGiven {
     TaskVerdictGiven {
+        owes: vec![],
         task_id: "t3".parse().unwrap(),
         verdict,
         review_task: None,
@@ -510,18 +548,18 @@ async fn late_actor_message(
 
     let mut state = verdict_snapshot(before, before != TaskState::Open);
     if before == TaskState::Submitted {
-        state
-            .apply(
-                6,
-                chrono::Utc::now(),
-                &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
-                    task_id: "t3".parse().unwrap(),
-                    what: TaskSubmission::Plan,
-                    files: vec![],
-                    by: "p/worker".parse().unwrap(),
-                }),
-            )
-            .unwrap();
+        fold_composer_prefix(
+            &mut state,
+            6,
+            chrono::Utc::now(),
+            &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+                owes: vec![],
+                task_id: "t3".parse().unwrap(),
+                what: TaskSubmission::Plan,
+                files: vec![],
+                by: "p/worker".parse().unwrap(),
+            }),
+        );
     }
     let (requests, receive) = mpsc::channel(64);
     let (health, status) = watch::channel(Ok(6));
@@ -583,6 +621,7 @@ async fn late_actor_message(
                             })),
                             now: chrono::Utc::now(),
                             caller_pane: None,
+                            stamp_notices: false,
                             reply,
                         })
                         .unwrap();
@@ -684,7 +723,7 @@ async fn ownership_routing_uses_actor_beforeimage() {
         }
     });
     let sender = real.clone();
-    let call = tokio::spawn(execute_mutation(
+    let call = tokio::spawn(execute_mutation_keyed(
         proxy,
         owner_caller(),
         |by| TaskCommand::Assign {
@@ -692,7 +731,7 @@ async fn ownership_routing_uses_actor_beforeimage() {
             agent_id: "p/next".parse().unwrap(),
             by,
         },
-        move |content| enqueue(sender.clone(), content),
+        move |content, key| enqueue(sender.clone(), content, key),
     ));
     entry.await.unwrap(); // identity snapshot has been read, task mutation has not reached the actor.
     real.execute(
@@ -739,7 +778,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
     use crate::org::Request;
 
     for compose_before_return in [true, false] {
-        let (_dir, real, cancel) = org().await;
+        let (dir, real, cancel) = org().await;
         for command in [
             OrgCommand::Adopt {
                 agent_id: "p/next".parse().unwrap(),
@@ -780,7 +819,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
         let (send_release, send_gate) = oneshot::channel();
         let mut pause = Some((send_entered, send_gate));
         let sender = real.clone();
-        let first = tokio::spawn(execute_mutation(
+        let first = tokio::spawn(execute_mutation_keyed(
             proxy,
             owner_caller(),
             |by| TaskCommand::Assign {
@@ -788,7 +827,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
                 agent_id: "p/next".parse().unwrap(),
                 by,
             },
-            move |content| {
+            move |content, key| {
                 let pause = pause.take();
                 let sender = sender.clone();
                 async move {
@@ -796,7 +835,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
                         entered.send(content.clone()).unwrap();
                         gate.await.unwrap();
                     }
-                    enqueue(sender, content).await
+                    enqueue(sender, content, key).await
                 }
             },
         ));
@@ -812,7 +851,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
             ); // The complete first fanout is composed, but no message is enqueued.
         }
         let sender = real.clone();
-        let second = execute_mutation(
+        let second = execute_mutation_keyed(
             real.clone(),
             owner_caller(),
             |by| TaskCommand::Assign {
@@ -820,7 +859,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
                 agent_id: "p/worker".parse().unwrap(),
                 by,
             },
-            move |content| enqueue(sender.clone(), content),
+            move |content, key| enqueue(sender.clone(), content, key),
         )
         .await
         .unwrap();
@@ -877,6 +916,7 @@ async fn reassign_cycle_can_enqueue_old_brief_after_loss_notice() {
                 "compose_before_return={compose_before_return}"
             );
         }
+        compare_composer_history(durable::disk_facts(dir.path(), 0));
         cancel.cancel();
     }
 }
@@ -919,6 +959,7 @@ fn automatic_self_brief_and_report_are_suppressed() {
         }];
         state.apply(5, now, &OrgEvent::TaskCreated(body)).unwrap();
         let assigned = OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            owes: vec![],
             task_id: "t5".parse().unwrap(),
             agent_id: "alpha/worker".parse().unwrap(),
             by: if creator == "alpha/worker" {
@@ -927,9 +968,10 @@ fn automatic_self_brief_and_report_are_suppressed() {
                 Address::Owner
             },
         });
-        state.apply(6, now, &assigned).unwrap();
+        fold_composer_prefix(&mut state, 6, now, &assigned);
         let brief = notification(&assigned, &state).unwrap();
         let submitted = OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+            owes: vec![],
             task_id: "t5".parse().unwrap(),
             what: TaskSubmission::Result,
             files: vec![atm_org::TaskFile {
@@ -939,7 +981,7 @@ fn automatic_self_brief_and_report_are_suppressed() {
             }],
             by: "alpha/worker".parse().unwrap(),
         });
-        state.apply(7, now, &submitted).unwrap();
+        fold_composer_prefix(&mut state, 7, now, &submitted);
         let report = notification(&submitted, &state).unwrap();
         if creator == "alpha/worker" {
             assert!(brief.is_none(), "self brief was composed: {brief:?}");
@@ -1000,7 +1042,7 @@ async fn partial_fanout_retains_worker_and_committed_truth() {
                 let worker_org = tasks.org.clone();
                 tasks
                     .run(async move {
-                        let result = execute_mutation(
+                        let result = execute_mutation_keyed(
                             worker_org,
                             CallContext {
                                 from_pane: Some(CallerPane("%2".into())),
@@ -1011,13 +1053,13 @@ async fn partial_fanout_retains_worker_and_committed_truth() {
                                 agent_id: "p/next".parse().unwrap(),
                                 by,
                             },
-                            move |content| {
+                            move |content, key| {
                                 let (release, gate) = oneshot::channel();
                                 entered.send((content.clone(), release)).unwrap();
                                 let sender = sender.clone();
                                 async move {
                                     if gate.await.unwrap() {
-                                        enqueue(sender, content).await
+                                        enqueue(sender, content, key).await
                                     } else {
                                         Err(TaskError::Organisation(OrgServiceError::Unavailable(
                                             "test send failed".into(),
@@ -1116,7 +1158,7 @@ async fn fanout_preserves_first_error_and_every_failed_audience() {
     .unwrap();
     let sender = org.clone();
     let mut attempts = Vec::new();
-    let result = execute_mutation(
+    let result = execute_mutation_keyed(
         org.clone(),
         CallContext {
             from_pane: Some(CallerPane("%2".into())),
@@ -1127,7 +1169,7 @@ async fn fanout_preserves_first_error_and_every_failed_audience() {
             agent_id: "p/next".parse().unwrap(),
             by,
         },
-        |content| {
+        |content, key| {
             attempts.push(content.to.to_string());
             let error = match attempts.len() {
                 1 => Some(TaskError::Refused("first audience failed".into())),
@@ -1140,7 +1182,7 @@ async fn fanout_preserves_first_error_and_every_failed_audience() {
             async move {
                 match error {
                     Some(error) => Err(error),
-                    None => enqueue(sender, content).await,
+                    None => enqueue(sender, content, key).await,
                 }
             }
         },
@@ -1192,7 +1234,7 @@ async fn notice_only_prefix_and_completed_replay_do_not_fabricate_messages() {
         let sender = org.clone();
         let (entered, entry) = oneshot::channel();
         let mut entered = Some(entered);
-        let call = tokio::spawn(execute_mutation(
+        let call = tokio::spawn(execute_mutation_keyed(
             org.clone(),
             owner_caller(),
             |by| TaskCommand::SetState {
@@ -1201,13 +1243,13 @@ async fn notice_only_prefix_and_completed_replay_do_not_fabricate_messages() {
                 reason: None,
                 by,
             },
-            move |content| {
+            move |content, key| {
                 let entered = entered.take().unwrap();
                 let sender = sender.clone();
                 async move {
                     entered.send(()).unwrap();
                     if complete {
-                        enqueue(sender, content).await
+                        enqueue(sender, content, key).await
                     } else {
                         std::future::pending::<Result<MessageId, TaskError>>().await
                     }
@@ -1235,6 +1277,7 @@ async fn notice_only_prefix_and_completed_replay_do_not_fabricate_messages() {
         );
         let next = tempfile::tempdir().unwrap();
         copy(dir.path(), next.path());
+        compare_composer_history(durable::disk_facts(next.path(), 0));
         cancel.cancel();
         let stop = CancellationToken::new();
         let reopened = OrgHandle::open(next.path().into(), stop.clone()).await;
@@ -1264,29 +1307,29 @@ fn invalidation_context(
     state
         .apply(base, now, &OrgEvent::TaskCreated(work))
         .unwrap();
-    state
-        .apply(
-            base + 1,
-            now,
-            &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
-                task_id: id.clone(),
-                agent_id: "p/worker".parse().unwrap(),
-                by: Address::Owner,
-            }),
-        )
-        .unwrap();
-    state
-        .apply(
-            base + 2,
-            now,
-            &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
-                task_id: id.clone(),
-                what: TaskSubmission::Result,
-                files: vec![],
-                by: "p/worker".parse().unwrap(),
-            }),
-        )
-        .unwrap();
+    fold_composer_prefix(
+        &mut state,
+        base + 1,
+        now,
+        &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            owes: vec![],
+            task_id: id.clone(),
+            agent_id: "p/worker".parse().unwrap(),
+            by: Address::Owner,
+        }),
+    );
+    fold_composer_prefix(
+        &mut state,
+        base + 2,
+        now,
+        &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+            owes: vec![],
+            task_id: id.clone(),
+            what: TaskSubmission::Result,
+            files: vec![],
+            by: "p/worker".parse().unwrap(),
+        }),
+    );
     state
         .apply(
             base + 3,
@@ -1309,30 +1352,30 @@ fn invalidation_context(
         .apply(base + 4, now, &OrgEvent::TaskCreated(body))
         .unwrap();
     if assigned {
-        state
-            .apply(
-                base + 5,
-                now,
-                &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
-                    task_id: review.clone(),
-                    agent_id: "p/reviewer".parse().unwrap(),
-                    by: Address::Owner,
-                }),
-            )
-            .unwrap();
-    }
-    state
-        .apply(
-            base + 6,
+        fold_composer_prefix(
+            &mut state,
+            base + 5,
             now,
-            &OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+                owes: vec![],
                 task_id: review.clone(),
-                state: review_state,
-                reason: Some("é".repeat(8192)),
+                agent_id: "p/reviewer".parse().unwrap(),
                 by: Address::Owner,
             }),
-        )
-        .unwrap();
+        );
+    }
+    fold_composer_prefix(
+        &mut state,
+        base + 6,
+        now,
+        &OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            owes: vec![],
+            task_id: review.clone(),
+            state: review_state,
+            reason: Some("é".repeat(8192)),
+            by: Address::Owner,
+        }),
+    );
     state
         .apply(
             base + 7,
@@ -1354,12 +1397,13 @@ fn invalidation_bounds_and_supersession() {
         let (mut state, id, review) = invalidation_context(base, TaskState::Working, true, true);
         let before = state.task(&id).unwrap().clone();
         let event = OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            owes: vec![],
             task_id: id.clone(),
             state: TaskState::Cancelled,
             reason: Some("🙂".repeat(4096)),
             by: Address::Owner,
         });
-        state.apply(base + 8, chrono::Utc::now(), &event).unwrap();
+        fold_composer_prefix(&mut state, base + 8, chrono::Utc::now(), &event);
         let notes = notifications(&event, Some(&before), &state).unwrap();
         assert_eq!(notes.len(), 2, "missing bounded live-review notice");
         assert_eq!(notes[0].task, Some(id.clone()));
@@ -1413,13 +1457,14 @@ fn invalidation_bounds_and_supersession() {
                     invalidation_context(20, review_state, assigned, related);
                 let before = state.task(&id).unwrap().clone();
                 let event = OrgEvent::TaskVerdict(TaskVerdictGiven {
+                    owes: vec![],
                     task_id: id.clone(),
                     verdict: TaskVerdict::Accepted,
                     review_task: None,
                     note: Some("é".repeat(8192)),
                     by: Address::Owner,
                 });
-                state.apply(28, chrono::Utc::now(), &event).unwrap();
+                fold_composer_prefix(&mut state, 28, chrono::Utc::now(), &event);
                 let messages = notifications(&event, Some(&before), &state).unwrap();
                 let live = matches!(
                     review_state,
@@ -1478,22 +1523,23 @@ fn invalidation_bounds_and_supersession() {
         .unwrap();
     let before = state.task(&"t3".parse().unwrap()).unwrap().clone();
     let event = OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+        owes: vec![],
         task_id: before.id.clone(),
         agent_id: "p/next".parse().unwrap(),
         by: Address::Owner,
     });
-    state.apply(7, chrono::Utc::now(), &event).unwrap();
-    state
-        .apply(
-            8,
-            chrono::Utc::now(),
-            &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
-                task_id: before.id.clone(),
-                agent_id: "p/worker".parse().unwrap(),
-                by: Address::Owner,
-            }),
-        )
-        .unwrap();
+    fold_composer_prefix(&mut state, 7, chrono::Utc::now(), &event);
+    fold_composer_prefix(
+        &mut state,
+        8,
+        chrono::Utc::now(),
+        &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            owes: vec![],
+            task_id: before.id.clone(),
+            agent_id: "p/worker".parse().unwrap(),
+            by: Address::Owner,
+        }),
+    );
     assert!(notifications(&event, Some(&before), &state)
         .unwrap()
         .iter()
@@ -1501,12 +1547,13 @@ fn invalidation_bounds_and_supersession() {
     let mut state = verdict_snapshot(TaskState::Submitted, true);
     let before = state.task(&"t3".parse().unwrap()).unwrap().clone();
     let withdrawal = OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+        owes: vec![],
         task_id: before.id.clone(),
         state: TaskState::Working,
         reason: None,
         by: "p/worker".parse().unwrap(),
     });
-    state.apply(6, chrono::Utc::now(), &withdrawal).unwrap();
+    fold_composer_prefix(&mut state, 6, chrono::Utc::now(), &withdrawal);
     assert_eq!(
         notifications(&withdrawal, Some(&before), &state)
             .unwrap()
@@ -1518,18 +1565,18 @@ fn invalidation_bounds_and_supersession() {
     assert!(notifications(&withdrawal, Some(&working), &state)
         .unwrap()
         .is_empty());
-    state
-        .apply(
-            7,
-            chrono::Utc::now(),
-            &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
-                task_id: before.id.clone(),
-                what: TaskSubmission::Result,
-                files: vec![],
-                by: "p/worker".parse().unwrap(),
-            }),
-        )
-        .unwrap();
+    fold_composer_prefix(
+        &mut state,
+        7,
+        chrono::Utc::now(),
+        &OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+            owes: vec![],
+            task_id: before.id.clone(),
+            what: TaskSubmission::Result,
+            files: vec![],
+            by: "p/worker".parse().unwrap(),
+        }),
+    );
     assert!(notifications(&withdrawal, Some(&before), &state)
         .unwrap()
         .is_empty());
@@ -1574,6 +1621,7 @@ async fn missing_invalidation_context_is_explicitly_unconfirmed() {
             panic!("mutation")
         };
         let event = OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+            owes: vec![],
             task_id: "t20".parse().unwrap(),
             state: TaskState::Cancelled,
             reason: None,
@@ -1661,7 +1709,10 @@ fn verdict_answer_reads_note_and_review_by_reference() {
                 let mut fact = verdict_fact(choice);
                 fact.note = note;
                 fact.review_task = reviewed.then(|| "t6".parse().unwrap());
-                let answer = notification(&OrgEvent::TaskVerdict(fact), &state)
+                let id = fact.task_id.clone();
+                let event = OrgEvent::TaskVerdict(fact);
+                compare_composer_prefix(&state, &id, 87, now, &event);
+                let answer = notification(&event, &state)
                     .unwrap()
                     .expect("missing verdict answer");
                 let mut body = format!("Task t3 verdict recorded: {word}.\nRe-read the current task and verdict note before acting: atm task get t3\nResume only as its current state and approved brief allow.");
@@ -1995,17 +2046,17 @@ async fn verdict_worker_retains_enqueue_after_waiter_loss() {
             let mut gate = Some((entered, gate, done));
             let call = tokio::spawn(async move {
                 tasks
-                    .run(execute_mutation(
+                    .run(execute_mutation_keyed(
                         tasks.org.clone(),
                         owner_caller(),
                         move |by| verdict(by, choice),
-                        move |content| {
+                        move |content, key| {
                             let (entered, gate, done) = gate.take().unwrap();
                             let sender = sender.clone();
                             async move {
                                 entered.send(()).unwrap();
                                 gate.await.unwrap();
-                                let result = enqueue(sender, content).await;
+                                let result = enqueue(sender, content, key).await;
                                 done.send(()).unwrap();
                                 result
                             }
@@ -2052,11 +2103,11 @@ async fn verdict_prefix_and_answer_replay_do_not_fabricate_messages() {
         let (dir, org, cancel) = verdict_org().await;
         if complete {
             let sender = org.clone();
-            let result = execute_mutation(
+            let result = execute_mutation_keyed(
                 org.clone(),
                 owner_caller(),
                 |by| verdict(by, TaskVerdict::Accepted),
-                move |content| enqueue(sender.clone(), content),
+                move |content, key| enqueue(sender.clone(), content, key),
             )
             .await
             .unwrap();
@@ -2091,6 +2142,7 @@ async fn verdict_prefix_and_answer_replay_do_not_fabricate_messages() {
         assert_eq!(before.messages().count(), usize::from(complete));
         let next = tempfile::tempdir().unwrap();
         copy(dir.path(), next.path());
+        compare_composer_history(durable::disk_facts(next.path(), 0));
         cancel.cancel();
         let stop = CancellationToken::new();
         let reopened = OrgHandle::open(next.path().into(), stop.clone()).await;
@@ -2109,6 +2161,7 @@ fn system_created_task_report_falls_back_to_owner() {
         .apply(1, chrono::Utc::now(), &OrgEvent::TaskCreated(task))
         .unwrap();
     let event = OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+        owes: vec![],
         task_id: "t1".parse().unwrap(),
         what: TaskSubmission::Result,
         files: vec![],
@@ -2119,6 +2172,40 @@ fn system_created_task_report_falls_back_to_owner() {
     assert!(report
         .body
         .ends_with("\nCreator is system; report routed to owner."));
+    let now = chrono::Utc::now();
+    state
+        .apply(
+            2,
+            now,
+            &OrgEvent::ProjectRegistered {
+                project_id: "p".parse().unwrap(),
+                root: "/p".into(),
+            },
+        )
+        .unwrap();
+    state
+        .apply(
+            3,
+            now,
+            &OrgEvent::AgentAdopted {
+                agent_id: "p/worker".parse().unwrap(),
+                pane: "%1".into(),
+                session_id: None,
+            },
+        )
+        .unwrap();
+    fold_composer_prefix(
+        &mut state,
+        4,
+        now,
+        &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            task_id: "t1".parse().unwrap(),
+            agent_id: "p/worker".parse().unwrap(),
+            by: Address::Owner,
+            owes: vec![],
+        }),
+    );
+    fold_composer_prefix(&mut state, 5, now, &event);
 }
 
 // Break caught: waiter cancellation drops a post-commit enqueue or releases its permit early.
@@ -2142,17 +2229,17 @@ async fn retained_worker(timeout: bool) {
     let mut gate = Some((entered, gate, done));
     let call = tokio::spawn(async move {
         tasks
-            .run(execute_mutation(
+            .run(execute_mutation_keyed(
                 tasks.org.clone(),
                 caller(),
                 assign,
-                move |content| {
+                move |content, key| {
                     let (entered, gate, done) = gate.take().unwrap();
                     let sender = sender.clone();
                     async move {
                         entered.send(()).unwrap();
                         gate.await.unwrap();
-                        let result = enqueue(sender, content).await;
+                        let result = enqueue(sender, content, key).await;
                         done.send(()).unwrap();
                         result
                     }
@@ -2254,9 +2341,11 @@ enum NoticeSeam {
     WakeTimeout,
     RepairWins,
     PostReceiptLost,
+    PostNotWritten,
     OwnerSawPost,
     OwnerHealTimeout,
     VerdictActorBecomesAssignee,
+    VerdictToLaterHolder,
 }
 
 // Use the real writer and fold. At the chosen seam, intercept only the reply
@@ -2282,6 +2371,7 @@ async fn mutate_at_notice_seam(
                 command,
                 now,
                 caller_pane,
+                stamp_notices,
                 reply,
             } = request
             else {
@@ -2302,21 +2392,30 @@ async fn mutate_at_notice_seam(
             };
             let stale_verdict = match (seam, command.as_ref()) {
                 (
-                    NoticeSeam::VerdictActorBecomesAssignee,
+                    NoticeSeam::VerdictActorBecomesAssignee | NoticeSeam::VerdictToLaterHolder,
                     OrgCommand::Task(TaskCommand::Verdict { task_id, by, .. }),
                 ) => Some((task_id.clone(), by.clone())),
                 _ => None,
             };
             let outcome = if (wake && matches!(seam, NoticeSeam::WakeTimeout))
                 || (heal && matches!(seam, NoticeSeam::OwnerHealTimeout))
+                || (project_post.is_some() && matches!(seam, NoticeSeam::PostNotWritten))
             {
                 Err(OrgServiceError::Timeout)
             } else {
-                let result = real.execute_receipt(*command, now, caller_pane).await;
+                let result = real
+                    .execute_receipt(*command, now, caller_pane, stamp_notices)
+                    .await;
                 if let (Some((task_id, by)), Ok(commit)) = (stale_verdict, &result) {
                     assert_eq!(commit.events.first().unwrap().kind, "task.verdict");
-                    let Address::Agent(agent_id) = by.who.clone() else {
-                        panic!("fixture verdict must be from a named seat");
+                    let agent_id = match (seam, &by.who) {
+                        (NoticeSeam::VerdictToLaterHolder, Address::Owner) => {
+                            "p/lead".parse().unwrap()
+                        }
+                        (NoticeSeam::VerdictActorBecomesAssignee, Address::Agent(agent)) => {
+                            agent.clone()
+                        }
+                        _ => panic!("unexpected verdict fixture actor"),
                     };
                     // The original verdict is now committed for the old worker;
                     // change the assignment before releasing that verdict receipt.
@@ -2330,7 +2429,14 @@ async fn mutate_at_notice_seam(
                             task_id,
                             state: TaskState::Working,
                             reason: None,
-                            by,
+                            by: if matches!(seam, NoticeSeam::VerdictToLaterHolder) {
+                                TaskActor {
+                                    who: "p/lead".parse().unwrap(),
+                                    manager_of: None,
+                                }
+                            } else {
+                                by
+                            },
                         },
                     ] {
                         assert_eq!(
@@ -2346,7 +2452,10 @@ async fn mutate_at_notice_seam(
                     let posted = committed.events.first().unwrap();
                     assert_eq!(posted.kind, "channel.posted");
                     match seam {
-                        NoticeSeam::WakeTimeout | NoticeSeam::VerdictActorBecomesAssignee => (),
+                        NoticeSeam::WakeTimeout
+                        | NoticeSeam::VerdictActorBecomesAssignee
+                        | NoticeSeam::VerdictToLaterHolder => (),
+                        NoticeSeam::PostNotWritten => panic!("the refused post was forwarded"),
                         NoticeSeam::RepairWins => {
                             assert_eq!(repair(&real, now, false).await.unwrap(), 1)
                         }
@@ -2613,6 +2722,7 @@ async fn task_only_durable_prefix_replays_without_fabricating_a_message() {
     // next lifetime its own stream lock, as message persistence tests do.
     let next = tempfile::tempdir().unwrap();
     copy(dir.path(), next.path());
+    compare_composer_history(durable::disk_facts(next.path(), 0));
     cancel.cancel();
     let stop = CancellationToken::new();
     let reopened = OrgHandle::open(next.path().into(), stop.clone()).await;
@@ -2624,6 +2734,327 @@ async fn task_only_durable_prefix_replays_without_fabricating_a_message() {
     assert_eq!(state.messages().count(), 0);
     stop.cancel();
 }
+// Break caught: one missing brief stays missing after a successful first runtime startup pass.
+#[tokio::test]
+async fn stopped_before_brief_post_recovers_one_brief_at_start() {
+    stopped_prefix(None).await;
+    stopped_prefix(Some(14_000_000)).await;
+}
+
+async fn stopped_prefix(base: Option<u64>) {
+    use crate::org::{
+        channel_post::spawn_wake_repair,
+        messages::MessageClock,
+        task_notice_recovery::{self, Pass},
+        TailParams,
+    };
+    use atm_org::Mention;
+    use tokio::time::{timeout, Instant};
+
+    async fn assert_task_only_prefix(org: &OrgHandle, task: &TaskId, stage: &str) -> u64 {
+        let state = org.snapshot().await.unwrap();
+        let task = state.task(task).unwrap();
+        assert_eq!(task.state, TaskState::Assigned, "{stage}");
+        assert_eq!(task.agent_id, Some("p/worker".parse().unwrap()), "{stage}");
+        assert!(task.files.is_empty(), "{stage}");
+        assert_eq!(state.messages().count(), 0, "{stage} wake rows");
+        let log = org.tail(TailParams::default()).await.unwrap();
+        assert_eq!(
+            log.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            [
+                "project.registered",
+                "agent.adopted",
+                "task.created",
+                "task.assigned"
+            ],
+            "{stage} exact committed journal prefix"
+        );
+        let assigned = log.last().unwrap().seq;
+        eprintln!("{stage}: task.assigned={assigned}; channel.posted=0; msg.sent=0");
+        assigned
+    }
+
+    let (dir, org, cancel, task) = org_with_origin(base).await;
+    let (entered, entry) = oneshot::channel();
+    let mut entered = Some(entered);
+    let assigned_task = task.clone();
+    let worker = tokio::spawn(execute_mutation(
+        org.clone(),
+        owner_caller(),
+        move |by| TaskCommand::Assign {
+            task_id: assigned_task,
+            agent_id: "p/worker".parse().unwrap(),
+            by,
+        },
+        move |content| {
+            let entered = entered.take().unwrap();
+            async move {
+                entered.send(content).unwrap();
+                std::future::pending::<Result<MessageId, TaskError>>().await
+            }
+        },
+    ));
+    let intended = timeout(Duration::from_secs(15), entry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(intended.task.as_ref(), Some(&task));
+    assert_eq!(intended.kind, MessageKind::Brief);
+    assert_eq!(intended.to, Address::Agent("p/worker".parse().unwrap()));
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let assigned = assert_task_only_prefix(&org, &task, "before restart").await;
+    if let Some(base) = base {
+        assert!(assigned > base);
+    }
+    let next = tempfile::tempdir().unwrap();
+    copy(dir.path(), next.path());
+    cancel.cancel();
+
+    let stop = CancellationToken::new();
+    let reopened = OrgHandle::open(next.path().into(), stop.clone()).await;
+    assert_eq!(
+        assert_task_only_prefix(&reopened, &task, "plain replay").await,
+        assigned
+    );
+    let repair_cancel = stop.child_token();
+    let (mut status, repair) = spawn_wake_repair(
+        reopened.clone(),
+        MessageClock::new(Instant::now(), chrono::Utc::now()),
+        repair_cancel.clone(),
+    );
+    let notice_pass =
+        task_notice_recovery::run(reopened.clone(), Instant::now(), stop.child_token()).await;
+    assert_eq!(notice_pass, Pass::Finished);
+    let covered = timeout(Duration::from_secs(15), status.wait_for(|s| s.is_ok()))
+        .await
+        .expect("first runtime wake-repair pass must finish, not time out")
+        .expect("health receiver closed")
+        .as_ref()
+        .copied()
+        .unwrap();
+    assert!(covered >= assigned);
+    eprintln!("startup wake repair: successful pass through {covered}");
+    let log = reopened.tail(TailParams::default()).await.unwrap();
+    let state = reopened.snapshot().await.unwrap();
+    repair_cancel.cancel();
+    timeout(Duration::from_secs(15), repair)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.cancel();
+
+    let worker: AgentId = "p/worker".parse().unwrap();
+    let briefs: Vec<_> = log
+        .iter()
+        .filter_map(|e| match OrgEvent::from_parts(&e.kind, &e.body).unwrap() {
+            Some(OrgEvent::ChannelPosted(p))
+                if p.task.as_ref() == Some(&task)
+                    && p.kind == MessageKind::Brief
+                    && p.mentions == [Mention::Seat(worker.clone())] =>
+            {
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .collect();
+    eprintln!(
+        "after successful startup: matching brief posts={}; wake rows={}",
+        briefs.len(),
+        state.messages().count()
+    );
+    assert_eq!(
+        briefs.len(),
+        1,
+        "durable brief-post count after successful startup ({task}, brief, p/worker)"
+    );
+    let brief_id: MessageId = format!("m{}", briefs[0]).parse().unwrap();
+    let rows: Vec<_> = state.messages().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content.post, Some(brief_id));
+    assert_eq!(rows[0].content.kind, MessageKind::Brief);
+    assert_eq!(rows[0].content.task, intended.task);
+    assert_eq!(rows[0].content.to, intended.to);
+    let key = NoticeKey {
+        fact: assigned,
+        slot: 0,
+    };
+    let paid = state.notice_post(key).unwrap();
+    assert_eq!(paid.id, brief_id);
+    assert_eq!(paid.content.notice, Some(key));
+    assert_eq!(state.owed_notices(None, None).count(), 0);
+    let tail = log.last().unwrap().seq;
+    assert_eq!(tail - assigned, 2);
+    let again = tempfile::tempdir().unwrap();
+    copy(next.path(), again.path());
+    let final_stop = CancellationToken::new();
+    let again = OrgHandle::open(again.path().into(), final_stop.clone()).await;
+    assert_eq!(
+        task_notice_recovery::run(again.clone(), Instant::now(), final_stop.child_token()).await,
+        Pass::Finished
+    );
+    let (mut repaired, handle) = spawn_wake_repair(
+        again.clone(),
+        MessageClock::new(Instant::now(), chrono::Utc::now()),
+        final_stop.child_token(),
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(15), repaired.wait_for(|s| s.is_ok()))
+            .await
+            .unwrap()
+            .unwrap()
+            .as_ref()
+            .copied(),
+        Ok(tail)
+    );
+    assert_eq!(again.status().unwrap(), tail);
+    assert_eq!(
+        again
+            .tail(TailParams {
+                after_seq: tail,
+                ..TailParams::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(again.snapshot().await.unwrap(), state);
+    final_stop.cancel();
+    timeout(Duration::from_secs(15), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn boot_refusal_does_not_block_later_notice_and_only_uses_frozen_files() {
+    use crate::org::task_notice_recovery::{self, Pass};
+    let (dir, org, cancel) = org().await;
+    let first: TaskId = "t3".parse().unwrap();
+    let owner = || TaskActor {
+        who: Address::Owner,
+        manager_of: None,
+    };
+    let now = chrono::Utc::now();
+    for n in 0..33 {
+        org.execute(
+            OrgCommand::Task(TaskCommand::Attach {
+                task_id: first.clone(),
+                file: atm_org::TaskFile {
+                    path: format!("/brief-{n}.md"),
+                    kind: TaskFileKind::Brief,
+                    note: None,
+                },
+                by: owner(),
+            }),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    TaskHandle::new(org.clone())
+        .mutate(owner_caller(), assign)
+        .await
+        .unwrap();
+    let refused_key = NoticeKey {
+        fact: org.status().unwrap(),
+        slot: 0,
+    };
+    let mut input = created("Another task".into());
+    input.files.push(atm_org::TaskFile {
+        path: "/before.md".into(),
+        kind: TaskFileKind::Brief,
+        note: None,
+    });
+    let created = org
+        .execute(OrgCommand::Task(TaskCommand::Create(input)), now)
+        .await
+        .unwrap();
+    let later: TaskId = format!("t{}", created[0].seq).parse().unwrap();
+    let new_task = later.clone();
+    execute_mutation(
+        org.clone(),
+        owner_caller(),
+        move |by| TaskCommand::Assign {
+            task_id: new_task,
+            agent_id: "p/worker".parse().unwrap(),
+            by,
+        },
+        |_content| async { Err(TaskError::Timeout) },
+    )
+    .await
+    .unwrap();
+    let later_key = NoticeKey {
+        fact: org.status().unwrap(),
+        slot: 0,
+    };
+    org.execute(
+        OrgCommand::Task(TaskCommand::Attach {
+            task_id: later,
+            file: atm_org::TaskFile {
+                path: "/late.md".into(),
+                kind: TaskFileKind::Brief,
+                note: None,
+            },
+            by: owner(),
+        }),
+        now,
+    )
+    .await
+    .unwrap();
+    let head = org.status().unwrap();
+    assert_eq!(org.snapshot().await.unwrap().messages().count(), 0);
+    let next = tempfile::tempdir().unwrap();
+    copy(dir.path(), next.path());
+    cancel.cancel();
+    let stop = CancellationToken::new();
+    let reopened = OrgHandle::open(next.path().into(), stop.clone()).await;
+    assert!(reopened
+        .reads
+        .as_ref()
+        .unwrap()
+        .notice_attempts
+        .0
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        task_notice_recovery::run(
+            reopened.clone(),
+            tokio::time::Instant::now(),
+            stop.child_token()
+        )
+        .await,
+        Pass::Finished
+    );
+    let state = reopened.snapshot().await.unwrap();
+    assert_eq!(
+        state
+            .owed_notices(None, None)
+            .map(|(key, ..)| key)
+            .collect::<Vec<_>>(),
+        vec![refused_key]
+    );
+    let placed = state.notice_post(later_key).unwrap();
+    assert_eq!(placed.content.attachments, ["/before.md"]);
+    let wake = state.messages().next().unwrap();
+    assert_eq!(wake.content.post, Some(placed.id));
+    assert_eq!(state.messages().count(), 1);
+    assert_eq!(reopened.status().unwrap(), head + 2);
+    let attempts = reopened
+        .reads
+        .as_ref()
+        .unwrap()
+        .notice_attempts
+        .0
+        .lock()
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[&refused_key].refused);
+    stop.cancel();
+}
+
 fn copy(from: &std::path::Path, to: &std::path::Path) {
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -2680,4 +3111,982 @@ fn list_byte_and_count_pages_preserve_numeric_order_and_full_entries() {
     assert!(matches!(list(&huge,&p),Ok(ListResult { tasks, .. }) if tasks.is_empty()));
     let p: ListParams = serde_json::from_value(serde_json::json!({})).unwrap();
     assert!(matches!(list(&huge, &p), Err(TaskError::Refused(_))));
+}
+
+#[tokio::test]
+async fn worker_assignment_receipt_freezes_files_without_stamping_a_direct_command() {
+    let (dir, org, cancel) = org().await;
+    let path = dir.path().join("brief.md").to_str().unwrap().to_owned();
+    let task = "t3".parse::<TaskId>().unwrap();
+    org.execute(
+        OrgCommand::Task(TaskCommand::Attach {
+            task_id: task.clone(),
+            file: atm_org::TaskFile {
+                path: path.clone(),
+                kind: TaskFileKind::Brief,
+                note: None,
+            },
+            by: TaskActor {
+                who: Address::Owner,
+                manager_of: None,
+            },
+        }),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut committed = org.committed.subscribe();
+    let result = execute_mutation(org.clone(), owner_caller(), assign, |_| async {
+        Ok(MessageId::new(777))
+    })
+    .await
+    .unwrap();
+    let fact = committed.try_recv().unwrap();
+    assert_eq!(fact.kind, "task.assigned");
+    assert_eq!(
+        fact.body["owes"][0]["attachments"],
+        serde_json::json!([path])
+    );
+    assert_eq!(fact.body["owes"][0]["purpose"], "brief");
+    assert!(
+        matches!(result.notification, Some(Notification::Queued { message_id }) if message_id == MessageId::new(777))
+    );
+    org.execute(
+        OrgCommand::Task(TaskCommand::SetState {
+            task_id: task,
+            state: TaskState::Open,
+            reason: None,
+            by: TaskActor {
+                who: Address::Owner,
+                manager_of: None,
+            },
+        }),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let direct = committed.try_recv().unwrap();
+    assert_eq!(direct.kind, "task.state_changed");
+    assert!(direct.body.get("owes").is_none());
+    compare_composer_history(durable::disk_facts(dir.path(), 0));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn stamping_large_briefs_bounds_raw_tail_without_changing_live_refusal() {
+    for (count, path_len, should_stamp) in [(33, 24, true), (63, 4096, true), (64, 4096, false)] {
+        let (_dir, org, cancel) = org().await;
+        let task = "t3".parse::<TaskId>().unwrap();
+        for n in 0..count {
+            org.execute(
+                OrgCommand::Task(TaskCommand::Attach {
+                    task_id: task.clone(),
+                    file: atm_org::TaskFile {
+                        path: format!("/{n:03}{}", "x".repeat(path_len - 4)),
+                        kind: TaskFileKind::Brief,
+                        note: None,
+                    },
+                    by: TaskActor {
+                        who: Address::Owner,
+                        manager_of: None,
+                    },
+                }),
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+        let mut committed = org.committed.subscribe();
+        let result = TaskHandle::new(org.clone())
+            .mutate(owner_caller(), assign)
+            .await
+            .unwrap();
+        let appended = committed.try_recv().unwrap();
+        assert_eq!(appended.kind, "task.assigned");
+        let size = serde_json::to_vec(&appended.body).unwrap().len();
+        assert!(size <= 256 * 1024);
+        if should_stamp {
+            let files = appended.body["owes"][0]["attachments"].as_array().unwrap();
+            assert_eq!(files.len(), count);
+            if path_len == 4096 {
+                assert!(size > 252 * 1024);
+            }
+        } else {
+            assert!(appended.body.get("owes").is_none());
+        }
+        let read = org
+            .tail(crate::org::watch::TailParams {
+                after_seq: appended.seq - 1,
+                limit: 1,
+                topics: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].body, appended.body);
+        assert!(
+            matches!(result.notification, Some(Notification::Unconfirmed { error }) if error.message.contains("at most 32 attachments are allowed"))
+        );
+        assert!(committed.try_recv().is_err());
+        let key = NoticeKey {
+            fact: appended.seq,
+            slot: 0,
+        };
+        let attempts = org
+            .reads
+            .as_ref()
+            .unwrap()
+            .notice_attempts
+            .0
+            .lock()
+            .unwrap();
+        if should_stamp {
+            let diagnostic = attempts.get(&key).unwrap();
+            assert!(diagnostic.refused);
+            assert_eq!(diagnostic.reason, "at most 32 attachments are allowed");
+        } else {
+            assert!(attempts.is_empty());
+        }
+        cancel.cancel();
+    }
+}
+
+// Break caught: clearing the whole stamp on overflow, refusing an exact-cap
+// first slot, or keying/suppressing the overflow notice on the live path.
+#[tokio::test]
+async fn exact_cap_brief_survives_later_loss_slot_overflow() {
+    if crate::eventlog::test_support::isolated(
+        "org::tasks::tests::exact_cap_brief_survives_later_loss_slot_overflow",
+    ) {
+        return;
+    }
+    const CAP: usize = 256 * 1024;
+    let (dir, org, cancel) = org().await;
+    let now = chrono::Utc::now();
+    let old = "p/other".parse::<atm_org::AgentId>().unwrap();
+    org.execute(
+        OrgCommand::Adopt {
+            agent_id: old.clone(),
+            pane: "%2".into(),
+            session_id: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let mut paths: Vec<_> = (0..64).map(|n| format!("/p/path-{n:02}")).collect();
+    for p in &mut paths[..63] {
+        p.push_str(&"x".repeat(4096 - p.len()));
+    }
+    let expected = |paths: &[String]| {
+        serde_json::json!({
+            "task_id": "t5", "agent_id": "p/worker", "by": "owner", "owes": [{
+                "to": "p/worker", "purpose": "brief", "kind": "brief",
+                "body": "Task t5 assigned: Work\nInspect the task: atm task get t5\nRead the attached brief files before starting.",
+                "attachments": paths, "task": "t5"
+            }]
+        })
+    };
+    let pad = CAP - serde_json::to_vec(&expected(&paths)).unwrap().len();
+    paths[63].push_str(&"x".repeat(pad));
+    assert!(paths[63].len() < 4096);
+    let expected = expected(&paths);
+    assert_eq!(serde_json::to_vec(&expected).unwrap().len(), CAP);
+    let mut input = created("Work".into());
+    input.files = paths
+        .into_iter()
+        .map(|path| atm_org::TaskFile {
+            path,
+            kind: TaskFileKind::Brief,
+            note: None,
+        })
+        .collect();
+    org.execute(OrgCommand::Task(TaskCommand::Create(input)), now)
+        .await
+        .unwrap();
+    let task_id: TaskId = "t5".parse().unwrap();
+    org.execute(
+        OrgCommand::Task(TaskCommand::Assign {
+            task_id: task_id.clone(),
+            agent_id: old,
+            by: TaskActor {
+                who: Address::Owner,
+                manager_of: None,
+            },
+        }),
+        now,
+    )
+    .await
+    .unwrap();
+    let segment = dir.path().join("log/events/00000001.jsonl");
+    let prefix = std::fs::read(&segment).unwrap();
+    let head = org.status().unwrap();
+    assert_eq!(head, 6);
+
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(capture.reopen().unwrap()))
+            .finish(),
+    );
+    let result = TaskHandle::new(org.clone())
+        .mutate(owner_caller(), |by| TaskCommand::Assign {
+            task_id,
+            agent_id: "p/worker".parse().unwrap(),
+            by,
+        })
+        .await
+        .unwrap();
+    drop(subscriber);
+    assert!(result.changed);
+    assert!(matches!(
+        result.notification,
+        Some(Notification::Unconfirmed { error }) if error.message.contains("at most 32 attachments")
+    ));
+
+    let bytes = std::fs::read(segment).unwrap();
+    let tail = bytes.strip_prefix(prefix.as_slice()).unwrap();
+    let facts: Vec<serde_json::Value> = tail
+        .strip_suffix(b"\n")
+        .unwrap()
+        .split(|b| *b == b'\n')
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    assert_eq!(facts.len(), 3);
+    assert_eq!(facts[0]["kind"], "task.assigned");
+    assert_eq!(facts[0]["seq"], 7);
+    assert_eq!(
+        serde_json::to_vec(&facts[0]["body"]).unwrap().len(),
+        CAP,
+        "must keep the exact-cap earlier slot and skip only the later one"
+    );
+    assert!(facts[0]["body"] == expected);
+    assert_eq!(facts[1]["kind"], "channel.posted");
+    assert_eq!(facts[1]["seq"], 8);
+    assert!(facts[1]["body"].get("notice").is_none());
+    assert_eq!(facts[1]["body"]["wake"], serde_json::json!(["p/other"]));
+    assert_eq!(
+        facts[1]["body"]["mentions"],
+        serde_json::json!([{ "seat": "p/other" }])
+    );
+    assert_eq!(facts[2]["kind"], "msg.sent");
+    assert_eq!(facts[2]["body"]["to"], "p/other");
+    assert_eq!(facts[2]["body"]["post"], "m8");
+    let raw = org
+        .tail(crate::org::watch::TailParams {
+            after_seq: head,
+            limit: 1,
+            topics: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].body, expected);
+    let output = std::fs::read_to_string(capture.path()).unwrap();
+    let warnings: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.split_once("Task notice stamp exceeds body bound "))
+        .map(|(_, fields)| fields)
+        .collect();
+    assert_eq!(warnings, ["fact=7 ordinal=1 purpose=\"lost\" bytes=262397"]);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn keyed_live_brief_keeps_current_files_and_repeat_keeps_original_wake() {
+    let (_dir, org, cancel) = org().await;
+    let (requests, mut receive) = mpsc::channel(8);
+    let proxy = OrgHandle {
+        requests,
+        ..org.clone()
+    };
+    let (entered, entry) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let real = org.clone();
+    let forward = tokio::spawn(async move {
+        let mut pause = Some((entered, gate));
+        let mut committed = false;
+        while let Some(request) = receive.recv().await {
+            if matches!(&request, crate::org::Request::Execute { .. }) {
+                committed = true;
+            }
+            if committed && matches!(&request, crate::org::Request::Snapshot(_)) {
+                if let Some((entered, gate)) = pause.take() {
+                    entered.send(()).unwrap();
+                    gate.await.unwrap();
+                }
+            }
+            real.submit(request).unwrap();
+        }
+    });
+    let sender = org.clone();
+    let worker = tokio::spawn(execute_mutation_keyed(
+        proxy,
+        owner_caller(),
+        assign,
+        move |content, key| enqueue(sender.clone(), content, key),
+    ));
+    entry.await.unwrap();
+    let key = NoticeKey { fact: 4, slot: 0 };
+    let snapshot = org.snapshot().await.unwrap();
+    assert!(snapshot.notice_slot(key).unwrap().attachments.is_empty());
+    assert!(snapshot.notice_post(key).is_none());
+    org.execute(
+        OrgCommand::Task(TaskCommand::Attach {
+            task_id: "t3".parse().unwrap(),
+            file: atm_org::TaskFile {
+                path: "/after.md".into(),
+                kind: TaskFileKind::Brief,
+                note: None,
+            },
+            by: TaskActor {
+                who: Address::Owner,
+                manager_of: None,
+            },
+        }),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    let result = worker.await.unwrap().unwrap();
+    assert!(
+        matches!(result.notification, Some(Notification::Queued { message_id }) if message_id == MessageId::new(7))
+    );
+    let state = org.snapshot().await.unwrap();
+    let original = state.notice_post(key).unwrap();
+    assert_eq!(original.id, MessageId::new(6));
+    assert_eq!(original.content.attachments, ["/after.md"]);
+    let mut retry = notification(
+        &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            task_id: "t3".parse().unwrap(),
+            agent_id: "p/worker".parse().unwrap(),
+            by: Address::Owner,
+            owes: vec![],
+        }),
+        &state,
+    )
+    .unwrap()
+    .unwrap();
+    retry.attachments = vec!["/different.md".into()];
+    assert_eq!(
+        enqueue(org.clone(), retry, Some(key)).await.unwrap(),
+        MessageId::new(7)
+    );
+    assert_eq!(org.status().unwrap(), 7);
+    assert_eq!(org.snapshot().await.unwrap().messages().count(), 1);
+    forward.await.unwrap();
+    cancel.cancel();
+}
+
+// Compare the complete notices and their recipes on the same prefix.
+fn compare_composer_prefix(
+    state: &OrgState,
+    id: &TaskId,
+    seq: u64,
+    at: chrono::DateTime<chrono::Utc>,
+    event: &OrgEvent,
+) {
+    let mut full = state.clone();
+    full.apply(seq, at, event).unwrap();
+    let before = state.task(id);
+    let view = state.task_notice_after(event, at).unwrap().unwrap();
+    let summarize = |rows: Result<Vec<(MessageContent, Recipe)>, TaskError>, source| {
+        rows.unwrap_or_else(|error| {
+            panic!(
+                "{source} failed to compose {} {id} at {seq}: {error}",
+                event.kind()
+            )
+        })
+        .into_iter()
+        .map(|(msg, recipe)| (msg, recipe.purpose, recipe.state, recipe.change))
+        .collect::<Vec<_>>()
+    };
+    let expected = summarize(
+        compose_notices(event, before, &|id| full.task(id)),
+        "full fold",
+    );
+    let actual = summarize(
+        compose_notices(event, before, &|id| view.task(id)),
+        "after-image",
+    );
+    assert_eq!(actual, expected, "{} {id} at {seq}", event.kind());
+}
+
+fn fold_composer_prefix(
+    state: &mut OrgState,
+    seq: u64,
+    at: chrono::DateTime<chrono::Utc>,
+    event: &OrgEvent,
+) {
+    let id = match event {
+        OrgEvent::TaskAssigned(e) => Some(&e.task_id),
+        OrgEvent::TaskSubmitted(e) => Some(&e.task_id),
+        OrgEvent::TaskVerdict(e) => Some(&e.task_id),
+        OrgEvent::TaskStateChanged(e) => Some(&e.task_id),
+        _ => None,
+    };
+    if let Some(id) = id {
+        compare_composer_prefix(state, id, seq, at, event);
+    }
+    state.apply(seq, at, event).unwrap();
+}
+
+fn compare_composer_history(facts: impl IntoIterator<Item = crate::eventlog::Envelope>) {
+    let mut state = OrgState::default();
+    for fact in facts {
+        if let Some(event) = OrgEvent::from_parts(&fact.kind, &fact.body).unwrap() {
+            fold_composer_prefix(&mut state, fact.seq, fact.ts, &event);
+        }
+    }
+}
+
+#[test]
+fn task_only_after_image_composes_the_full_fold_result_at_each_fixture_prefix() {
+    let at = chrono::Utc::now();
+    let compare = |state: &OrgState, id: &TaskId, seq, event: OrgEvent| {
+        compare_composer_prefix(state, id, seq, at, &event);
+    };
+    for fixture in [
+        include_str!("../../../atm-org/tests/fixtures/task_carry_back_rollback.jsonl"),
+        include_str!("../../../atm-org/tests/fixtures/task_cost_log.jsonl"),
+    ] {
+        compare_composer_history(
+            fixture
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap()),
+        );
+    }
+    let id: TaskId = "t3".parse().unwrap();
+    for assigned in [true, false] {
+        let mut state = verdict_snapshot(TaskState::Working, assigned);
+        let set = OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+            task_id: id.clone(),
+            agent_id: "p/worker".parse().unwrap(),
+            by: Address::Owner,
+            owes: vec![],
+        });
+        compare(&state, &id, 100, set.clone());
+        state.apply(100, at, &set).unwrap();
+        for what in [TaskSubmission::Plan, TaskSubmission::Result] {
+            let mut state = state.clone();
+            let submit = OrgEvent::TaskSubmitted(atm_org::TaskSubmitted {
+                task_id: id.clone(),
+                what,
+                files: vec![],
+                by: "p/worker".parse().unwrap(),
+                owes: vec![],
+            });
+            compare(&state, &id, 101, submit.clone());
+            state.apply(101, at, &submit).unwrap();
+            for verdict in [
+                TaskVerdict::Accepted,
+                TaskVerdict::ChangesRequested,
+                TaskVerdict::Unknown,
+            ] {
+                compare(
+                    &state,
+                    &id,
+                    102,
+                    OrgEvent::TaskVerdict(verdict_fact(verdict)),
+                );
+            }
+            for next in [TaskState::Working, TaskState::Open, TaskState::Cancelled] {
+                compare(
+                    &state,
+                    &id,
+                    102,
+                    OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+                        task_id: id.clone(),
+                        state: next,
+                        reason: None,
+                        by: Address::Owner,
+                        owes: vec![],
+                    }),
+                );
+            }
+        }
+    }
+    for phase in [
+        TaskState::Open,
+        TaskState::Assigned,
+        TaskState::Working,
+        TaskState::Waiting,
+        TaskState::Blocked,
+        TaskState::ChangesRequested,
+        TaskState::Submitted,
+    ] {
+        for has_holder in [true, false] {
+            for related in [true, false] {
+                let (state, id, review) = invalidation_context(20, phase, has_holder, related);
+                compare(
+                    &state,
+                    &id,
+                    28,
+                    OrgEvent::TaskStateChanged(atm_org::TaskStateChanged {
+                        task_id: id.clone(),
+                        state: TaskState::Cancelled,
+                        reason: None,
+                        by: Address::Owner,
+                        owes: vec![],
+                    }),
+                );
+                compare(
+                    &state,
+                    &id,
+                    28,
+                    OrgEvent::TaskVerdict(TaskVerdictGiven {
+                        task_id: id.clone(),
+                        verdict: TaskVerdict::ChangesRequested,
+                        review_task: Some(review),
+                        note: None,
+                        by: Address::Owner,
+                        owes: vec![],
+                    }),
+                );
+            }
+        }
+    }
+}
+
+// Break caught: treating replay's trust classification as a recorded attempt.
+#[tokio::test]
+async fn untrusted_notice_only_reports_a_failure_after_the_pass_reaches_it() {
+    check_untrusted_notice_pass(1, false).await;
+}
+
+#[tokio::test]
+async fn untrusted_notice_beyond_exact_max_stop_is_never_reported_as_tried() {
+    check_untrusted_notice_pass(9_007_199_254_740_991 - 3, true).await;
+}
+
+async fn check_untrusted_notice_pass(base: u64, exhausted: bool) {
+    use crate::org::task_notice_recovery::{self, Pass};
+    use std::io::Write;
+
+    let (seed, org, stop, task_id) = org_with_origin(Some(base)).await;
+    let fact = org.status().unwrap() + 1;
+    let fixture = tempfile::tempdir().unwrap();
+    copy(seed.path(), fixture.path());
+    stop.cancel();
+    let name = format!("{base:08}.jsonl");
+    let segment = fixture.path().join("log/events").join(&name);
+    let assigned = crate::eventlog::Envelope {
+        seq: fact,
+        ts: chrono::Utc::now(),
+        kind: "task.assigned".into(),
+        body: serde_json::json!({
+            "task_id": task_id, "agent_id": "p/worker", "by": "owner", "owes": [
+                {"to": "p/worker", "purpose": "brief", "kind": "brief", "body": "brief",
+                 "attachments": [], "task": task_id},
+                {"to": "owner", "purpose": "changed", "kind": "note", "body": "untrusted recipe",
+                 "attachments": [], "task": task_id, "change": "assigned"}
+            ]
+        }),
+    };
+    let mut bytes = serde_json::to_vec(&assigned).unwrap();
+    bytes.push(b'\n');
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let prefix = std::fs::read(&segment).unwrap();
+
+    for _ in 0..if exhausted { 2 } else { 1 } {
+        let live = tempfile::tempdir().unwrap();
+        copy(fixture.path(), live.path());
+        let stop = CancellationToken::new();
+        let org = OrgHandle::open(live.path().into(), stop.clone()).await;
+        assert_eq!(org.status().unwrap(), fact);
+        let tasks = TaskHandle::new(org.clone());
+        let page = || {
+            tasks.get(
+                owner_caller(),
+                GetParams {
+                    task_id: task_id.clone(),
+                    notices_after: Some(NoticeCursor::Start),
+                },
+            )
+        };
+        let slot = |ordinal, to, purpose| {
+            serde_json::json!({
+                "fact": fact, "slot": ordinal, "task": task_id, "to": to, "purpose": purpose
+            })
+        };
+        let mut brief = slot(0, "p/worker", "brief");
+        let mut changed = slot(1, "owner", "changed");
+        let before = page().await.unwrap();
+        if !exhausted {
+            assert_eq!(
+                before["notices"],
+                serde_json::json!({
+                    "owed": 2, "rows": [brief, changed], "omitted": 0
+                }),
+                "unreached slots must omit tried"
+            );
+        }
+        assert_eq!(
+            task_notice_recovery::run(org.clone(), tokio::time::Instant::now(), stop.child_token())
+                .await,
+            Pass::Incomplete
+        );
+        let after = page().await.unwrap();
+        if exhausted {
+            brief["tried"] = serde_json::json!({"failed": "journal exhausted"});
+            assert_eq!(
+                after["notices"],
+                serde_json::json!({
+                    "owed": 2, "rows": [brief, changed], "omitted": 0
+                }),
+                "known exhaustion stopped before slot 1"
+            );
+            let result = tasks
+                .mutate(owner_caller(), |_| {
+                    TaskCommand::Create(created("not appended at MAX".into()))
+                })
+                .await;
+            assert!(matches!(
+                result,
+                Err(TaskError::Organisation(OrgServiceError::JournalExhausted))
+            ));
+            assert_eq!(org.status().unwrap(), 9_007_199_254_740_991);
+            let events = live.path().join("log/events");
+            let segments: Vec<_> = std::fs::read_dir(&events)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|file| file != ".lock")
+                .collect();
+            assert_eq!(segments, [std::ffi::OsString::from(&name)]);
+            assert_eq!(std::fs::read(events.join(&name)).unwrap(), prefix);
+        } else {
+            changed["tried"] = serde_json::json!({"failed": "untrusted task notice recipe"});
+            assert_eq!(
+                after["notices"],
+                serde_json::json!({"owed": 1, "rows": [changed], "omitted": 0})
+            );
+            assert_eq!(org.status().unwrap(), fact + 2);
+        }
+        stop.cancel();
+    }
+}
+
+#[test]
+fn notice_only_pages_advance_after_the_prior_slot_was_paid() {
+    let mut state = verdict_snapshot(TaskState::Assigned, true);
+    let when = chrono::Utc::now();
+    let task_id: TaskId = "t3".parse().unwrap();
+    for seq in 100..220 {
+        state
+            .apply(
+                seq,
+                when,
+                &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+                    task_id: task_id.clone(),
+                    agent_id: "p/worker".parse().unwrap(),
+                    by: Address::Owner,
+                    owes: vec![OwedNotice {
+                        purpose: "🙂".repeat(128),
+                        to: "p/worker".parse().unwrap(),
+                        kind: MessageKind::Note,
+                        body: "internal text".into(),
+                        attachments: vec!["/internal.md".into()],
+                        task: task_id.clone(),
+                        state: None,
+                        change: None,
+                        prior: None,
+                    }],
+                }),
+            )
+            .unwrap();
+    }
+    let first = get(&state, &task_id, Some(NoticeCursor::Start), None, when).unwrap();
+    assert!(first.get("task").is_none());
+    assert_eq!(first["notices"]["owed"], 120);
+    assert_eq!(first["notices"]["omitted"], 20);
+    let last = NoticeKey { fact: 199, slot: 0 };
+    assert_eq!(
+        first["notices"]["next_after"],
+        serde_json::json!({"fact":199,"slot":0})
+    );
+    let rows = first["notices"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    assert!(rows
+        .iter()
+        .all(|r| r["purpose"].as_str().unwrap().len() <= 256
+            && r.get("body").is_none()
+            && r.get("attachments").is_none()));
+    state
+        .apply(
+            241,
+            when,
+            &OrgEvent::ChannelPosted(atm_org::PostContent {
+                channel: "p/worker+owner".to_string().into(),
+                author: Address::Owner,
+                session_id: None,
+                kind: MessageKind::Note,
+                body: "from another version".into(),
+                attachments: vec![],
+                task: Some(task_id.clone()),
+                thread: None,
+                mentions: vec![],
+                wake: vec![],
+                route: false,
+                decision: None,
+                client_key: None,
+                notice: Some(last),
+                also_in_chat: false,
+            }),
+        )
+        .unwrap();
+    let second = get(
+        &state,
+        &task_id,
+        Some(NoticeCursor::After(last)),
+        None,
+        when,
+    )
+    .unwrap();
+    let notices = &second["notices"];
+    assert_eq!(notices["owed"], 119);
+    assert_eq!(notices["omitted"], 0);
+    let rows = notices["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows[0]["fact"], 200);
+    assert!(notices.get("next_after").is_none());
+}
+
+#[test]
+fn inline_notice_bytes_never_truncate_legacy_detail_and_start_can_always_advance() {
+    let now = chrono::Utc::now();
+    let id: TaskId = "t3".parse().unwrap();
+    let worker: AgentId = "p/worker".parse().unwrap();
+    let state = |title_bytes, count: u64| {
+        let mut state = OrgState::default();
+        for (seq, fact) in [
+            OrgEvent::ProjectRegistered {
+                project_id: worker.project.clone(),
+                root: "/p".into(),
+            },
+            OrgEvent::AgentAdopted {
+                agent_id: worker.clone(),
+                pane: "%1".into(),
+                session_id: None,
+            },
+            OrgEvent::TaskCreated(created("x".repeat(title_bytes))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state
+                .apply(u64::try_from(seq).unwrap() + 1, now, &fact)
+                .unwrap();
+        }
+        for seq in 4..4 + count {
+            state
+                .apply(
+                    seq,
+                    now,
+                    &OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+                        task_id: id.clone(),
+                        agent_id: worker.clone(),
+                        by: Address::Owner,
+                        owes: vec![OwedNotice {
+                            to: Address::Agent(worker.clone()),
+                            purpose: "brief".into(),
+                            kind: MessageKind::Brief,
+                            body: "never shown".into(),
+                            attachments: vec!["/private.md".into()],
+                            task: id.clone(),
+                            state: None,
+                            change: None,
+                            prior: None,
+                        }],
+                    }),
+                )
+                .unwrap();
+        }
+        state
+    };
+    let base = |state: &OrgState| {
+        let task = state.task(&id).unwrap().clone();
+        let usage = state.task_cost(&id, now).unwrap();
+        serde_json::json!({"task":task,"usage":usage})
+    };
+    let overhead = encoded_size(&base(&state(0, 3))).unwrap();
+    let diagnostics = NoticeAttempts::default();
+    for (key, refused) in [(4, true), (5, false)] {
+        diagnostics.0.lock().unwrap().insert(
+            NoticeKey { fact: key, slot: 0 },
+            NoticeFailure {
+                refused,
+                reason: "\u{1b}é".repeat(300),
+            },
+        );
+    }
+    for (slack, rows) in [
+        (20_000, Some(3)),
+        (3_500, Some(1)),
+        (140, Some(0)),
+        (0, None),
+    ] {
+        let state = state(PAGE_BYTES - overhead - slack, 3);
+        let mut ordinary = get(&state, &id, None, Some(&diagnostics), now).unwrap();
+        assert!(encoded_size(&ordinary).unwrap() <= PAGE_BYTES);
+        let notices = ordinary.as_object_mut().unwrap().remove("notices");
+        assert_eq!(ordinary, base(&state));
+        assert_eq!(
+            notices
+                .as_ref()
+                .map(|v| v["rows"].as_array().unwrap().len()),
+            rows,
+            "slack={slack}"
+        );
+        if rows == Some(0) {
+            assert_eq!(notices.unwrap()["next_after"], "start");
+        }
+    }
+    let state = state(PAGE_BYTES - overhead + 1, 3);
+    assert!(matches!(
+        get(&state, &id, None, Some(&diagnostics), now),
+        Err(TaskError::Refused(_))
+    ));
+    let standalone = get(
+        &state,
+        &id,
+        Some(NoticeCursor::Start),
+        Some(&diagnostics),
+        now,
+    )
+    .unwrap();
+    assert!(encoded_size(&standalone).unwrap() <= PAGE_BYTES);
+    let rows = standalone["notices"]["rows"].as_array().unwrap();
+    assert!(rows[0]["tried"].get("refused").is_some());
+    assert!(rows[1]["tried"].get("failed").is_some());
+    assert!(rows[2].get("tried").is_none());
+    assert!(
+        !standalone.to_string().contains("never shown")
+            && !standalone.to_string().contains("/private.md")
+    );
+    let end = get(
+        &state,
+        &id,
+        Some(NoticeCursor::After(NoticeKey {
+            fact: 1000,
+            slot: 0,
+        })),
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        end["notices"],
+        serde_json::json!({"owed":3,"rows":[],"omitted":0})
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "profile in an optimized seal with ATM_SYNTHETIC_STAMP_JOURNAL set to the generated mixed fixture"]
+fn profile_task_notice_stamp() {
+    use std::hint::black_box;
+    use std::io::{BufRead, BufReader};
+    use std::time::Instant;
+
+    fn resident_kib() -> (i64, i64) {
+        let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+        let field = |name| {
+            rollup
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(name)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+                .unwrap()
+        };
+        (field("Rss:"), field("Anonymous:"))
+    }
+
+    let fixture = std::env::var("ATM_SYNTHETIC_STAMP_JOURNAL").unwrap();
+    let mut state = OrgState::default();
+    let mut seq = 0;
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for line in BufReader::new(std::fs::File::open(fixture).unwrap()).lines() {
+        let envelope: crate::eventlog::Envelope = serde_json::from_str(&line.unwrap()).unwrap();
+        assert_eq!(envelope.seq, seq + 1);
+        seq = envelope.seq;
+        let event = OrgEvent::from_parts(&envelope.kind, &envelope.body)
+            .unwrap()
+            .unwrap();
+        state.apply(seq, envelope.ts, &event).unwrap();
+        *counts.entry(envelope.kind).or_default() += 1;
+    }
+    assert_eq!(seq, 440_000);
+    assert_eq!(counts["channel.posted"], 73_333);
+    assert_eq!(counts["msg.sent"], 73_333);
+    let now = chrono::Utc::now();
+    let id = "t3".parse().unwrap();
+    let assignment = OrgEvent::TaskAssigned(atm_org::TaskAssigned {
+        task_id: id,
+        agent_id: "p/b".parse().unwrap(),
+        by: Address::Owner,
+        owes: vec![],
+    });
+    let expected_files = [
+        "/p/brief-0.md",
+        "/p/brief-1.md",
+        "/p/brief-2.md",
+        "/p/brief-3.md",
+    ];
+    let mut elapsed = Vec::new();
+    // Check anonymous first-touch RSS for copied state, keeping the stamped
+    // output live. Also report total and non-anonymous (file-backed) deltas.
+    let (base_rss, base_anon) = resident_kib();
+    let (mut rss_delta, mut anon_delta) = (0, 0);
+    let mut exact_slots = true;
+    for index in 0..210 {
+        let mut event = assignment.clone();
+        let start = Instant::now();
+        let before = state.task(&"t3".parse().unwrap()).cloned();
+        let skipped =
+            stamp_notice_slots(black_box(&state), &mut event, before.as_ref(), now).unwrap();
+        black_box((&event, &skipped));
+        drop(before);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if index == 0 {
+            let (rss, anonymous) = resident_kib();
+            (rss_delta, anon_delta) = (rss - base_rss, anonymous - base_anon);
+        }
+        if index >= 10 {
+            elapsed.push(elapsed_ms);
+        }
+        exact_slots &= skipped.is_empty()
+            && slots(&mut event).is_some_and(
+                |slots| matches!(slots.as_slice(), [slot] if slot.attachments == expected_files),
+            );
+    }
+    let file_delta = rss_delta - anon_delta;
+    println!("facts={seq} counts={counts:?} baseline_rss_kib={base_rss} baseline_anonymous_kib={base_anon} stamp_delta_rss_kib={rss_delta} stamp_delta_anonymous_kib={anon_delta} stamp_delta_file_backed_kib={file_delta}");
+    println!("all_ms_in_order={elapsed:?}");
+    elapsed.sort_by(f64::total_cmp);
+    let p99 = elapsed[197];
+    println!(
+        "whole stamp p50_ms={:.6} p99_ms={p99:.6} max_ms={:.6}",
+        elapsed[99], elapsed[199]
+    );
+    assert!(
+        exact_slots,
+        "expected one stamped slot with all four brief files"
+    );
+    assert!(
+        anon_delta <= 1024,
+        "cold anonymous stamp delta crossed 1 MiB"
+    );
+    assert!(p99 <= 20.0, "full stamp exceeded p99 limit");
 }

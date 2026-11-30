@@ -8,7 +8,6 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may panic
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -18,7 +17,7 @@ mod daemon;
 use daemon::fake_daemon;
 #[path = "support/control.rs"]
 mod control_support;
-use control_support::role;
+use control_support::role::{self, executable_fixture as executable};
 
 // Keep helper assertions at their implementation, but register once: other
 // fixture consumers must not repeat these real-process and readiness checks.
@@ -237,9 +236,8 @@ fn autostart_control(args: &[&str], expected: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("path");
     std::fs::create_dir(&path).unwrap();
-    let tmux = path.join("tmux");
-    std::fs::write(
-        &tmux,
+    executable::write(
+        &path.join("tmux"),
         r#"#!/bin/sh
 [ "$1" = -u ] && shift
 if [ "$1" = -L ]; then shift; shift; fi
@@ -254,9 +252,8 @@ case "$*" in *'#{socket_path}'*) echo "$CONTROL_TEST_TMUX_SOCKET" ;; *) echo '0 
 split-window) echo %42 ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let viewport = dir.path().join("viewport");
     std::fs::write(
         &viewport,
@@ -849,14 +846,12 @@ fn kill_and_interrupt_refuse_an_old_daemon_without_touching_tmux() {
     );
     let exe = Path::new(env!("CARGO_BIN_EXE_atm"));
     let tmux_log = dir.path().join("tmux.log");
-    let tmux = dir.path().join("path").join("tmux");
     std::fs::create_dir_all(dir.path().join("path")).expect("mkdir PATH dir");
-    std::fs::write(
-        &tmux,
-        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", tmux_log.display()),
-    )
-    .expect("write stand-in tmux");
-    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+    executable::write(
+        &dir.path().join("path/tmux"),
+        &format!("#!/bin/sh\necho \"$*\" >> '{}'\n", tmux_log.display()),
+        0o755,
+    );
 
     for args in daemon_commands("abc")
         .into_iter()

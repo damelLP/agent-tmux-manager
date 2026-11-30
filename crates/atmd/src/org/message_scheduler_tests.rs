@@ -32,6 +32,9 @@ use atm_org::OrgEvent;
 use std::collections::BTreeMap;
 use tokio::sync::{broadcast, mpsc, Semaphore};
 
+#[path = "message_scheduler_accounting_tests.rs"]
+mod accounting;
+
 const OPEN: usize = 1 << 20;
 
 fn blocked_notice(id: MessageId, reason: &str, behind: &[MessageId], latched: bool) -> String {
@@ -94,6 +97,11 @@ impl Screens {
     }
 
     fn effect(&self) -> Observe {
+        // Most scheduler tests inject a retract executor; it models a capable screen.
+        self.effect_with_retract_key(true)
+    }
+
+    fn effect_with_retract_key(&self, has_key: bool) -> Observe {
         let screens = self.clone();
         Arc::new(move |agent: Agent, reference: Option<String>| {
             let screens = screens.clone();
@@ -109,7 +117,7 @@ impl Screens {
                     .or_default() += 1;
                 pass(&screens.gate).await;
                 (screens.seen.lock().unwrap().get(&agent.id).cloned())
-                    .map(|seen| (seen, None, None, staged))
+                    .map(|seen| (seen, None, None, staged, has_key))
                     .ok_or_else(|| MessageError::Unavailable("no observation scripted".into()))
             })
         })
@@ -524,6 +532,13 @@ impl ManualJob {
     }
 
     async fn from_records(records: Vec<Envelope>) -> Self {
+        Self::build(records, None).await
+    }
+
+    async fn build(
+        records: Vec<Envelope>,
+        control_executor: Option<&tokio::runtime::Handle>,
+    ) -> Self {
         use super::super::{
             message_service_tests::runtime, messages::spawn_service_for_test, Request,
         };
@@ -595,7 +610,17 @@ impl ManualJob {
             committed,
             reads: None,
         };
-        let rt = runtime(org.clone(), fence, &cancel);
+        let mut rt = runtime(org.clone(), fence, &cancel);
+        if let Some(handle) = control_executor {
+            let _executor = handle.enter();
+            rt.control = crate::control::service::spawn_control(
+                Box::new(atm_tmux::MockTmuxClient::new()),
+                rt.registry.clone(),
+                org.clone(),
+                cancel.clone(),
+            )
+            .0;
+        }
         let (messages, service_task) =
             spawn_service_for_test(rt, org.committed.subscribe(), fence, None);
         for record in &records {
@@ -690,6 +715,17 @@ impl ManualJob {
         hold: ExecutorHold,
         paste: EffectCertainty,
     ) -> (Self, MessageId, AttemptScope) {
+        self.held_original_ending(hold, paste, EffectCertainty::NotStarted, false)
+            .await
+    }
+
+    async fn held_original_ending(
+        self,
+        hold: ExecutorHold,
+        paste: EffectCertainty,
+        enter: EffectCertainty,
+        cancelled: bool,
+    ) -> (Self, MessageId, AttemptScope) {
         let mut rig = self;
         rig.turn(atm_core::TurnState::NotRunning);
         let id = rig.send().await;
@@ -737,8 +773,8 @@ impl ManualJob {
                 id,
                 attempt_seq: seq,
                 paste,
-                enter: EffectCertainty::NotStarted,
-                cancelled: false,
+                enter,
+                cancelled,
             },
         ] {
             rt.history.record(update, now).unwrap();
@@ -790,6 +826,618 @@ impl ManualJob {
             .map(|entry| entry.content.body)
             .collect()
     }
+}
+
+// A returned failed cleanup fences this agent and its pane in the real actor.
+async fn quarantine(rt: &MessageRuntime, agent: AgentId, pane: &str) {
+    use crate::control::reservation::{
+        ReservationError, ReservationKind, ReservationRequest, WaitPolicy,
+    };
+    let result = rt
+        .control
+        .run_reserved(
+            ReservationRequest::new(
+                agent,
+                Some(PaneId::parse(pane).unwrap()),
+                ReservationKind::Delivery,
+                WaitPolicy::Refuse,
+                Instant::now() + Duration::from_secs(10),
+            ),
+            |_| async { Ok::<(), ReservationError>(()) },
+            |_, _| async { Err(ReservationError::Timeout) },
+        )
+        .await;
+    assert!(matches!(result, Err(ReservationError::Timeout)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantined_head_names_closed_reference_without_pressing_enter() {
+    use super::super::messages::AckParams;
+    let (mut rig, old, scope) = ManualJob::new()
+        .await
+        .held_original(ExecutorHold::EnterNotSent, EffectCertainty::Applied)
+        .await;
+    quarantine(&rig.job.service.rt, worker(), "%1").await;
+    rig.messages
+        .ack(AckParams { ids: vec![old] }, pane("%1"))
+        .await
+        .unwrap();
+    let head = rig.send().await;
+    let follower = rig.send().await;
+    rig.round(0).await;
+    assert!(rig
+        .job
+        .service
+        .has_delivery_notice(&key(head, "blocked.control_quarantine"))
+        .unwrap());
+    rig.screens.set_box(worker(), Some(&inbox_reference(old)));
+    for span in [0, 500, 121_000] {
+        rig.round(span).await;
+        assert_eq!(rig.job.staged(), Some(old));
+        let rows = entries_to(&rig, "demo/worker").await;
+        let row = |id| rows.iter().find(|r| r.message_id == id).unwrap();
+        assert_eq!(row(old).status, DeliveryStatus::Failed);
+        assert_eq!(row(head).delivery.phase, DeliveryPhase::Blocked);
+        assert_eq!(row(head).delivery.attempt, 0);
+        assert_eq!(row(follower).delivery.blocked_by, Some(head));
+        let reason = row(head).delivery.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("restart atmd and reconcile")
+                && reason.contains(&old.to_string())
+                && reason.contains("do not submit"),
+            "orphan diagnosis missing: {reason}"
+        );
+        assert!(
+            reason.contains("pane owner")
+                && reason.contains("unchanged reference")
+                && reason.contains("%1")
+        );
+        let notes = rig.notes().await;
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("do not submit")).count(),
+            1
+        );
+        assert!(notes.iter().any(|n| n.contains(reason)));
+    }
+    // Replay rebuilds the key but not the fence or the original input proof.
+    let records = rig.journal.lock().unwrap().clone();
+    let mut replay = ManualJob::from_records(records).await;
+    replay.turn(TurnState::NotRunning);
+    replay
+        .screens
+        .set_box(worker(), Some(&inbox_reference(old)));
+    replay.round(0).await;
+    let why = replay.job.service.board.progress(head).reason.unwrap();
+    assert!(why.contains("do not submit") && !why.contains("quarantined"));
+    assert_eq!(
+        replay
+            .notes()
+            .await
+            .iter()
+            .filter(|n| n.contains("do not submit"))
+            .count(),
+        1
+    );
+    replay.stop().await;
+    rig.job
+        .service
+        .rt
+        .evidence
+        .observe(
+            &scope.session_id.unwrap(),
+            Some("%1"),
+            Harness::Pi,
+            &LifecycleEvent::PromptSubmit {
+                prompt: Some(inbox_reference(old)),
+            },
+        )
+        .unwrap();
+    rig.round(0).await;
+    assert_eq!(
+        rig.job.service.message(old).unwrap().unwrap().status,
+        DeliveryStatus::Delivered
+    );
+    let why = rig.job.service.board.progress(head).reason.unwrap();
+    assert!(!why.contains("do not submit") && why.contains("restart atmd and reconcile"));
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_reference_without_a_proven_original_exit_is_manual_even_on_give_up() {
+    use EffectCertainty::{Applied, NotStarted, Unknown};
+    for (paste, enter, cancelled) in [
+        (Applied, NotStarted, true),
+        (Unknown, NotStarted, false),
+        (Applied, Unknown, false),
+        (Applied, Applied, false),
+    ] {
+        let (mut rig, old, _) = ManualJob::new()
+            .await
+            .held_original_ending(ExecutorHold::InputOutcomeUnknown, paste, enter, cancelled)
+            .await;
+        rig.give_up(old).await;
+        let head = rig.send().await;
+        rig.screens.set_box(worker(), Some(&inbox_reference(old)));
+        rig.round(0).await;
+        assert!(rig
+            .job
+            .service
+            .board
+            .progress(head)
+            .reason
+            .unwrap()
+            .contains("do not submit"));
+        rig.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_reference_advice_requires_current_binding_exact_draft_and_clear_focus() {
+    use super::super::messages::AckParams;
+    for case in [
+        "changed",
+        "prefix",
+        "extra",
+        "suggestion",
+        "transcript",
+        "another pane",
+        "reused pane",
+        "readopted after stuck",
+        "copy mode",
+        "different session",
+        "focused",
+        "unknown focus",
+        "lost",
+        "exact",
+    ] {
+        let (mut rig, old, _) = ManualJob::recovery_original().await;
+        rig.job.service.notice_files.close();
+        rig.messages
+            .ack(AckParams { ids: vec![old] }, pane("%1"))
+            .await
+            .unwrap();
+        let head = rig.send().await;
+        let mut draft = with(ready("%1", "s1"), |o| o.facts.input = InputState::Draft);
+        let reference = inbox_reference(old);
+        let mut editor = reference.clone();
+        match case {
+            "changed" => editor = "private text".into(),
+            "prefix" => editor.truncate(reference.len() - 1),
+            "extra" => editor.push_str(" plus private text"),
+            "suggestion" => draft.facts.input = InputState::Empty,
+            "transcript" => editor.clear(),
+            "focused" => draft.focused = Some(true),
+            "unknown focus" => draft.focused = None,
+            "another pane" => draft.pane = Some(PaneId::parse("%2").unwrap()),
+            "different session" => draft.session.as_mut().unwrap().id = "s2".into(),
+            "copy mode" => draft.copy_mode = Some(true),
+            "reused pane" | "readopted after stuck" => {
+                let agent_id = worker();
+                let reason = "fixture".into();
+                rig.command(if case == "reused pane" {
+                    OrgCommand::Down { agent_id, reason }
+                } else {
+                    OrgCommand::Stuck { agent_id, reason }
+                })
+                .await;
+                rig.command(OrgCommand::Adopt {
+                    agent_id: worker(),
+                    pane: "%1".into(),
+                    session_id: Some("s1".into()),
+                })
+                .await;
+            }
+            _ => {}
+        }
+        rig.screens.set(worker(), draft);
+        rig.screens.set_box(worker(), Some(&editor));
+        if case == "lost" {
+            rig.screens.lose(&worker());
+        }
+        rig.round(0).await;
+        let why = rig.job.service.board.progress(head).reason.unwrap();
+        assert_eq!(
+            why.contains("do not submit"),
+            case == "exact",
+            "{case}: {why}"
+        );
+        assert_eq!(
+            rig.job
+                .service
+                .has_delivery_notice(&key(head, "blocked.closed_reference"))
+                .unwrap(),
+            case == "exact",
+            "{case}"
+        );
+        assert!(!why.contains("private text") && !why.contains(&reference));
+        if matches!(case, "reused pane" | "readopted after stuck") {
+            // The adoption forgets only the old attempt, not newer attempts there.
+            rig.command(OrgCommand::DeliveryAttempted {
+                message_id: head,
+                attempt: 1,
+                pane: "%1".into(),
+            })
+            .await;
+            rig.messages
+                .ack(AckParams { ids: vec![head] }, pane("%1"))
+                .await
+                .unwrap();
+            let next = rig.send().await;
+            rig.screens.set_box(worker(), Some(&inbox_reference(head)));
+            rig.round(0).await;
+            let why = rig.job.service.board.progress(next).reason.unwrap();
+            assert!(
+                why.contains(&head.to_string()) && why.contains("do not submit"),
+                "{case}: {why}"
+            );
+        }
+        rig.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_head_precedes_focus_and_loss_but_not_ack_or_late_receipt() {
+    use super::super::messages::AckParams;
+    // The fence belongs to a different agent but owns this recipient's pane.
+    let (mut rig, previous, scope) = ManualJob::recovery_original().await;
+    quarantine(&rig.job.service.rt, other(), "%1").await;
+    let head = rig.send().await;
+    let follower = rig.send().await;
+    rig.job
+        .service
+        .rt
+        .evidence
+        .observe(
+            &scope.session_id.unwrap(),
+            Some("%1"),
+            Harness::Pi,
+            &LifecycleEvent::PromptSubmit {
+                prompt: Some(inbox_reference(previous)),
+            },
+        )
+        .unwrap();
+    rig.screens.set(
+        worker(),
+        with(ready("%1", "s1"), |o| o.focused = Some(true)),
+    );
+    rig.round(0).await;
+    let rows = entries_to(&rig, "demo/worker").await;
+    let row = |id| rows.iter().find(|r| r.message_id == id).unwrap();
+    assert_eq!(row(previous).status, DeliveryStatus::Delivered);
+    assert_eq!(row(head).delivery.phase, DeliveryPhase::Blocked);
+    let why = row(head).delivery.reason.as_deref().unwrap();
+    assert!(
+        why.contains("quarantined") && why.contains("restart atmd and reconcile"),
+        "{why}"
+    );
+    assert_eq!(row(head).delivery.attempt, 0);
+    assert_eq!(row(follower).delivery.blocked_by, Some(head));
+    for _ in 0..3 {
+        rig.screens.lose(&worker());
+        rig.round(500).await;
+        assert_eq!(
+            rig.job.service.board.progress(head).reason.as_deref(),
+            Some(why)
+        );
+    }
+    assert_eq!(
+        rig.notes()
+            .await
+            .iter()
+            .filter(|s| s.contains("quarantined"))
+            .count(),
+        1
+    );
+    rig.messages
+        .ack(AckParams { ids: vec![head] }, pane("%1"))
+        .await
+        .unwrap();
+    rig.screens.set(worker(), ready("%1", "s1"));
+    rig.round(0).await;
+    rig.round(10_000).await; // eligible on screen; ManualJob panics on a doomed dispatch
+    let rows = entries_to(&rig, "demo/worker").await;
+    let next = rows.iter().find(|r| r.message_id == follower).unwrap();
+    assert_eq!((next.delivery.blocked_by, next.delivery.attempt), (None, 0));
+    assert_eq!(next.delivery.reason.as_deref(), Some(why));
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_affects_neither_admission_nor_the_healthy_peer_queue() {
+    let mut bench = Bench::new().await;
+    bench.script(Act::Deliver);
+    quarantine(&bench.rig.rt, worker(), "%1").await;
+    let head = bench.send(worker(), "fenced").await;
+    bench.notice(head, "blocked.control_quarantine").await;
+    let peer = bench.send(other(), "not fenced").await;
+    bench
+        .event("peer delivered", |e| delivered(e) == Some(peer))
+        .await;
+    assert_eq!(bench.entries(), [peer]);
+    assert_eq!(
+        bench.entry(worker(), head).await.delivery.phase,
+        DeliveryPhase::Blocked
+    );
+}
+
+// The control mailbox stays open, but only the test drives its executor.
+fn split_runtimes() -> (tokio::runtime::Runtime, tokio::runtime::Runtime) {
+    let dormant = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let scheduler = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    (scheduler, dormant)
+}
+
+#[test]
+fn quarantine_timeout_does_not_park_a_paste_ready_head() {
+    let (scheduler, dormant) = split_runtimes();
+    let (mut rig, id) = scheduler.block_on(async {
+        let mut rig = ManualJob::build(vec![], Some(dormant.handle())).await;
+        rig.screens.set(worker(), ready("%1", "s1"));
+        let id = rig.send().await;
+        guarded(rig.job.observe()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        (rig, id)
+    });
+    let service = rig.job.service.clone();
+    let (entry, mut entered) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    rig.job.effects.deliver = Arc::new({
+        let gate = gate.clone();
+        move |rt, id, _| {
+            entry.send(id).unwrap();
+            let gate = gate.clone();
+            Box::pin(async move {
+                pass(&gate).await;
+                perform(rt, id, Act::Deliver).await
+            })
+        }
+    });
+    let mut queued = service.board.queued.subscribe();
+    let mut round = Box::pin(rig.job.round(&mut queued));
+    scheduler.block_on(async {
+        tokio::select! {
+            _ = &mut round => panic!("round ended without dispatch"),
+            got = guarded(entered.recv()) => assert_eq!(got, Some(id)),
+        }
+    });
+    // The actor resumes without publishing a scheduler wake. The *same*
+    // round finishes, without advancing to a separate diagnostic retry.
+    dormant.block_on(async {
+        let list = service
+            .rt
+            .control
+            .quarantines(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(list.is_empty());
+    });
+    gate.add_permits(1);
+    scheduler.block_on(async {
+        guarded(round).await.unwrap();
+        assert_eq!(
+            service.message(id).unwrap().unwrap().status,
+            DeliveryStatus::Delivered
+        );
+    });
+    scheduler.block_on(rig.stop());
+}
+
+#[test]
+fn quarantine_guard_polls_reuse_a_recent_answer_but_not_an_expired_one() {
+    let (scheduler, actor) = split_runtimes();
+    let (mut rig, id) = scheduler.block_on(async {
+        let rig = ManualJob::build(vec![], Some(actor.handle())).await;
+        rig.screens.set(
+            worker(),
+            with(ready("%1", "s1"), |o| o.focused = Some(true)),
+        );
+        let id = rig.send().await;
+        (rig, id)
+    });
+    let service = rig.job.service.clone();
+    // Use the Owner fallback; a role-file read has its own clock budget.
+    service.notice_files.close();
+    actor.block_on(quarantine(&service.rt, worker(), "%1"));
+    let mut queued = service.board.queued.subscribe();
+    let mut round = Box::pin(rig.job.round(&mut queued));
+    scheduler.block_on(poll_pending(round.as_mut()));
+    actor.block_on(async {
+        // FIFO barrier: the job's first read has its answer. No further
+        // mailbox request can be answered once we stop driving this actor.
+        assert_eq!(
+            service
+                .rt
+                .control
+                .quarantines(Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+    scheduler.block_on(guarded(round)).unwrap();
+    scheduler.block_on(async {
+        assert_eq!(
+            service.board.progress(id).phase,
+            Some(DeliveryPhase::Blocked)
+        );
+        for _ in 0..4 {
+            rig.round(250).await;
+            assert_eq!(
+                service.board.progress(id).phase,
+                Some(DeliveryPhase::Blocked)
+            );
+        }
+        rig.round(5_000).await;
+        assert_eq!(
+            service.board.progress(id).phase,
+            Some(DeliveryPhase::Waiting)
+        );
+    });
+    scheduler.block_on(rig.stop());
+}
+
+#[test]
+fn quarantine_timeout_keeps_the_prior_attempts_hold() {
+    let (scheduler, dormant) = split_runtimes();
+    scheduler.block_on(async {
+        let (mut rig, id, _) = ManualJob::build(vec![], Some(dormant.handle()))
+            .await
+            .held_original(ExecutorHold::InputOutcomeUnknown, EffectCertainty::Applied)
+            .await;
+        rig.turn(TurnState::Running);
+        rig.round(0).await;
+        let progress = rig.job.service.board.progress(id);
+        assert_eq!(progress.phase, Some(DeliveryPhase::Blocked));
+        assert_eq!(progress.reason.as_deref(), Some("input outcome is unknown"));
+        assert!(rig
+            .notes()
+            .await
+            .iter()
+            .any(|note| note.contains("--accept-duplicate-risk")));
+        rig.stop().await;
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_keeps_observing_a_lone_heads_pane() {
+    let mut bench = Bench::new().await;
+    bench.screens.set(
+        worker(),
+        with(ready("%1", "s1"), |o| o.focused = Some(true)),
+    );
+    quarantine(&bench.rig.rt, worker(), "%1").await;
+    let id = bench.send(worker(), "brief").await;
+    bench.notice(id, "blocked.control_quarantine").await;
+    // Changing the pane alone does not notify the scheduler.
+    bench.screens.set(
+        worker(),
+        with(ready("%1", "s1"), |o| o.presence = PanePresence::Gone),
+    );
+    let event = bench
+        .event("pane loss after quarantine", |e| failed(e).is_some())
+        .await;
+    assert_eq!(
+        failed(&event),
+        Some((id, "recipient pane is not alive", true))
+    );
+    assert!(bench.entries().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_adds_context_to_an_ambiguous_attempt_not_clearance_advice() {
+    let (rig, id, _) = ManualJob::recovery_original().await;
+    let replay = rig.journal.lock().unwrap().clone();
+    let restarted = ManualJob::from_records(replay).await;
+    for (mut rig, reason) in [
+        (rig, "input outcome is unknown".to_owned()),
+        (restarted, FailureReason::Restarted.to_string()),
+    ] {
+        quarantine(&rig.job.service.rt, worker(), "%1").await;
+        rig.round(0).await;
+        let progress = rig.job.service.board.progress(id);
+        assert_eq!(progress.phase, Some(DeliveryPhase::Blocked));
+        let why = progress.reason.unwrap();
+        assert!(
+            why.contains(&reason) && why.contains("quarantined"),
+            "{why}"
+        );
+        let notes = rig.notes().await;
+        let note = notes
+            .iter()
+            .find(|note| note.contains("quarantined"))
+            .unwrap();
+        assert!(
+            note.contains(&reason) && note.contains("--accept-duplicate-risk"),
+            "{note}"
+        );
+        assert!(!note.contains("Delivery resumes"), "{note}");
+        rig.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_enter_not_sent_keeps_manual_advice_without_auto_enter() {
+    let (mut rig, id, _) = ManualJob::new()
+        .await
+        .held_original(ExecutorHold::EnterNotSent, EffectCertainty::Applied)
+        .await;
+    rig.job.service.notice_files.close();
+    let rt = &rig.job.service.rt;
+    assert!(rt
+        .history
+        .recovery_candidate(id, rt.clock.now().unwrap())
+        .unwrap()
+        .is_some());
+    quarantine(rt, worker(), "%1").await;
+    assert!(matches!(rig.recovery_round().await, Next::At(_)));
+    assert_eq!(
+        rig.job.service.board.progress(id).phase,
+        Some(DeliveryPhase::Blocked)
+    );
+    let hold = key(id, "hold.enter_not_sent");
+    let body = entries_to(&rig, "owner")
+        .await
+        .into_iter()
+        .find(|entry| entry.content.delivery_notice.as_ref() == Some(&hold))
+        .expect("latched EnterNotSent notice")
+        .content
+        .body;
+    assert!(body.contains("restart atmd and reconcile"));
+    assert!(
+        body.contains("press Enter there yourself if the editor holds exactly that reference line")
+    );
+
+    let replay = rig.journal.lock().unwrap().clone();
+    rig.stop().await;
+    let restored = ManualJob::from_records(replay).await;
+    let rt = &restored.job.service.rt;
+    assert!(rt
+        .history
+        .recovery_candidate(id, rt.clock.now().unwrap())
+        .unwrap()
+        .is_none());
+    restored.stop().await;
+    assert!(
+        !body.contains("atm presses Enter once"),
+        "quarantined hold advertises automatic Enter: {body}"
+    );
+    assert!(body.contains(&format!("atm wake give-up {id}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quarantine_typed_admission_race_shows_blocked_not_transient() {
+    use crate::control::reservation::ReservationError;
+    let mut rig = ManualJob::new().await;
+    rig.screens.set(worker(), ready("%1", "s1"));
+    let id = rig.send().await;
+    rig.job.effects.deliver = Arc::new(|rt, _, _| {
+        Box::pin(async move {
+            quarantine(&rt, worker(), "%9").await;
+            Err(ReservationError::Quarantined {
+                agent: worker(),
+                pane: Some(PaneId::parse("%9")?),
+            }
+            .into())
+        })
+    });
+    rig.round(0).await;
+    rig.round(10_000).await;
+    let progress = rig.job.service.board.progress(id);
+    assert_eq!(progress.phase, Some(DeliveryPhase::Blocked));
+    assert!(progress
+        .reason
+        .unwrap()
+        .contains("restart atmd and reconcile"));
+    rig.round(500).await; // refusal invalidates the cached negative before its normal refresh
+    rig.stop().await;
 }
 
 impl Drop for ManualJob {
@@ -934,7 +1582,7 @@ async fn first_terminal_evaluation_does_not_retain_busy_turn_bookkeeping() {
     })
     .await;
     let mut queued = rig.job.service.board.queued.subscribe();
-    let next = guarded(rig.job.step(id, &mut queued)).await.unwrap();
+    let next = guarded(rig.job.step(id, &mut queued, None)).await.unwrap();
     assert!(matches!(next, Next::Change));
     assert!(!rig.job.shown.contains(&id));
     let shared = rig.job.service.board.shared.lock().unwrap();
@@ -1014,6 +1662,129 @@ async fn busy_notice_waits_for_each_messages_own_time_and_goes_to_owner() {
         .messages
         .iter()
         .all(|entry| entry.status == DeliveryStatus::Queued));
+}
+
+fn masked_draft_observation(pane: &str, session: &str) -> RecipientObservation {
+    with(ready(pane, session), |o| {
+        o.facts.input = InputState::Draft;
+        o.facts.turn = TurnState::NotRunning;
+        let row = o.session.as_mut().unwrap();
+        row.status = SessionStatus::Working;
+        row.last_event_at = None;
+    })
+}
+
+// Break: a registry-only busy wait hides a positive draft, or the diagnosis
+// leaks through a guard or changes delivery eligibility or FIFO.
+#[tokio::test(start_paused = true)]
+async fn masked_draft_reason_does_not_change_admission() {
+    let mut rig = ManualJob::new().await;
+    let draft = masked_draft_observation("%1", "s1");
+    let head = rig.send().await;
+    let follower = rig.send().await;
+    let busy = "session is busy";
+    let focused = "owner is focused on this pane";
+    for (case, seen, reason) in [
+        (
+            "running",
+            with(draft.clone(), |o| o.facts.turn = TurnState::Running),
+            busy,
+        ),
+        (
+            "empty",
+            with(draft.clone(), |o| o.facts.input = InputState::Empty),
+            busy,
+        ),
+        (
+            "unknown input",
+            with(draft.clone(), |o| o.facts.input = InputState::Unknown),
+            busy,
+        ),
+        (
+            "copy",
+            with(draft.clone(), |o| o.copy_mode = Some(true)),
+            busy,
+        ),
+        (
+            "unknown copy",
+            with(draft.clone(), |o| o.copy_mode = None),
+            busy,
+        ),
+        (
+            "dialog",
+            with(draft.clone(), |o| o.facts.dialog = DialogState::Other),
+            busy,
+        ),
+        (
+            "unknown dialog",
+            with(draft.clone(), |o| o.facts.dialog = DialogState::Unknown),
+            busy,
+        ),
+        (
+            "focused",
+            with(draft.clone(), |o| o.focused = Some(true)),
+            focused,
+        ),
+        (
+            "unknown focus",
+            with(draft.clone(), |o| o.focused = None),
+            focused,
+        ),
+        (
+            "unread idle turn",
+            with(ready("%1", "s1"), |o| o.facts.turn = TurnState::Unknown),
+            "atm cannot read the turn state on %1; atm will recheck automatically",
+        ),
+        ("draft", draft, "input box holds unsent text in %1"),
+    ] {
+        rig.screens.set(worker(), seen);
+        rig.round(0).await;
+        let inbox = entries_to(&rig, "demo/worker").await;
+        let first = inbox.iter().find(|entry| entry.message_id == head).unwrap();
+        let behind = inbox
+            .iter()
+            .find(|entry| entry.message_id == follower)
+            .unwrap();
+        assert_eq!(
+            (
+                first.delivery.phase,
+                first.delivery.reason.as_deref(),
+                first.delivery.attempt
+            ),
+            (DeliveryPhase::Waiting, Some(reason), 0),
+            "{case}"
+        );
+        assert_eq!(first.status, DeliveryStatus::Queued, "{case}");
+        assert_eq!(behind.delivery.blocked_by, Some(head), "{case}");
+        assert_eq!(behind.delivery.attempt, 0, "{case}");
+    }
+    assert!(rig
+        .journal
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|e| e.kind != "msg.delivery_attempted"));
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_reason_names_the_staged_atm_reference() {
+    let (mut rig, staged, head) = failed_reference(ManualJob::new().await).await;
+    // The editor match is exact, but the unread turn vetoes a retract.
+    rig.screens.set(
+        worker(),
+        with(masked_draft_observation("%1", "s1"), |o| {
+            o.facts.turn = TurnState::Unknown;
+        }),
+    );
+    rig.round(0).await;
+    let expected = format!("input box holds atm's unsent reference {staged} in %1");
+    let progress = rig.job.service.board.progress(head);
+    assert_eq!(
+        (progress.phase, progress.reason.as_deref()),
+        (Some(DeliveryPhase::Waiting), Some(expected.as_str()))
+    );
+    rig.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -2481,7 +3252,7 @@ async fn owner_retry_reaches_a_new_attempt_of_the_same_message() {
         Some(key(id, "blocked.probably_delivered"))
     );
     assert_eq!(
-        guarded(rig.job.resolve(Resolve::Retry, id, None))
+        guarded(rig.job.resolve(Resolve::Retry, id, None, None))
             .await
             .unwrap(),
         DeliveryStatus::Delivering
@@ -3188,6 +3959,157 @@ async fn unaccounted_attempt_stops_every_round_until_it_is_accounted_for() {
     assert_eq!(view.delivery.attempt, 1);
 }
 
+async fn relayed_accounting_message() -> (Rig, MessageId) {
+    let mut rig = Rig::relayed().await;
+    for command in [
+        OrgCommand::RegisterProject {
+            project_id: "demo".parse().unwrap(),
+            root: "/demo".into(),
+            move_root: false,
+        },
+        OrgCommand::Adopt {
+            agent_id: worker(),
+            pane: "%1".into(),
+            session_id: Some("s1".into()),
+        },
+    ] {
+        let events = guarded(rig.org.execute(command, utc())).await.unwrap();
+        rig.relay();
+        rig.folded(events.last().unwrap().seq).await;
+    }
+    let (send, pending) = rig.write_awaiting_fold(rig.org.status().unwrap() + 1, {
+        let messages = rig.messages.clone();
+        async move {
+            messages
+                .send(
+                    super::super::message_service_tests::note(Address::Agent(worker()), "brief"),
+                    owner(),
+                )
+                .await
+        }
+    });
+    guarded(pending).await.unwrap();
+    rig.relay();
+    let id = guarded(send).await.unwrap().unwrap().message_id;
+    (rig, id)
+}
+
+// The accounting FIFO turn must not copy. Waiting only for the reply's own
+// cursor (or sampling status before the reply) must fail at S.
+#[tokio::test(start_paused = true)]
+async fn accounting_waits_for_the_later_fold_without_copying() {
+    let (mut rig, id) = relayed_accounting_message().await;
+    let before = rig.rt.history.snapshot(id, utc()).unwrap();
+    assert!(before.message.last_attempt.is_none());
+
+    assert_eq!(rig.snapshot_clones(), 0);
+    let copy = guarded(rig.org.snapshot()).await.unwrap();
+    assert_eq!(copy.message(&id).unwrap().status, DeliveryStatus::Queued);
+    drop(copy);
+    let control = rig.snapshot_clones();
+    assert_eq!(control, 1, "a separate ordinary snapshot copies once");
+
+    let (abandon, abandoned) = tokio::sync::oneshot::channel();
+    let abandoned = Mutex::new(Some(abandoned));
+    let service = rig.messages.service().unwrap();
+    let mut queued = service.board.queued.subscribe();
+    let mut job = Job::new(
+        service,
+        Effects {
+            deliver: Arc::new(move |rt, id, _| {
+                let abandoned = abandoned.lock().unwrap().take().unwrap();
+                Box::pin(async move {
+                    let mut execute = Box::pin(rt.org.execute(
+                        OrgCommand::DeliveryAttempted {
+                            message_id: id,
+                            attempt: 1,
+                            pane: "%1".into(),
+                        },
+                        utc(),
+                    ));
+                    poll_pending(execute.as_mut()).await;
+                    abandoned.await.unwrap();
+                    // Drop the actual response future, not a task handle.
+                    drop(execute);
+                    Err(MessageError::Timeout)
+                })
+            }),
+            observe: Arc::new(|_, _| panic!("accounting must not observe")),
+            retract: no_retract(),
+        },
+        worker(),
+    );
+
+    rig.hold();
+    let empty = rig.org.requests.max_capacity();
+    assert_eq!(rig.org.requests.capacity(), empty);
+    let mut attempt = Box::pin(job.attempt(&before, &mut queued, false));
+    poll_pending(attempt.as_mut()).await;
+    assert_eq!(rig.org.requests.capacity(), empty - 1, "execute admitted");
+    let s = rig.entered().await;
+    assert_eq!(s, id.seq() + 1);
+    assert_eq!(rig.org.status().unwrap(), id.seq(), "S is still held");
+    assert_eq!(rig.org.requests.capacity(), empty);
+    abandon.send(()).unwrap();
+    poll_pending(attempt.as_mut()).await;
+    assert_eq!(
+        rig.org.requests.capacity(),
+        empty - 1,
+        "one FIFO accounting wait"
+    );
+    assert_eq!(
+        rig.snapshot_clones(),
+        control,
+        "writer is still in S's append"
+    );
+
+    // Keep the accounting future unpolled while the writer replies, S folds,
+    // and a later write T (queued after accounting) commits.
+    let mut committed = rig.org.committed.subscribe();
+    rig.release();
+    assert_eq!(guarded(committed.recv()).await.unwrap().seq, s);
+    rig.relay();
+    rig.folded(s).await;
+    let at_s = rig.rt.history.snapshot(id, utc()).unwrap();
+    assert_eq!(at_s.last_attempt_seq, Some(s));
+    assert_eq!(at_s.hold, None);
+
+    let events = guarded(rig.org.execute(
+        OrgCommand::RegisterProject {
+            project_id: "later".parse().unwrap(),
+            root: "/later".into(),
+            move_root: false,
+        },
+        utc(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    let t = events.last().unwrap().seq;
+    assert_eq!(t, s + 1);
+    assert_eq!(rig.org.status().unwrap(), t);
+    assert_eq!(rig.org.requests.capacity(), empty);
+    assert_eq!(rig.snapshot_clones() - control, 0, "no accounting copy");
+    poll_pending(Box::pin(rig.rt.history.folded(t)).as_mut()).await;
+    poll_pending(attempt.as_mut()).await; // the reply is ready, but T is withheld
+    assert_eq!(rig.rt.history.snapshot(id, utc()).unwrap().hold, None);
+
+    rig.relay();
+    assert!(matches!(guarded(attempt).await.unwrap(), Next::Again));
+    assert!(job.unaccounted.is_none());
+    let accounted = rig.rt.history.snapshot(id, utc()).unwrap();
+    assert_eq!(accounted.message.status, DeliveryStatus::Delivering);
+    assert_eq!(accounted.message.last_attempt.unwrap().attempt, 1);
+    assert_eq!(accounted.last_attempt_seq, Some(s));
+    assert_eq!(accounted.hold, Some(ExecutorHold::InputOutcomeUnknown));
+    assert_eq!(rig.snapshot_clones() - control, 0);
+    assert_eq!(rig.org.status().unwrap(), t, "no new writer command");
+
+    rig.cancel.cancel();
+    guarded(rig.org.requests.closed()).await;
+    guarded(&mut rig.task).await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_while_waiting_for_admission_starts_no_attempt() {
     let mut bench = Bench::new().await;
@@ -3359,7 +4281,7 @@ async fn step_on_a_message_delivered_meanwhile_evaluates_again() {
     let racing = bench.send(worker(), "racing").await;
     bench.rig.deliver(racing, "%1", "s1").await;
     assert!(bench.rig.rt.evidence.snapshot(racing).is_ok());
-    let step = job.step(racing, &mut queued).await;
+    let step = job.step(racing, &mut queued, None).await;
     assert!(
         matches!(step, Ok(Next::Change)),
         "a delivered message is no error"
@@ -3376,7 +4298,7 @@ async fn step_on_a_message_delivered_meanwhile_evaluates_again() {
         bench.rig.rt.evidence.snapshot(acknowledged).is_err()
     })
     .await;
-    let step = job.step(acknowledged, &mut queued).await;
+    let step = job.step(acknowledged, &mut queued, None).await;
     assert!(matches!(step, Ok(Next::Change)));
     assert!(bench.rig.rt.evidence.snapshot(acknowledged).is_err());
     assert!(bench.notes().await.is_empty());
@@ -3398,7 +4320,7 @@ async fn step_on_a_message_failed_meanwhile_registers_nothing() {
     let id = bench.send(worker(), "given up").await;
     assert_eq!(bench.give_up(id).await.unwrap(), DeliveryStatus::Failed);
     assert!(bench.rig.rt.evidence.snapshot(id).is_err());
-    let step = job.step(id, &mut queued).await;
+    let step = job.step(id, &mut queued, None).await;
     assert!(
         matches!(step, Ok(Next::Change)),
         "a failed message is no error"
@@ -3614,6 +4536,571 @@ async fn entries_to(rig: &ManualJob, to: &str) -> Vec<InboxEntry> {
         .messages
 }
 
+// Move time while paused, but let the existing detached role reader finish
+// on a running clock. The assertions fence on the returned round and fold.
+async fn masked_draft_notice_round(rig: &mut ManualJob, advance_ms: u64) {
+    tokio::time::advance(Duration::from_millis(advance_ms)).await;
+    tokio::time::resume();
+    rig.recovery_round().await;
+    tokio::time::pause();
+}
+
+async fn draft_notice_ids(rig: &ManualJob) -> Vec<MessageId> {
+    owner_entries(rig)
+        .await
+        .iter()
+        .filter_map(|entry| entry.content.delivery_notice.as_ref())
+        .filter(|notice| notice.reason == "blocked.draft_present")
+        .map(|notice| notice.source_message_id)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_is_due_at_the_exact_threshold() {
+    let mut rig = ManualJob::new().await;
+    // Force the recorded fallback without a detached filesystem read.
+    rig.job.service.notice_files.close();
+    let head = rig.send().await;
+    rig.screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    let start = Instant::now();
+    rig.round(0).await;
+    rig.round(119_999).await;
+    assert!(draft_notice_ids(&rig).await.is_empty());
+    rig.round(1).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(120));
+    assert_eq!(draft_notice_ids(&rig).await, [head]);
+    rig.stop().await;
+}
+
+// Break: early, missing or repeated escalation, a follower's own clock,
+// or routing by the recorded rather than current role.
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_is_once_for_head() {
+    let mut rig = ManualJob::new().await;
+    let (_root, role) = notice_roles(&rig, "old").await;
+    std::fs::write(&role, manager_role("old")).unwrap();
+    let head = rig.send().await;
+    let follower = rig.send().await;
+    rig.screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    for advance_ms in [0, 119_999] {
+        rig.round(advance_ms).await;
+        assert!(
+            entries_to(&rig, "demo/old").await.is_empty(),
+            "early notice"
+        );
+        assert!(owner_entries(&rig).await.is_empty(), "early Owner notice");
+    }
+    std::fs::write(&role, manager_role("org/lead")).unwrap();
+    for advance_ms in [1, 46_680_000] {
+        masked_draft_notice_round(&mut rig, advance_ms).await;
+        let entries = entries_to(&rig, "org/lead").await;
+        assert_eq!(entries.len(), 1, "one notice at and after the threshold");
+        let content = &entries[0].content;
+        assert_eq!(content.from, Address::System);
+        assert_eq!(content.kind, MessageKind::Note);
+        assert_eq!(
+            content.delivery_notice,
+            Some(key(head, "blocked.draft_present"))
+        );
+        assert_eq!(content.body, format!("{head} waiting: demo/worker's input box holds unsent text in %1. Messages are still queued. Ask the pane owner to inspect the draft."));
+        assert!(owner_entries(&rig).await.is_empty(), "no Owner copy");
+        assert!(
+            entries_to(&rig, "demo/old").await.is_empty(),
+            "no old manager copy"
+        );
+        let mail = entries_to(&rig, "demo/worker").await;
+        assert_eq!(mail[0].message_id, head);
+        assert_eq!(mail[0].delivery.phase, DeliveryPhase::Waiting);
+        assert_eq!(mail[1].message_id, follower);
+        assert_eq!(mail[1].delivery.blocked_by, Some(head));
+        assert!(mail
+            .iter()
+            .all(|entry| entry.status == DeliveryStatus::Queued && entry.delivery.attempt == 0));
+        assert!(!rig
+            .job
+            .service
+            .has_delivery_notice(&key(follower, "blocked.draft_present"))
+            .unwrap());
+    }
+    rig.stop().await;
+}
+
+// Break: the timer runs across a gap or guard change instead of restarting
+// from the next attributable draft, or an adopted seat has no destination.
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_restarts_after_interrupted_evidence() {
+    let draft = masked_draft_observation("%1", "s1");
+    for (case, interruption) in [
+        (
+            "cleared",
+            Some(with(draft.clone(), |o| o.facts.input = InputState::Empty)),
+        ),
+        (
+            "unknown editor",
+            Some(with(draft.clone(), |o| o.facts.input = InputState::Unknown)),
+        ),
+        ("lost", None),
+        (
+            "focused",
+            Some(with(draft.clone(), |o| o.focused = Some(true))),
+        ),
+        (
+            "copy mode",
+            Some(with(draft.clone(), |o| o.copy_mode = Some(true))),
+        ),
+        (
+            "dialog",
+            Some(with(draft.clone(), |o| o.facts.dialog = DialogState::Other)),
+        ),
+        (
+            "running",
+            Some(with(draft.clone(), |o| o.facts.turn = TurnState::Running)),
+        ),
+    ] {
+        let mut rig = ManualJob::new().await;
+        let head = rig.send().await;
+        rig.screens.set(worker(), draft.clone());
+        rig.round(0).await;
+        match interruption {
+            Some(seen) => rig.screens.set(worker(), seen),
+            None => rig.screens.lose(&worker()),
+        }
+        rig.round(60_000).await;
+        rig.screens.set(worker(), draft.clone());
+        rig.round(0).await;
+        masked_draft_notice_round(&mut rig, 60_000).await;
+        assert!(
+            draft_notice_ids(&rig).await.is_empty(),
+            "stale timer: {case}"
+        );
+        masked_draft_notice_round(&mut rig, 60_000).await;
+        assert_eq!(
+            draft_notice_ids(&rig).await,
+            [head],
+            "fresh timeout: {case}"
+        );
+        let body = format!("{head} waiting: demo/worker's input box holds unsent text in %1. Messages are still queued. Inspect the draft in the pane.");
+        assert!(rig.notes().await.contains(&body), "Owner fallback: {case}");
+        rig.stop().await;
+    }
+}
+
+// Break: a new pane, session or FIFO head inherits the outgoing timer.
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_restarts_for_a_new_binding_or_head() {
+    for (case, new_pane, new_session) in [
+        ("pane", "%2", "s1"),
+        ("session", "%1", "s2"),
+        ("head", "%1", "s1"),
+    ] {
+        let mut rig = ManualJob::new().await;
+        let head = rig.send().await;
+        let follower = rig.send().await;
+        rig.screens
+            .set(worker(), masked_draft_observation("%1", "s1"));
+        rig.round(0).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let expected = match case {
+            "pane" => {
+                rig.command(OrgCommand::Down {
+                    agent_id: worker(),
+                    reason: "test pane move".into(),
+                })
+                .await;
+                rig.command(OrgCommand::Adopt {
+                    agent_id: worker(),
+                    pane: new_pane.into(),
+                    session_id: Some(new_session.into()),
+                })
+                .await;
+                head
+            }
+            "session" => {
+                rig.command(OrgCommand::SessionBound {
+                    agent_id: worker(),
+                    session_id: new_session.into(),
+                })
+                .await;
+                head
+            }
+            _ => {
+                rig.command(OrgCommand::ReadMessages {
+                    who: Address::Agent(worker()),
+                    message_ids: vec![head],
+                })
+                .await;
+                follower
+            }
+        };
+        rig.screens
+            .set(worker(), masked_draft_observation(new_pane, new_session));
+        rig.round(0).await;
+        masked_draft_notice_round(&mut rig, 60_000).await;
+        assert!(
+            draft_notice_ids(&rig).await.is_empty(),
+            "stale timer: {case}"
+        );
+        masked_draft_notice_round(&mut rig, 60_000).await;
+        assert_eq!(
+            draft_notice_ids(&rig).await,
+            [expected],
+            "fresh timer: {case}"
+        );
+        rig.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_restarts_when_ack_changes_head_mid_round() {
+    use super::super::messages::AckParams;
+
+    let mut rig = ManualJob::new().await;
+    let head = rig.send().await;
+    let next = rig.send().await;
+    rig.screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    rig.round(0).await;
+    tokio::time::advance(Duration::from_secs(120)).await;
+
+    // Park on the role-reader permit after the round has taken its open set
+    // and decided the old head is due. Ack folds independently of this read.
+    let service = rig.job.service.clone();
+    let reader = service.notice_files.clone().try_acquire_owned().unwrap();
+    rig.job.observed = None;
+    let mut queued = service.board.queued.subscribe();
+    let mut round = Box::pin(rig.job.round(&mut queued));
+    poll_pending(round.as_mut()).await;
+    // Pass the FIFO summary read, then drive the round to the held role reader.
+    guarded(
+        service
+            .rt
+            .control
+            .quarantines(Instant::now() + Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
+    poll_pending(round.as_mut()).await;
+    assert_eq!(service.open(&worker()).unwrap(), [head, next]);
+    assert_eq!(
+        guarded(rig.messages.ack(AckParams { ids: vec![head] }, pane("%1")))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(service.open(&worker()).unwrap(), [next]);
+    service.notice_files.close();
+    drop(reader);
+    guarded(round).await.unwrap();
+    assert_eq!(draft_notice_ids(&rig).await, [head]);
+
+    rig.round(120_000).await;
+    assert!(service
+        .has_delivery_notice(&key(next, "blocked.draft_present"))
+        .unwrap());
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_restarts_after_a_round_error() {
+    let mut rig = ManualJob::new().await;
+    let service = rig.job.service.clone();
+    service.notice_files.close();
+    let head = rig.send().await;
+    let failed = rig.send().await;
+    rig.screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    let mut effects = rig.job.effects.clone();
+    let observe = effects.observe;
+    let (looked, mut looks) = mpsc::unbounded_channel();
+    effects.observe = Arc::new(move |agent, reference| {
+        looked.send(Instant::now()).unwrap();
+        observe(agent, reference)
+    });
+    let mut job = Box::pin(Job::new(service.clone(), effects, worker()).run());
+    poll_pending(job.as_mut()).await;
+    let started = looks.try_recv().unwrap();
+    // The look precedes the summary read. Fence its answer and poll the
+    // scheduler through the first completed draft decision before advancing.
+    guarded(
+        service
+            .rt
+            .control
+            .quarantines(Instant::now() + Duration::from_secs(5)),
+    )
+    .await
+    .unwrap();
+    poll_pending(job.as_mut()).await;
+    assert_eq!(
+        service.board.progress(head).reason.as_deref(),
+        Some("input box holds unsent text in %1")
+    );
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    rig.command(OrgCommand::DeliveryFailed {
+        message_id: failed,
+        reason: FailureReason::PaneGone.to_string(),
+        final_failure: true,
+    })
+    .await;
+    while rig.appends.try_recv().is_ok() {}
+    let fence = service.rt.org.status().unwrap();
+    // This unrelated terminal notice fails before the round can look again.
+    *rig.fault.lock().unwrap() = Some(crate::eventlog::EventLogError::TimeoutBeforeHandover);
+    tokio::select! {
+        biased;
+        entered = guarded(rig.appends.recv()) => assert!(entered.is_some()),
+        _ = &mut job => panic!("recipient job stopped before the injected error"),
+    }
+    assert_eq!(
+        guarded(service.rt.org.snapshot_at()).await.unwrap().1,
+        fence
+    );
+    poll_pending(job.as_mut()).await;
+    assert!(looks.try_recv().is_err(), "failed round sampled the editor");
+
+    // Resume the owned future at the original deadline. The next paced look
+    // fences completion of that first successful round, including any note.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..2 {
+        tokio::select! {
+            biased;
+            seen = guarded(looks.recv()) => {
+                assert!(seen.unwrap() >= started + Duration::from_secs(120));
+            }
+            _ = &mut job => panic!("recipient job stopped during recovery"),
+        }
+    }
+    assert!(service
+        .has_delivery_notice(&key(failed, "failed.pane_gone"))
+        .unwrap());
+    assert!(
+        draft_notice_ids(&rig).await.is_empty(),
+        "the failed round must cut the old draft wait"
+    );
+    drop(job);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_restarts_after_retract_short_circuits_the_round() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut rig = ManualJob::new().await;
+    rig.job.service.notice_files.close();
+    let staged = rig.send().await;
+    rig.command(OrgCommand::DeliveryAttempted {
+        message_id: staged,
+        attempt: 1,
+        pane: "%1".into(),
+    })
+    .await;
+    // Keep the registry undated; only the original executor's exit is needed here.
+    let rt = &rig.job.service.rt;
+    let now = rt.clock.now().unwrap();
+    let seq = rt
+        .history
+        .snapshot(staged, now)
+        .unwrap()
+        .last_attempt_seq
+        .unwrap();
+    rt.history
+        .record(
+            HistoryUpdate::AttemptExited {
+                id: staged,
+                attempt_seq: seq,
+                paste: EffectCertainty::Applied,
+                enter: EffectCertainty::NotStarted,
+                cancelled: false,
+            },
+            now,
+        )
+        .unwrap();
+    rig.command(OrgCommand::DeliveryFailed {
+        message_id: staged,
+        reason: "test attempt left a reference".into(),
+        final_failure: true,
+    })
+    .await;
+    let head = rig.send().await;
+    let draft = masked_draft_observation("%1", "s1");
+    rig.screens.set(worker(), draft.clone());
+    rig.screens.set_box(worker(), Some("an unrelated draft"));
+    rig.round(60_000).await;
+
+    // The next look can match a different editor row: atm's failed reference.
+    // Retract exits before step() can disqualify the old timer itself.
+    rig.screens
+        .set_box(worker(), Some(&inbox_reference(staged)));
+    let retracts = Arc::new(AtomicUsize::new(0));
+    rig.job.effects.retract = retract_fake(
+        retracts.clone(),
+        vec![Retracted::Cleared],
+        rig.screens.clone(),
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(matches!(rig.recovery_round().await, Next::Again));
+    assert_eq!(retracts.load(Ordering::SeqCst), 1);
+
+    // A new draft is visible on the next round, without an intervening read
+    // of the empty editor. It must not pick up the pre-retract elapsed time.
+    rig.screens.set(worker(), draft);
+    rig.screens.set_box(worker(), Some("a new draft"));
+    rig.round(0).await;
+    rig.round(60_000).await;
+    assert!(draft_notice_ids(&rig).await.is_empty());
+    rig.round(60_000).await;
+    assert_eq!(draft_notice_ids(&rig).await, [head]);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_does_not_warn_about_a_staged_reference() {
+    let mut rig = ManualJob::new().await;
+    // Keep registry activity undated: seed the settled attempt without an
+    // earlier editor observation that could age into the bounded draft path.
+    let staged = rig.send().await;
+    rig.command(OrgCommand::DeliveryAttempted {
+        message_id: staged,
+        attempt: 1,
+        pane: "%1".into(),
+    })
+    .await;
+    rig.command(OrgCommand::DeliveryFailed {
+        message_id: staged,
+        reason: "test attempt left a reference".into(),
+        final_failure: true,
+    })
+    .await;
+    let head = rig.send().await;
+    rig.screens.set(
+        worker(),
+        with(masked_draft_observation("%1", "s1"), |o| {
+            o.facts.turn = TurnState::Unknown;
+        }),
+    );
+    rig.screens
+        .set_box(worker(), Some(&inbox_reference(staged)));
+    rig.round(0).await;
+    masked_draft_notice_round(&mut rig, 120_000).await;
+    assert!(draft_notice_ids(&rig).await.is_empty());
+    let reason = rig.job.service.board.progress(head).reason.unwrap();
+    assert!(
+        reason.contains(&format!("reference for {staged},")) && reason.contains("do not submit")
+    );
+    rig.screens.set_box(worker(), Some("another draft"));
+    rig.round(0).await;
+    assert!(
+        draft_notice_ids(&rig).await.is_empty(),
+        "the exact reference did not age the timer"
+    );
+    masked_draft_notice_round(&mut rig, 120_000).await;
+    assert_eq!(
+        rig.job.service.board.progress(head).phase,
+        Some(DeliveryPhase::Waiting)
+    );
+    assert_eq!(draft_notice_ids(&rig).await, [head]);
+    rig.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_does_not_escalate_system_keyed_or_self_mail() {
+    for case in ["system", "keyed", "self"] {
+        let mut rig = ManualJob::new().await;
+        let mut content = note("test note".into());
+        content.to = Address::Agent(worker());
+        if case == "keyed" {
+            let source = other();
+            rig.command(OrgCommand::Adopt {
+                agent_id: source.clone(),
+                pane: "%2".into(),
+                session_id: None,
+            })
+            .await;
+            let original = rig
+                .messages
+                .send(
+                    super::super::message_service_tests::note(Address::Agent(source), "source"),
+                    owner(),
+                )
+                .await
+                .unwrap()
+                .message_id;
+            content.delivery_notice = Some(key(original, "unobserved"));
+        } else if case == "self" {
+            content.from = Address::Agent(worker());
+        }
+        rig.command(OrgCommand::SendMessage(content)).await;
+        let follower = rig.send().await;
+        rig.screens
+            .set(worker(), masked_draft_observation("%1", "s1"));
+        rig.round(0).await;
+        masked_draft_notice_round(&mut rig, 46_800_000).await;
+        assert!(
+            draft_notice_ids(&rig).await.is_empty(),
+            "recursive notice: {case}"
+        );
+        assert!(entries_to(&rig, "demo/worker")
+            .await
+            .iter()
+            .any(|entry| entry.message_id == follower && entry.delivery.blocked_by.is_some()));
+        rig.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn masked_draft_notice_survives_lost_append_reply_and_the_bounded_draft_path() {
+    let mut first = ManualJob::new().await;
+    let head = first.send().await;
+    first
+        .screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    first.round(0).await;
+    tokio::time::advance(Duration::from_secs(120)).await;
+    first.job.observed = None;
+    *first.fault.lock().unwrap() = Some(crate::eventlog::EventLogError::TimeoutAfterHandover);
+    let mut queued = first.job.service.board.queued.subscribe();
+    tokio::time::resume();
+    assert!(
+        guarded(first.job.round(&mut queued)).await.is_err(),
+        "expected an append attempt at the threshold"
+    );
+    tokio::time::pause();
+    assert!(first.job.service.rt.org.status().is_err());
+    let records = first.journal.lock().unwrap().clone();
+    first.stop().await;
+
+    let mut replay = ManualJob::from_records(records).await;
+    let entries = owner_entries(&replay).await;
+    assert_eq!(entries.len(), 1);
+    let notice_id = entries[0].message_id;
+    assert_eq!(
+        entries[0].content.delivery_notice,
+        Some(key(head, "blocked.draft_present"))
+    );
+    replay
+        .screens
+        .set(worker(), masked_draft_observation("%1", "s1"));
+    replay.round(0).await;
+    masked_draft_notice_round(&mut replay, 120_000).await;
+    replay.screens.set(
+        worker(),
+        with(ready("%1", "s1"), |o| o.facts.input = InputState::Draft),
+    );
+    replay.round(0).await;
+    masked_draft_notice_round(&mut replay, 120_000).await;
+    assert_eq!(
+        replay.job.service.board.progress(head).phase,
+        Some(DeliveryPhase::Blocked)
+    );
+    let notes = owner_entries(&replay).await;
+    assert_eq!(notes.len(), 1, "the bounded path must share the same key");
+    assert_eq!(notes[0].message_id, notice_id);
+    replay.stop().await;
+}
+
 // Break caught: read the recorded manager (or Owner) instead of the current
 // one, fan out copies, or turn an informational note into a delivery action.
 #[tokio::test(start_paused = true)]
@@ -3745,6 +5232,7 @@ async fn current_manager_owner_and_recorded_fallbacks() {
                 "hold.input_outcome_unknown",
                 "input outcome unknown",
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -3785,7 +5273,13 @@ async fn current_manager_leaves_old_keys_and_owner_only_families_alone() {
     rig.stop().await;
     let mut rig = ManualJob::from_records(records).await;
     rig.job
-        .blocked_notice(id, "blocked.readiness_timeout", "new diagnostic", false)
+        .blocked_notice(
+            id,
+            "blocked.readiness_timeout",
+            "new diagnostic",
+            false,
+            false,
+        )
         .await
         .unwrap();
     let reasons = ["focus", "running_turn", "failed.attempt_limit"];
@@ -3827,11 +5321,13 @@ async fn current_manager_lost_append_keeps_one_audience_and_one_hop() {
     rig.gate.forget_permits(usize::MAX);
     tokio::time::resume();
     {
-        let mut publication =
-            Box::pin(
-                rig.job
-                    .blocked_notice(id, "evidence_unavailable", "first diagnostic", false),
-            );
+        let mut publication = Box::pin(rig.job.blocked_notice(
+            id,
+            "evidence_unavailable",
+            "first diagnostic",
+            false,
+            false,
+        ));
         tokio::select! {
             result = &mut publication => panic!("returned before append barrier: {result:?}"),
             entered = guarded(rig.appends.recv()) => assert_eq!(entered, Some(())),
@@ -3844,7 +5340,13 @@ async fn current_manager_lost_append_keeps_one_audience_and_one_hop() {
     rig.gate.add_permits(1);
     rig.round(0).await;
     rig.job
-        .blocked_notice(id, "evidence_unavailable", "changed diagnostic", false)
+        .blocked_notice(
+            id,
+            "evidence_unavailable",
+            "changed diagnostic",
+            false,
+            false,
+        )
         .await
         .unwrap();
     let notes = entries_to(&rig, "org/lead").await;
@@ -3872,6 +5374,139 @@ async fn current_manager_lost_append_keeps_one_audience_and_one_hop() {
     );
     assert!(entries_to(&rig, "demo/old").await.is_empty());
     rig.stop().await;
+}
+
+// Break: the notice hides the unread turn behind a generic Enter wait, or
+// repolling the held reference spends a recovery or duplicates the note.
+#[tokio::test(start_paused = true)]
+async fn staged_unread_turn_explains_hold_without_adding_input() {
+    let rig = ManualJob::new().await;
+    let (_root, role) = notice_roles(&rig, "old").await;
+    std::fs::write(&role, manager_role("org/lead")).unwrap();
+    let (mut rig, id, _) = rig
+        .held_original(ExecutorHold::EnterNotSent, EffectCertainty::Applied)
+        .await;
+    let follower = rig.send().await;
+    rig.screens.set_box(worker(), Some(&inbox_reference(id)));
+    rig.turn(TurnState::Unknown);
+    // Only the role reader needs the real clock; wait for the round, not time.
+    // ManualJob's input effects panic if any dispatch is made.
+    tokio::time::resume();
+    assert!(matches!(rig.recovery_round().await, Next::At(_)));
+    tokio::time::pause();
+
+    let plain = format!("atm's reference {id} is waiting for Enter in %1");
+    let expected = format!(
+        "{plain}; atm did not send Enter and cannot read the turn state on the current screen"
+    );
+    let entries = entries_to(&rig, "demo/worker").await;
+    let head = entries.iter().find(|entry| entry.message_id == id).unwrap();
+    assert_eq!(
+        (
+            head.delivery.phase,
+            head.delivery.attempt,
+            head.delivery.reason.as_deref()
+        ),
+        (DeliveryPhase::Blocked, 1, Some(expected.as_str()))
+    );
+    let behind = entries
+        .iter()
+        .find(|entry| entry.message_id == follower)
+        .unwrap();
+    assert_eq!(
+        (behind.delivery.blocked_by, behind.delivery.attempt),
+        (Some(id), 0)
+    );
+    let notes = entries_to(&rig, "org/lead").await;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].content.delivery_notice,
+        Some(key(id, "hold.enter_not_sent"))
+    );
+    assert!(notes[0].content.body.starts_with(&format!(
+        "{id} blocked: {expected}; waiting behind it: {follower}. "
+    )));
+    assert!(entries_to(&rig, "demo/old").await.is_empty());
+    assert!(owner_entries(&rig).await.is_empty());
+
+    assert!(matches!(rig.recovery_round().await, Next::At(_)));
+    rig.screens.lose(&worker());
+    rig.recovery_round().await;
+    assert_eq!(
+        rig.job.service.board.progress(id).reason.as_deref(),
+        Some(plain.as_str()),
+        "a lost frame must not keep the current-screen diagnosis"
+    );
+    let after_loss = entries_to(&rig, "org/lead").await;
+    assert_eq!(after_loss.len(), 1);
+    assert_eq!(after_loss[0].message_id, notes[0].message_id);
+    rig.stop().await;
+}
+
+// Break: attribute an unread turn to a different or unproven draft, a
+// different Enter outcome, or a frame that does not rule out a dialog.
+#[tokio::test(start_paused = true)]
+async fn staged_unread_turn_requires_exact_draft_and_proven_unsent_enter() {
+    for case in [
+        "different draft",
+        "unread draft",
+        "non-draft frame",
+        "unknown dialog",
+        "running turn",
+        "token visible",
+        "unknown Enter outcome",
+    ] {
+        let hold = match case {
+            "token visible" => ExecutorHold::TokenVisible,
+            "unknown Enter outcome" => ExecutorHold::InputOutcomeUnknown,
+            _ => ExecutorHold::EnterNotSent,
+        };
+        let (mut rig, id, _) = ManualJob::new()
+            .await
+            .held_original(hold, EffectCertainty::Applied)
+            .await;
+        let reference = inbox_reference(id);
+        let draft = "private fixture draft";
+        rig.screens.set_box(
+            worker(),
+            match case {
+                "different draft" => Some(draft),
+                "unread draft" => None,
+                _ => Some(&reference),
+            },
+        );
+        rig.screens.set(
+            worker(),
+            with(ready("%1", "s1"), |observation| {
+                observation.facts.input = if case == "non-draft frame" {
+                    InputState::Unknown
+                } else {
+                    InputState::Draft
+                };
+                observation.facts.turn = if case == "running turn" {
+                    TurnState::Running
+                } else {
+                    TurnState::Unknown
+                };
+                if case == "unknown dialog" {
+                    observation.facts.dialog = DialogState::Unknown;
+                }
+            }),
+        );
+        rig.recovery_round().await;
+        let progress = rig.job.service.board.progress(id);
+        assert_eq!(progress.phase, Some(DeliveryPhase::Blocked), "{case}");
+        let notes = rig.notes().await;
+        assert_eq!(notes.len(), 1, "{case}");
+        for text in [progress.reason.as_deref().unwrap(), notes[0].as_str()] {
+            assert!(
+                !text.contains("cannot read the turn state"),
+                "{case}: {text}"
+            );
+            assert!(!text.contains(draft), "{case}: {text}");
+        }
+        rig.stop().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -4036,6 +5671,7 @@ async fn notice_tags_are_semantic() {
                 id,
                 &blocked_notice_tag(reason, hold),
                 &blocked_reason(reason, hold),
+                false,
                 false,
             )
             .await
@@ -4924,7 +6560,7 @@ async fn queued_message_names_a_failed_reference_in_the_editor() {
         let reference = inbox_reference(first);
         let text = if own { reference.as_str() } else { "a draft" };
         rig.screens.set_box(worker(), Some(text));
-        // A harness with no retract key: the reference is named, not cleared.
+        // A capable executor declines this capture: the reference is named, not cleared.
         rig.job.effects.retract = retract_fake(
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             vec![Retracted::Refused],
@@ -5001,6 +6637,45 @@ async fn failed_reference(rig: ManualJob) -> (ManualJob, MessageId, MessageId) {
     );
     rig.screens.set_box(worker(), Some(&inbox_reference(first)));
     (rig, first, second)
+}
+
+// Even with a proven original exit, an adapter without a retract key leaves
+// the reference for the pane owner. The blocked head must say what to do.
+#[tokio::test(start_paused = true)]
+async fn closed_reference_without_a_retract_key_gives_discard_advice() {
+    for harness in [Harness::Pi, Harness::Codex] {
+        let (mut rig, source, head) = failed_reference(ManualJob::new().await).await;
+        let screen = super::super::agent_screen::agent_screen(harness).unwrap();
+        assert!(screen.retract().is_none());
+        rig.screens.set(
+            worker(),
+            with(ready("%1", "s1"), |o| {
+                o.facts.input = InputState::Draft;
+                o.session.as_mut().unwrap().harness = harness;
+            }),
+        );
+        rig.job.effects.observe = rig
+            .screens
+            .effect_with_retract_key(screen.retract().is_some());
+        // Both input effects panic on dispatch: diagnosis must stay read-only.
+        rig.round(0).await;
+        rig.round(121_000).await;
+        let progress = rig.job.service.board.progress(head);
+        assert_eq!(progress.phase, Some(DeliveryPhase::Blocked));
+        let reason = progress.reason.unwrap();
+        assert!(
+            reason.contains(&source.to_string())
+                && reason.contains("do not submit")
+                && reason.contains("discard"),
+            "{harness:?}: {reason}"
+        );
+        assert!(rig
+            .job
+            .service
+            .has_delivery_notice(&key(head, "blocked.closed_reference"))
+            .unwrap());
+        rig.stop().await;
+    }
 }
 
 // s3-5c. Break: atm's own reference left by a finally failed message holds
@@ -5162,12 +6837,10 @@ async fn retract_refused_before_the_key_is_tried_again_after_a_pause() {
     assert!(rig.notes().await.contains(&cleared));
 }
 
-// s3-5c (the lead's Q2). Break: after a restart atm no longer knows its own
-// failed reference, so a promotion leaves it in the editor for good.
+// Replay restores the diagnosis but cannot prove who last edited the line.
 #[tokio::test(start_paused = true)]
-async fn failed_reference_is_retracted_after_a_restart_from_the_log() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let (rig, first, _) = failed_reference(ManualJob::new().await).await;
+async fn closed_reference_after_replay_is_diagnosed_not_retracted() {
+    let (rig, first, head) = failed_reference(ManualJob::new().await).await;
     let bytes = serde_json::to_vec(&*rig.journal.lock().unwrap()).unwrap();
     rig.stop().await;
     let mut second = ManualJob::from_records(serde_json::from_slice(&bytes).unwrap()).await;
@@ -5178,15 +6851,10 @@ async fn failed_reference_is_retracted_after_a_restart_from_the_log() {
     second
         .screens
         .set_box(worker(), Some(&inbox_reference(first)));
-    let retracts = Arc::new(AtomicUsize::new(0));
-    second.job.effects.retract = retract_fake(
-        retracts.clone(),
-        vec![Retracted::Cleared],
-        second.screens.clone(),
-    );
-    second.job.effects.deliver = counted_deliver(Arc::new(AtomicUsize::new(0)));
-    second.round(0).await;
-    assert_eq!(retracts.load(Ordering::SeqCst), 1);
+    second.round(0).await; // unexpected dispatch (retract or delivery) panics
+    let progress = second.job.service.board.progress(head);
+    assert_eq!(progress.phase, Some(DeliveryPhase::Blocked));
+    assert!(progress.reason.unwrap().contains("do not submit"));
     second.stop().await;
 }
 
@@ -5197,7 +6865,7 @@ async fn failed_reference_is_retracted_after_a_restart_from_the_log() {
 async fn blocked_draft_wait_names_a_failed_reference() {
     use std::sync::atomic::AtomicUsize;
     let (mut rig, first, second) = failed_reference(ManualJob::new().await).await;
-    // A harness with no retract key: the reference stays and is named.
+    // A capable executor declines the capture: the reference stays and is named.
     rig.job.effects.retract = retract_fake(
         Arc::new(AtomicUsize::new(0)),
         vec![Retracted::Refused],

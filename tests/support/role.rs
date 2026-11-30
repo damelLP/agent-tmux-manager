@@ -1,7 +1,9 @@
 //! Shared isolated CLI rig: sibling-atmd trap, connection trap and bounded exec.
 
+#[path = "executable.rs"]
+pub(crate) mod executable_fixture;
+
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -11,8 +13,7 @@ use std::process::{Command, Output};
 pub mod process;
 
 pub fn executable(path: &Path, body: &str) {
-    std::fs::write(path, body).expect("write executable");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    executable_fixture::write(path, body, 0o755);
 }
 
 /// Keep native-executable fixtures on the artifact's filesystem: linking opens

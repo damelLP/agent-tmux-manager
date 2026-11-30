@@ -131,9 +131,10 @@ impl DecisionHandle {
         let by = caller_address(&before, &caller)?;
         let events = self
             .org
-            .execute(
+            .execute_as(
                 OrgCommand::Owner(OwnerCommand::Back { by: by.clone() }),
                 self.clock.now()?,
+                &caller,
             )
             .await?;
         let changed = events.iter().any(|e| e.kind == "owner.back");
@@ -153,9 +154,10 @@ impl DecisionHandle {
         // A3's future preparation hook belongs here, against this closed window.
         let created = self
             .org
-            .execute(
+            .execute_as(
                 OrgCommand::Owner(OwnerCommand::CreateDigest { by, back_seq }),
                 self.clock.now()?,
+                &caller,
             )
             .await?;
         let seq = created

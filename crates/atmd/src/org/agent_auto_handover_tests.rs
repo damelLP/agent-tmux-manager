@@ -5,7 +5,7 @@
 //! recorder, or on the clock being asked for a time; nothing sleeps.
 
 use super::super::agent_auto_handover::{
-    return_attempt, spawn_watch, start_lines, still_shows, why, Timer,
+    spawn_watch, start_lines, still_shows, why, Retry, Timer, Tried,
 };
 use super::super::start_line::start_line;
 use super::*;
@@ -16,7 +16,10 @@ use atm_org::{DecisionCommand, DecisionKind, DecisionRequest};
 use atm_protocol::{ClientMessage, DaemonMessage};
 use chrono::{DateTime, TimeDelta, TimeZone};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, RwLock};
 
@@ -33,6 +36,8 @@ fn after(secs: i64) -> DateTime<Utc> {
 struct Clock {
     now: watch::Sender<DateTime<Utc>>,
     asked: mpsc::UnboundedSender<DateTime<Utc>>,
+    /// One for every handover that told the watcher it cleared nothing.
+    reported: mpsc::UnboundedSender<()>,
 }
 
 impl Timer for Clock {
@@ -48,6 +53,9 @@ impl Timer for Clock {
             }
         })
     }
+    fn reported(&self) {
+        let _ = self.reported.send(());
+    }
 }
 
 const ON: &str = "auto_handover = ['context']";
@@ -56,6 +64,7 @@ struct Auto {
     rig: Rig,
     clock: Arc<Clock>,
     asked: mpsc::UnboundedReceiver<DateTime<Utc>>,
+    reported: mpsc::UnboundedReceiver<()>,
     /// A second reader of the committed events, for the probe's notes only.
     fence: broadcast::Receiver<Arc<Envelope>>,
     /// How many sessions the probe has had.
@@ -70,15 +79,18 @@ impl Auto {
 
     async fn with_rig(rig: Rig, keys: &str) -> Self {
         let (asked, asks) = mpsc::unbounded_channel();
+        let (reported, reports) = mpsc::unbounded_channel();
         let clock = Arc::new(Clock {
             now: watch::Sender::new(t0()),
             asked,
+            reported,
         });
         let mut auto = Self {
             fence: rig.org.committed.subscribe(),
             rig,
             clock,
             asked: asks,
+            reported: reports,
             probes: 0,
         };
         auto.role("worker", keys);
@@ -127,6 +139,15 @@ impl Auto {
             .await;
         self.rig.turn("timer-1").await;
         self.asked_for(after(2700)).await;
+    }
+
+    /// Returns once a handover that cleared nothing has told the watcher so.
+    /// The watcher may not have taken that yet.
+    async fn reported(&mut self) {
+        tokio::time::timeout(GUARD, self.reported.recv())
+            .await
+            .expect("no handover reported its end")
+            .unwrap();
     }
 
     /// Returns once the watcher has asked the clock for `at`.
@@ -291,7 +312,8 @@ fn kinds(events: &[Arc<Envelope>]) -> Vec<&str> {
 const DELIVERY: [&str; 2] = ["msg.delivery_attempted", "msg.delivered"];
 
 // Break caught: queue/audit failure is mistaken for a silent preflight refusal,
-// returning the automatic attempt or sending both manual and automatic notes.
+// returning the automatic attempt uncounted or sending both manual and
+// automatic notes.
 #[tokio::test]
 async fn admission_automatic_write_failures_keep_the_attempt_and_report_once() {
     for boundary in [AdmissionWrite::Queue, AdmissionWrite::Audit] {
@@ -301,11 +323,15 @@ async fn admission_automatic_write_failures_keep_the_attempt_and_report_once() {
         auto.rig.share("s1", 630).await;
         auto.rig.turn("s1").await;
         let held = gate.take().await;
-        let (reply, request, expected) = match boundary {
+        assert_eq!(auto.started(), 1);
+        let (request, expected) = match boundary {
             AdmissionWrite::Queue => {
-                let (reply, committed) = commit_held(&auto.rig.org, held).await;
-                let request = MessageId::new(committed.unwrap().events[0].seq);
-                (reply, request, "could not confirm the save request for p/worker: organisation request timed out; accepted work may still complete; a request may be queued or already delivered; nothing was cleared; inspect `atm inbox --for p/worker` before retrying".to_owned())
+                let (reply, committed) = commit_held_save(&auto.rig.org, held).await;
+                let request = MessageId::new(committed.unwrap().unwrap()[0].seq);
+                reply
+                    .send(Err(super::super::OrgServiceError::Timeout))
+                    .unwrap();
+                (request, "could not confirm the save request for p/worker: organisation request timed out; accepted work may still complete; a request may be queued or already delivered; nothing was cleared; inspect `atm inbox --for p/worker` before retrying".to_owned())
             }
             AdmissionWrite::Audit => {
                 let super::super::Request::Execute { command, reply, .. } = held else {
@@ -314,13 +340,12 @@ async fn admission_automatic_write_failures_keep_the_attempt_and_report_once() {
                 let OrgCommand::SaveRequested { message_id, .. } = command.as_ref() else {
                     panic!("not a save audit")
                 };
-                (reply, *message_id, audit_failure(*message_id))
+                reply
+                    .send(Err(super::super::OrgServiceError::Timeout))
+                    .unwrap();
+                (*message_id, audit_failure(*message_id))
             }
         };
-        assert_eq!(auto.started(), 1);
-        reply
-            .send(Err(super::super::OrgServiceError::Timeout))
-            .unwrap();
         // The retained shared handover sends its own notice; wait for that
         // actual commit, not an unrelated cycle through the policy watcher.
         tokio::time::timeout(GUARD, async {
@@ -351,8 +376,8 @@ async fn admission_automatic_write_failures_keep_the_attempt_and_report_once() {
         assert_eq!(
             notes[0].content.body,
             format!(
-            "automatic handover of p/worker (context 63%, line 60%) did not complete: {expected}. \
-             Nothing more is tried in this session. By hand: atm agent handover p/worker"
+            "automatic handover of p/worker (context 63%, line 60%) did not complete: {expected}.{}",
+            attempt(1)
         )
         );
         assert_eq!(
@@ -386,6 +411,15 @@ async fn admission_automatic_preflight_refusal_stays_silent_and_allows_retry() {
         recorder: Arc<Recorder>,
     }
     impl Clearer for RefuseFirst {
+        fn respawn_saved(
+            &self,
+            target: SavedSeat,
+            rows: broadcast::Receiver<crate::registry::SessionEvent>,
+            caller: CallContext,
+            server: Option<String>,
+        ) -> Answer<(String, ClearOutcome)> {
+            self.recorder.respawn_saved(target, rows, caller, server)
+        }
         fn available(
             &self,
         ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send>> {
@@ -402,10 +436,11 @@ async fn admission_automatic_preflight_refusal_stays_silent_and_allows_retry() {
         fn clear(
             &self,
             target: SavedSeat,
+            rows: broadcast::Receiver<crate::registry::SessionEvent>,
             retry_before: Option<tokio::time::Instant>,
             finish_by: tokio::time::Instant,
         ) -> Answer<ClearAttempt> {
-            self.recorder.clear(target, retry_before, finish_by)
+            self.recorder.clear(target, rows, retry_before, finish_by)
         }
     }
     let mut rig = Rig::new().await;
@@ -448,23 +483,142 @@ async fn admission_automatic_preflight_refusal_stays_silent_and_allows_retry() {
     auto.quiet(&[]).await;
 }
 
+// A seat's turn ends at its line while a background helper runs. The handover
+// is refused at admission: no request, no note, and the attempt comes back. The
+// turn that the helper's result starts ends later and brings the next look.
+#[tokio::test]
+async fn admission_automatic_helper_refusal_stays_silent_and_allows_retry() {
+    struct HelperFirst {
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        recorder: Arc<Recorder>,
+    }
+    impl Clearer for HelperFirst {
+        fn respawn_saved(
+            &self,
+            target: SavedSeat,
+            rows: broadcast::Receiver<crate::registry::SessionEvent>,
+            caller: CallContext,
+            server: Option<String>,
+        ) -> Answer<(String, ClearOutcome)> {
+            self.recorder.respawn_saved(target, rows, caller, server)
+        }
+        fn available(&self) -> Answer<()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear(
+            &self,
+            target: SavedSeat,
+            rows: broadcast::Receiver<crate::registry::SessionEvent>,
+            retry_before: Option<tokio::time::Instant>,
+            finish_by: tokio::time::Instant,
+        ) -> Answer<ClearAttempt> {
+            self.recorder.clear(target, rows, retry_before, finish_by)
+        }
+        fn clear_veto(&self, _agent: &AgentId) -> Answer<Option<&'static str>> {
+            let gate = self.gate.lock().unwrap().take();
+            Box::pin(async move {
+                let Some((entered, release)) = gate else {
+                    return Ok(None);
+                };
+                entered.send(()).unwrap();
+                release.await.unwrap();
+                Ok(Some(HELPER))
+            })
+        }
+    }
+    let mut rig = Rig::new().await;
+    let (entered, entry) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    rig.service = Handovers::new(
+        rig.org.clone(),
+        rig.registry.clone(),
+        Arc::new(HelperFirst {
+            gate: Mutex::new(Some((entered, released))),
+            recorder: rig.recorder.clone(),
+        }),
+        rig.service_stop.clone(),
+    );
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.admission_timer().await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    tokio::time::timeout(GUARD, entry).await.unwrap().unwrap();
+    while auto.asked.try_recv().is_ok() {}
+    release.send(()).unwrap();
+    // The watcher has taken the attempt back once it asks for its next wake.
+    auto.asked_for(after(2700)).await;
+    assert_eq!(
+        auto.rig.state().await.messages().count(),
+        0,
+        "the refusal sent a request or a note"
+    );
+    assert!(auto.rig.cleared.try_recv().is_err());
+    auto.rig.kinds();
+    // The helper has ended: the turn its result started ends.
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    let request = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(request, "s1", "%1").await;
+    std::fs::write(auto.rig.memory("worker"), "saved after the helper").unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.message(&["msg.delivery_attempted", "msg.delivered", "agent.saved"])
+        .await;
+    assert_eq!(auto.rig.cleared.try_recv().unwrap(), id("worker"));
+    auto.rig.turn("s1").await;
+    auto.quiet(&[]).await;
+}
+
 // The pure parts.
 
 #[test]
-fn a_handover_refused_at_admission_gives_only_its_attempt_back() {
-    let mut attempted = BTreeMap::from([
-        (id("worker"), SessionId::new("s1")),
-        (id("lead"), SessionId::new("lead-1")),
-    ]);
-    return_attempt(&mut attempted, &id("worker"), &SessionId::new("s1"));
+fn a_handover_that_cleared_nothing_gives_its_session_back_with_its_count() {
+    // A handover runs: closed, started after two turn ends were seen.
+    let running = Tried {
+        used: u32::MAX,
+        turn_ends: 2,
+        ..Tried::default()
+    };
+    assert!(running.closed(Some(90), after(9_999)));
+    // Refused at admission: no save was asked for, none is counted, and the
+    // session may be tried at any look.
+    let mut refused = running;
+    refused.ended(0, None, t0());
+    assert_eq!(refused, Tried { used: 0, ..running });
+    assert!(!refused.closed(Some(20), t0()));
+    // Admitted and failed after its job saw registry update 30 (the save
+    // turn ended then). Only a later turn end or the minute unlocks it.
+    let mut failed = running;
+    failed.ended(1, Some(Some(30)), t0());
+    let retry = Retry {
+        at: after(60),
+        after: Some(30),
+        wake: Some(after(60)),
+    };
     assert_eq!(
-        attempted,
-        BTreeMap::from([(id("lead"), SessionId::new("lead-1"))])
+        failed,
+        Tried {
+            used: 1,
+            retry: Some(retry),
+            ..running
+        }
     );
-    // The agent has moved on to another session, whose attempt is its own.
-    let mut later = BTreeMap::from([(id("worker"), SessionId::new("s2"))]);
-    return_attempt(&mut later, &id("worker"), &SessionId::new("s1"));
-    assert_eq!(later.get(&id("worker")), Some(&SessionId::new("s2")));
+    // The save turn's own end, a share that moves, time short of the minute.
+    assert!(failed.closed(Some(30), t0()));
+    assert!(failed.closed(Some(30), after(59)));
+    // A newer turn end, at once; or the minute, with no turn at all.
+    assert!(!failed.closed(Some(37), t0()));
+    assert!(!failed.closed(Some(30), after(60)));
+    // Without a witnessed update on either side, only the minute counts.
+    assert!(failed.closed(None, after(59)));
+    let mut no_update = running;
+    no_update.ended(1, Some(None), t0());
+    assert!(no_update.closed(Some(99), after(59)));
+    assert!(!no_update.closed(None, after(60)));
+    // The third failure closes the session for good.
+    let mut last = running;
+    last.ended(3, Some(Some(30)), t0());
+    assert_eq!(last.retry, None);
+    assert!(last.closed(Some(99), after(9_999)));
 }
 
 #[test]
@@ -653,35 +807,62 @@ async fn a_role_file_that_is_not_valid_is_off() {
     }
 }
 
+/// What follows an automatic handover's failure note: which attempt it was.
+fn attempt(number: u32) -> String {
+    if number < 3 {
+        format!(
+            " Attempt {number} of 3; if a handover is still due, atm tries again at its next \
+             turn end, or after a minute if it stays idle."
+        )
+    } else {
+        " Attempt 3 of 3. Nothing more is tried automatically in this session. \
+         By hand: atm agent handover p/worker"
+            .to_owned()
+    }
+}
+
+// Break caught: one failed save excludes the session for good (13 of 99
+// automatic handovers ended "unchanged"), or a seat that never saves is asked
+// without end.
 #[tokio::test]
-async fn a_failed_save_is_told_once_and_not_tried_again_in_that_session() {
+async fn a_failed_save_is_asked_again_at_the_next_turn_end_three_times_at_most() {
     let mut auto = Auto::new(ON).await;
     auto.rig.share("s1", 630).await;
     auto.rig.turn("s1").await;
-    auto.one_started().await;
-    let request = auto.save_requested("worker", &[]).await;
-    // The worker ends its save turn and has written nothing.
-    auto.rig.deliver(request, "s1", "%1").await;
-    auto.rig.report("s1", LifecycleEvent::Idle).await;
     let memory = auto.rig.memory("worker");
-    assert_eq!(
-        auto.message(&DELIVERY).await,
-        (
-            "p/lead".to_owned(),
-            format!(
-                "automatic handover of p/worker (context 63%, line 60%) did not complete: \
-                 p/worker ended its save turn and {} did not change; nothing was cleared. \
-                 Nothing more is tried in this session. By hand: atm agent handover p/worker",
-                memory.display()
+    for number in 1..=3 {
+        auto.one_started().await;
+        let request = auto.save_requested("worker", &[]).await;
+        // The worker ends its save turn and has written nothing.
+        auto.rig.deliver(request, "s1", "%1").await;
+        auto.rig.report("s1", LifecycleEvent::Idle).await;
+        assert_eq!(
+            auto.message(&DELIVERY).await,
+            (
+                "p/lead".to_owned(),
+                format!(
+                    "automatic handover of p/worker (context 63%, line 60%) did not complete: \
+                     p/worker ended its save turn and there is no memory file at {}; nothing was \
+                     cleared.{}",
+                    memory.display(),
+                    attempt(number)
+                )
             )
-        )
-    );
-    assert!(auto.rig.cleared.try_recv().is_err());
-    // More turn ends above the line in that session: no request, no note.
+        );
+        assert!(auto.rig.cleared.try_recv().is_err());
+        if number < 3 {
+            // The watcher has the session back once it asks for its minute.
+            auto.asked_for(after(60)).await;
+        }
+        // The next turn end at the line in that session.
+        auto.rig.turn("s1").await;
+    }
+    // After the third failure: no request, no note, whatever the share.
+    auto.quiet(&[]).await;
     auto.rig.share("s1", 700).await;
     auto.rig.turn("s1").await;
     auto.quiet(&[]).await;
-    // A new session has an attempt of its own.
+    // A new session has attempts of its own.
     auto.rig.bind("worker", "s2", "%1").await;
     auto.rig.share("s2", 640).await;
     auto.rig.turn("s2").await;
@@ -690,8 +871,693 @@ async fn a_failed_save_is_told_once_and_not_tried_again_in_that_session() {
         .await;
 }
 
+// Break caught: a seat that fails its save and then stays idle is never
+// looked at again, because no turn ends in it.
 #[tokio::test]
-async fn a_session_is_not_handed_over_while_it_shows_background_work() {
+async fn a_seat_that_stays_idle_after_a_failed_save_is_asked_again_after_a_minute() {
+    let mut auto = Auto::new(ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    let (_, body) = auto.message(&DELIVERY).await;
+    assert!(body.ends_with(&attempt(1)), "{body}");
+    auto.asked_for(after(60)).await;
+    // Until the minute is over nothing is asked.
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    auto.one_started().await;
+    let second = auto.save_requested("worker", &[]).await;
+    assert_ne!(second, first);
+    // This time the worker saves, and its session is cleared.
+    auto.rig.deliver(second, "s1", "%1").await;
+    std::fs::write(auto.rig.memory("worker"), "state").unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.message(&[DELIVERY.as_slice(), &["agent.saved"]].concat())
+        .await;
+    assert_eq!(auto.rig.cleared.try_recv().unwrap(), id("worker"));
+    // A session that was cleared is not asked again, even when the recorder
+    // leaves the worker in it.
+    auto.rig.turn("s1").await;
+    auto.quiet(&[]).await;
+}
+
+/// An unchanged save of the worker in `s1`: the request is delivered, its
+/// turn ends with nothing written, and the failure's note has been sent.
+/// The watcher's wake for the retry is not waited for.
+async fn fail_a_save(auto: &mut Auto, session: &str, number: u32, between: &[&str]) {
+    let request = auto.save_requested("worker", between).await;
+    auto.rig.deliver(request, session, "%1").await;
+    auto.rig.report(session, LifecycleEvent::Idle).await;
+    let (_, body) = auto.message(&DELIVERY).await;
+    assert!(body.ends_with(&attempt(number)), "{body}");
+}
+
+// Break caught (review 203, finding 3): the count belonged to the agent's
+// last session, so a seat that came back to a session whose three attempts
+// were spent was asked a fourth time.
+#[tokio::test]
+async fn a_session_keeps_its_count_when_the_seat_returns_to_it() {
+    let mut auto = Auto::new(ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    for number in 1..=3 {
+        auto.one_started().await;
+        fail_a_save(&mut auto, "s1", number, &[]).await;
+        auto.reported().await;
+        auto.rig.turn("s1").await;
+    }
+    auto.quiet(&[]).await;
+    // Another session, with one failed attempt of its own.
+    auto.rig.bind("worker", "s2", "%1").await;
+    auto.rig.share("s2", 640).await;
+    auto.rig.turn("s2").await;
+    auto.one_started().await;
+    let request = auto
+        .save_requested("worker", &["agent.session_bound"])
+        .await;
+    auto.rig.deliver(request, "s2", "%1").await;
+    auto.rig.report("s2", LifecycleEvent::Idle).await;
+    auto.message(&DELIVERY).await;
+    auto.reported().await;
+    // Back in the first one: its attempts are still spent.
+    auto.rig
+        .run(OrgCommand::SessionBound {
+            agent_id: id("worker"),
+            session_id: "s1".into(),
+        })
+        .await;
+    auto.rig.turn("s1").await;
+    auto.quiet(&["agent.session_bound"]).await;
+    // And the second one goes on from its own count.
+    auto.rig
+        .run(OrgCommand::SessionBound {
+            agent_id: id("worker"),
+            session_id: "s2".into(),
+        })
+        .await;
+    auto.rig.turn("s2").await;
+    auto.one_started().await;
+    fail_a_save(&mut auto, "s2", 2, &["agent.session_bound"]).await;
+}
+
+// Break caught (review 203, finding 4): the idle row's share moved after a
+// failed save, the watcher looked, and asked again at once, although no turn
+// had ended and the minute its note promises had not passed.
+#[tokio::test]
+async fn a_share_that_moves_after_a_failed_save_is_not_a_reason_to_ask_again() {
+    let mut auto = Auto::new(ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    fail_a_save(&mut auto, "s1", 1, &[]).await;
+    auto.asked_for(after(60)).await;
+    auto.rig.share("s1", 640).await;
+    auto.set(after(59));
+    auto.rig.share("s1", 650).await;
+    auto.quiet(&[]).await;
+    // The minute: asked again, for the share as it is now.
+    auto.set(after(60));
+    let (to, body) = auto.message(&[]).await;
+    assert_eq!(to, "p/worker");
+    assert!(body.starts_with("Handover: "), "{body}");
+}
+
+// Break caught (review 203, the `biased` select): a handover's end and the
+// end of its own save turn reach the watcher together, and in the wrong
+// order the save turn passed for the next turn end. The watcher is held in an
+// unrelated look until both wait for it, then takes them in whatever order
+// its select picks; other seats' traffic is in the same queue.
+#[tokio::test]
+async fn a_save_turns_own_end_is_never_the_turn_end_a_retry_waits_for() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for _ in 0..12 {
+        let mut rig = Rig::new().await;
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut gate = rig.gate_request({
+            let armed = armed.clone();
+            move |r| matches!(r, super::super::Request::Snapshot(_)) && armed.load(Ordering::SeqCst)
+        });
+        let mut auto = Auto::with_rig(rig, ON).await;
+        auto.rig.share("s1", 630).await;
+        auto.rig.turn("s1").await;
+        auto.one_started().await;
+        let request = auto.save_requested("worker", &[]).await;
+        auto.rig.deliver(request, "s1", "%1").await;
+        auto.caught_up().await;
+        // The watcher starts a look for the lead and is held at its snapshot.
+        armed.store(true, Ordering::SeqCst);
+        auto.rig.turn("lead-1").await;
+        let held = gate.take().await;
+        armed.store(false, Ordering::SeqCst);
+        // Behind it: the save turn's end, the handover's end, other traffic.
+        auto.rig.report("s1", LifecycleEvent::Idle).await;
+        auto.message(&DELIVERY).await;
+        auto.reported().await;
+        for share in [100, 200] {
+            auto.rig.share("lead-1", share).await;
+            auto.rig.turn("lead-1").await;
+        }
+        auto.rig.org.submit(held).unwrap();
+        auto.quiet(&[]).await;
+        // A turn that is the worker's own and newer: asked again at its end.
+        auto.rig.turn("s1").await;
+        auto.one_started().await;
+        auto.save_requested("worker", &[]).await;
+    }
+}
+
+// Break caught (review 203, finding 5): the watcher lost registry events
+// after a failed save, forgot the idle row with them, and never looked at the
+// seat again although it stayed idle above its line. The retry's timer is not
+// part of what is forgotten, and it reads the row again when it fires.
+#[tokio::test]
+async fn a_failed_save_is_asked_again_after_a_minute_although_the_watcher_lost_events() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rig = Rig::new().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut gate = rig.gate_request({
+        let armed = armed.clone();
+        move |r| matches!(r, super::super::Request::Snapshot(_)) && armed.load(Ordering::SeqCst)
+    });
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    auto.caught_up().await;
+    armed.store(true, Ordering::SeqCst);
+    auto.rig.turn("lead-1").await;
+    let held = gate.take().await;
+    armed.store(false, Ordering::SeqCst);
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.message(&DELIVERY).await;
+    auto.reported().await;
+    // The watcher's ring overflows while it is held.
+    auto.rig.lag_registry().await;
+    auto.rig.org.submit(held).unwrap();
+    auto.asked_for(after(60)).await;
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    let (to, body) = auto.message(&[]).await;
+    assert_eq!(to, "p/worker");
+    assert!(body.starts_with("Handover: "), "{body}");
+    let second = auto.until("agent.save_requested").await;
+    assert_ne!(second[0].body["message_id"], first.to_string());
+}
+
+// Break caught (re-check 213, finding 1): the watcher counted turn ends up to
+// its look, and the job from its own later subscription at admission. A turn
+// that ended between the two was in neither count, so the failed save turn's
+// own end read as a newer turn and the seat was asked again at once.
+#[tokio::test]
+async fn a_turn_between_the_look_and_admission_does_not_bring_the_retry_forward() {
+    let mut auto = Auto::new(ON).await;
+    let (reached, release) = auto.rig.recorder.hold_admission();
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    tokio::time::timeout(GUARD, reached).await.unwrap().unwrap();
+    auto.one_started().await;
+    // A whole turn after the watcher's look and before admission goes on.
+    auto.rig.turn("s1").await;
+    auto.caught_up().await;
+    release.send(()).unwrap();
+    fail_a_save(&mut auto, "s1", 1, &[]).await;
+    auto.reported().await;
+    // The watcher has taken the handover's end: it waits for the minute.
+    auto.asked_for(after(60)).await;
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    auto.save_requested("worker", &[]).await;
+}
+
+// Break caught (re-check 213, finding 2): a retry's minute came while the
+// seat worked, so its look was left to the turn's end. Registry events were
+// then lost, that end with them, and nothing looked at the seat again.
+#[tokio::test]
+async fn a_retry_whose_minute_came_while_the_seat_worked_survives_lost_events() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rig = Rig::new().await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut gate = rig.gate_request({
+        let armed = armed.clone();
+        move |r| matches!(r, super::super::Request::Snapshot(_)) && armed.load(Ordering::SeqCst)
+    });
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.admission_timer().await;
+    auto.rig.kinds();
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    fail_a_save(&mut auto, "s1", 1, &[]).await;
+    auto.asked_for(after(60)).await;
+    auto.rig.report("s1", LifecycleEvent::WorkingStart).await;
+    auto.quiet(&[]).await;
+    // The minute comes while the seat works: the timer seat's wake is the
+    // next one asked for, so the retry's own was taken.
+    auto.set(after(60));
+    auto.asked_for(after(2700)).await;
+    // The watcher is held at a look for the lead. Behind it the worker's
+    // turn ends, and the ring overflows.
+    armed.store(true, Ordering::SeqCst);
+    auto.rig.turn("lead-1").await;
+    let held = gate.take().await;
+    armed.store(false, Ordering::SeqCst);
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.rig.lag_registry().await;
+    auto.rig.org.submit(held).unwrap();
+    // No clock move and no further event: the seat is idle above its line
+    // with its minute over, and it is asked again.
+    let (to, body) = auto.message(&[]).await;
+    assert_eq!(to, "p/worker");
+    assert!(body.starts_with("Handover: "), "{body}");
+    auto.until("agent.save_requested").await;
+}
+
+// Only service reads of the worker can be held. The real registry samples
+// the row before we delay its reply. Updates and both receivers stay live.
+struct HeldRow {
+    view: Option<SessionView>,
+    reply: oneshot::Sender<Option<SessionView>>,
+}
+
+impl HeldRow {
+    fn release(self) {
+        self.reply.send(self.view).unwrap();
+    }
+}
+
+struct WorkerReads {
+    armed: Arc<AtomicBool>,
+    reads: mpsc::UnboundedReceiver<HeldRow>,
+    proxy: tokio::task::JoinHandle<()>,
+}
+
+impl WorkerReads {
+    async fn take(&mut self) -> HeldRow {
+        tokio::time::timeout(GUARD, self.reads.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn arm(&self, value: bool) {
+        self.armed.store(value, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WorkerReads {
+    fn drop(&mut self) {
+        self.proxy.abort();
+    }
+}
+
+async fn with_worker_reads(armed: bool) -> (Rig, WorkerReads) {
+    use crate::registry::{RegistryActor, RegistryCommand};
+    let (direct, inbox) = mpsc::channel(64);
+    let (events, _) = broadcast::channel(64);
+    tokio::spawn(RegistryActor::new(inbox, events.clone()).run());
+    let real = RegistryHandle::new(direct.clone(), events.clone());
+    let mut rig = Rig::with_registry(real.clone()).await;
+    let (requests, mut incoming) = mpsc::channel(64);
+    rig.service.registry = RegistryHandle::new(requests, events);
+    let (observed, reads) = mpsc::unbounded_channel();
+    let armed = Arc::new(AtomicBool::new(armed));
+    let proxy_armed = armed.clone();
+    let proxy = tokio::spawn(async move {
+        while let Some(request) = incoming.recv().await {
+            match request {
+                RegistryCommand::GetSession {
+                    session_id,
+                    respond_to,
+                } if session_id.as_str() == "s1" && proxy_armed.load(Ordering::SeqCst) => {
+                    let view = real.get_session(session_id).await;
+                    observed
+                        .send(HeldRow {
+                            view,
+                            reply: respond_to,
+                        })
+                        .unwrap();
+                }
+                other => direct.send(other).await.unwrap(),
+            }
+        }
+    });
+    (
+        rig,
+        WorkerReads {
+            armed,
+            reads,
+            proxy,
+        },
+    )
+}
+
+// Re-check 218: a turn starts before the job subscribes but ends after.
+// Its end cannot offset the gate enough to admit the failed save's own end.
+#[tokio::test]
+async fn a_turn_crossing_the_subscription_cut_does_not_unlock_its_own_save_retry() {
+    let (rig, mut reads) = with_worker_reads(true).await;
+    let (admitting, proceed) = rig.recorder.hold_admission();
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    let latest = reads.take().await;
+    assert_eq!(latest.view.as_ref().unwrap().status, SessionStatus::Idle);
+    auto.rig.report("s1", LifecycleEvent::WorkingStart).await;
+    latest.release();
+    tokio::time::timeout(GUARD, admitting)
+        .await
+        .unwrap()
+        .unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.one_started().await;
+    proceed.send(()).unwrap();
+    let first = auto.save_requested("worker", &[]).await;
+    let initial = reads.take().await;
+    assert_eq!(initial.view.as_ref().unwrap().status, SessionStatus::Idle);
+    initial.release();
+    auto.rig.deliver(first, "s1", "%1").await;
+    let (sampled, release) = hold_sample(&auto.rig.memory("worker"));
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    tokio::time::timeout(GUARD, sampled).await.unwrap().unwrap();
+    auto.caught_up().await;
+    release.send(()).unwrap();
+    let (_, note) = auto.message(&DELIVERY).await;
+    assert!(note.ends_with(&attempt(1)));
+    auto.reported().await;
+    tokio::select! {
+        () = auto.asked_for(after(60)) => {},
+        immediate = reads.take() => {
+            immediate.release();
+            let second = auto.save_requested("worker", &[]).await;
+            panic!("a second save {second} followed {first} without a newer turn or the minute");
+        }
+    }
+    reads.arm(false);
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    assert_ne!(auto.save_requested("worker", &[]).await, first);
+}
+
+#[tokio::test]
+async fn retry_stamp_is_unknown_when_the_save_snapshot_times_out_before_draining_idle() {
+    use std::sync::atomic::AtomicUsize;
+    let (mut rig, mut reads) = with_worker_reads(true).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let seen = AtomicUsize::new(0);
+    let mut snapshots = rig.gate_request({
+        let armed = armed.clone();
+        move |r| {
+            armed.load(Ordering::SeqCst)
+                && matches!(r, super::super::Request::Snapshot(_))
+                && seen.fetch_add(1, Ordering::SeqCst) == 1
+        }
+    });
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    reads.take().await.release(); // The watcher's admission check.
+    let first = auto.save_requested("worker", &[]).await;
+    let initial = reads.take().await; // The job has subscribed, but hasn't refreshed.
+    reads.arm(false);
+    auto.rig.deliver(first, "s1", "%1").await;
+    auto.caught_up().await;
+    // Freeze the snapshot deadline across the probe's journal I/O. A blocking
+    // task inhibits Tokio's auto-advance; real time is only a hang guard.
+    let (release_clock, hold) = std::sync::mpsc::channel();
+    let clock_hold = tokio::task::spawn_blocking(move || hold.recv_timeout(GUARD));
+    tokio::time::pause();
+    armed.store(true, Ordering::SeqCst);
+    initial.release();
+    // First refresh reads delivery and Working. Hold the next snapshot while
+    // the watcher sees the save's Idle; the job cannot drain it yet.
+    let super::super::Request::Snapshot(mut reply) = snapshots.take().await else {
+        panic!("expected snapshot")
+    };
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.caught_up().await;
+    reads.arm(true);
+    assert!(
+        !reply.is_closed(),
+        "the watcher must see Idle before the snapshot times out"
+    );
+    release_clock.send(()).unwrap();
+    clock_hold.await.unwrap().unwrap();
+    tokio::time::timeout(GUARD, reply.closed()).await.unwrap();
+    tokio::time::resume();
+    let (_, note) = auto.message(&DELIVERY).await;
+    assert!(
+        note.contains("organisation request timed out") && note.ends_with(&attempt(1)),
+        "{note}"
+    );
+    auto.reported().await;
+    tokio::select! {
+        () = auto.asked_for(after(60)) => {},
+        immediate = reads.take() => {
+            reads.arm(false);
+            immediate.release();
+            let second = auto.save_requested("worker", &[]).await;
+            panic!("{second} followed {first} on the same save turn, before the minute");
+        }
+    }
+    reads.arm(false);
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    assert_ne!(auto.save_requested("worker", &[]).await, first);
+}
+
+#[tokio::test]
+async fn retry_stamp_from_an_observed_save_allows_a_later_turn_to_retry_before_the_minute() {
+    let mut rig = Rig::new().await;
+    let mut saved = rig.gate_request(|r| {
+        matches!(r, super::super::Request::Execute { command, .. }
+            if matches!(command.as_ref(), OrgCommand::Saved { .. }))
+    });
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    std::fs::write(auto.rig.memory("worker"), "saved state").unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    // Saved is committed, but the job cannot start its clear until we return
+    // the reply. The watcher sees a whole *new* turn in the meantime.
+    let (reply, committed) = commit_held(&auto.rig.org, saved.take().await).await;
+    auto.rig.turn("s1").await;
+    auto.caught_up().await;
+    reply.send(committed).unwrap();
+    let (_, note) = auto
+        .message(&[DELIVERY.as_slice(), &["agent.saved"]].concat())
+        .await;
+    assert!(
+        note.contains("superseded: the session worked after it saved")
+            && note.ends_with(&attempt(1)),
+        "{note}"
+    );
+    assert_ne!(auto.save_requested("worker", &[]).await, first);
+    assert_eq!(auto.clock.now(), t0());
+}
+
+#[tokio::test]
+async fn stat_error_then_a_later_whole_turn_inside_the_minute() {
+    let mut auto = Auto::new(ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    // A directory at the memory path is a sample error, not an unchanged file.
+    let memory = auto.rig.memory("worker");
+    std::fs::create_dir_all(&memory).unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    let (_, note) = auto.message(&DELIVERY).await;
+    assert!(
+        note.contains("not a regular file") && note.ends_with(&attempt(1)),
+        "{note}"
+    );
+    auto.reported().await;
+    auto.asked_for(after(60)).await;
+    std::fs::remove_dir(&memory).unwrap();
+    auto.quiet(&[]).await;
+    // A whole later turn also cannot unlock the retry while the clock is at +0.
+    auto.rig.turn("s1").await;
+    auto.quiet(&[]).await;
+    auto.set(after(60));
+    assert_ne!(auto.save_requested("worker", &[]).await, first);
+}
+
+// A fully observed timeout may retry at the save turn's own late end: the seat is idle again.
+#[tokio::test]
+async fn save_deadline_then_the_save_turns_own_late_end() {
+    let mut auto = Auto::new(ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    auto.caught_up().await;
+    auto.set(after(600));
+    let (_, note) = auto.message(&DELIVERY).await;
+    assert!(
+        note.contains("save turn did not end") && note.ends_with(&attempt(1)),
+        "{note}"
+    );
+    auto.reported().await;
+    auto.asked_for(after(660)).await;
+    auto.quiet(&[]).await;
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    assert_ne!(auto.save_requested("worker", &[]).await, first);
+    assert_eq!(auto.clock.now(), after(600));
+}
+
+#[tokio::test]
+async fn a_timed_out_revalidation_looks_again_at_the_next_minute() {
+    let (mut rig, mut reads) = with_worker_reads(false).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut hold_look = rig.gate_request({
+        let armed = armed.clone();
+        move |r| matches!(r, super::super::Request::Snapshot(_)) && armed.load(Ordering::SeqCst)
+    });
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    fail_a_save(&mut auto, "s1", 1, &[]).await;
+    auto.asked_for(after(60)).await;
+    armed.store(true, Ordering::SeqCst);
+    auto.rig.turn("lead-1").await;
+    let held = hold_look.take().await;
+    // Lose the cached worker status but leave its idle row in the registry.
+    auto.rig.lag_registry().await;
+    auto.rig.org.submit(held).unwrap();
+    auto.caught_up().await;
+    reads.arm(true);
+    auto.set(after(60));
+    let mut held = reads.take().await;
+    assert_eq!(held.view.as_ref().unwrap().status, SessionStatus::Idle);
+    reads.arm(false);
+    // The mailbox has supplied the reply to the proxy already. Advance the
+    // registry lookup's Tokio budget, not the watcher's own clock.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::timeout(GUARD, held.reply.closed())
+        .await
+        .unwrap();
+    tokio::time::resume();
+    assert!(held.reply.send(held.view).is_err());
+    auto.asked_for(after(120)).await;
+    auto.quiet(&[]).await;
+
+    auto.set(after(120));
+    auto.save_requested("worker", &[]).await;
+    auto.caught_up().await;
+    let state = auto.rig.state().await;
+    assert_eq!(
+        state
+            .messages()
+            .filter(|message| {
+                message.content.to == Address::Agent(id("worker"))
+                    && message.content.body.starts_with("Handover:")
+            })
+            .count(),
+        2
+    );
+}
+
+// Re-check 218: another seat's queued turn end must be judged before its
+// post-turn share, even if the watcher is already starting a handover.
+#[tokio::test]
+async fn running_another_seat_does_not_edit_a_line_note() {
+    let (rig, mut reads) = with_worker_reads(true).await;
+    let mut auto = Auto::with_rig(rig, ON).await;
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    let latest = reads.take().await;
+    auto.rig.share("lead-1", 600).await;
+    auto.rig.turn("lead-1").await;
+    auto.rig.share("lead-1", 700).await;
+    reads.arm(false);
+    latest.release();
+    let note = tokio::time::timeout(GUARD, async {
+        loop {
+            let event = auto.rig.committed.recv().await.unwrap();
+            if event.kind == "msg.sent" && event.body["to"] == "owner" {
+                break event.body["body"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(note, line_note("lead", 60));
+}
+
+// The incident of 28 Nov 09:20, with both fixes: the save ends, the clear
+// waits for the pane its owner looks at, he types, and the save is stale. The
+// handover is superseded and the session is asked to save again.
+#[tokio::test]
+async fn a_superseded_handover_is_followed_by_a_fresh_one_in_that_session() {
+    let mut auto = Auto::new(ON).await;
+    let (parked, wait_entered) = oneshot::channel();
+    *auto.rig.recorder.parked.lock().unwrap() = Some(parked);
+    *auto.rig.recorder.blocked.lock().unwrap() = Some("the pane is focused");
+    auto.rig.share("s1", 630).await;
+    auto.rig.turn("s1").await;
+    auto.one_started().await;
+    let first = auto.save_requested("worker", &[]).await;
+    auto.rig.deliver(first, "s1", "%1").await;
+    std::fs::write(auto.rig.memory("worker"), "state").unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    tokio::time::timeout(GUARD, wait_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    // The owner types to the seat: its session works again.
+    auto.rig.report("s1", LifecycleEvent::WorkingStart).await;
+    assert_eq!(
+        auto.message(&[DELIVERY.as_slice(), &["agent.saved"]].concat())
+            .await,
+        (
+            "p/lead".to_owned(),
+            format!(
+                "automatic handover of p/worker (context 63%, line 60%) did not complete: \
+                 saved ({first}); superseded: the session worked after it saved; nothing was \
+                 cleared.{}",
+                attempt(1)
+            )
+        )
+    );
+    assert!(
+        auto.rig.cleared.try_recv().is_ok(),
+        "the first clear attempt"
+    );
+    assert!(
+        auto.rig.cleared.try_recv().is_err(),
+        "a stale save was cleared"
+    );
+    // His turn ends and he looks elsewhere. The watcher looks at that turn
+    // end, or a minute later when the handover's end reached it after it.
+    *auto.rig.recorder.blocked.lock().unwrap() = None;
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    auto.set(after(60));
+    let second = auto.save_requested("worker", &[]).await;
+    assert_ne!(second, first);
+    auto.rig.deliver(second, "s1", "%1").await;
+    std::fs::write(auto.rig.memory("worker"), "state, again").unwrap();
+    auto.rig.report("s1", LifecycleEvent::Idle).await;
+    let (_, body) = auto
+        .message(&[DELIVERY.as_slice(), &["agent.saved"]].concat())
+        .await;
+    assert!(
+        body.contains(&format!("saved ({second}); clear confirmed;")),
+        "{body}"
+    );
+    assert_eq!(auto.rig.cleared.try_recv().unwrap(), id("worker"));
+}
+
+#[tokio::test]
+async fn an_over_line_session_with_background_work_is_noted_but_not_handed_over() {
     let mut auto = Auto::new(ON).await;
     // The lead, switched on too, ends a turn at the line with a background
     // task still running: the registry reports the idle row, then the same
@@ -725,7 +1591,11 @@ async fn a_session_is_not_handed_over_while_it_shows_background_work() {
         row.await.unwrap().activity_detail.as_deref(),
         Some("1 bg task")
     );
-    // A share that moves while that work runs changes nothing.
+    assert_eq!(
+        auto.message(&[]).await,
+        ("owner".to_owned(), line_note("lead", 64))
+    );
+    // Share changes during background work neither repeat the note nor start a handover.
     auto.rig.share("lead-1", 650).await;
     auto.quiet(&[]).await;
     // The background work is over when the lead's next turn ends.
@@ -888,10 +1758,10 @@ async fn an_idle_seat_that_waits_for_nothing_is_asked_to_save_until_its_cache_ex
          delivered to p/worker in 900 s;"
     );
     assert!(body.starts_with(&start), "{body}");
-    assert!(body.ends_with(
-        "nothing was cleared. Nothing more is tried in this session. \
-         By hand: atm agent handover p/worker"
-    ));
+    assert!(
+        body.ends_with(&format!("nothing was cleared.{}", attempt(1))),
+        "{body}"
+    );
     assert!(auto.rig.cleared.try_recv().is_err());
 }
 

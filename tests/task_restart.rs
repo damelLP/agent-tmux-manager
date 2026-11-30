@@ -17,7 +17,7 @@ use atm_org::{
 use atmd::eventlog::{read_from, EventLog, Stream};
 use serde_json::{json, Value};
 use stand_in::{StandInMode, StandInPane};
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use support::{Confirmation, MessageRig};
 
 fn replay(path: &Path) -> OrgState {
@@ -153,6 +153,7 @@ fn task_snapshot_at(now: &str) -> Value {
     let now = now.parse().unwrap();
     let usage = state.task_cost(&task.id, now).unwrap();
     serde_json::to_value(atmd::org::tasks::GetResult {
+        notices: None,
         task: task.clone(),
         budget_status: atm_org::budget::budget_status(&state, task, &usage, now),
         usage,
@@ -260,6 +261,65 @@ fn restart_comparison_keeps_terminal_usage_and_budgets_exact() {
             );
         }
     }
+}
+
+// Break caught: selecting a whole department's budget instead of per-field
+// minima, losing or recomputing those limits on replay, or merging defaults
+// into an explicit cost-only budget.
+#[test]
+fn department_task_budget_survives_policy_edit_and_daemon_restart() {
+    let mut rig = MessageRig::start(Confirmation::Generous);
+    // Adoption registers the synthetic project without a model or live seat.
+    let seat = rig.ready_agent("budget-fixture", StandInMode::Pi);
+    let (project, _) = seat.id.split_once('/').unwrap();
+    let departments = rig.test.rig.root().join("config/atm/departments");
+    fs::create_dir_all(&departments).unwrap();
+    let write_policy = |rules: [(&str, &str, u64, u64); 2]| {
+        for (name, mode, turns, cost) in rules {
+            fs::write(
+                departments.join(format!("{name}.toml")),
+                format!(
+                    "title='{name}'\nprojects=['{project}']\n[hire]\nmode='{mode}'\n\
+                     [spend]\ntask_budget={{turns={turns},cost={{microdollars={cost}}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+    };
+    write_policy([
+        ("apps", "enforce", 20, 120_000),
+        ("tools", "report", 8, 500_000),
+    ]);
+    let default_request =
+        |title| json!({"title":title,"project_id":project,"measure":{"kind":"owner"}});
+    let omitted = create(&rig, None, default_request("Original default"));
+    let mut explicit_request = default_request("Explicit cost only");
+    explicit_request["budget"] = json!({"cost":{"microdollars":900_000}});
+    let explicit = create(&rig, None, explicit_request);
+
+    let original_budget = json!({"turns":8,"cost":{"microdollars":120_000},"deadline":null});
+    let explicit_budget = json!({"turns":null,"cost":{"microdollars":900_000},"deadline":null});
+    let assert_budget = |rig: &MessageRig, id: &str, want: &Value, phase: &str| {
+        let got = call(rig, None, "task.get", json!({"task_id":id}));
+        assert_eq!(&got["task"]["budget"], want, "{phase}: task {id}");
+    };
+    assert_budget(&rig, &omitted, &original_budget, "original default");
+    assert_budget(&rig, &explicit, &explicit_budget, "original explicit");
+
+    rig.test.rig.stop_daemon();
+    // Both winning values and their departments change while atmd is down.
+    write_policy([
+        ("apps", "enforce", 2, 200_000),
+        ("tools", "report", 30, 55_000),
+    ]);
+    rig.test.rig.start_daemon();
+    assert_budget(&rig, &omitted, &original_budget, "replayed default");
+    assert_budget(&rig, &explicit, &explicit_budget, "replayed explicit");
+
+    let new_task = create(&rig, None, default_request("New default"));
+    let new_budget = json!({"turns":2,"cost":{"microdollars":55_000},"deadline":null});
+    assert_budget(&rig, &new_task, &new_budget, "new default after restart");
+    rig.test.rig.close();
 }
 
 // Break caught: tasks/attachments/budget/review effects are transient, or

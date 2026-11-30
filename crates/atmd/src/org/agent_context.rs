@@ -43,6 +43,8 @@ pub struct MemoryFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentContext {
     pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_twice: bool,
     pub manager: Address,
     pub role_file: PathBuf,
     pub instructions: Option<String>,
@@ -109,21 +111,24 @@ fn assemble_context(
         .filter(|message| message.read_at.is_none())
         // The start line only points here; listing it would point here again.
         .filter(|message| !super::start_line::is_start_line(&message.content))
-        .map(|message| ContextMessage {
-            message_id: message.id,
-            kind: message.content.kind,
-            from: message.content.from.clone(),
-            first_line: state
-                .wake_presentation(&message.content)
-                .map_or(message.content.body.as_str(), PostPresentation::body)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .into(),
+        .filter_map(|message| {
+            Some(ContextMessage {
+                message_id: message.id,
+                kind: message.content.kind,
+                from: message.content.from.local()?.clone(),
+                first_line: state
+                    .wake_presentation(&message.content)
+                    .map_or(message.content.body.as_str(), PostPresentation::body)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .into(),
+            })
         })
         .collect();
     Ok(AgentContext {
         agent_id: agent.id.clone(),
+        held_twice: state.held_twice(&agent.id),
         report_command: format!("atm post --tag {manager} --kind report --body 'DONE: <result>'"),
         manager,
         role_file,
@@ -252,6 +257,16 @@ pub(super) async fn detached_read<T: Send + 'static>(
     .map_err(MethodError::from)
 }
 
+fn context_value(context: AgentContext) -> Result<serde_json::Value, MethodError> {
+    let encode_error = |e: serde_json::Error| MethodError::new(error_code::INTERNAL, e.to_string());
+    let value = serde_json::to_value(context).map_err(encode_error)?;
+    let bytes = serde_json::to_vec(&value).map_err(encode_error)?.len();
+    if bytes > CONTEXT_BYTES {
+        return Err(MethodError::new(error_code::REFUSED, format!("agent context exceeds {CONTEXT_BYTES} bytes; use atm inbox --unread for messages and atm task list for tasks")));
+    }
+    Ok(value)
+}
+
 /// Advertised even if persistence is unavailable; no lifecycle/message runtime
 /// is needed for this read-only projection of committed state.
 pub fn register_agent_context_method(
@@ -259,26 +274,27 @@ pub fn register_agent_context_method(
     org: OrgHandle,
 ) -> Result<(), MethodError> {
     let slot = Arc::new(Semaphore::new(1));
-    router.register("agent.context", Duration::from_secs(12), move |caller, params| {
-        let org = org.clone();
-        let slot = slot.clone();
-        async move {
-            parse_params::<ContextParams>(params)?;
-            let state = org.snapshot().await.map_err(AgentError::from)?;
-            let agent = context_agent(&state, &caller)?;
-            let (role_file, memory_file) = paths(&state, agent)?;
-            let name = agent.id.name.clone();
-            let reading = role_file.clone();
-            let (role, exists) = detached_read(slot, &reading, move || read_files(&role_file, &memory_file, &name)).await?;
-            let context = assemble_context(&state, agent, role, exists)?;
-            let value = serde_json::to_value(context).map_err(|e| MethodError::new(error_code::INTERNAL, e.to_string()))?;
-            let bytes = serde_json::to_vec(&value).map_err(|e| MethodError::new(error_code::INTERNAL, e.to_string()))?.len();
-            if bytes > CONTEXT_BYTES {
-                return Err(MethodError::new(error_code::REFUSED, format!("agent context exceeds {CONTEXT_BYTES} bytes; use atm inbox --unread for messages and atm task list for tasks")));
+    router.register(
+        "agent.context",
+        Duration::from_secs(12),
+        move |caller, params| {
+            let org = org.clone();
+            let slot = slot.clone();
+            async move {
+                parse_params::<ContextParams>(params)?;
+                let state = org.snapshot().await.map_err(AgentError::from)?;
+                let agent = context_agent(&state, &caller)?;
+                let (role_file, memory_file) = paths(&state, agent)?;
+                let name = agent.id.name.clone();
+                let reading = role_file.clone();
+                let (role, exists) = detached_read(slot, &reading, move || {
+                    read_files(&role_file, &memory_file, &name)
+                })
+                .await?;
+                context_value(assemble_context(&state, agent, role, exists)?)
             }
-            Ok(value)
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -289,6 +305,29 @@ mod tests {
         Arc,
     };
     use tokio::sync::{oneshot, Semaphore};
+
+    #[test]
+    fn held_twice_counts_toward_the_existing_context_byte_limit() {
+        let mut context: AgentContext = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/atm_me/context.json"
+        ))
+        .unwrap();
+        assert!(!context.held_twice);
+        context.instructions = Some(String::new());
+        let empty = serde_json::to_vec(&context).unwrap().len();
+        let room = CONTEXT_BYTES - empty;
+        context.instructions = Some("x".repeat(room));
+        let unmarked = context_value(context.clone()).unwrap();
+        assert_eq!(serde_json::to_vec(&unmarked).unwrap().len(), CONTEXT_BYTES);
+        assert!(unmarked.get("held_twice").is_none());
+        context.held_twice = true;
+        let refused = context_value(context.clone()).unwrap_err();
+        assert_eq!(refused.0.code, error_code::REFUSED);
+        context.instructions = Some("x".repeat(room - 18));
+        let marked = context_value(context).unwrap();
+        assert_eq!(marked["held_twice"], true);
+        assert_eq!(serde_json::to_vec(&marked).unwrap().len(), CONTEXT_BYTES);
+    }
 
     // Break caught: assembly consulting a cached role or doing cwd-dependent
     // path resolution instead of using the supplied state/role/file facts.

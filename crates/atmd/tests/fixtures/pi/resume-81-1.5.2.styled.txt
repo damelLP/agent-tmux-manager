@@ -1,0 +1,6 @@
+Synthetic: stock pi 1.5.2 Editor.render, one reserved cell. Private tmux 3.8; trailing grid padding trimmed.
+─────────────────────────────────────────────────────────────────────────────────
+[m123456] Run atm me; read its memory file; resume open work or report and stop.[7m
+[0m─────────────────────────────────────────────────────────────────────────────────
+/project
+0.0%/272k

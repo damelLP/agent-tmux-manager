@@ -342,3 +342,92 @@ fn same_except_post_ignores_only_post() {
         assert!(!base.same_except_post(&other), "{field} must count");
     }
 }
+
+#[test]
+fn peer_event_codec_is_exact() {
+    let inc = "0123456789abcdef0123456789abcdef";
+    let cases = [
+        ("journal.incarnation_set", json!({"incarnation":inc})),
+        ("peer.bound", json!({"host":"tower-1","incarnation":inc})),
+        (
+            "peer.seats_installed",
+            json!({"incarnation":inc,"version":4127,"entries":[{"name":"same/worker","number":4127}]}),
+        ),
+    ];
+    for (kind, body) in cases {
+        let decoded = OrgEvent::from_parts(kind, &body).unwrap().expect(kind);
+        assert_eq!(decoded.kind(), kind);
+        assert_eq!(decoded.to_body(), body);
+        for invalid in [
+            json!({}),
+            json!(null),
+            json!([inc]),
+            json!({"incarnation":1}),
+        ] {
+            assert!(
+                matches!(
+                    OrgEvent::from_parts(kind, &invalid),
+                    Err(OrgError::Body { .. })
+                ),
+                "{kind} {invalid}"
+            );
+        }
+        for invalid in [
+            inc.to_uppercase(),
+            format!(" {inc}"),
+            inc[..31].into(),
+            "z".repeat(32),
+        ] {
+            let mut bad = body.clone();
+            bad["incarnation"] = json!(invalid);
+            assert!(
+                matches!(OrgEvent::from_parts(kind, &bad), Err(OrgError::Body { .. })),
+                "{kind} {bad}"
+            );
+        }
+    }
+    let kind = "peer.seats_installed";
+    for bad_entries in [
+        json!({}),
+        json!([["same/worker", 4127]]),
+        json!([{"number":4127}]),
+        json!([{"name":"same/worker"}]),
+        json!([{"name":"same/worker","number":"4127"}]),
+        json!([{"name":"same/owner","number":4127}]),
+    ] {
+        let body = json!({"incarnation":inc,"version":4127,"entries":bad_entries});
+        assert!(
+            matches!(
+                OrgEvent::from_parts(kind, &body),
+                Err(OrgError::Body { .. })
+            ),
+            "{body}"
+        );
+    }
+    for body in [
+        json!({"incarnation":inc,"version":"0","entries":[]}),
+        json!({"incarnation":inc,"version":0}),
+        json!([inc, 0, []]),
+    ] {
+        assert!(
+            matches!(
+                OrgEvent::from_parts(kind, &body),
+                Err(OrgError::Body { .. })
+            ),
+            "{body}"
+        );
+    }
+    for body in [
+        json!({"incarnation":inc,"host":"bad host"}),
+        json!({"incarnation":inc}),
+        json!(["tower-1", inc]),
+    ] {
+        assert!(
+            matches!(
+                OrgEvent::from_parts("peer.bound", &body),
+                Err(OrgError::Body { .. })
+            ),
+            "{body}"
+        );
+    }
+}

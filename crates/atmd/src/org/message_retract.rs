@@ -2,9 +2,9 @@
 //!
 //! A message can fail finally (an ack, the owner's give-up, the policy) while
 //! its reference sits unsent in the recipient's editor: Enter was withheld.
-//! Nothing owns that text afterwards, so it reads as a user draft and every
-//! later delivery waits behind it. The scheduler asks this executor, at most
-//! once per message, to clear it with the harness's retract key.
+//! Later mail can wait behind that text. For ordinary inbox references an
+//! ack, replay or uncertain original exit calls for manual inspection, not
+//! a key. A proven current-process paste without Enter can still be retracted.
 //!
 //! Under one Delivery reservation it reads the message, the recipient and its
 //! screen again. The control actor's own capture, just before the key, must
@@ -16,7 +16,7 @@
 
 use super::agent_screen::{AgentScreen, PaneBaseline};
 use super::message_delivery::{guard_allows_input, guard_facts, paste_certainty, GuardedInput};
-use super::message_history::EffectCertainty;
+use super::message_history::{ClosedReference, EffectCertainty};
 use super::messages::{MessageError, MessageRuntime};
 use super::start_line::delivery_line;
 use crate::control::reservation::{
@@ -80,7 +80,17 @@ pub(super) async fn retract(
                 let format = screen.capture_format();
                 let guard = {
                     let baseline = baseline.clone();
-                    move |capture: &PaneCapture| allows(screen, &baseline, &reference, capture)
+                    let history = rt.history.clone();
+                    let evidence = rt.evidence.clone();
+                    let recipient = agent.clone();
+                    move |capture: &PaneCapture| {
+                        allows(screen, &baseline, &reference, capture)
+                            && matches!(
+                                history.closed_reference(&recipient, id),
+                                Ok(Some(ClosedReference::Proven | ClosedReference::StartLine))
+                            )
+                            && matches!(evidence.receipt(id), Ok(None))
+                    }
                 };
                 let sent = r.keys_guarded(&pane, agent, key, format, guard).await;
                 audit(&rt, &pane, id, key, &sent);

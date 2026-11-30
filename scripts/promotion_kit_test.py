@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Sealed promotion contracts; Cargo supplies binaries for real setup tests."""
 import contextlib
+import errno
 import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import subprocess
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -818,6 +821,97 @@ if mode == 'failure':
         self.assertFalse(proc.exists())
         self.assertIsNone(replacement.poll())
 
+    def test_exiting_transition_requires_kernel_exit_and_the_same_identity(self):
+        # The private peer probe observed empty argv with R/1 and PF_EXITING before Z/1.
+        # Supply that first snapshot deterministically; permission denial and exit are real.
+        import atm_promotion
+        real_bytes, real_text, real_poll = Path.read_bytes, Path.read_text, select.poll
+        unqualified = ('not exiting', 'not running', 'two threads', 'invalid flags', 'missing start', 'old fd')
+        for outcome in (*unqualified, 'zombie', 'reaped', 'changed start', 'reused after wait',
+                        'still live', 'wait failed', 'no event', 'HUP only', 'IN plus ERR', 'wrong fd', 'IN plus HUP'):
+            with self.subTest(outcome=outcome):
+                process = self.nondumpable_child()
+                proc = Path('/proc') / str(process.pid)
+                prefix, _, tail = real_text(proc / 'stat').rpartition(')')
+                replacement = prefix + ') Z ' + ' '.join(tail.split()[1:])
+                first = True; waits = []
+
+                def read_bytes(path, *args, **kwargs):
+                    return b'' if path == proc / 'cmdline' else real_bytes(path, *args, **kwargs)
+
+                def read_text(path, *args, **kwargs):
+                    nonlocal first
+                    if path != proc / 'stat':
+                        return real_text(path, *args, **kwargs)
+                    # PID reuse: the numeric path shows a replacement, but the pidfd
+                    # still refers to our reaped child. Even start ticks can coincide.
+                    if not first and outcome in ('old fd', 'reused after wait'):
+                        if outcome == 'reused after wait': process.wait(timeout=30)
+                        return replacement
+                    head, _, tail = real_text(path, *args, **kwargs).rpartition(')'); fields = tail.split()
+                    if first:
+                        first = False
+                        fields[0] = 'S' if outcome == 'not running' else 'R'
+                        if outcome != 'not exiting':
+                            fields[6] = str(int(fields[6]) | 4)
+                        if outcome == 'two threads': fields[17] = '2'
+                        if outcome == 'invalid flags': fields[6] = '-1'
+                        if outcome == 'missing start': fields = fields[:19]
+                        if outcome not in ('still live', 'wait failed'):
+                            process.stdin.close()
+                            if outcome == 'old fd': process.wait(timeout=30)
+                            else: os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                    elif outcome == 'changed start':
+                        fields[19] = str(int(fields[19]) + 1)
+                    return head + ') ' + ' '.join(fields)
+
+                class Wait:
+                    def register(w, fd, mask):
+                        self.assertIn(f'Pid:\t{process.pid}', real_text(Path(f'/proc/self/fdinfo/{fd}')).splitlines())
+                        self.assertEqual(mask, select.POLLIN)
+                        w.fd = fd
+
+                    def poll(w, timeout):
+                        waits.append(timeout)
+                        fd = w.fd
+                        if outcome == 'wait failed': raise ProcessLookupError()
+                        if outcome == 'reaped': process.wait(timeout=30)
+                        events = {'no event': [], 'HUP only': [(fd, select.POLLHUP)],
+                                  'IN plus ERR': [(fd, select.POLLIN | select.POLLERR)],
+                                  'wrong fd': [(fd + 1, select.POLLIN)],
+                                  'IN plus HUP': [(fd, select.POLLIN | select.POLLHUP)]}
+                        if outcome in events: return events[outcome]
+                        poll = real_poll(); poll.register(fd, select.POLLIN)
+                        return poll.poll(timeout)
+
+                with patch.object(select, 'poll', Wait), patch.object(Path, 'read_bytes', read_bytes), \
+                        patch.object(Path, 'read_text', read_text):
+                    if outcome in ('zombie', 'reaped', 'IN plus HUP'):
+                        self.assertIsNone(self.quiescent_child(process))
+                    else:
+                        with self.assertRaisesRegex(atm_promotion.Refused, 'cannot inspect possible ATM process'):
+                            self.quiescent_child(process)
+                self.assertEqual(waits, [] if outcome in unqualified else [1000])
+                if outcome == 'still live': self.assertIsNone(process.poll())
+
+    def test_no_pidfd_support_preserves_absent_and_zombie_proofs_only(self):
+        import atm_promotion
+        def unsupported(pid):
+            raise OSError(errno.ENOSYS, 'pidfd_open unsupported')
+        for api in (SimpleNamespace(), SimpleNamespace(pidfd_open=unsupported)):
+            with self.subTest(api=api):
+                child = self.nondumpable_child()
+                path = Path('/proc') / str(child.pid)
+                head, _, tail = (path / 'stat').read_text().rpartition(')'); fields = tail.split()
+                fields[0] = 'R'; fields[6] = str(int(fields[6]) | 4)
+                with patch.object(atm_promotion, 'os', api):
+                    with patch.object(Path, 'read_text', return_value=head + ') ' + ' '.join(fields)):
+                        self.assertFalse(atm_promotion.proven_exited(path))
+                    child.stdin.close(); os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                    self.assertTrue(atm_promotion.proven_exited(path))
+                    child.wait(timeout=30)
+                    self.assertTrue(atm_promotion.proven_exited(path))
+
     def test_matching_socket_environment_refuses_without_signaling_process(self):
         process = self.child('/bin/cat', self.env)
         self.call(ok=False)
@@ -895,11 +989,17 @@ class PromotionRealSetup(Sealed):
         self.bin = self.root / 'bin'
         self.source = self.root / 'source'
         self.bin.mkdir(); self.source.mkdir()
+        strip = shutil.which('strip', path=self.env['PATH'])
+        self.assertIsNotNone(strip, 'GNU strip (binutils) is required on the sealed PATH for real promotion tests')
         for name in ('atm', 'atmd'):
             binary = os.environ.get('CANDIDATE_TEST_' + name.upper())
             self.assertTrue(binary and Path(binary).is_file(), 'Cargo-built CANDIDATE_TEST_' + name.upper() + ' required')
-            for directory in (self.bin, self.source):
-                shutil.copy2(binary, directory / name)
+            # Strip once into the private fixture; leave Cargo's binaries intact.
+            installed = self.bin / name
+            result = self.command([strip, '--strip-debug', '-o', installed, '--', binary])
+            self.assertEqual(result.returncode, 0, f'strip {name}: {result.stdout}{result.stderr}')
+            shutil.copymode(binary, installed)
+            shutil.copy2(installed, self.source / name)
         # Same build, distinct modes: exercise real setup without a no-op promotion.
         (self.source / 'atm').chmod(0o751)
         for harness in ('.claude', '.codex', '.pi/agent'):
@@ -951,13 +1051,6 @@ class PromotionRealSetup(Sealed):
         self.assertFalse(Path(self.env['ATM_SOCKET']).exists())
         self.assertFalse((self.root / 'state/atmd.pid').exists())
 
-    def test_real_skill_failure_is_not_reported_as_success(self):
-        skills = self.home / '.claude/skills'
-        skills.mkdir(); (skills / '.atm-staging').write_text('block')
-        result = self.call(ok=False)
-        self.assertIn('failed:', result.stdout)
-        self.assertIn('recovery failed', result.stderr)
-
     def test_running_real_installed_daemon_refuses_without_signaling(self):
         endpoint = self.root / 'running.sock'
         env = dict(self.env, ATM_SOCKET=str(endpoint))
@@ -980,6 +1073,27 @@ class PromotionRealSetup(Sealed):
                                   Path(f'/proc/{process.pid}/environ').read_bytes().split(b'\0'))
                     process.terminate()
                     process.wait(timeout=30)
+
+
+class PromotionSetupDiagnostics(Sealed):
+    def test_real_skill_failure_is_not_reported_as_success(self):
+        import atm_promotion
+        binary = os.environ.get('CANDIDATE_TEST_ATM')
+        self.assertTrue(binary and Path(binary).is_file(), 'Cargo-built CANDIDATE_TEST_ATM required')
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'atm').symlink_to(Path(binary).resolve(strict=True))
+        skills = self.home / '.claude/skills'
+        skills.mkdir(parents=True)
+        (skills / '.atm-staging').write_text('block')
+
+        # Real setup exits zero with a diagnostic. Test its interpretation here;
+        # the pair-level tests cover restoration and failed recovery separately.
+        output = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(atm_promotion.Refused, r'atm setup failed \(exit 0\)'):
+                atm_promotion.setup(bin_dir, Path(self.env['ATM_SOCKET']))
+        self.assertIn(f'Installing atm skills to {skills}... failed:', output.getvalue())
 
 
 if __name__ == '__main__':

@@ -162,7 +162,8 @@ fn only_row(body: String) -> ChatState {
     row.message_id = MessageId::new(500);
     row.content.body = body;
     row.content.attachments.clear();
-    row.content.from = "alpha/chief".parse().unwrap();
+    row.content.from =
+        atm_comms::message_types::MessageAuthor::Local("alpha/chief".parse().unwrap());
     row.content.to = Address::Owner;
     row.read_at = None;
     row.status = DeliveryStatus::Delivered;

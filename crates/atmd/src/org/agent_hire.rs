@@ -37,14 +37,16 @@ impl Hiring {
             .iter()
             .any(|dept| dept.enforces(&id.project));
         let incomplete = !directory.problems.is_empty();
-        if !covered && !incomplete {
-            return Ok(None);
-        }
         let state = org.snapshot().await?;
-        let Address::Agent(caller) = caller_address(&state, context)
-            .map_err(|error| AgentError::InvalidParams(error.to_string()))?
-        else {
-            return Ok(None);
+        let caller = match caller_address(&state, context) {
+            Ok(Address::Agent(caller)) => caller,
+            Err(super::messages::MessageError::Refused(reason)) => {
+                return Err(AgentError::Refused(reason))
+            }
+            Err(error) if covered || incomplete => {
+                return Err(AgentError::InvalidParams(error.to_string()))
+            }
+            _ => return Ok(None),
         };
         let warning = incomplete.then(|| {
             let check = if covered {
@@ -156,7 +158,7 @@ impl Hiring {
             .take(128)
             .flat_map(char::escape_default)
             .collect();
-        let events = org.execute(OrgCommand::Decision(DecisionCommand::Request(DecisionRequest {
+        let command = OrgCommand::Decision(DecisionCommand::Request(DecisionRequest {
             requester: Address::Agent(caller),
             kind: DecisionKind::Hire,
             title,
@@ -167,7 +169,8 @@ impl Hiring {
             may_be_undone: true,
             changes_intent: true,
             deadline: None,
-        })), now).await.map_err(|error| match error {
+        }));
+        let events = org.execute_as(command, now, context).await.map_err(|error| match error {
             OrgServiceError::Refused(_) => refuse(&format!("{refusal}; hire request refused: {error}")),
             _ => AgentError::Unavailable(format!("agent {id} was not started; hire request unconfirmed: {error}; check atm decisions list before retrying")),
         })?;

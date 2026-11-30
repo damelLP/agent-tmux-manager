@@ -37,9 +37,17 @@
 pub mod control;
 pub mod discovery;
 pub mod eventlog;
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "../../../tests/support/executable.rs"]
+mod executable_fixture;
 pub mod monitor;
 pub mod notify;
 pub mod org;
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+mod peer_directory;
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+mod peer_transport;
 pub mod project;
 pub mod registry;
 pub mod server;

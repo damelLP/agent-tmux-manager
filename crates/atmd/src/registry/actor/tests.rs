@@ -1654,7 +1654,7 @@ fn drain_events(rx: &mut broadcast::Receiver<SessionEvent>) -> (Vec<String>, Vec
     while let Ok(event) = rx.try_recv() {
         summaries.push(match event {
             SessionEvent::Registered { session_id, .. } => format!("Registered {session_id}"),
-            SessionEvent::Updated { session } => {
+            SessionEvent::Updated { session, .. } => {
                 let summary = format!("Updated {}", session.id);
                 views.push(*session);
                 summary
@@ -4119,7 +4119,7 @@ async fn the_running_actor_serves_commands_while_a_lookup_hangs_then_applies_it(
     gate.release.send(()).unwrap();
     let updated = tokio::time::timeout(GIT_WAIT, async {
         loop {
-            if let SessionEvent::Updated { session } = event_rx.recv().await.unwrap() {
+            if let SessionEvent::Updated { session, .. } = event_rx.recv().await.unwrap() {
                 return session;
             }
         }

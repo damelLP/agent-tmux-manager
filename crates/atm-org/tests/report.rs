@@ -393,6 +393,68 @@ fn paging_and_window_boundaries_do_not_clip_whole_task_numbers() {
     assert!(empty["tasks"].as_array().unwrap().is_empty());
 }
 
+// Break caught: dropping a cancellation at equality, retaining it after the bound,
+// or using creation time to exclude older open work and its unknown cost.
+#[test]
+fn since_keeps_cancellation_at_the_boundary_and_older_open_work() {
+    let mut rows = events(CASES[4].0);
+    // Move Q5's open task ahead of the measured task, replacing an unused adoption.
+    let mut open = rows.pop().unwrap();
+    open.seq = rows[3].seq;
+    open.ts = rows[3].ts;
+    open.body["project_id"] = json!("alpha");
+    rows[3] = open;
+    rows[4].ts = rows[5].ts;
+    rows[4].body["project_id"] = json!("alpha");
+
+    let mut state = OrgState::default();
+    fold(&mut state, &rows[..9]); // Stop after the usage samples, before submission.
+    const CANCELLED_AT: &str = "2026-01-01T00:00:06Z";
+    apply(
+        &mut state,
+        10,
+        CANCELLED_AT,
+        "task.state_changed",
+        json!({"task_id":"t5","state":"cancelled","reason":null,"by":"owner"}),
+    );
+
+    let mut window = json!({"until":"2026-01-01T00:00:10Z"});
+    for (since, ids, cost) in [
+        (
+            CANCELLED_AT,
+            &["t4", "t5"][..],
+            json!({"microdollars":300000}),
+        ),
+        ("2026-01-01T00:00:06.000000001Z", &["t4"][..], Value::Null),
+    ] {
+        window["since"] = json!(since);
+        let got = owner(&state, window.clone());
+        let actual_ids: Vec<_> = got["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["task_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_ids, ids, "task IDs at since {since}");
+        assert_eq!(task(&got, "t4")["state"], "open");
+        if since == CANCELLED_AT {
+            assert_eq!(task(&got, "t5")["state"], "cancelled");
+        }
+        let projects = got["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1, "project rows at since {since}");
+        assert_eq!(projects[0]["project_id"], "alpha");
+        assert_eq!(
+            projects[0].get("cost"),
+            Some(&cost),
+            "cost at since {since}"
+        );
+        assert_eq!(
+            projects[0]["cost_unknown_tasks"], 1,
+            "unknown cost at since {since}"
+        );
+    }
+}
+
 // Break caught: nullable measurements become zeros or metadata replaces frozen metrics.
 #[test]
 fn frozen_metrics_and_latest_source_summary_remain_authoritative() {

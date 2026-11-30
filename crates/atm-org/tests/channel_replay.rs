@@ -33,7 +33,8 @@ fn reference_messages(records: &[history::Record]) -> BTreeMap<MessageId, Messag
                     id,
                     Message {
                         id,
-                        content,
+                        content: content.map_author(atm_org::MessageAuthor::Local),
+                        origin: None,
                         sent_at: ts,
                         status: if owner {
                             DeliveryStatus::Delivered
@@ -176,7 +177,7 @@ fn legacy_logs_index_each_row_once_in_its_direct_channel() {
         for message in state.messages() {
             let content = &message.content;
             assert_eq!(content.post, None, "a legacy log has no wakes");
-            match ChannelId::direct(content.from.clone(), content.to.clone()) {
+            match ChannelId::direct(content.from.local().unwrap().clone(), content.to.clone()) {
                 Some(direct) => {
                     assert_eq!(placed.remove(&message.id), Some(direct));
                     indexed += 1;

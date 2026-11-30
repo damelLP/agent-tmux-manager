@@ -5,7 +5,7 @@ import type { ChannelRow, DecisionId, DecisionRow, Emoji, PostId, PostRow, Metho
 const stamp = (seq:number) => new Date(Date.UTC(2026,0,1,12,0,seq)).toISOString();
 const bytes = (s:string) => new TextEncoder().encode(s).length;
 type Tick = {type:'event';topic:string;kind:string;seq:number;ts:string;body:object};
-type Channel = Omit<ChannelRow,'seen_through'> & {
+type Channel = Omit<ChannelRow,'members'|'seen_through'|'last_post'> & {
   members:{address:string;state:'starting'|'down'|null}[]; member:boolean; project:string|null; lead:string|null;
   last_post:PostId|null; last_activity:string|null; seen_through:PostId|null;
 };
@@ -31,7 +31,7 @@ export function createFake(seed:FakeSeed = {}) {
   const reacted=new Map<PostId,Map<Emoji,Set<string>>>();
   const decisions=new Map<DecisionId,Decision>();
   const agents=new Map<string,Results['agent.list'][number]>();
-  let includeSeatSystem=false;
+  let includeSeatSystem=false, contextProjects:unknown[]|undefined;
   function tick(kind:string,body:object,apply:(seq:number)=>void=()=>{}) {
     const at=++seq;
     apply(at);
@@ -124,8 +124,9 @@ export function createFake(seed:FakeSeed = {}) {
     const cap=(fallback:number)=>Math.min(seed.pageSize ?? Infinity,typeof p.limit === 'number' ? p.limit : fallback);
     switch (method) {
       case 'agent.list': return [...agents.values()];
+      case 'org.tree': return contextProjects&&!Object.keys(p).length?{seq,projects:contextProjects}:fail('refused');
       case 'channel.list': return {seq,channels:[...channels.values()].filter(c=>includeSeatSystem||p.all===true||c.section!=='system'||c.member)
-        .map(c=>({...c,unread:unread(c)}))};
+        .map(c=>({...c,members:c.members.map(m=>({...m,state:agents.get(m.address)?.state??m.state})),unread:unread(c)}))};
       case 'channel.history': {
         if (!c) return fail('unknown_channel');
         if (p.limit!=null && (!Number.isInteger(p.limit) || Number(p.limit)<1 || Number(p.limit)>200)) return fail('invalid_params');
@@ -147,20 +148,23 @@ export function createFake(seed:FakeSeed = {}) {
       }
       case 'channel.post': {
         const files=Array.isArray(p.attachments)?p.attachments:[], key=p.client_key;
-        // Model channel or reply, the two targets emitted by the browser.
-        if (typeof p.body!=='string' || (!p.body&&!files.length) || bytes(p.body)>16_384 || p.to!=null ||
-          (p.channel!=null)===(p.reply_to!=null) || (key!=null && (typeof key!=='string' || !key || bytes(key)>64)) ||
+        if (typeof p.body!=='string' || (!p.body&&!files.length) || bytes(p.body)>16_384 ||
+          [p.channel,p.reply_to,p.to].filter(v=>v!=null).length!==1 || (key!=null && (typeof key!=='string' || !key || bytes(key)>64)) ||
           ('also_in_chat' in p && (p.reply_to==null || typeof p.also_in_chat!=='boolean'))) return fail('invalid_params');
         const known=typeof key==='string'?posts.get(keys.get(key) as PostId):undefined;
         if (known) return receipt(known);
         const parent=p.reply_to!=null?posts.get(p.reply_to as PostId):undefined;
         if (p.reply_to!=null&&!parent) return fail('not_found');
-        const target=channels.get(parent?.channel ?? channel);
+        const to=typeof p.to==='string'?p.to:undefined;
+        if(p.to!=null&&(!to||!agents.has(to))) return fail('not_found');
+        const direct=to?`${to}+owner`:undefined;
+        if(direct&&to&&!channels.has(direct)) addChannel(direct,'direct',[to,'owner']);
+        const target=channels.get(parent?.channel ?? direct ?? channel);
         if (!target) return fail('unknown_channel');
         if (!target.writable) return fail('refused');
         const routing=target.members.some(m=>m.address!=='owner'&&m.address!=='system')?'pending':'none';
         const posted=inject(target.id,p.body,{author:'owner',thread:parent?.thread ?? parent?.id ?? null,routing,attachments:files,
-          kind:typeof p.kind==='string'?p.kind:'note',...(p.also_in_chat===true&&{also_in_chat:true})},typeof key==='string'?key:undefined);
+          kind:typeof p.kind==='string'?p.kind:'note',...(to&&{woke:[to]}),...(p.also_in_chat===true&&{also_in_chat:true})},typeof key==='string'?key:undefined);
         if (!posted) return fail('unknown_channel');
         if(typeof key==='string')keys.set(key,posted.id);
         return receipt(posted);
@@ -248,7 +252,16 @@ export function createFake(seed:FakeSeed = {}) {
     const target=inject(seatSystem,'Fixture seat notice',{author:'system',kind:'question'});
     return {second,cross,seatSystem,target};
   }
-  return {call,inject,ask,reactAs,sidebar,hasActivity:()=>agents.size>0,
+  function directory() {
+    for(const id of ['learning/subject-tutor','demo/subject-tutor','quiet/facilitator',...Array.from({length:97},(_,i)=>`quiet/seat-${i}`)])
+      agents.set(id,{agent_id:id,state:id.startsWith('demo')?'down':'ready',activity:null});
+    addChannel('quiet/facilitator+owner','lead',['quiet/facilitator','owner']);
+    addChannel('demo/subject-tutor+owner','direct',['demo/subject-tutor','owner']);
+    inject('demo/subject-tutor+owner','A real inbound DM',{author:'demo/subject-tutor',woke:['owner']});
+    addChannel('learning','channel',['owner','learning/subject-tutor']);
+  }
+  return {call,inject,ask,reactAs,sidebar,directory,addChannel,hasActivity:()=>agents.size>0,
+    hasContextTree:()=>!!contextProjects,setContextProjects(projects:unknown[]) {contextProjects=projects;},
     setActivity(agent_id:string,activity:Results['agent.list'][number]['activity'],delivered=false) {
       agents.set(agent_id,{agent_id,state:'ready',activity});
       if(delivered) tick('msg.delivered',{to:agent_id});

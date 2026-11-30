@@ -80,7 +80,7 @@ use crate::{
         reservation::{PaneCapture, PaneId},
         service::ControlHandle,
     },
-    eventlog::Envelope,
+    eventlog::{Envelope, OrgSequence},
     registry::RegistryHandle,
     server::methods::{CallContext, MethodError},
 };
@@ -346,6 +346,7 @@ enum Startup {
 struct View {
     state: OrgState,
     cursor: u64,
+    sequence: OrgSequence,
     /// For each recent MessageRead event, how many messages it marked read.
     /// Counted against the state just before that event, so a batch that
     /// repeats already-read IDs counts only its transitions.
@@ -699,7 +700,8 @@ impl Service {
             )
         })?;
         let clock = recorded.is_none().then(ProcessClock::read).flatten();
-        Ok(process_confirmed(&agent, recorded.as_ref(), harness, &rows, clock).is_none())
+        let binding = (&agent).into();
+        Ok(process_confirmed(&binding, recorded.as_ref(), harness, &rows, clock).is_none())
     }
 
     /// Receipts evidence retains, for one recipient or for all. Bounded by
@@ -733,20 +735,46 @@ impl Service {
         budget: Duration,
         work: impl Future<Output = Result<T, MessageError>>,
     ) -> Result<T, MessageError> {
+        self.call_with_replay_timeout(budget, || MessageError::Timeout, work)
+            .await
+    }
+
+    async fn call_with_replay_timeout<T>(
+        &self,
+        budget: Duration,
+        replay_timeout: impl FnOnce() -> MessageError,
+        work: impl Future<Output = Result<T, MessageError>>,
+    ) -> Result<T, MessageError> {
         let _admitted = self
             .requests
             .try_acquire()
             .map_err(|_| MessageError::Unavailable("message service is busy".into()))?;
+        // Track which part spent the budget without restarting its timer.
+        let mut replaying = true;
         tokio::time::timeout(budget, async {
             self.ready().await?;
+            replaying = false;
             work.await
         })
         .await
-        .map_err(|_| MessageError::Timeout)?
+        .map_err(|_| {
+            if replaying {
+                replay_timeout()
+            } else {
+                MessageError::Timeout
+            }
+        })?
     }
 
     /// Submit to the one organisation writer, then wait until the fold loop
     /// has accounted for what it committed, so the caller reads its own write.
+    async fn fold_caller(&self, caller: &CallContext) -> Result<(), MessageError> {
+        if caller.from_pane.is_some() {
+            self.rt.history.folded(self.rt.org.status()?).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn execute(&self, command: OrgCommand) -> Result<Vec<Envelope>, MessageError> {
         self.execute_from(command, None).await
     }
@@ -784,10 +812,10 @@ impl Service {
             MessageError::Internal(format!("{what} at sequence {}: {error}", envelope.seq))
         };
         let mut view = self.view()?;
-        if envelope.seq <= view.cursor {
+        if view.sequence.contains(envelope.seq) && envelope.seq <= view.cursor {
             return Ok(());
         }
-        if view.cursor.checked_add(1) != Some(envelope.seq) {
+        if view.sequence.expected_next(view.cursor) != Some(envelope.seq) {
             return Err(failed("organisation event gap", &view.cursor));
         }
         let event = OrgEvent::from_parts(&envelope.kind, &envelope.body)
@@ -820,6 +848,7 @@ impl Service {
                         view.index(key.source_message_id);
                     }
                 }
+                OrgEvent::PeerMessageReceived(_) => view.index(MessageId::new(envelope.seq)),
                 OrgEvent::MessageDeliveryAttempted { message_id, .. }
                 | OrgEvent::MessageDelivered { message_id, .. }
                 | OrgEvent::MessageDeliveryFailed { message_id, .. } => view.index(*message_id),
@@ -839,9 +868,14 @@ impl Service {
             },
             envelope.ts,
         )?;
-        if let Some(OrgEvent::MessageSent(content)) = &event {
-            if *self.startup.borrow() == Startup::Ready {
-                self.expect(MessageId::new(envelope.seq), content);
+        if matches!(
+            &event,
+            Some(OrgEvent::MessageSent(_) | OrgEvent::PeerMessageReceived(_))
+        ) && *self.startup.borrow() == Startup::Ready
+        {
+            let id = MessageId::new(envelope.seq);
+            if let Some(message) = self.message(id)? {
+                self.expect(id, &message.content);
             }
         }
         if let Some(OrgEvent::MessageDeliveryFailed {
@@ -860,7 +894,11 @@ impl Service {
 
     /// Evidence must know a message's reference before any decision about it:
     /// an unknown ID is unavailable there, never "no receipt".
-    pub(super) fn expect(&self, id: MessageId, content: &MessageContent) {
+    pub(super) fn expect<Author: PartialEq<Address>>(
+        &self,
+        id: MessageId,
+        content: &MessageContent<Author>,
+    ) {
         if !matches!(content.to, Address::Agent(_)) {
             return;
         }
@@ -955,11 +993,18 @@ pub fn spawn_messages(
     startup_high_water: u64,
 ) -> (MessageHandle, JoinHandle<()>) {
     let effects = Effects::production(&runtime);
-    match runtime.org.watch(Vec::new(), 0) {
-        Ok(events) => spawn_service(
+    let watch = runtime.org.journal_sequence().and_then(|sequence| {
+        runtime
+            .org
+            .watch(Vec::new(), 0)
+            .map(|events| (sequence, events))
+    });
+    match watch {
+        Ok((sequence, events)) => spawn_service(
             runtime,
             Events::Watch(Box::new(events)),
             startup_high_water,
+            sequence,
             Some(effects),
         ),
         Err(error) => (
@@ -974,12 +1019,14 @@ fn spawn_service(
     runtime: MessageRuntime,
     events: Events,
     startup_high_water: u64,
+    sequence: OrgSequence,
     effects: Option<Effects>,
 ) -> (MessageHandle, JoinHandle<()>) {
     let board = Board::with_recovery(runtime.history.clone());
     let service = Arc::new(Service {
         rt: runtime,
         view: Mutex::new(View {
+            sequence,
             replayed: Some(BTreeMap::new()),
             ..View::default()
         }),
@@ -1017,7 +1064,86 @@ pub(super) fn spawn_service_for_test(
     startup_high_water: u64,
     effects: Option<Effects>,
 ) -> (MessageHandle, JoinHandle<()>) {
-    spawn_service(runtime, Events::Memory(events), startup_high_water, effects)
+    spawn_service(
+        runtime,
+        Events::Memory(events),
+        startup_high_water,
+        OrgSequence::default(),
+        effects,
+    )
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::org::message_service_tests::{guarded, poll_pending, runtime, utc};
+
+    #[tokio::test(start_paused = true)]
+    async fn journal_message_view_applies_only_real_contiguous_records() {
+        let base = 1_000_000_000;
+        let sequence = OrgSequence::new(base).unwrap();
+        let cancel = CancellationToken::new();
+        let mut rt = runtime(OrgHandle::disabled("in-memory input"), base + 1, &cancel);
+        rt.history =
+            MessageHistoryHandle::with_sequence(sequence, base + 1, utc(), Default::default());
+        let (feed, events) = tokio::sync::broadcast::channel(8);
+        let (handle, task) = spawn_service(rt, Events::Memory(events), base + 1, sequence, None);
+        let Backend::Live(service) = &handle.inner else {
+            panic!("missing live view")
+        };
+        let mut folded = service.folded.subscribe();
+        assert_eq!(service.view().unwrap().cursor, 0);
+        assert_eq!(*folded.borrow(), 0);
+        let mut ready = Box::pin(handle.initialized());
+        poll_pending(ready.as_mut()).await;
+        let unknown = |seq| {
+            Arc::new(Envelope {
+                seq,
+                ts: utc(),
+                kind: "future.event".into(),
+                body: serde_json::Value::Null,
+            })
+        };
+        feed.send(unknown(base)).unwrap();
+        guarded(folded.wait_for(|&seq| seq == base)).await.unwrap();
+        poll_pending(ready.as_mut()).await; // Still short of the captured real head.
+        let note = OrgEvent::MessageSent(MessageContent {
+            delivery_notice: None,
+            from: Address::Owner,
+            to: Address::Owner,
+            kind: MessageKind::Note,
+            body: "first real message".into(),
+            attachments: Vec::new(),
+            task: None,
+            post: None,
+        });
+        let note = Arc::new(Envelope {
+            seq: base + 1,
+            ts: utc(),
+            kind: note.kind().into(),
+            body: note.to_body(),
+        });
+        feed.send(note.clone()).unwrap();
+        guarded(ready).await.unwrap();
+        assert_eq!(*folded.borrow(), base + 1);
+        feed.send(note).unwrap(); // Duplicate is permitted, not reapplied.
+        feed.send(unknown(base + 2)).unwrap();
+        guarded(folded.wait_for(|&seq| seq == base + 2))
+            .await
+            .unwrap();
+        assert_eq!(service.view().unwrap().state.messages().count(), 1);
+        feed.send(unknown(base + 4)).unwrap();
+        guarded(service.stopped()).await;
+        let error = handle.initialized().await.unwrap_err();
+        assert!(
+            error.to_string().contains("organisation event gap"),
+            "{error}"
+        );
+        assert_eq!(service.view().unwrap().cursor, base + 2);
+        assert_eq!(*folded.borrow(), base + 2);
+        cancel.cancel();
+        guarded(task).await.unwrap();
+    }
 }
 
 #[derive(Clone)]
@@ -1112,6 +1238,7 @@ impl MessageHandle {
                         "system is not a message recipient or inbox".into(),
                     ));
                 }
+                service.fold_caller(&caller).await?;
                 let from = caller_address(&service.view()?.state, &caller)?;
                 if let Address::Agent(id) = &p.to {
                     // Admission must include lifecycle changes committed since startup.
@@ -1132,7 +1259,7 @@ impl MessageHandle {
                     task: p.task,
                     post: None,
                 };
-                let committed = service.execute(OrgCommand::SendMessage(content)).await?;
+                let committed = service.execute_from(OrgCommand::SendMessage(content), caller.from_pane.map(|p| p.0)).await?;
                 let sent = committed.first().ok_or_else(|| {
                     MessageError::Internal("message send committed no event".into())
                 })?;
@@ -1150,8 +1277,13 @@ impl MessageHandle {
         caller: CallContext,
     ) -> Result<InboxResult, MessageError> {
         let service = self.live()?;
+        let replay_timeout = || {
+            MessageError::Unavailable(
+                "inbox is still starting: replay has not finished; retry this read".into(),
+            )
+        };
         service
-            .call(ORDINARY_BUDGET, async {
+            .call_with_replay_timeout(ORDINARY_BUDGET, replay_timeout, async {
                 let now = service.rt.clock.now()?;
                 // History owns FIFO progress; committed recipient facts come
                 // from the same snapshot that supplies reporting admission.
@@ -1160,6 +1292,7 @@ impl MessageHandle {
                         .and_then(|snapshot| snapshot.blocked_by),
                     ..service.board.progress(message.id)
                 };
+                service.fold_caller(&caller).await?;
                 let (state, caller, recipient) = {
                     let view = service.view()?;
                     let who = caller_address(&view.state, &caller)?;
@@ -1197,12 +1330,16 @@ impl MessageHandle {
         let service = self.live()?;
         service
             .call(ORDINARY_BUDGET, async {
+                service.fold_caller(&caller).await?;
                 let who = caller_address(&service.view()?.state, &caller)?;
                 let committed = service
-                    .execute(OrgCommand::ReadMessages {
-                        who,
-                        message_ids: p.ids,
-                    })
+                    .execute_from(
+                        OrgCommand::ReadMessages {
+                            who,
+                            message_ids: p.ids,
+                        },
+                        caller.from_pane.map(|p| p.0),
+                    )
                     .await?;
                 let view = service.view()?;
                 let mut count = 0;
@@ -1269,6 +1406,7 @@ impl MessageHandle {
         let service = self.live()?;
         service
             .call(MESSAGE_RESOLUTION_BUDGET, async {
+                service.fold_caller(&caller).await?;
                 let (reply, answer) = oneshot::channel();
                 let line = {
                     let view = service.view()?;
@@ -1302,6 +1440,7 @@ impl MessageHandle {
                         kind,
                         id,
                         relayed,
+                        caller_pane: caller.from_pane.map(|p| p.0),
                         reply,
                     };
                     service.board.resolve(recipient.clone(), resolution)?;

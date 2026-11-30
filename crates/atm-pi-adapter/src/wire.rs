@@ -78,9 +78,9 @@ pub struct RawPiEvent {
     #[serde(default, deserialize_with = "deserialize_optional_stringish")]
     pub tmux_pane: Option<String>,
     /// pi's current model when the event fired, as pi-atm snapshots it
-    /// (`{id, provider, contextWindow}` from `ctx.model`). Older pi-atm
-    /// never sent it. Not `payload.model`, which is model_select's new
-    /// model.
+    /// (`{id, provider, contextWindow, thinkingLevel}`). Older forwarders
+    /// may omit thinking or the whole snapshot. Not `payload.model`, which
+    /// is model_select's new model, without the effective thinking level.
     #[serde(
         rename = "model",
         default,
@@ -169,6 +169,22 @@ pub struct PiPayload {
     #[serde(default)]
     pub needs_user_input: Option<bool>,
 
+    // === Final settlement (agent_settled, pi-atm 0.6.1+) ===
+    /// `stopReason` of the run's last assistant reply.
+    #[serde(
+        rename = "stopReason",
+        default,
+        deserialize_with = "deserialize_optional_stringish"
+    )]
+    pub stop_reason: Option<String>,
+    /// pi-atm's class for an `error` stop; never the provider's text.
+    #[serde(
+        rename = "errorClass",
+        default,
+        deserialize_with = "deserialize_optional_stringish"
+    )]
+    pub error_class: Option<String>,
+
     // === Synthetic atm events (atm_needs_input_open/resolved) ===
     /// Final wrapped-select closure's measured idle state. Only resolved
     /// dialogs consume this field; input remains a single PromptSubmit.
@@ -193,6 +209,67 @@ pub struct PiModel {
     pub provider: Option<String>,
     /// `contextWindow`, in tokens.
     pub context_window: Option<u32>,
+    /// `thinkingLevel`, from the forwarder's live snapshot (not model metadata).
+    pub thinking_level: Option<String>,
+}
+
+impl RawPiEvent {
+    /// Complete live model facts. Do not infer thinking from the role or
+    /// context size from pi's optional model-selection payload.
+    #[must_use]
+    pub fn live_model(&self) -> Option<(&str, &str, u32, &str)> {
+        if matches!(
+            self.event,
+            PiEventType::SessionShutdown | PiEventType::Other(_)
+        ) {
+            return None;
+        }
+        let model = self.current_model.as_ref()?;
+        let provider = model.provider.as_deref().filter(|s| !s.is_empty())?;
+        let thinking = model.thinking_level.as_deref().filter(|s| !s.is_empty())?;
+        let window = model.context_window.filter(|window| *window > 0)?;
+        (!model.id.is_empty()).then_some((model.id.as_str(), provider, window, thinking))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pi_frame_live_model_reads_id_provider_window_and_thinking() {
+    // Captured: pi 1.6.1, 2026-11-29, sealed private tmux with fakep;
+    // reduced to the same fields as the forwarder's frames.
+    let capture = include_str!("../tests/fixtures/pi_live_model_events_1.6.1.jsonl");
+    let models: Vec<_> = capture
+        .lines()
+        .map(|line| {
+            let raw: RawPiEvent = serde_json::from_str(line).unwrap();
+            let (id, provider, window, thinking) = raw.live_model().unwrap();
+            (
+                id.to_owned(),
+                provider.to_owned(),
+                window,
+                thinking.to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            ("alpha-1".into(), "fakep".into(), 111_000, "medium".into()),
+            ("gamma-3".into(), "fakep".into(), 333_000, "medium".into()),
+            ("gamma-3".into(), "fakep".into(), 333_000, "high".into()),
+        ]
+    );
+
+    // Synthetic: legacy forwarder does not report thinking; its ordinary
+    // model metadata still works but is insufficient to prove a live switch.
+    let old: RawPiEvent = serde_json::from_str(
+        r#"{
+        "event":"session_start","model":{"id":"probe","provider":"fakep","contextWindow":8192}
+    }"#,
+    )
+    .unwrap();
+    assert!(old.current_model.is_some());
+    assert_eq!(old.live_model(), None);
 }
 
 fn deserialize_optional_stringish<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -221,10 +298,14 @@ where
             .get("contextWindow")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok());
+        let thinking_level = value
+            .get_mut("thinkingLevel")
+            .and_then(|v| v.as_str().map(str::to_owned));
         string_from_value(value).map(|id| PiModel {
             id,
             provider,
             context_window,
+            thinking_level,
         })
     }))
 }
@@ -491,6 +572,7 @@ mod tests {
                 id: "claude-sonnet-4-6".into(),
                 provider: None,
                 context_window: None,
+                thinking_level: None,
             })
         );
     }
@@ -527,6 +609,7 @@ mod tests {
                 id: "gpt-5.5".into(),
                 provider: None,
                 context_window: None,
+                thinking_level: None,
             })
         );
     }
@@ -548,6 +631,7 @@ mod tests {
                 id: "fake-b".into(),
                 provider: Some("atmfake".into()),
                 context_window: Some(32_000),
+                thinking_level: None,
             })
         );
 

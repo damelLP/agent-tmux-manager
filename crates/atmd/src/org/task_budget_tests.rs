@@ -105,6 +105,34 @@ async fn overrule_deadline(registry_ready: bool) {
         "no later task event may repair the missing overrule wake");
 }
 
+// Break caught: a due, permanently unwritable budget alert rearms its retry.
+#[tokio::test]
+async fn terminal_prefix_budget_alert_does_not_arm_a_retry() {
+    if crate::eventlog::test_support::isolated(
+        "org::task_reminder::tests::terminal_prefix_budget_alert_does_not_arm_a_retry",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("log/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("9007199254740991.jsonl"), []).unwrap();
+    let cancel = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+    let made = org.execute(OrgCommand::Task(TaskCommand::Create(TaskCreated {
+        project_id: None, title: "Last task".into(), kind: TaskKind::Work,
+        creator: Address::Owner, parent: None, judges: None, measure: TaskMeasure::Owner,
+        budget: Some(atm_org::TaskBudget { cost: None, turns: None, deadline: Some(at(30)) }),
+        files: vec![], rests_on: None,
+    })), at(0)).await.unwrap();
+    assert_eq!(made[0].seq, 9_007_199_254_740_991);
+    assert_eq!(budget_wake(&org, &|| at(29)).await, Some(at(30)));
+    assert_eq!(budget_wake(&org, &|| at(30)).await, None, "terminal budget pass rearmed a retry");
+    assert_eq!(org.status().unwrap(), made[0].seq);
+    assert_eq!(org.snapshot().await.unwrap().messages().count(), 0);
+    cancel.cancel();
+}
+
 // Break caught: deadlines depend on a registry turn end instead of their timer.
 #[tokio::test(start_paused = true)]
 async fn budget_deadline_wakes_without_a_registry_turn() {
@@ -267,15 +295,44 @@ async fn budget_lost_enqueue_reply_is_resnapshotted_before_retry() {
                     }
                     if let Ok(state) = actor.snapshot().await { let _ = reply.send(state); }
                 },
+                request @ (super::super::Request::AccountingAck(_)
+                    | super::super::Request::QueueSave(..)
+                    | super::super::Request::RouteEntries(_)
+                    | super::super::Request::FindRegistration(..)
+                    | super::super::Request::RecipientAt(..)
+                    | super::super::Request::HealthyFence(_)
+                    | super::super::Request::NoticeBatch { .. }) => {
+                    actor.requests.send(request).await.unwrap();
+                },
                 super::super::Request::SnapshotAt(reply) => {
                     let _ = reply.send(actor.snapshot_at().await);
+                },
+                super::super::Request::PaneAdmissions(reply) => {
+                    if let Ok(panes) = actor.pane_admissions().await { let _ = reply.send(panes); }
+                },
+                super::super::Request::ReleaseServers(reply) => {
+                    if let Ok(servers) = actor.release_servers().await { let _ = reply.send(servers); }
+                },
+                #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                request @ (super::super::Request::PeerDiagnostic(..)
+                | super::super::Request::OwnPeerSeats(..)
+                | super::super::Request::PeerHello(..)) => {
+                    actor.requests.send(request).await.unwrap();
+                },
+                #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                super::super::Request::PeerSeat(pane, id, reply) => {
+                    if let Ok(seat) = actor.peer_seat(pane, id).await { let _ = reply.send(seat); }
+                }
+                #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                super::super::Request::ReceivePeer(note, reply) => {
+                    let _ = reply.send(actor.receive_peer(note).await);
                 },
                 super::super::Request::ReportSnapshot(reply) => {
                     if let Ok(snapshot) = actor.report_snapshot().await { let _ = reply.send(snapshot); }
                 },
-                super::super::Request::Execute { command, now, caller_pane, reply } => {
+                super::super::Request::Execute { command, now, caller_pane, stamp_notices, reply } => {
                     let lose = held_reply.is_none() && matches!(command.as_ref(), OrgCommand::SendMessage(_));
-                    let result = actor.execute_receipt(*command, now, caller_pane).await;
+                    let result = actor.execute_receipt(*command, now, caller_pane, stamp_notices).await;
                     if lose { held_reply = Some(reply); } else { let _ = reply.send(result); }
                 },
             }

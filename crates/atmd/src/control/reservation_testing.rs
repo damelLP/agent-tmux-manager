@@ -122,6 +122,7 @@ const END: &str = "ATM-END\t#{pane_id}";
 enum ReadKind {
     Metadata,
     Tag,
+    ReleaseServer,
     Frame(CaptureFormat),
     Compound(CaptureFormat),
 }
@@ -198,6 +199,21 @@ impl ScriptedTmuxClient {
     /// A separate prior inspection is not reused as permission to mutate.
     pub fn script_tag_check(&self, inspection: &PaneInspection) -> Result<(), TmuxError> {
         self.script_inspect(&pane_id(&inspection.pane.pane_id)?, Some(inspection))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_release_server(
+        &self,
+        pane: &PaneId,
+        output: &str,
+    ) -> Result<(), TmuxError> {
+        self.push(
+            pane.clone(),
+            vec![Read {
+                kind: ReadKind::ReleaseServer,
+                output: output.into(),
+            }],
+        )
     }
 
     /// Queue one read-only observation through ControlHandle, with the same
@@ -421,6 +437,10 @@ fn requested_read(subcommand: &str, args: &[&str]) -> Result<(PaneId, ReadKind),
         ("show-options", ["-p", "-q", "-v", "-t", pane, "@atm-agent"]) => {
             Ok((pane_id(pane)?, ReadKind::Tag))
         }
+        (
+            "display-message",
+            ["-p", "-t", pane, "#{pane_id}\t#{pane_pid}\t#{pid}\t#{start_time}"],
+        ) => Ok((pane_id(pane)?, ReadKind::ReleaseServer)),
         ("display-message", ["-p", "-t", pane, ..]) => {
             let pane_id = pane_id(pane)?;
             for metadata in [FORMAT, LEGACY_FORMAT] {

@@ -462,7 +462,7 @@ fn read_parent_pid(pid: u32) -> Option<u32> {
 
 /// Collects ancestor PIDs (nearest first), stopping at init or after
 /// `MAX_ANCESTOR_WALK` hops.
-fn collect_ancestor_pids(pid: u32) -> Vec<u32> {
+pub(crate) fn collect_ancestor_pids(pid: u32) -> Vec<u32> {
     let mut ancestors = Vec::new();
     let mut current = pid;
     for _ in 0..MAX_ANCESTOR_WALK {
@@ -751,6 +751,7 @@ fn find_active_transcript(project_dir: &Path, max_age_secs: u64) -> Option<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executable_fixture::{self, wait_for_writer};
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -1528,18 +1529,6 @@ mod tests {
         assert!(!matched.matched_via_exe);
     }
 
-    async fn wait_for_copy(
-        child: &mut tokio::process::Child,
-        guard: Duration,
-    ) -> std::process::ExitStatus {
-        let status = tokio::time::timeout(guard, child.wait()).await;
-        if !matches!(&status, Ok(Ok(_))) {
-            // kill().await also waits: reap before unwinding drops this runtime.
-            child.kill().await.expect("kill and reap copy child");
-        }
-        status.expect("copy timed out").expect("copy wait failed")
-    }
-
     #[test]
     fn isolated_copy_timeout_reaps_before_unwinding() {
         use std::future::{poll_fn, Future};
@@ -1567,7 +1556,7 @@ mod tests {
                                 .kill_on_drop(true)
                                 .spawn()
                                 .unwrap();
-                        wait_for_copy(&mut child, Duration::from_secs(60)).await
+                        wait_for_writer(&mut child, Duration::from_secs(60)).await
                     })
             })
             .join()
@@ -1624,7 +1613,7 @@ mod tests {
                     }
                     // Force cancellation only after the real copy is Pending;
                     // this is not a delay or a readiness timeout. I/O is unpaused.
-                    wait_for_copy(&mut child, Duration::ZERO).await;
+                    wait_for_writer(&mut child, Duration::ZERO).await;
                 })
         });
         let (pid, exited) = receive.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -1657,7 +1646,10 @@ mod tests {
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("");
-        assert!(text.contains("copy timed out"), "unexpected panic: {text}");
+        assert!(
+            text.contains("fixture writer timed out"),
+            "unexpected panic: {text}"
+        );
         assert_eq!(
             reaped, -1,
             "copy child {pid} remained unreaped after timeout/runtime drop; reaped status={status}"
@@ -1669,27 +1661,7 @@ mod tests {
     fn detection_records_exe_match() {
         let dir = TempDir::new().unwrap();
         // Copy the real file: a symlink would leave exe pointing to /bin/sh.
-        let destination = dir.path().join("claude");
-        // Only the isolated copier opens the executable for writing. Its exit
-        // fences every writer fd before another libtest thread can spawn it.
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let mut child = tokio::process::Command::new("/bin/cp")
-                        .arg("/bin/sh")
-                        .arg(destination)
-                        .kill_on_drop(true)
-                        .spawn()
-                        .unwrap();
-                    let status = wait_for_copy(&mut child, Duration::from_secs(60)).await;
-                    assert!(status.success());
-                });
-        })
-        .join()
-        .unwrap();
+        executable_fixture::copy("/bin/sh", &dir.path().join("claude"));
         let native = StandIn::start("claude", dir);
         let matched = detect_agent_process(native.pid()).expect("stand-in matches via exe");
         assert_eq!(matched.process.harness, Harness::ClaudeCode);

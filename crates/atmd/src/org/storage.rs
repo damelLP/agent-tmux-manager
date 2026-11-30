@@ -5,22 +5,27 @@ use std::{path::PathBuf, time::Duration};
 use atm_org::{OrgState, ReplayStats};
 use tokio::sync::oneshot;
 
-use crate::eventlog::{read_from, EventLog, Stream};
+use crate::eventlog::{read_from, EventLog, OrgSequence, Stream};
 
 pub(super) struct Ready {
     pub log: EventLog,
     pub state: OrgState,
     pub seq: u64,
+    pub sequence: OrgSequence,
 }
 
 pub(super) async fn open(state_dir: PathBuf) -> Result<Ready, String> {
     detached_open(super::DEADLINE, move || {
-        let log = EventLog::open(&state_dir, Stream::Events).map_err(|e| e.to_string())?;
+        let (log, sequence, planned_next) =
+            EventLog::open_organization(&state_dir).map_err(|e| e.to_string())?;
         let mut state = OrgState::default();
         let mut stats = ReplayStats::default();
         let mut seq = 0;
         for record in read_from(&state_dir, Stream::Events, 0) {
             let record = record.map_err(|e| e.to_string())?;
+            if sequence.expected_next(seq) != Some(record.seq) {
+                return Err(format!("organisation event gap at sequence {}: {seq}", record.seq));
+            }
             stats
                 .apply_parts(
                     &mut state,
@@ -32,13 +37,17 @@ pub(super) async fn open(state_dir: PathBuf) -> Result<Ready, String> {
                 .map_err(|e| format!("events replay at sequence {}: {e}", record.seq))?;
             seq = record.seq;
         }
+        let expected_next = sequence.expected_next(seq);
+        if planned_next != expected_next {
+            return Err(format!("organisation journal next sequence {planned_next:?} does not match {expected_next:?} after {seq}"));
+        }
         tracing::info!(
             applied = stats.applied,
             skipped_unknown = stats.skipped_unknown,
             seq,
             "Organisation replay complete"
         );
-        Ok(Ready { log, state, seq })
+        Ok(Ready { log, state, seq, sequence })
     })
     .await
 }
@@ -67,6 +76,7 @@ pub(super) async fn detached_open<T: Send + 'static>(
 #[derive(Clone, Debug)]
 pub(super) struct Reader {
     requests: tokio::sync::mpsc::Sender<ReadRequest>,
+    pub sequence: OrgSequence,
 }
 
 struct ReadRequest {
@@ -83,11 +93,19 @@ pub(super) struct Page {
 }
 
 impl Reader {
+    #[cfg(test)]
     pub fn start(state_dir: PathBuf) -> Result<Self, String> {
-        Self::spawn(move |after, fence, topics| read_page(&state_dir, after, fence, topics))
+        Self::start_with_sequence(state_dir, OrgSequence::default())
+    }
+
+    pub fn start_with_sequence(state_dir: PathBuf, sequence: OrgSequence) -> Result<Self, String> {
+        Self::spawn(sequence, move |after, fence, topics| {
+            read_page(&state_dir, sequence, after, fence, topics)
+        })
     }
 
     fn spawn(
+        sequence: OrgSequence,
         mut read: impl FnMut(u64, u64, &[String]) -> Result<Page, super::OrgServiceError>
             + Send
             + 'static,
@@ -103,7 +121,7 @@ impl Reader {
                 }
             })
             .map_err(|e| format!("cannot start log reader: {e}"))?;
-        Ok(Self { requests })
+        Ok(Self { requests, sequence })
     }
 
     // Use the same request/response path without a filesystem thread that
@@ -120,7 +138,10 @@ impl Reader {
                 let _ = job.reply.send(read(job.after, job.fence, &job.topics));
             }
         });
-        Self { requests }
+        Self {
+            requests,
+            sequence: OrgSequence::default(),
+        }
     }
 
     pub async fn page(
@@ -147,10 +168,12 @@ impl Reader {
 
 fn read_page(
     state_dir: &std::path::Path,
+    sequence: OrgSequence,
     after: u64,
     fence: u64,
     topics: &[String],
 ) -> Result<Page, super::OrgServiceError> {
+    let after = sequence.scan_cursor(after);
     let mut page = Page {
         records: Vec::new(),
         scanned: after,
@@ -169,9 +192,11 @@ fn read_page(
                 ))
             })?
             .map_err(|e| super::OrgServiceError::Unavailable(e.to_string()))?;
-        if record.seq > fence {
+        let expected = sequence.expected_next(page.scanned);
+        if expected != Some(record.seq) {
             return Err(super::OrgServiceError::Unavailable(format!(
-                "missing committed sequence {fence}"
+                "missing committed sequence {expected:?} (found {})",
+                record.seq
             )));
         }
         if super::watch::matches(topics, &record.kind) {
@@ -212,7 +237,7 @@ mod tests {
         let (entered, entry) = oneshot::channel();
         let mut entered = Some(entered);
         let (release, gate) = std::sync::mpsc::channel();
-        let reader = Reader::spawn(move |after, _, _| {
+        let reader = Reader::spawn(OrgSequence::default(), move |after, _, _| {
             count.fetch_add(1, Ordering::SeqCst);
             if let Some(entered) = entered.take() {
                 let _ = entered.send(());
@@ -266,7 +291,7 @@ mod tests {
                 .unwrap();
             let (entered, entry) = oneshot::channel();
             let mut entered = Some(entered);
-            let reader = Reader::spawn(move |_, _, _| {
+            let reader = Reader::spawn(OrgSequence::default(), move |_, _, _| {
                 if let Some(entered) = entered.take() {
                     let _ = entered.send(());
                 }
@@ -307,8 +332,68 @@ mod tests {
         ),
         )
         .unwrap();
-        assert_eq!(read_page(dir.path(), 0, 1, &[]).unwrap().records.len(), 1);
-        assert!(read_page(dir.path(), 0, 2, &[]).is_err());
+        let sequence = OrgSequence::default();
+        assert_eq!(
+            read_page(dir.path(), sequence, 0, 1, &[])
+                .unwrap()
+                .records
+                .len(),
+            1
+        );
+        assert!(read_page(dir.path(), sequence, 0, 2, &[]).is_err());
+    }
+
+    #[test]
+    fn declared_origin_pages_advance_without_matches_and_keep_byte_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = 1_000_000_000;
+        let sequence = OrgSequence::new(base).unwrap();
+        let events = dir.path().join("log/events");
+        let marker = events.join(format!("{base:08}.jsonl"));
+        std::fs::create_dir_all(&events).unwrap();
+        let body = "x".repeat(super::super::watch::TAIL_BYTES / 2);
+        let mut records = String::new();
+        for n in 0..260 {
+            let (kind, data) = if n >= 258 {
+                ("match", body.as_str())
+            } else {
+                ("skip", "")
+            };
+            records.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "seq": base+n, "ts": "2023-11-14T22:13:20Z", "kind": kind, "body": data
+                })
+            ));
+        }
+        std::fs::write(&marker, &records).unwrap();
+        let fence = base + 259;
+        let topics = [String::from("match")];
+        let error = read_page(dir.path(), sequence, fence, fence + 1, &topics).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ended before committed sequence"));
+        records.push_str("corrupt data past fence\n");
+        std::fs::write(&marker, records).unwrap();
+        let first = read_page(dir.path(), sequence, 0, fence, &topics).unwrap();
+        assert_eq!(first.scanned, base + 255);
+        assert!(first.records.is_empty());
+        let second = read_page(dir.path(), sequence, first.scanned, fence, &topics).unwrap();
+        assert_eq!(second.scanned, base + 258);
+        assert_eq!(
+            second.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [base + 258]
+        );
+        let last = read_page(dir.path(), sequence, second.scanned, fence, &topics).unwrap();
+        assert_eq!(last.scanned, fence);
+        assert_eq!(
+            last.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [fence]
+        );
+        assert!(read_page(dir.path(), sequence, fence + 1, fence, &topics)
+            .unwrap()
+            .records
+            .is_empty());
     }
 
     // If this used spawn_blocking, dropping the runtime would wait for release.

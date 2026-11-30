@@ -111,6 +111,16 @@ fn extract_context_usage(messages: Option<&Value>) -> (Option<u64>, Option<f64>)
     (None, None)
 }
 
+/// How a settled run's last reply ended, as pi-atm 0.6.1+ reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStop {
+    /// The reply finished; a retry pi recovered from ends here too.
+    Completed,
+    /// The reply died on a provider error of this class: `content_flag`,
+    /// `limit`, `transient` or `other`. Never text from the wire.
+    Error(&'static str),
+}
+
 impl RawPiEvent {
     /// Cumulative accounting only; the legacy context-message fallback is one
     /// request's cost, not a session total. Leave cockpit compatibility intact.
@@ -122,6 +132,33 @@ impl RawPiEvent {
             event @ LifecycleEvent::ContextUpdate { .. } => Some(event),
             _ => None,
         }
+    }
+
+    /// How the run this `agent_settled` closes ended. `None` for any other
+    /// event, for pi-atm before 0.6.1 (no `stopReason`), for an aborted run
+    /// (the operator's own stop), and for any reason this adapter does not
+    /// know: only pi's finished replies (`stop`, `length`, `toolUse`) are
+    /// evidence of a clean stop.
+    ///
+    /// Captured: pi 1.5.2, 2026-11-25, sealed private-tmux TUI, loopback fake
+    /// provider, pi-atm socket tap (`tests/turn_stop.rs`). pi settles once
+    /// per run, after its own retries, so a recovered retry is `Completed`.
+    /// The `limit` class is not checked against a real provider limit message.
+    #[must_use]
+    pub fn turn_stop(&self) -> Option<TurnStop> {
+        if self.event != PiEventType::AgentSettled {
+            return None;
+        }
+        Some(match self.payload.stop_reason.as_deref()? {
+            "error" => TurnStop::Error(match self.payload.error_class.as_deref() {
+                Some("content_flag") => "content_flag",
+                Some("limit") => "limit",
+                Some("transient") => "transient",
+                _ => "other",
+            }),
+            "stop" | "length" | "toolUse" => TurnStop::Completed,
+            _ => return None,
+        })
     }
 
     /// Complete translation: the original event, then any derived metadata.
@@ -336,6 +373,7 @@ impl RawPiEvent {
             | PiEventType::SessionTree
             | PiEventType::ResourcesDiscover
             | PiEventType::UserBash
+            | PiEventType::ThinkingLevelSelect // A live-model observation, not activity.
             | PiEventType::Other(_) => return None,
         })
     }
@@ -1127,6 +1165,7 @@ mod tests {
                     id: "gpt-5.5".into(),
                     provider: Some("openai-codex".into()),
                     context_window: None,
+                    thinking_level: None,
                 }),
                 ..Default::default()
             },

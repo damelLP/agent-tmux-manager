@@ -4,6 +4,11 @@
 #[allow(dead_code)]
 #[path = "support/message_delivery.rs"]
 mod delivery_support;
+#[cfg(not(target_os = "linux"))]
+#[path = "support/executable.rs"]
+mod executable;
+#[cfg(target_os = "linux")]
+use stand_in::control_support::role::executable_fixture as executable;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "support/agent_lifecycle.rs"]
@@ -38,18 +43,15 @@ fn resolved() -> Value {
     json!({"decision":decision,"changed":true})
 }
 fn command(dir: &Path, args: &[&str]) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for sub in ["home", "bin", "state", "tmux", "config"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for name in ["atmd", "tmux"] {
-        let path = dir.join("bin").join(name);
-        std::fs::write(
-            &path,
+        executable::write(
+            &dir.join("bin").join(name),
             "#!/bin/sh\nprintf fallback >> \"$ATM_DECIDE_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atm"));
     cmd.env_clear()

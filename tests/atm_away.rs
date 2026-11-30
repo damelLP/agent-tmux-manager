@@ -1,6 +1,10 @@
 //! `atm away` and `atm back`: arguments, exact output and the one private RPC
 //! each makes. A fake peer answers; no daemon, harness or fallback runs.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/executable.rs"]
+mod executable;
+
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -18,19 +22,16 @@ use tokio::{
 };
 
 fn command(dir: &Path, args: &[&str]) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for sub in ["home", "bin", "state", "tmux", "config"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     // Anything the CLI started instead of asking the peer would leave a mark.
     for name in ["atmd", "tmux"] {
-        let path = dir.join("bin").join(name);
-        std::fs::write(
-            &path,
+        executable::write(
+            &dir.join("bin").join(name),
             "#!/bin/sh\nprintf fallback >> \"$ATM_AWAY_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atm"));
     cmd.env_clear()

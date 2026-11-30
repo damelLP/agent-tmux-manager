@@ -680,6 +680,7 @@ async fn failed_append_has_no_notification() {
         health: status,
         committed,
         reads: Some(watch::ReadAccess {
+            notice_attempts: Default::default(),
             reader: storage::Reader::start(dir.path().into()).unwrap(),
         }),
     };

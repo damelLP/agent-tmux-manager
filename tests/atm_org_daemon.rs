@@ -2,9 +2,13 @@
 //! Readiness is the daemon's listening event; no sleeps or polling deadlines.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/executable.rs"]
+mod executable;
+
 use atm_org::OrgEvent;
 use serde_json::{json, Value};
-use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -93,6 +97,19 @@ async fn cli(root: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+async fn department_json_views(root: &Path) -> [Value; 2] {
+    let mut views = [Value::Null, Value::Null];
+    for (view, verb) in views.iter_mut().zip(["org", "report"]) {
+        let output = cli(root, &[verb, "--format", "json"]).await;
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{verb}: {output:?}"
+        );
+        *view = serde_json::from_slice(&output.stdout).unwrap();
+    }
+    views
+}
+
 // Break caught: real daemon registration/startup differs from the injected
 // router, CLI loses raw seq/data, or text joins locally/omits broken/down work.
 #[tokio::test]
@@ -102,13 +119,11 @@ async fn org_real_daemon_and_cli_json_text_smoke() {
     for sub in ["home", "bin", "state", "s", "xdg", "config", "tmp", "tmux"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();
     }
-    let tmux = root.join("bin/tmux");
-    std::fs::write(
-        &tmux,
+    executable::write(
+        &root.join("bin/tmux"),
         "#!/bin/sh\n# No model harness or tmux server is reachable from this fixture.\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(tmux, std::fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let seed_seq = seed(root);
     let mut command = Command::new(env!("CARGO_BIN_EXE_atmd"));
     isolated(&mut command, root);
@@ -183,8 +198,23 @@ async fn org_real_daemon_and_cli_json_text_smoke() {
     std::fs::write(&file, content).unwrap();
     let department_json = cli(root, &["org", "--format", "json"]).await;
     let department_text = cli(root, &["org"]).await;
-    std::fs::write(file, content.replace("Tools", "Updated Tools")).unwrap();
+    std::fs::write(&file, content.replace("Tools", "Updated Tools")).unwrap();
     let updated_json = cli(root, &["org", "--format", "json"]).await;
+
+    // Break caught: either CLI keeps a stale scan across atomic repair or unlink.
+    // Drop the roster so background seat reconciliation cannot change the neighbor row.
+    std::fs::write(&file, "title='Healthy neighbor'\nprojects=['alpha']\n").unwrap();
+    let bad = departments.join("bad.toml");
+    std::fs::write(&bad, "title='Broken'\nprojects=['alpha']\nkey = !\n").unwrap();
+    let [malformed_org, malformed_report] = department_json_views(root).await;
+
+    let replacement = departments.join("bad.new");
+    std::fs::write(&replacement, "title='Repaired'\nprojects=['alpha']\n").unwrap();
+    std::fs::rename(&replacement, &bad).unwrap();
+    let [repaired_org, repaired_report] = department_json_views(root).await;
+
+    std::fs::remove_file(&bad).unwrap();
+    let [removed_org, removed_report] = department_json_views(root).await;
 
     // Verify ownership before asking the private binary to signal its PID file.
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
@@ -239,5 +269,57 @@ async fn org_real_daemon_and_cli_json_text_smoke() {
     let text = String::from_utf8(department_text.stdout).unwrap();
     assert!(text.contains("Departments:\n  Tools (tools)\n"), "{text}");
     assert!(text.contains("No department: beta, gamma\n"));
-    println!("private real-atmd/built-atm smoke: base view, fresh department config, JSON and text; listening-event readiness and confirmed process exit");
+    let problems = malformed_org["department_problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{malformed_org}");
+    assert!(
+        problems[0].as_str().unwrap().starts_with("bad.toml"),
+        "{malformed_org}"
+    );
+    assert!(
+        malformed_report["warning"]
+            .as_str()
+            .unwrap()
+            .contains("bad.toml"),
+        "{malformed_report}"
+    );
+    for (stage, org, report) in [
+        ("repair", &repaired_org, &repaired_report),
+        ("removal", &removed_org, &removed_report),
+    ] {
+        assert_eq!(org["department_problems"], json!([]), "org after {stage}");
+        assert!(
+            report.get("warning").is_none(),
+            "report after {stage}: {report}"
+        );
+    }
+    for (verb, malformed, repaired, removed) in [
+        ("org", malformed_org, repaired_org, removed_org),
+        ("report", malformed_report, repaired_report, removed_report),
+    ] {
+        let neighbor = &malformed["departments"][0];
+        assert_eq!(neighbor["id"], "tools", "{verb} before repair");
+        assert_eq!(
+            neighbor["title"], "Healthy neighbor",
+            "{verb} before repair"
+        );
+        assert_eq!(
+            malformed["departments"],
+            json!([neighbor]),
+            "{verb} before repair"
+        );
+        let rows = repaired["departments"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{verb} after repair: {repaired}");
+        assert!(rows.contains(neighbor), "{verb} after repair: {repaired}");
+        assert!(
+            rows.iter()
+                .any(|row| row["id"] == "bad" && row["title"] == "Repaired"),
+            "{verb} after repair: {repaired}"
+        );
+        assert_eq!(
+            removed["departments"],
+            json!([neighbor]),
+            "{verb} after removal"
+        );
+    }
+    println!("private real-atmd/built-atm smoke: base view, fresh department config, repair/removal, JSON and text; listening-event readiness and confirmed process exit");
 }

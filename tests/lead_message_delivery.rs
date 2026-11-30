@@ -115,48 +115,116 @@ fn lead_working_chrome_blocks_even_when_the_registry_is_idle() {
 }
 
 #[test]
-fn background_agent_list_holds_delivery_until_an_ordinary_idle_frame() {
+fn background_agent_list_without_a_pill_delivers_once() {
+    use atm_claude_adapter::screen::{observe_control_screen, observe_screen};
+    use atm_core::harness_control::ControlDialog;
+    use atm_core::{DialogState, InputState, ScreenInput, TurnState};
+
     let mut rig = MessageRig::start(Confirmation::Generous);
     let pane = native_claude(&rig, "189x40", "u5");
-    rig.test.complete_fixture_turn(&pane);
+    let session = rig.test.complete_fixture_turn(&pane).id;
     let adopted = rig.test.adopt("lead", &pane);
     assert_eq!(adopted["state"], "ready");
     let id = adopted["agent_id"].as_str().unwrap();
     let term = &rig.test.rig;
+
+    // A real seat whose main turn has ended while one helper runs and no
+    // background shell does, so no pill is drawn above the list. atm used to
+    // hold every message here until the helper had finished.
     replay_source(&rig, &pane, "claude.background-agent-list");
-    let held_screen = term.capture_styled(&pane);
-    let last_row = held_screen.lines().last().unwrap();
+    let capture = term.capture_styled(&pane);
+    let last_row = capture.lines().last().unwrap();
     assert!(last_row.contains("◯ general-purpose"), "{last_row:?}");
     assert!(
         last_row.contains("1m 23s · ↓ 123.4k tokens"),
         "{last_row:?}"
     );
+    let input = ScreenInput::Styled(&capture);
+    let ordinary = observe_screen(input, None);
+    assert_eq!(
+        (ordinary.input, ordinary.turn, ordinary.dialog.clone()),
+        (InputState::Empty, TurnState::NotRunning, DialogState::None),
+        "tmux kept what the adapter reads"
+    );
+    assert_eq!(
+        observe_control_screen(input, None).dialog,
+        ControlDialog::None
+    );
+
+    let after = term.event_cursor(&pane);
+    let mut watch = rig.watch();
+    let message = rig.send(None, id, "deliver while the helper runs");
+    let attempt = watch.wait("the one attempt", about("msg.delivery_attempted", &message));
+    assert_eq!(attempt["body"]["attempt"], 1);
+    assert_eq!(attempt["body"]["pane"], pane.pane_id);
+    let receipt = watch.wait("exact prompt receipt", about("msg.delivered", &message));
+    assert_eq!(receipt["body"]["session_id"], session.as_str());
+    let delivered = rig.inbox_entry(None, Some(id), &message);
+    assert_eq!(delivered["delivery"]["attempt"], 1, "{delivered}");
+    assert_eq!(
+        delivered["delivery"]["confirmation"],
+        "prompt_submit_exact_reference"
+    );
+    let reference = reference(&message);
+    term.wait_event(&pane, after, |e| {
+        e["kind"] == "accepted" && e["text"] == reference
+    });
+    assert_eq!(rig.accepted_since(&pane, after), [reference]);
+    watch.catch_up(&rig);
+    assert_eq!(
+        watch.all(about("msg.delivery_attempted", &message)).len(),
+        1
+    );
+    assert_eq!(watch.all(about("msg.delivered", &message)).len(), 1);
+    rig.test.rig.close();
+}
+
+#[test]
+fn selected_helper_holds_and_the_list_without_a_pill_delivers_once() {
+    use atm_claude_adapter::screen::{observe_control_screen, observe_screen};
+    use atm_core::harness_control::ControlDialog;
+    use atm_core::styled_screen::StyledScreen;
+    use atm_core::{DialogState, InputState, ScreenInput, TurnState};
+
+    let mut rig = MessageRig::start(Confirmation::Generous);
+    let pane = native_claude(&rig, "120x40", "u5");
+    let session = rig.test.complete_fixture_turn(&pane).id;
+    let adopted = rig.test.adopt("lead", &pane);
+    assert_eq!(adopted["state"], "ready");
+    let id = adopted["agent_id"].as_str().unwrap();
+    let term = &rig.test.rig;
+
+    // A real Claude Code 2.1.330 seat with one helper and no background
+    // shell, after two Downs: the selection is on the helper's row, where
+    // `x` would stop it and Enter would open its view.
+    replay_source(&rig, &pane, "claude.background-agent-helper-selected");
+    let held_screen = term.capture_styled(&pane);
+    let decoded = StyledScreen::parse(&held_screen).unwrap();
+    assert!(decoded.text().contains("\n  enter to view · x to stop"));
+    assert!(decoded.text().contains("\n❯ ◯ general-purpose  "));
     let after = term.event_cursor(&pane);
     lifecycle::checked(term.tmux(&[
         "set-hook",
         "-g",
         "after-capture-pane",
-        "wait-for -S background-agent-list-read",
+        "wait-for -S helper-selected-read",
     ]));
     let mut watch = rig.watch();
-    let message = rig.send(None, id, "deliver only after the agent list is closed");
+    let message = rig.send(None, id, "deliver once the keys are back in main");
     // Each wake is a real pane capture. Use the first scheduler verdict, not
-    // a timed retry for the desired string (all-Unknown must fail on RED).
+    // a timed retry for the desired string.
     let held = (0..12)
         .find_map(|_| {
-            lifecycle::checked(term.tmux(&["wait-for", "background-agent-list-read"]));
+            lifecycle::checked(term.tmux(&["wait-for", "helper-selected-read"]));
             let entry = rig.inbox_entry(None, Some(id), &message);
             (entry["delivery"]["phase"] != "queued").then_some(entry)
         })
         .expect("daemon did not record a delivery verdict after captures");
     assert_eq!(held["delivery"]["phase"], "waiting", "{held}");
     assert_eq!(held["delivery"]["attempt"], 0, "{held}");
-    assert!(
-        held["delivery"]["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("atm cannot read the turn state on "),
-        "the screen should be readable, with an unknown turn: {held}"
+    assert_eq!(
+        held["delivery"]["reason"], "pane guards are unknown",
+        "{held}"
     );
     lifecycle::checked(term.tmux(&["set-hook", "-gu", "after-capture-pane"]));
     rig.assert_untouched(&pane, after, &held_screen);
@@ -164,19 +232,291 @@ fn background_agent_list_holds_delivery_until_an_ordinary_idle_frame() {
         .all(about("msg.delivery_attempted", &message))
         .is_empty());
 
-    replay_source(&rig, &pane, "claude.idle.u5");
-    watch.wait(
-        "one attempt after the list closes",
-        about("msg.delivery_attempted", &message),
+    // The same seat with nothing selected: its main turn has ended, the
+    // helper still runs, and no pill is drawn. The message goes there once.
+    replay_source(&rig, &pane, "claude.background-agent-no-pill");
+    let capture = term.capture_styled(&pane);
+    let input = ScreenInput::Styled(&capture);
+    let ordinary = observe_screen(input, None);
+    assert_eq!(
+        (ordinary.input, ordinary.turn, ordinary.dialog.clone()),
+        (InputState::Empty, TurnState::NotRunning, DialogState::None),
+        "tmux kept what the adapter reads"
     );
-    watch.wait("the exact prompt receipt", about("msg.delivered", &message));
+    assert_eq!(
+        observe_control_screen(input, None).dialog,
+        ControlDialog::None
+    );
+    let attempt = watch.wait("the one attempt", about("msg.delivery_attempted", &message));
+    assert_eq!(attempt["body"]["attempt"], 1);
+    assert_eq!(attempt["body"]["pane"], pane.pane_id);
+    let receipt = watch.wait("exact prompt receipt", about("msg.delivered", &message));
+    assert_eq!(receipt["body"]["session_id"], session.as_str());
     let delivered = rig.inbox_entry(None, Some(id), &message);
     assert_eq!(delivered["delivery"]["attempt"], 1, "{delivered}");
     assert_eq!(
         delivered["delivery"]["confirmation"],
         "prompt_submit_exact_reference"
     );
-    assert_eq!(rig.accepted_since(&pane, after), [reference(&message)]);
+    let reference = reference(&message);
+    term.wait_event(&pane, after, |e| {
+        e["kind"] == "accepted" && e["text"] == reference
+    });
+    assert_eq!(rig.accepted_since(&pane, after), [reference]);
+    watch.catch_up(&rig);
+    assert_eq!(
+        watch.all(about("msg.delivery_attempted", &message)).len(),
+        1
+    );
+    assert_eq!(watch.all(about("msg.delivered", &message)).len(), 1);
+    rig.test.rig.close();
+}
+
+#[test]
+fn witnessed_agent_list_delivers_once_and_a_focused_pill_holds() {
+    use atm_claude_adapter::screen::{observe_control_screen, observe_screen};
+    use atm_core::harness_control::ControlDialog;
+    use atm_core::styled_screen::StyledScreen;
+    use atm_core::{DialogState, InputState, ScreenInput, TurnState};
+
+    let mut rig = MessageRig::start(Confirmation::Generous);
+    let pane = native_claude(&rig, "120x40", "u5");
+    let session = rig.test.complete_fixture_turn(&pane).id;
+    let adopted = rig.test.adopt("lead", &pane);
+    assert_eq!(adopted["state"], "ready");
+    let id = adopted["agent_id"].as_str().unwrap();
+    let term = &rig.test.rig;
+
+    // A real Claude Code 2.1.330 seat with a running helper, after one Down:
+    // the task pill has the focus, and both list rows look exactly as they do
+    // when the composer has the keys.
+    replay_source(&rig, &pane, "claude.background-agent-pill-focused");
+    let held_screen = term.capture_styled(&pane);
+    let decoded = StyledScreen::parse(&held_screen).unwrap();
+    assert!(decoded
+        .text()
+        .contains("2 background tasks · enter to view tasks"));
+    let pill = decoded.text().rfind("2 background tasks").unwrap();
+    assert_eq!(decoded.inverse_at(pill), Some(true), "the focused pill");
+    let after = term.event_cursor(&pane);
+    lifecycle::checked(term.tmux(&[
+        "set-hook",
+        "-g",
+        "after-capture-pane",
+        "wait-for -S agent-wait-read",
+    ]));
+    let mut watch = rig.watch();
+    let message = rig.send(None, id, "deliver while the helper runs");
+    // Each wake is a real pane capture. Use the first scheduler verdict, not
+    // a timed retry for the desired string.
+    let held = (0..12)
+        .find_map(|_| {
+            lifecycle::checked(term.tmux(&["wait-for", "agent-wait-read"]));
+            let entry = rig.inbox_entry(None, Some(id), &message);
+            (entry["delivery"]["phase"] != "queued").then_some(entry)
+        })
+        .expect("daemon did not record a delivery verdict after captures");
+    assert_eq!(held["delivery"]["phase"], "waiting", "{held}");
+    assert_eq!(held["delivery"]["attempt"], 0, "{held}");
+    assert_eq!(
+        held["delivery"]["reason"], "pane guards are unknown",
+        "{held}"
+    );
+    lifecycle::checked(term.tmux(&["set-hook", "-gu", "after-capture-pane"]));
+    rig.assert_untouched(&pane, after, &held_screen);
+    assert!(watch
+        .all(about("msg.delivery_attempted", &message))
+        .is_empty());
+
+    // The same seat with the keys back in the main composer: its main turn
+    // has ended, the helper still runs. The message is delivered there once.
+    replay_source(&rig, &pane, "claude.background-agent-wait");
+    let capture = term.capture_styled(&pane);
+    let input = ScreenInput::Styled(&capture);
+    let ordinary = observe_screen(input, None);
+    assert_eq!(
+        (ordinary.input, ordinary.turn, ordinary.dialog.clone()),
+        (InputState::Empty, TurnState::NotRunning, DialogState::None),
+        "tmux kept what the adapter reads"
+    );
+    assert_eq!(
+        observe_control_screen(input, None).dialog,
+        ControlDialog::None
+    );
+    let attempt = watch.wait("the one attempt", about("msg.delivery_attempted", &message));
+    assert_eq!(attempt["body"]["attempt"], 1);
+    assert_eq!(attempt["body"]["pane"], pane.pane_id);
+    let receipt = watch.wait("exact prompt receipt", about("msg.delivered", &message));
+    assert_eq!(receipt["body"]["session_id"], session.as_str());
+    let delivered = rig.inbox_entry(None, Some(id), &message);
+    assert_eq!(delivered["delivery"]["attempt"], 1, "{delivered}");
+    assert_eq!(
+        delivered["delivery"]["confirmation"],
+        "prompt_submit_exact_reference"
+    );
+    let reference = reference(&message);
+    term.wait_event(&pane, after, |e| {
+        e["kind"] == "accepted" && e["text"] == reference
+    });
+    assert_eq!(rig.accepted_since(&pane, after), [reference]);
+    watch.catch_up(&rig);
+    assert_eq!(
+        watch.all(about("msg.delivery_attempted", &message)).len(),
+        1
+    );
+    assert_eq!(watch.all(about("msg.delivered", &message)).len(), 1);
+    rig.test.rig.close();
+}
+
+#[test]
+fn passive_artifact_footer_delivers_once() {
+    use atm_claude_adapter::screen::{observe_control_screen, observe_screen};
+    use atm_core::harness_control::ControlDialog;
+    use atm_core::styled_screen::StyledScreen;
+    use atm_core::{DialogState, InputState, ScreenInput, TurnState};
+
+    let mut rig = MessageRig::start(Confirmation::Generous);
+    let pane = native_claude(&rig, "189x39", "u5");
+    let session = rig.test.complete_fixture_turn(&pane).id;
+    let adopted = rig.test.adopt("lead", &pane);
+    assert_eq!(adopted["state"], "ready");
+    let id = adopted["agent_id"].as_str().unwrap();
+    let term = &rig.test.rig;
+    replay_source(&rig, &pane, "claude.artifact-footer-idle");
+
+    // This is the actual tmux frame after the render barrier. The stand-in
+    // keeps the pill on screen until input arrives, then redraws ordinary
+    // editor chrome; the daemon guard test covers staging with the pill.
+    let capture = term.capture_styled(&pane);
+    let decoded = StyledScreen::parse(&capture).unwrap();
+    assert_eq!(
+        decoded.text().lines().last().unwrap().trim_end_matches(' '),
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · ⧉ samplex"
+    );
+    let label = decoded.text().rfind("samplex").unwrap();
+    assert_eq!(decoded.faint_at(label), Some(true));
+    assert_eq!(decoded.inverse_at(label), Some(false));
+    let input = ScreenInput::Styled(&capture);
+    let ordinary = observe_screen(input, None);
+    assert_eq!(
+        (ordinary.input, ordinary.turn, ordinary.dialog.clone()),
+        (InputState::Empty, TurnState::NotRunning, DialogState::None)
+    );
+    let control = observe_control_screen(input, None);
+    assert_eq!(control.facts, ordinary);
+    assert_eq!(control.dialog, ControlDialog::None);
+
+    let after = term.event_cursor(&pane);
+    let mut watch = rig.watch();
+    let message = rig.send(None, id, "fixture note after passive artifact replay");
+    let attempt = watch.wait("the one attempt", about("msg.delivery_attempted", &message));
+    assert_eq!(attempt["body"]["attempt"], 1);
+    assert_eq!(attempt["body"]["pane"], pane.pane_id);
+    let receipt = watch.wait("exact prompt receipt", about("msg.delivered", &message));
+    assert_eq!(receipt["body"]["session_id"], session.as_str());
+    let entry = rig.inbox_entry(None, Some(id), &message);
+    assert_eq!(entry["delivery"]["attempt"], 1, "{entry}");
+    assert_eq!(
+        entry["delivery"]["confirmation"],
+        "prompt_submit_exact_reference"
+    );
+    let reference = reference(&message);
+    term.wait_event(&pane, after, |e| {
+        e["kind"] == "accepted" && e["text"] == reference
+    });
+    assert_eq!(rig.accepted_since(&pane, after), [reference]);
+    watch.catch_up(&rig);
+    assert_eq!(
+        watch.all(about("msg.delivery_attempted", &message)).len(),
+        1
+    );
+    assert_eq!(watch.all(about("msg.delivered", &message)).len(), 1);
+    rig.test.rig.close();
+}
+
+#[test]
+fn masked_draft_replay_preserves_editor_and_fifo() {
+    let mut rig = MessageRig::start(Confirmation::Generous);
+    let lead = rig.ready_agent("lead", StandInMode::Claude);
+    let pane = &lead.pane;
+    let term = &rig.test.rig;
+    rig.hold_turn(pane);
+    // Keep the Working row while the stand-in renders an idle editor.
+    let hold = term.control(pane, json!({"command":"hold_next_hook","event":"Stop"}));
+    assert!(hold["error"].is_null(), "{hold}");
+    rig.finish_turn(pane);
+    let after = term.event_cursor(pane);
+    lifecycle::checked(term.tmux(&["send-keys", "-l", "-t", &pane.pane_id, "\""]));
+    term.wait_event(pane, after, |e| {
+        e["kind"] == "rendered" && e["state"] == "idle" && e["draft"] == "\""
+    });
+    let after = term.event_cursor(pane);
+    let held_screen = term.capture_styled(pane);
+    let row = rig.test.agent(&lead.id);
+    assert_eq!(row["state"], "ready", "{row}");
+    assert_eq!(row["activity"], "working", "{row}");
+    lifecycle::checked(term.tmux(&[
+        "set-hook",
+        "-g",
+        "after-capture-pane",
+        "wait-for -S masked-draft-read",
+    ]));
+    let mut watch = rig.watch();
+    let head = rig.send(None, &lead.id, "head for draft replay");
+    let follower = rig.send(None, &lead.id, "follower for draft replay");
+    for message in [&head, &follower] {
+        // Waiting/blocked board entries aren't journaled. Wait for captures,
+        // not for the expected reason (a wrong reason must fail on RED).
+        let entry = (0..32)
+            .find_map(|_| {
+                lifecycle::checked(term.tmux(&["wait-for", "masked-draft-read"]));
+                let entry = rig.inbox_entry(None, Some(&lead.id), message);
+                (entry["delivery"]["phase"] != "queued").then_some(entry)
+            })
+            .expect("daemon did not record a delivery verdict after captures");
+        assert_eq!(entry["delivery"]["phase"], "waiting", "{entry}");
+        assert_eq!(entry["delivery"]["attempt"], 0, "{entry}");
+    }
+    lifecycle::checked(term.tmux(&["set-hook", "-gu", "after-capture-pane"]));
+    let cli = lifecycle::checked(rig.atm(Some(pane), &["inbox", "--id", &head]));
+    let expected = format!(
+        "delivery: waiting reason=input box holds unsent text in {}",
+        pane.pane_id
+    );
+    assert!(cli.contains(&expected), "{cli}");
+    let cli = lifecycle::checked(rig.atm(Some(pane), &["inbox", "--id", &follower]));
+    assert!(cli.contains(&format!("blocked_by={head}")), "{cli}");
+    rig.assert_untouched(pane, after, &held_screen);
+    watch.catch_up(&rig);
+    assert!(watch.all(about("msg.delivery_attempted", &head)).is_empty());
+    assert!(watch
+        .all(about("msg.delivery_attempted", &follower))
+        .is_empty());
+
+    let release = term.control(pane, json!({"command":"release_hook"}));
+    assert!(release["error"].is_null(), "{release}");
+    term.wait_for_row(pane, |r| r.status == atm_core::SessionStatus::Idle);
+    rig.assert_untouched(pane, after, &held_screen);
+    term.key(pane, "C-u");
+    term.wait_event(pane, after, |e| e["kind"] == "rendered" && e["draft"] == "");
+    watch.wait(
+        "head receipt after clearing draft",
+        about("msg.delivered", &head),
+    );
+    rig.finish_turn(pane);
+    watch.wait("follower receipt", about("msg.delivered", &follower));
+    for message in [&head, &follower] {
+        let delivered = rig.inbox_entry(None, Some(&lead.id), message);
+        assert_eq!(delivered["delivery"]["attempt"], 1, "{delivered}");
+        assert_eq!(
+            delivered["delivery"]["confirmation"], "prompt_submit_exact_reference",
+            "{delivered}"
+        );
+    }
+    assert_eq!(
+        rig.accepted_since(pane, after),
+        [reference(&head), reference(&follower)]
+    );
     rig.test.rig.close();
 }
 

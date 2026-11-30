@@ -3,13 +3,13 @@ use super::msg::{escaped, output, status_text as word, MessageFormat};
 use super::output::stdout;
 use anyhow::{Context, Result};
 use atm_org::{
-    Address, AgentId, DecisionId, ProjectId, TaskBudget, TaskFile, TaskFileKind, TaskId, TaskKind,
-    TaskMeasure, TaskState, TaskSubmission, TaskVerdict,
+    Address, AgentId, DecisionId, NoticeKey, ProjectId, TaskBudget, TaskFile, TaskFileKind, TaskId,
+    TaskKind, TaskMeasure, TaskState, TaskSubmission, TaskVerdict,
 };
 use atmd::org::tasks::{
     self, AssignParams, AttachParams, CreateParams, GetParams, ListParams, ListResult,
-    MutationResult, Notification, ReviewParams, SetStateParams, SubmitParams, TaskError,
-    TaskSummary, VerdictParams,
+    MutationResult, NoticeAttempt, NoticeCursor, NoticeOnlyGetResult, Notification, OwedNoticeView,
+    ReviewParams, SetStateParams, SubmitParams, TaskError, TaskSummary, VerdictParams,
 };
 use clap::{Args, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
@@ -148,9 +148,15 @@ pub enum TaskAction {
         limit: u16,
     },
     /// Show every task field, including attached files, measure, budget and cost
+    #[command(
+        after_help = "An absent inline notices field does not prove no debt; use --notices-after start for the exact count."
+    )]
     Get {
         #[arg(value_parser = parse_task)]
         task_id: TaskId,
+        /// Show a page of owed notices only: start or <fact>:<slot>
+        #[arg(long, value_parser = parse_notice_cursor)]
+        notices_after: Option<NoticeCursor>,
     },
 }
 
@@ -158,6 +164,25 @@ fn parse_task(text: &str) -> std::result::Result<TaskId, String> {
     let id: TaskId = text.parse().map_err(|e: atm_org::IdError| e.to_string())?;
     tasks::sequence(&id).map_err(|e| e.to_string())?;
     Ok(id)
+}
+fn parse_notice_cursor(text: &str) -> std::result::Result<NoticeCursor, String> {
+    if text == "start" {
+        return Ok(NoticeCursor::Start);
+    }
+    let invalid = || "expected start or <fact>:<slot> with unsigned decimal integers".to_owned();
+    let (fact, slot) = text.split_once(':').ok_or_else(invalid)?;
+    let number = |digits: &str| {
+        if (digits.len() > 1 && digits.starts_with('0'))
+            || !digits.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        digits.parse::<u64>().map_err(|_| invalid())
+    };
+    Ok(NoticeCursor::After(NoticeKey {
+        fact: number(fact)?,
+        slot: number(slot)?,
+    }))
 }
 fn parse_json<T: DeserializeOwned>(text: &str) -> std::result::Result<T, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
@@ -316,7 +341,16 @@ fn command(action: TaskAction) -> Result<(&'static str, Value)> {
                 limit,
             })?,
         ),
-        TaskAction::Get { task_id } => ("task.get", serde_json::to_value(GetParams { task_id })?),
+        TaskAction::Get {
+            task_id,
+            notices_after,
+        } => (
+            "task.get",
+            serde_json::to_value(GetParams {
+                task_id,
+                notices_after,
+            })?,
+        ),
     })
 }
 
@@ -341,7 +375,38 @@ fn render_summary(task: &TaskSummary, out: &mut impl Write) -> Result<()> {
     }
     Ok(())
 }
-fn render(method: &str, raw: &Value, out: &mut impl Write) -> Result<()> {
+fn render_notice_page(page: OwedNoticeView, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "owed notices: {} ({} more)", page.owed, page.omitted)?;
+    for row in page.rows {
+        write!(
+            out,
+            "  {}:{} {} {} {}",
+            row.fact,
+            row.slot,
+            escaped(&row.task.to_string(), false),
+            escaped(&row.to.to_string(), false),
+            escaped(&row.purpose, false)
+        )?;
+        if let Some(attempt) = row.tried {
+            let (label, reason) = match attempt {
+                NoticeAttempt::Refused(reason) => ("refused", reason),
+                NoticeAttempt::Failed(reason) => ("failed", reason),
+            };
+            write!(out, "; {label}: {}", escaped(&reason, false))?;
+        }
+        writeln!(out)?;
+    }
+    match page.next_after {
+        Some(NoticeCursor::Start) => writeln!(out, "next: --notices-after start")?,
+        Some(NoticeCursor::After(key)) => {
+            writeln!(out, "next: --notices-after {}:{}", key.fact, key.slot)?
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn render(method: &str, notices_only: bool, raw: &Value, out: &mut impl Write) -> Result<()> {
     match method {
         "task.list" => {
             let result: ListResult = decode(raw)?;
@@ -354,6 +419,11 @@ fn render(method: &str, raw: &Value, out: &mut impl Write) -> Result<()> {
             if let Some(after) = result.next_after {
                 writeln!(out, "next: --after {}", escaped(&after.to_string(), false))?;
             }
+        }
+        "task.get" if notices_only => {
+            let result: NoticeOnlyGetResult = decode(raw)?;
+            writeln!(out, "{}", escaped(&result.task_id.to_string(), false))?;
+            render_notice_page(result.notices, out)?;
         }
         "task.get" => {
             let value = raw
@@ -375,10 +445,13 @@ fn render(method: &str, raw: &Value, out: &mut impl Write) -> Result<()> {
                 .as_object()
                 .into_iter()
                 .flatten()
-                .filter(|(key, _)| key.as_str() != "task");
+                .filter(|(key, _)| !matches!(key.as_str(), "task" | "notices"));
             for (key, value) in details.chain(extra) {
                 write!(out, "  {}: ", escaped(key, false))?;
                 output(value, MessageFormat::Json, "", out)?;
+            }
+            if let Some(notices) = raw.get("notices") {
+                render_notice_page(decode(notices)?, out)?;
             }
         }
         _ => {
@@ -480,6 +553,13 @@ fn request_error(method: &str, error: super::rpc::RpcError) -> anyhow::Error {
 }
 
 pub async fn cmd_task(args: TaskArgs) -> Result<()> {
+    let notices_only = matches!(
+        &args.action,
+        TaskAction::Get {
+            notices_after: Some(_),
+            ..
+        }
+    );
     let (method, params) = command(args.action)?;
     let raw = super::rpc::call(method, params, request_budget(method))
         .await
@@ -489,7 +569,7 @@ pub async fn cmd_task(args: TaskArgs) -> Result<()> {
         MessageFormat::Json => output(&raw, args.format, "", out),
         MessageFormat::Text => {
             let mut text = Vec::new();
-            render(method, &raw, &mut text).map_err(|error| {
+            render(method, notices_only, &raw, &mut text).map_err(|error| {
                 let diagnostic = escaped(&format!("{error:#}"), false);
                 if read_method(method) {
                     anyhow::anyhow!("{diagnostic}")
@@ -512,6 +592,62 @@ pub async fn cmd_task(args: TaskArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_cursor_is_opt_in_and_visibly_advances() {
+        use clap::Parser;
+        use serde_json::json;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            task: TaskArgs,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(args);
+        for (arg, expected) in [
+            (None, json!({"task_id":"t3"})),
+            (
+                Some("start"),
+                json!({"task_id":"t3","notices_after":"start"}),
+            ),
+            (
+                Some("40:0"),
+                json!({"task_id":"t3","notices_after":{"fact":40,"slot":0}}),
+            ),
+        ] {
+            let mut args = vec!["atm task", "get", "t3"];
+            if let Some(arg) = arg {
+                args.extend(["--notices-after", arg]);
+            }
+            let parsed = parse(&args).unwrap();
+            assert_eq!(command(parsed.task.action).unwrap(), ("task.get", expected));
+        }
+        for bad in [
+            "40",
+            "040:1",
+            "40:+0",
+            "40:0:0",
+            "40:",
+            "18446744073709551616:0",
+        ] {
+            assert!(
+                parse(&["atm task", "get", "t3", "--notices-after", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        let help = parse(&["atm task", "get", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("use --notices-after start for the exact count"));
+        let raw = json!({"task_id":"t3","notices":{"owed":2,"rows":[{"fact":40,"slot":0,"task":"t3","to":"owner","purpose":"\u{1b}check","tried":{"refused":"line\ncontinued"}}],"omitted":1,"next_after":{"fact":40,"slot":0}}});
+        let mut text = Vec::new();
+        render("task.get", true, &raw, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("next: --notices-after 40:0\n"));
+        assert!(text.contains("owed notices: 2 (1 more)"));
+        assert!(!text.contains('\u{1b}') && !text.contains("line\ncontinued"));
+        assert!(render("task.get", false, &raw, &mut Vec::new()).is_err());
+    }
 
     // Break caught: swapping read/mutation budgets reports accepted slow work as timed out.
     #[test]

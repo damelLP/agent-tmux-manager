@@ -19,6 +19,12 @@ fn render_context(context: &AgentContext, out: &mut impl Write) -> Result<()> {
         "Agent: {}; manager: {}",
         context.agent_id, context.manager
     )?;
+    if context.held_twice {
+        writeln!(
+            out,
+            "Held twice: this name is also registered on another machine."
+        )?;
+    }
     let role = escaped(&context.role_file.to_string_lossy(), false);
     match context.instructions.as_deref() {
         None => writeln!(
@@ -114,6 +120,23 @@ mod tests {
         let mut bytes = Vec::new();
         render_context(value, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn held_twice_adds_only_the_second_line() {
+        let plain = context();
+        let mut marked = serde_json::to_value(&plain).unwrap();
+        assert!(marked.get("held_twice").is_none());
+        marked["held_twice"] = serde_json::json!(true);
+        let marked: AgentContext = serde_json::from_value(marked).unwrap();
+        let prior = rendered(&plain);
+        let (first, rest) = prior.split_once('\n').unwrap();
+        assert_eq!(
+            rendered(&marked),
+            format!(
+                "{first}\nHeld twice: this name is also registered on another machine.\n{rest}"
+            )
+        );
     }
 
     // Break caught: a null role hides other context; an empty body implies no role file.

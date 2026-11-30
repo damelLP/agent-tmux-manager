@@ -32,6 +32,18 @@ The detached source worktree is removed afterward. Build commands have a 30-minu
 Installs are immutable SHA/profile-named binary pairs, published atomically;
 reinstalling an existing ID is refused. The manifest records hashes/toolchain.
 
+```sh
+scripts/atm-candidate install REF --peer-directory
+```
+
+This explicit source-release build enables the single Cargo feature
+`peer-directory` for the pair. It stages as `<sha>-release-peer-directory`
+with `features: ["peer-directory"]` in `install.json`. It can coexist with the
+same commit's ordinary `<sha>-release` install and uses a separate kit-owned
+build target. It cannot be combined with `--debug` or `--prebuilt`. Building
+and staging do not configure or activate peering. Existing supervisor gates
+still apply; its source checks use the recorded feature for this candidate.
+
 For tests or an independently built pair, `install REF --prebuilt BIN_DIR`
 copies `BIN_DIR/atm` and `BIN_DIR/atmd`, without invoking Cargo. Its ID/profile
 is distinct and its manifest explicitly marks the claimed ref provenance as

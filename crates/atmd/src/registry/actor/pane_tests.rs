@@ -77,7 +77,7 @@ async fn source_recorded_before_updated_event() {
         .unwrap();
     loop {
         match subscription.recv().await.unwrap() {
-            SessionEvent::Updated { session } if session.id.as_str() == "after-clear" => break,
+            SessionEvent::Updated { session, .. } if session.id.as_str() == "after-clear" => break,
             _ => {}
         }
     }

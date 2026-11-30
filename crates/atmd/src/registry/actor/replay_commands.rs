@@ -111,6 +111,15 @@ pub(super) fn encode(cmd: &RegistryCommand) -> Value {
         } => {
             json!({"kind":"lifecycle", "session_id":session_id, "event":event, "harness":harness, "pid":pid, "tmux_pane":tmux_pane, "context":context(c)})
         }
+        RegistryCommand::ObserveLiveModel {
+            session_id,
+            harness,
+            pid,
+            model,
+            ..
+        } => {
+            json!({"kind":"live_model", "session_id":session_id, "harness":harness, "pid":pid, "model":model})
+        }
         RegistryCommand::RegisterDiscovered {
             session_id,
             pid,
@@ -154,6 +163,13 @@ pub(super) fn decode(v: &Value) -> RegistryCommand {
             pid: get(v, "pid"),
             tmux_pane: get(v, "tmux_pane"),
             context: parse_context(&v["context"]),
+            respond_to: oneshot::channel().0,
+        },
+        "live_model" => RegistryCommand::ObserveLiveModel {
+            session_id: get(v, "session_id"),
+            harness: get(v, "harness"),
+            pid: get(v, "pid"),
+            model: get(v, "model"),
             respond_to: oneshot::channel().0,
         },
         "discovered" => RegistryCommand::RegisterDiscovered {

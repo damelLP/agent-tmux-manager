@@ -40,7 +40,8 @@ export function attachFake(server,fake,options={}) {
       options.frame?.(f);
       if (!ready) {
         if (f.type !== 'connect') { ws.close(1002); return; }
-        if (fake.hasActivity()) supported=[...methods,'agent.list'];
+        if (fake.hasActivity()) supported=[...supported,'agent.list'];
+        if (fake.hasContextTree()) supported=[...supported,'org.tree'];
         ready=true; send({type:'connected',protocol_version:version,client_id:'demo-client',methods:supported}); return;
       }
       if (f.type === 'ping' && Number.isSafeInteger(f.seq)) send({type:'pong',seq:f.seq});

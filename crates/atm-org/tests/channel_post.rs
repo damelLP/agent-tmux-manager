@@ -812,6 +812,7 @@ fn post_fact_carries_the_request() {
     assert_eq!(
         the_post(&events),
         &PostContent {
+            notice: None,
             channel: channel("atm"),
             author: addr("atm/build-2"),
             session_id: Some(SessionId::new("s-build-2")),

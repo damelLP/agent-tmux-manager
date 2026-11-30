@@ -96,6 +96,7 @@ impl Org {
 
 pub fn note(channel_text: &str, author: &str) -> PostContent {
     PostContent {
+        notice: None,
         channel: channel(channel_text),
         author: addr(author),
         session_id: None,

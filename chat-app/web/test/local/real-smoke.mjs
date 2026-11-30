@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import {mkdirSync} from 'node:fs';
+import {once} from 'node:events';
+import {mkdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {createServer} from 'node:http';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {setInterval as ticks} from 'node:timers/promises';
 import {journal,realRig,topics} from './real-rig.mjs';
 import {touchDrag} from './touch.mjs';
 import {photosBrowser} from './photos.browser.mjs';
@@ -12,7 +15,8 @@ const channel='demo';
 const draft=(page,kind='channel')=>page.locator(`#${kind}-form textarea`);
 const send=(page,kind='channel')=>page.locator(`#${kind}-form button[type=submit]`);
 const post=(page,id,box='posts')=>page.locator(`#${box} article[data-post-id="${id}"]`);
-const card=(page,id)=>page.locator(`#cards article[data-key="${id}"]`);
+const decisionNotice=(page,id)=>page.evaluate(id=>navigator.serviceWorker.dispatchEvent(
+  new MessageEvent('message',{data:{notice:`d=${id}`}})),id);
 function dom(page,selector,text='') {
   return page.evaluate(([sel,copy])=>new Promise(resolve=>{
     const observer=new MutationObserver(check);
@@ -34,11 +38,11 @@ const dialog=page=>page.getByRole('dialog');
 async function messageActions(page,row) {
   await choice(row,'Message actions').press('Enter');return page.getByRole('dialog',{name:'Message actions'});
 }
-const removed=(page,id)=>page.evaluate(id=>new Promise(resolve=>{
-  const observer=new MutationObserver(check);
-  function check(){if(!document.querySelector(`#cards [data-key="${id}"]`)){observer.disconnect();resolve();}}
-  observer.observe(document,{childList:true,subtree:true});check();
-}),id);
+const answered=(page,id)=>dom(page,`#posts [data-post-id="${id}"]:not(:has(.opts))`);
+async function askedPost(wire,id) {
+  const asked=await wire.frames.next(f=>f.kind==='channel.posted'&&f.body.decision?.decision_id===id&&f.body.decision.step==='asked');
+  return `m${asked.seq}`;
+}
 
 // All normal frames traverse Chromium's native connection to the real bridge.
 // Fault cases only withhold a particular frame or end the current test link.
@@ -46,7 +50,7 @@ async function traceSocket(page) {
   const frames=journal();let link=0, prior=0, drop, withoutProof, hold, pause, idleNext=false, current;
   await page.routeWebSocket('**/ws',route=>{
     const id=++link, server=route.connectToServer(), idle=idleNext;
-    idleNext=false;let droppedId, ended=false;
+    idleNext=false;let droppedId, ended=false, lastList=-1;
     route.onMessage(raw=>{
       const f=JSON.parse(String(raw));frames.add({id,f,dir:'send'});
       if(f.type==='watch')prior=f.cursor;
@@ -55,7 +59,8 @@ async function traceSocket(page) {
         if(hold){void hold.promise.then(()=>server.send(raw));return;}
       }
       if(f.method==='channel.post'&&f.params.body===drop) {droppedId=f.id;withoutProof=f.params.client_key;}
-      if(pause&&!pause.request&&f.method==='channel.history'&&f.params.channel===channel) pause.request=f;
+      if(f.method==='channel.list') lastList=frames.rows.length-1;
+      if(pause&&!pause.request&&lastList>=pause.from&&f.method==='channel.history'&&f.params.channel===channel) pause.request=f;
       server.send(raw);
     });
     server.onMessage(raw=>{
@@ -86,7 +91,7 @@ async function traceSocket(page) {
     current={cut};
   });
   return {frames,dropPost(body){drop=body;},cut(idle=false){current.cut(idle);},release(){const ready=hold;hold=undefined;ready.resolve();},
-    holdHistory(){const next={arrived:Promise.withResolvers(),release:Promise.withResolvers()};pause=next;return next;},
+    holdHistory(from){const next={from,arrived:Promise.withResolvers(),release:Promise.withResolvers()};pause=next;return next;},
     sent(method,from=0){return frames.rows.slice(from).filter(r=>r.dir==='send'&&r.f.method===method).map(r=>r.f);},
     reply(request,from=0){return frames.next(r=>r.dir==='recv'&&r.f.type==='response'&&r.f.id===request.id,from);}};
 }
@@ -120,22 +125,46 @@ async function seed(rig,wire) {
   rig.cli(null,'away');const p=ask(provisional,'--recommended','Keep this');
   await wire.frames.next(f=>f.kind==='decision.taken_provisionally'&&f.body.decision_id===p);
   rig.cli(null,'back');const d=ask(pending);
+  const [provisionalPost,pendingPost]=await Promise.all([askedPost(wire,p),askedPost(wire,d)]);
   const first=await wire.rpc('decision.list',{limit:1});assert.equal(first.next_after,p);
   const second=await wire.rpc('decision.list',{limit:1,after:p});assert.equal(second.next_after,null);
   assert.equal(second.decisions[0].id,d);
   const questions=first.decisions.concat(second.decisions);
-  for(const q of questions) if(q.post_id||q.channel) {
-    assert.equal(q.channel,channel);assert.match(q.post_id,/^m\d+$/);
-    const asked=await wire.frames.next(f=>f.kind==='channel.posted'&&f.body.decision?.decision_id===q.id&&f.body.decision.step==='asked');
-    assert.equal(`m${asked.seq}`,q.post_id);
-  }
+  assert.deepEqual(questions.map(q=>[q.channel,q.post_id]),[[channel,provisionalPost],[channel,pendingPost]]);
   console.log('real decision projection:',JSON.stringify(questions.map(({id,post_id,channel})=>({id,post_id,channel}))));
   const tagged=rig.json('worker','post','--channel',channel,'--body',tag,'--attach','fixture/summary.txt');
   assert.deepEqual(tagged.mentions,['owner']);
   const {channels}=await wire.rpc('channel.list'), unread=channels.find(c=>c.id===channel).unread;
   assert.ok(unread>0);
-  return {ro,system:`m${notice.seq}`,root,replies,tagged:tagged.post_id,d,p,ask,questions,unread,
-    direct,directRoot,directOrder:[directRoot,firstReply,nextRoot,lastReply]};
+  return {ro,system:`m${notice.seq}`,root,replies,tagged:tagged.post_id,d,p,ask,provisionalPost,pendingPost,unread,
+    direct,directRoot,directOrder:[directRoot,nextRoot]};
+}
+
+async function assertShellPolicy(response,origin) {
+  const policy=`frame-ancestors 'none'; frame-src ${origin}/dashboard/pages/`;
+  const fields=(await response.headersArray()).filter(h=>h.name.toLowerCase()==='content-security-policy').map(h=>h.value);
+  assert.equal(response.status(),200);
+  assert.deepEqual(fields,[policy]);
+  return policy;
+}
+
+async function checkFrameDenial(browser,shell) {
+  // Isolate the intentional second origin from the app's no-external-requests check.
+  const context=await browser.newContext({serviceWorkers:'block'});
+  const fixture=createServer((_,res)=>res.writeHead(200,{'content-type':'text/html'}).end(
+    `<!doctype html><title>Framing policy check</title><iframe title="Shell" src="${shell}"></iframe>`));
+  try {
+    const parent=await context.newPage();
+    await assertShellPolicy(await parent.goto(shell),new URL(shell).origin);
+    const ready=once(fixture,'listening');fixture.listen(0,'127.0.0.1');await ready;
+    const [blocked]=await Promise.all([
+      parent.waitForEvent('requestfailed',req=>req.isNavigationRequest()&&req.url()===shell&&req.frame()!==parent.mainFrame()),
+      parent.goto(`http://127.0.0.1:${fixture.address().port}/`),
+    ]);
+    assert.match(blocked.failure()?.errorText??'',/ERR_BLOCKED_BY_RESPONSE/);
+  } finally {
+    try {await context.close();} finally {await new Promise(done=>fixture.close(done));}
+  }
 }
 
 async function assetChecks(page,entry) {
@@ -220,7 +249,8 @@ async function realGestures(page,cdp,trace,tagged) {
   assert.equal(await log.evaluate(el=>el.scrollTop),0,'a real pull starts at the top after resize');
   const {x,y,width}=await log.boundingBox(), mark=trace.frames.rows.length, url=page.url();
   let documents=0;const record=req=>{if(req.resourceType()==='document') documents++;};page.on('request',record);
-  const held=trace.holdHistory();
+  // Back can still have a history read in flight; hold only a pull-era refresh.
+  const held=trace.holdHistory(mark);
   await touchDrag(cdp,x+width/2,y+70,0,104);
   await dom(page,'#connection-label','Refreshing…');
   const result=await held.arrived.promise;
@@ -236,13 +266,27 @@ async function realGestures(page,cdp,trace,tagged) {
 }
 
 async function chat(page,rig,wire,trace,s,cdp) {
-  const {root,replies,tagged,d,p,ro,system,direct,directRoot,directOrder}=s;
+  const {root,replies,tagged,d,p,pendingPost,provisionalPost,ro,system,direct,directRoot,directOrder}=s;
   const entry=await openChat(page,rig.origin);
-  assert.deepEqual(await page.locator('#channels h2').allTextContents(),['Chief of staff','Leads','Channels','Direct messages']);
+  const meter=page.locator(`#channels [data-channel="${direct}"] .ring`);
+  assert.equal(await meter.count(),1,'real lead row has a context ring');
+  const {f:sample}=await trace.frames.next(r=>r.dir==='send'&&r.f.method==='org.tree');
+  assert.deepEqual(sample.params,{});
+  const {f:tree}=await trace.reply(sample);
+  const seats=tree.result.projects.find(p=>p.id==='demo')?.seats;
+  assert.deepEqual(seats?.map(s=>[s.agent_id,s.context_percentage]),[['demo/chief',null],['demo/lead',null],['demo/worker',null]]);
+  assert.equal(trace.sent('org.tree').length,1);
+  const firstWatch=trace.frames.rows.findIndex(r=>r.dir==='send'&&r.f.type==='watch');
+  assert.ok(firstWatch>=0&&firstWatch<trace.frames.rows.findIndex(r=>r.f===sample));
+  await page.getByRole('button',{name:/^demo lead Context unavailable/}).waitFor();
+  assert.equal(await meter.locator('circle').last().getAttribute('stroke-dasharray'),'0 100');
+  console.log('real context rings: one post-watch org.tree read; three inert seats report null and render as unavailable');
+  assert.equal(await page.locator('#channels h2').count(),0);
+  const oracle=(await wire.rpc('channel.list')).channels.filter(c=>c.members.some(m=>m.address==='owner')&&(c.kind==='project'||c.last_post));
+  oracle.sort((a,b)=>b.activity_seq-a.activity_seq||a.id.localeCompare(b.id));
+  assert.deepEqual(await page.locator('#channels button[data-channel]:visible').evaluateAll(rows=>rows.map(row=>row.dataset.channel)),oracle.map(c=>c.id));
   assert.equal(trace.sent('channel.seen').length,0,'home has no visible log');
-  assert.equal(await card(page,d).count(),1,'real pending decision must be in Needs you');
-  for(const q of s.questions) assert.equal(await card(page,q.id).locator('.open').count(),q.post_id?1:0);
-  assert.deepEqual(await card(page,p).locator('button:not(.open)').allTextContents(),['Keep Keep this','Overrule: Try that']);
+  assert.equal(await page.getByRole('heading',{name:/Needs you/}).count(),0);
   assert.equal(await page.locator('#channels [data-channel="demo"] .badge').textContent(),String(s.unread));
   await assetChecks(page,entry);await screenshot(page,412,915);
   const select=id=>page.locator(`#channels [data-channel="${id}"]`).click();
@@ -258,12 +302,14 @@ async function chat(page,rig,wire,trace,s,cdp) {
   await shown(page,directRoot);
   const readDirect=await trace.frames.next(r=>r.dir==='send'&&r.f.method==='channel.seen'&&r.f.params.channel===direct,at);
   await trace.reply(readDirect.f,at);
-  assert.deepEqual(await page.locator('#posts article').evaluateAll(rows=>rows.map(r=>r.dataset.postId)),directOrder,'real direct replies must be inline by ID');
+  assert.deepEqual(await page.locator('#posts article').evaluateAll(rows=>rows.map(r=>r.dataset.postId)),directOrder,'unshared replies stay out of the main DM');
   assert.equal(readDirect.f.params.through,directOrder.at(-1));
-  assert.deepEqual(await page.locator('#posts .quote').allTextContents(),Array(2).fill('In reply to demo lead: Lead fixture direct'));
+  assert.equal(await page.locator('#posts .quote').count(),0);
   assert.equal(await page.locator('#thread-form').isVisible(),false);
   const replyOnly=(await wire.rpc('channel.post',{reply_to:directRoot,body:'A real reply-only update'})).post_id;
-  await shown(page,replyOnly);
+  await post(page,directRoot).getByRole('button',{name:/^3 replies/}).click();
+  await shown(page,replyOnly,'replies');assert.equal(await post(page,replyOnly).count(),0);
+  await page.locator('#thread-back').click();
   const directBody='A normal direct conversation post', directAt=trace.frames.rows.length;
   await draft(page).fill(directBody);await draft(page).press('Enter');
   assert.equal(await draft(page).inputValue(),`${directBody}\n`);
@@ -312,28 +358,26 @@ async function chat(page,rig,wire,trace,s,cdp) {
   assert.equal(note.request.params.channel,channel);assert.equal(note.result.thread,null);await shown(page,note.result.post_id);
   await page.locator('#home-back').click();await dom(page,'#app[data-pane=home]');
   console.log('real chat: ordinary top-level post committed, returned Home');
-  const linked=s.questions.find(q=>q.id===d)?.post_id;
-  if(linked) {
-    await choice(card(page,d),'Open conversation').tap();
-    await dom(page,`#posts [data-post-id="${linked}"][data-focus=true]`);
-    assert.equal(await post(page,linked).locator('.tag').textContent(),'Question');
-    await page.goBack();await dom(page,'#app[data-pane=home]');
-    console.log('real chat: native Back from linked conversation',linked);
-  }
-  for(const [id,option,button] of [[d,'Try that','Try that'],[p,'Keep this','Keep Keep this']]) {
-    await choice(card(page,id),button).click();
+  await decisionNotice(page,d);
+  await dom(page,`#posts [data-post-id="${pendingPost}"][data-focus=true]`);
+  assert.equal(await post(page,pendingPost).locator('.tag').textContent(),'Question');
+  await page.goBack();await dom(page,'#app[data-pane=home]');
+  console.log('real chat: native Back from linked notification',pendingPost);
+  await select(channel);
+  await dom(page,`#posts [data-post-id="${provisionalPost}"] .opts`);
+  assert.deepEqual(await post(page,provisionalPost).locator('.opts button').allTextContents(),['Keep Keep this','Overrule: Try that']);
+  for(const [id,question,option,button] of [[d,pendingPost,'Try that','Try that'],[p,provisionalPost,'Keep this','Keep Keep this']]) {
+    await choice(post(page,question),button).click();
     const resolved=await wire.frames.next(f=>f.kind==='decision.resolved'&&f.body.decision_id===id);
-    assert.equal(resolved.body.option,option); await removed(page,id);
-    if(s.questions.some(q=>q.id===id&&q.post_id)) {
-      // A U8 reply follows the receipt; its Watch event invalidates any preflight
-      // already in flight. Wait for the browser's subsequent list before the next answer.
-      const step=await trace.frames.next(r=>r.dir==='recv'&&r.f.kind==='channel.posted'&&
-        r.f.body.decision?.decision_id===id&&r.f.body.decision.step==='resolved');
-      const after=trace.frames.rows.indexOf(step)+1;
-      const listed=await trace.frames.next(r=>r.dir==='send'&&r.f.method==='decision.list',after);
-      const {f}=await trace.reply(listed.f,after);
-      assert.ok(f.result.decisions.every(q=>q.id!==id));
-    }
+    assert.equal(resolved.body.option,option);await answered(page,question);
+    // A U8 reply follows the receipt; its Watch event invalidates any preflight
+    // already in flight. Wait for the browser's subsequent list before the next answer.
+    const step=await trace.frames.next(r=>r.dir==='recv'&&r.f.kind==='channel.posted'&&
+      r.f.body.decision?.decision_id===id&&r.f.body.decision.step==='resolved');
+    const after=trace.frames.rows.indexOf(step)+1;
+    const listed=await trace.frames.next(r=>r.dir==='send'&&r.f.method==='decision.list',after);
+    const {f}=await trace.reply(listed.f,after);
+    assert.ok(f.result.decisions.every(q=>q.id!==id));
     console.log('real chat: confirmed option',id,option);
   }
   rig.cli(null,'away');const toOverrule=s.ask('Reverse provisional work?','--recommended','Keep this');
@@ -342,9 +386,9 @@ async function chat(page,rig,wire,trace,s,cdp) {
   rig.json(null,'task','assign',task,'demo/worker');
   assert.equal(rig.json(null,'task','get',task).task.state,'assigned');
   rig.cli(null,'back');const toWithdraw=s.ask('Withdraw this real decision?');
+  const [overrulePost,withdrawPost]=await Promise.all([askedPost(wire,toOverrule),askedPost(wire,toWithdraw)]);
   const from=trace.frames.rows.length;
-  await dom(page,`#cards [data-key="${toOverrule}"] .where`,'Taken provisionally');
-  await choice(card(page,toOverrule),'Overrule: Try that').click();
+  await choice(post(page,overrulePost),'Overrule: Try that').click();
   assert.match(await dialog(page).innerText(),/The work done on Keep this is reopened and its owner is told\./);
   await choice(dialog(page),'Confirm overrule').click();
   const overrule=(await trace.frames.next(r=>r.dir==='send'&&r.f.method==='decision.resolve',from)).f;
@@ -357,8 +401,8 @@ async function chat(page,rig,wire,trace,s,cdp) {
   assert.equal(reopened.state,'open'); assert.equal(reopened.agent_id,null);
   for(const to of ['owner','demo/worker']) await wire.frames.next(f=>f.kind==='msg.sent'&&f.body.to===to&&
     f.body.body.startsWith(`Task ${task} needs redo after decision ${toOverrule} was overruled: Try that`));
-  await removed(page,toOverrule);
-  await choice(card(page,toWithdraw),'Withdraw').click();
+  await answered(page,overrulePost);
+  await choice(post(page,withdrawPost),'Withdraw').click();
   await dialog(page).getByLabel('Reason (optional)').fill('Fixture is stale');
   await choice(dialog(page),'Confirm withdrawal').click();
   const withdrawal=(await trace.frames.next(r=>r.dir==='send'&&r.f.method==='decision.withdraw',from)).f;
@@ -367,40 +411,10 @@ async function chat(page,rig,wire,trace,s,cdp) {
   assert.equal(closed.decision.status,'withdrawn');
   assert.deepEqual(closed.decision.withdrawal,{decision_id:toWithdraw,by:'owner',reason:'Fixture is stale'});
   await wire.frames.next(f=>f.kind==='decision.withdrawn'&&f.body.decision_id===toWithdraw);
-  await removed(page,toWithdraw);
+  await answered(page,withdrawPost);
   assert.deepEqual(trace.sent('decision.resolve').map(f=>f.params),[{id:d,option:'Try that'},{id:p,option:'Keep this'},{id:toOverrule,option:'Try that'}]);
   assert.deepEqual((await wire.rpc('decision.list',{statuses:['pending','taken_provisionally']})).decisions,[]);
-  await keepAll(page,rig,wire,trace,s.ask);
-  await dom(page,'#cards .empty','Nothing needs you right now.');await select(channel);
-  console.log('real chat: history, answer and keep, withdraw, overrule with committed redo and both notices');
-}
-
-async function keepAll(page,rig,wire,trace,ask) {
-  const options=['Keep this','Try that','Keep this'], picks=[];
-  rig.cli(null,'away');
-  for(const [i,option] of options.entries()) {
-    const id=ask(`Real batch choice ${i+1}`,'--recommended',option);
-    const fact=await wire.frames.next(f=>f.kind==='decision.taken_provisionally'&&f.body.decision_id===id);
-    assert.equal(fact.body.option,option);picks.push({id,option});
-  }
-  rig.cli(null,'back');const pending=ask('Pending control for the real batch');
-  await dom(page,`#cards [data-key="${pending}"]`);
-  await choice(page,"Keep all agents' picks (3)").click();
-  const from=trace.frames.rows.length;
-  assert.match(await dialog(page).innerText(),/This confirms 3 provisional picks\./);
-  await choice(dialog(page),'Keep all 3 picks').click();
-  await dom(page,'#needs','Kept 3 of 3 picks.');
-  const sent=trace.sent('decision.resolve',from);assert.deepEqual(sent.map(f=>f.params),picks);
-  const receipts=trace.frames.rows.slice(from).filter(row=>sent.some(f=>row.f?.id===f.id));
-  assert.deepEqual(receipts.map(r=>r.dir),['send','recv','send','recv','send','recv']);
-  for(const pick of picks) {
-    const fact=await wire.frames.next(f=>f.kind==='decision.resolved'&&f.body.decision_id===pick.id);
-    assert.equal(fact.body.option,pick.option);assert.equal(await card(page,pick.id).count(),0);
-  }
-  const open=await wire.rpc('decision.list',{statuses:['pending','taken_provisionally']});
-  assert.deepEqual(open.decisions.map(d=>d.id),[pending]);assert.equal(await card(page,pending).count(),1);
-  await choice(card(page,pending),'Keep this').click();await removed(page,pending);
-  console.log('real decisions: three serial keeps on different picks; pending control unchanged by the batch');
+  console.log('real chat: history, inline answer and keep, withdraw, overrule with committed redo and both notices');
 }
 
 async function submit(page,trace,body,kind='channel') {
@@ -640,15 +654,223 @@ export async function sharedReplySmoke(binaries,{daemon,app}) {
   } finally {try{await browser?.close();}finally{await rig.close();}}
 }
 
-export async function realSmoke(binaries) {
-  const rig=await realRig(binaries,{files:true});let browser;
+async function firstContact(browser,rig,wire) {
+  const recipient='demo/worker', channel=`${recipient}+owner`, body='First contact with an inert seat';
+  const backstage=rig.json('worker','post','--to','demo/lead','--body','Read-only before first contact');
+  const context=await browser.newContext({viewport,hasTouch:true});
   try {
-    const wire=await rig.wire();assert.ok(wire.connected.methods.includes('org.tree'));
-    const seeded=await seed(rig,wire);
+    const page=await context.newPage(), trace=await traceSocket(page);
+    const list=async()=>(await wire.rpc('channel.list')).channels.filter(c=>c.id===channel);
+    assert.deepEqual(await list(),[]);
+    await openChat(page,rig.origin);const from=trace.frames.rows.length;
+    const open=()=>page.getByRole('button',{name:/New message/}).tap();
+    const search=()=>page.getByRole('combobox',{name:'Search people and conversations'});
+    assert.equal(await page.getByRole('button',{name:/New message/}).count(),1);
+    await open();await search().fill('demo/lead+demo/worker');
+    await page.getByRole('option',{name:/Read only/i}).tap();
+    await shown(page,backstage.post_id);assert.equal(await draft(page).isVisible(),false);
+    await page.locator('#home-back').click();await dom(page,'#app[data-pane="home"]');
+    await open();await search().fill(recipient);
+    await page.getByRole('option',{name:/demo\/worker.*Message person/i}).tap();
+    await dom(page,'#channel-people',`To: ${recipient}`);
+    assert.deepEqual(await list(),[]);
+    assert.equal(trace.sent('channel.history',from).some(f=>f.params.channel===channel),false);
+    assert.equal(trace.sent('channel.post',from).length,0);
+    assert.equal(trace.sent('channel.seen',from).some(f=>f.params.channel===channel),false);
+    assert.equal(trace.frames.rows.slice(from).filter(r=>r.dir==='send'&&r.f.type==='watch').length,0);
+    await draft(page).fill(body);await send(page).tap();
+    const {f:req}=await trace.frames.next(r=>r.dir==='send'&&r.f.method==='channel.post',from);
+    assert.deepEqual(req.params,{to:recipient,body,client_key:req.params.client_key});assert.ok(req.params.client_key);
+    const {f:receipt}=await trace.reply(req,from);assert.equal(receipt.result.channel,channel);
+    await shown(page,receipt.result.post_id);assert.equal(await post(page,receipt.result.post_id).count(),1);
+    assert.deepEqual((await list()).map(r=>[r.id,r.writable,r.last_post]),[[channel,true,receipt.result.post_id]]);
+    assert.equal((await wire.rpc('channel.post',req.params)).post_id,receipt.result.post_id);
+    assert.deepEqual((await wire.rpc('channel.history',{channel})).posts.map(r=>r.id),[receipt.result.post_id]);
+    console.log('real first contact: read-only inspection, local draft, one addressed request, one real row/post after exact-key replay');
+  } finally {await context.close();}
+}
+
+async function sharedSections(browser,rig) {
+  const path='/settings/sections', filed='demo/worker+owner';
+  const contexts=await Promise.all([browser.newContext({viewport,hasTouch:true}),browser.newContext({viewport:{width:1897,height:1100}})]);
+  const [phone,desktop]=await Promise.all(contexts.map(c=>c.newPage()));
+  const request=(page,status)=>page.waitForResponse(r=>r.url()===rig.origin+path&&r.request().method()==='PUT'&&r.status()===status);
+  const add=page=>choice(page,'+ New section'), editor=page=>page.locator('#section-editor');
+  const filedRow=page=>page.locator(`#channels [data-channel="${filed}"]`);
+  const labels=page=>page.locator('#channels [data-user-section] .sect').allTextContents();
+  const form=(page,name)=>editor(page).getByRole('textbox',{name:'Section name'}).fill(name);
+  const commit=async(page,label='Save',status=200)=>{
+    const response=request(page,status);await choice(editor(page),label).click();return (await response).json();
+  };
+  const current=page=>page.evaluate(async path=>{
+    const r=await fetch(path,{cache:'no-store'});if(!r.ok) throw new Error(`section GET ${r.status}`);return r.json();
+  },path);
+  const dial=await rig.wire();
+  const history=async wire=>(await wire.rpc('channel.history',{channel:filed})).posts;
+  try {
+    const traces=await Promise.all([phone,desktop].map(p=>traceSocket(p)));
+    await Promise.all([phone,desktop].map(p=>openChat(p,rig.origin)));
+    assert.equal(await editor(phone).count(),1,'real shell has no custom section editor');
+    await Promise.all([phone,desktop].map(p=>add(p).waitFor()));
+    assert.deepEqual(await current(phone),{revision:0,sections:[]});
+    const before=await history(dial), checkpoints=traces.map(t=>t.frames.rows.length);
+    const name='Learning', options=page=>choice(page,`${name} section options`);
+    const cdp=await phone.context().newCDPSession(phone);await phone.clock.install();
+    async function move(page) {
+      if(page===desktop) return filedRow(page).click({button:'right'});
+      const rect=await filedRow(phone).boundingBox();assert.ok(rect);
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:rect.x+28,y:rect.y+rect.height/2,id:1}]});
+      await phone.clock.runFor(500);assert.equal(await editor(phone).isVisible(),false);
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await editor(phone).waitFor();
+    }
+    await add(desktop).click();await form(desktop,'Builds');
+    await move(phone);await choice(editor(phone),'New section…').tap();await form(phone,name);
+    const one=await commit(phone);assert.equal(one.revision,1);assert.deepEqual(one.sections.map(s=>[s.name,s.channels]),[[name,[filed]]]);
+    assert.deepEqual(await commit(desktop,'Save',409),one);
+    await desktop.getByRole('status').filter({hasText:'Sections changed on another device'}).waitFor();
+    await add(desktop).click();await form(desktop,'Builds');assert.equal((await commit(desktop)).revision,2);
+    await choice(desktop,'Builds section options').click();const newest=await commit(desktop,'Move up');
+    assert.equal(newest.revision,3);assert.deepEqual(newest.sections.map(s=>s.name),['Builds',name]);
+    assert.deepEqual(await history(dial),before);
+    assert.ok((await dial.rpc('channel.list')).channels.some(row=>row.id===filed&&row.writable&&row.last_post));
+    for(const [i,t] of traces.entries()) assert.deepEqual(t.frames.rows.slice(checkpoints[i])
+      .filter(r=>r.dir==='send'&&/^channel\.(post|seen|edit|remove|react)$/.test(r.f.method??'')),[]);
+    // Archive changes only the sidebar projection, including across a real bridge restart.
+    const archived=page=>page.locator('#channels details').filter({has:page.locator('summary',{hasText:'Archived'})});
+    await move(desktop);await choice(editor(desktop),'Archive').click();await choice(desktop,'Undo').waitFor();
+    assert.equal(await filedRow(desktop).isVisible(),false);assert.equal(await filedRow(phone).isVisible(),true);
+    assert.deepEqual(await history(dial),before);
+    await dial.close();
+    await rig.stopBridge();await Promise.all([phone,desktop].map(p=>dom(p,'#app:not([data-phase="live"])')));
+    await rig.startBridge();await Promise.all([phone,desktop].map(p=>alive(p)));
+    for(const page of [phone,desktop]) {
+      await dom(page,'#channels details:has(summary) summary','Archived · 1');assert.equal(await filedRow(page).isVisible(),false);
+    }
+    const restored=page=>page.locator(`[data-user-section] [data-channel="${filed}"]`).waitFor();
+    await archived(desktop).locator('summary').click();await archived(desktop).getByRole('button',{name:/^Restore /}).click();await restored(desktop);
+    await archived(phone).locator('summary').click();await restored(phone);
+    for(const [i,t] of traces.entries()) assert.deepEqual(t.frames.rows.slice(checkpoints[i]).filter(r=>r.dir==='send'&&/^channel\.(post|seen|edit|remove|react)$/.test(r.f.method??'')),[]);
+    for(const [page,width] of [[phone,412],[desktop,1897]]) {
+      await options(page).waitFor();
+      await page.waitForFunction(()=>[...document.querySelectorAll('#channels [data-user-section] .sect')].map(x=>x.textContent).join(',')==='Builds,Learning');
+      assert.deepEqual(await labels(page),['Builds',name]);assert.deepEqual(await current(page),newest);
+      const shot=async frame=>{const dir=process.env.ATM_CHAT_TEST_SHOTS;if(dir){mkdirSync(dir,{recursive:true});await page.screenshot({path:join(dir,`sections-${frame}-${width}.png`)});}};
+      await shot('home');await options(page).press('Enter');await shot('options');await choice(editor(page),'Cancel').click();
+      await move(page);assert.equal(await editor(page).getAttribute('aria-label'),'Conversation actions');
+      await shot('move');await choice(editor(page),'Close').press('Enter');
+    }
+    // Restore the flat layout before unrelated real-smoke cases continue.
+    const reset=await phone.evaluate(async([path,revision])=>(await fetch(path,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,sections:[]})})).status,[path,newest.revision]);
+    assert.equal(reset,200);
+    console.log('real sections: HTTP 200 → 409 on stale device → explicit retry/reorder; two contexts converge after bridge restart; no daemon writes');
+  } finally {await dial.close();await Promise.all(contexts.map(c=>c.close()));}
+}
+
+async function dashboardSmoke(browser,rig) {
+  const context=await browser.newContext({viewport,deviceScaleFactor:1});
+  const slot=join(rig.dashboardDir,'demo/worker'), key='worker--board', bundle=join(slot,`${key}.page`);
+  const endpoint=`/dashboard/pages/${key}?channel=demo`, catalog='/dashboard/catalog?channel=demo';
+  const title='Build dashboard', second='Replacement dashboard';
+  const dir=process.env.ATM_CHAT_TEST_SHOTS;
+  let revision=0;
+  function publish(name) {
+    const staged=join(slot,'.staged');
+    const manifest={title:name,updated_at:1795467600000+(++revision)*1000,preview:[{label:'Checks passed',tone:'done',percent:100},{label:'Review in progress',tone:'active',percent:60}]};
+    // Synthetic marker only: even a failing policy does not run a network probe.
+    const html=`<!doctype html><style>body{font:16px system-ui;background:#eff6ef;color:#1a341f;margin:1rem}rect{fill:#3d8247}</style>
+      <h1>${name}</h1><p id="script-state">Script is blocked</p><svg width="210" height="72" role="img" aria-label="Completed checks"><rect x="3" y="5" width="170" height="22" rx="4"/><rect x="3" y="44" width="95" height="22" rx="4"/></svg>
+      <script>document.getElementById('script-state').textContent='Unexpected script execution';</script>`;
+    writeFileSync(staged,JSON.stringify(manifest)+'\n'+html);renameSync(staged,bundle);
+  }
+  const page=await context.newPage(), childRequests=[], catalogResponses=[];
+  page.on('response',r=>{if(r.url().includes('/dashboard/catalog')) void r.text().then(body=>catalogResponses.push([r.status(),body])).catch(()=>{});});
+  try {
+    publish(title);
+    page.on('request',r=>{try {if(r.frame().parentFrame()) childRequests.push(r.url());} catch { /* worker request */ }});
+    const policy=await assertShellPolicy(await openChat(page,rig.origin),rig.origin);
+    await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
+    assert.equal(await page.evaluate(async()=> (await caches.match('/index.html'))?.headers.get('content-security-policy')),policy);
+    const latest=async expected=>{
+      for await(const _ of ticks(200,undefined,{signal:AbortSignal.timeout(30_000)})) {
+        const observed=await page.evaluate(async path=>{
+          const res=await fetch(path,{cache:'no-store'});return res.ok?await res.json():null;
+        },catalog);
+        if(observed&&(observed.pages[0]?.title??'')===expected) return;
+      }
+    };
+    await latest(title);
+    await page.locator('[data-channel="demo"]').click();
+    const launcher=page.locator('#open-details');
+    assert.equal(await launcher.getAttribute('aria-controls'),'details');await launcher.click();
+    await choice(page,'Dashboard').click();
+    const iframe=page.locator('#details-info iframe'), frame=iframe.contentFrame();
+    assert.equal(await iframe.count(),0,'cards are passive');
+    const show=async name=>{
+      await choice(page,name).click();await frame.getByRole('heading',{name}).waitFor();
+      assert.equal(await iframe.getAttribute('sandbox'),'');
+      assert.equal(await frame.locator('#script-state').textContent(),'Script is blocked');
+      assert.equal(await frame.getByRole('img',{name:'Completed checks'}).count(),1);
+    };
+    if(dir) mkdirSync(dir,{recursive:true});
+    for(const width of [412,1897]) {
+      await page.setViewportSize({width,height:width===412?915:1050});
+      await choice(page,title).waitFor();
+      if(dir) await page.screenshot({path:join(dir,`${width}-dashboard-cards.png`)});
+      await show(title);
+      if(dir) await page.screenshot({path:join(dir,`${width}-dashboard-page.png`)});
+      await choice(page,'Back to Dashboard').click();await choice(page,title).waitFor();
+    }
+    await context.addCookies([{name:'d1_fixture',value:'synthetic',url:rig.origin}]);
+    await page.evaluate(()=>localStorage.setItem('d1_fixture','synthetic'));
+    publish(second);await latest(second);await choice(page,'Refresh dashboard').click();await show(second);
+    assert.equal(await iframe.evaluate(el=>el.contentDocument===null),true);
+    assert.deepEqual(await frame.locator('body').evaluate(()=>{
+      const denied=touch=>{try{touch();return false;}catch(e){return e.name==='SecurityError';}};
+      return [origin,denied(()=>parent.document.body),denied(()=>document.cookie),denied(()=>localStorage.getItem('d1_fixture'))];
+    }),['null',true,true,true]);
+    const request=(path,headers)=>context.request.get(rig.origin+path,{ignoreHTTPSErrors:true,headers});
+    assert.equal((await request(endpoint)).status(),403,'no raw document');
+    const url=page.url();await choice(page,'Full screen').click();
+    await choice(page,'Exit full screen').waitFor();assert.equal(page.url(),url);
+    assert.equal(await page.locator('.dashboard-page').evaluate(d=>d.contains(document.fullscreenElement)),true);
+    await choice(page,'Exit full screen').press('Escape');await choice(page,'Full screen').waitFor();
+    assert.equal(await page.evaluate(()=>document.fullscreenElement),null);
+    assert.equal(page.url(),url);assert.ok(childRequests.length>=3);
+    assert.ok(childRequests.every(u=>u===rig.origin+endpoint),JSON.stringify(childRequests));
+    await choice(page,'Back to Dashboard').click();await choice(page,second).waitFor();
+    assert.equal(new URL(page.url()).origin,rig.origin);
+    assert.deepEqual(await page.evaluate(async paths=>{
+      return Promise.all(paths.map(async path=>!(await caches.match(path))));
+    },[catalog,endpoint]),[true,true],'Dashboard resources must not enter the shell cache');
+    rmSync(bundle);await latest('');await choice(page,'Refresh dashboard').click();
+    await page.getByText('No pages published yet.').waitFor();assert.equal(await iframe.count(),0);
+    rig.setLogin('fixture-other');
+    try {
+      assert.equal((await request(catalog)).status(),403);
+      assert.equal((await request(endpoint,{'Sec-Fetch-Dest':'iframe','Sec-Fetch-Site':'same-origin'})).status(),403);
+    } finally {rig.setLogin(rig.login);}
+    console.log(`static dashboard: Chromium ${browser.version()}, changed/replaced/withdrawn without restart, inert script, opaque frame and parent chat retained`);
+  } catch(error) {
+    console.error('dashboard fixture:',await page.evaluate(()=>({pane:document.querySelector('#app')?.getAttribute('data-pane'),
+      phase:document.querySelector('#app')?.getAttribute('data-phase'),info:document.querySelector('#details-info')?.textContent,
+      selected:document.querySelector('#details-tabs [aria-pressed=true]')?.textContent})).catch(()=>null),catalogResponses.slice(-5));
+    throw error;
+  } finally {await context.close();}
+}
+
+export async function realSmoke(binaries) {
+  const rig=await realRig(binaries,{files:true,sections:true,dashboard:true});let browser;
+  try {
+    const first=await rig.wire();assert.ok(first.connected.methods.includes('org.tree'));
     const {chromium}=await import(pathToFileURL(process.env.ATM_CHAT_TEST_PLAYWRIGHT));
     // Page-level ignoreHTTPSErrors does not suffice for worker registration.
     browser=await chromium.launch({args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
       `--ignore-certificate-errors-spki-list=${rig.certificatePin}`]});
+    await checkFrameDenial(browser,`${rig.origin}/`);
+    console.log('real shell: Chromium blocked cross-origin framing');
+    await firstContact(browser,rig,first);await first.close();
+    await sharedSections(browser,rig);
+    const wire=await rig.wire(), seeded=await seed(rig,wire);
     const context=await browser.newContext({viewport,deviceScaleFactor:1,hasTouch:true});
     const external=[], errors=[];
     context.on('request',request=>{if(new URL(request.url()).origin!==rig.origin)external.push(request.url());});
@@ -661,6 +883,7 @@ export async function realSmoke(binaries) {
     await mentionsFlow(page,rig,trace,seeded.direct);
     await photosBrowser(browser,rig,wire,seeded,dom);await wire.close();
     await desktopReturn(browser,rig,external,errors);
+    await dashboardSmoke(browser,rig);
     await diagnostics(page,rig,trace);
     assert.ok(origins.length&&origins.every(origin=>origin===rig.origin),JSON.stringify(origins));
     assert.deepEqual(external,[]);assert.deepEqual(errors,[]);

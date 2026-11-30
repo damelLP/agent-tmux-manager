@@ -1,0 +1,41 @@
+Captured: Claude Code 2.1.331, 2026-11-24, sealed rig (private user and network namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40, sanitized.
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.331[39m                             
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mSonnet 5.5 · API Usage Billing[39m                   
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/fixture/xxxxxxxxxxxxxxxxxx/proj[39m                 
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m   
+[38;5;174m▎[39m [38;5;246mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and [39m    
+[38;5;174m▎[39m [38;5;246mprompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.[39m                      
+[38;5;174m▎[39m [38;5;246m]8;id=awvmy8;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[39m]8;;\          
+
+[38;5;246m[48;5;237m❯ [38;5;231mgo[39m                                                                                                                    
+
+[38;5;114m[49m●[39m [1mMonitor[0m(Fixture monitor)    
+[38;5;246m  ⎿  [39mMonitor started [38;5;246m· task xxxxxxxxx · timeout 30m[39m         
+
+[38;5;231m●[39m ok                          
+
+[38;5;246m✻[39m [38;5;246mCrunched for 0s · done 1:40 AM[39m                            
+
+[38;5;246m[48;5;237m❯ [38;5;231m[m9] Read: atm inbox --id m9[39m                                                                                          
+
+[38;5;231m[49m●[39m ok                          
+
+[38;5;246m✻[39m [38;5;246mCogitated for 0s · done 1:41 AM[39m                                                                                       
+
+[38;5;211m[48;5;59m! [38;5;231m sleep 1800[39m                                                                                                           
+[38;5;246m[49m  ⎿  [39mCommand was manually backgrounded by user with ID: xxxxxxxxx. Output is being written to: /fixture/xxxxxxxxxxxxxxxx
+     xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/tasks/xxxxxxxxx.output.   
+
+[38;5;246m[48;5;237m❯ [38;5;231mgo2[39m                                                                                                                   
+
+[38;5;231m[49m●[39m ok                          
+
+[38;5;246m✻[39m [38;5;246mChurned for 0s · done 1:41 AM · 1 shell, 1 monitor still running[39m                                                      
+                                                                                                                        
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ draft text[7m [0m                                               
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m · [38;5;44m1 shell, 1 monitor[39m                                                                                  

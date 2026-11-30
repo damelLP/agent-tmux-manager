@@ -42,9 +42,8 @@
 //! tmux server's panes carry no `@atm-agent` tag, so the observer records
 //! the agent Down and delivery, which checks the tag, pastes nothing.
 
-use super::agents::matches_agent;
 use crate::registry::PaneSession;
-use atm_core::Harness;
+use atm_core::{Harness, SessionId, SessionView};
 use atm_org::{Agent, AgentStatus, SessionProcess};
 use chrono::{DateTime, Duration, Utc};
 
@@ -79,23 +78,53 @@ impl ProcessClock {
     }
 }
 
-/// The pane's one discovery row that is `agent`'s recorded session. `recorded`
-/// is that session's latest `session.process`; `harness` the agent's; `clock`
+/// The binding fields shared by full agent reads and the narrow recipient read.
+pub(super) struct SessionBinding<'a> {
+    pub(super) pane: Option<&'a str>,
+    pub(super) status: AgentStatus,
+    pub(super) session_id: Option<&'a SessionId>,
+    pub(super) excluded: Option<&'a SessionId>,
+    pub(super) bound_at: Option<DateTime<Utc>>,
+}
+
+impl<'a> From<&'a Agent> for SessionBinding<'a> {
+    fn from(agent: &'a Agent) -> Self {
+        Self {
+            pane: agent.pane.as_deref(),
+            status: agent.status,
+            session_id: agent.session_id.as_ref(),
+            excluded: agent.excluded_session_id.as_ref(),
+            bound_at: agent.bound_at,
+        }
+    }
+}
+
+impl SessionBinding<'_> {
+    pub(super) fn matches(&self, row: &SessionView) -> bool {
+        self.pane.is_some()
+            && row.tmux_pane.as_deref() == self.pane
+            && row.parent_session_id.is_none()
+            && self.excluded != Some(&row.id)
+    }
+}
+
+/// The pane's one discovery row that is the recorded session. `recorded`
+/// is its latest `session.process`; `harness` the agent's; `clock`
 /// reads start ticks for the rule without a record (`None`: no such rule).
 pub(super) fn process_confirmed<'a>(
-    agent: &Agent,
+    binding: &SessionBinding<'_>,
     recorded: Option<&SessionProcess>,
     harness: Harness,
     rows: &'a [PaneSession],
     clock: Option<ProcessClock>,
 ) -> Option<&'a PaneSession> {
-    let session = agent.session_id.as_ref().filter(|id| !id.is_pending())?;
-    if agent.status != AgentStatus::Ready {
+    let session = binding.session_id.filter(|id| !id.is_pending())?;
+    if binding.status != AgentStatus::Ready {
         return None;
     }
     let mut own = rows
         .iter()
-        .filter(|row| matches_agent(agent, &row.view) && row.view.harness == harness.short_tag());
+        .filter(|row| binding.matches(&row.view) && row.view.harness == harness.short_tag());
     if own.clone().any(|row| !row.view.id.is_pending()) {
         return None;
     }
@@ -108,7 +137,7 @@ pub(super) fn process_confirmed<'a>(
         Some(process) => {
             process.session_id == *session && process.pid == pid && process.process_start == start
         }
-        None => agent
+        None => binding
             .bound_at
             .zip(clock.and_then(|clock| clock.started(start)))
             .is_some_and(|(bound, started)| started < bound),

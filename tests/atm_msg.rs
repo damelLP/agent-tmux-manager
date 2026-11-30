@@ -126,6 +126,8 @@ async fn run_in(
         .current_dir(dir.path())
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
         .env("ATM_SOCKET", socket)
         .env("ATM_TMUX_SOCKET", "message-cli-test")
         .env("TMUX_TMPDIR", dir.path().join("tmux"))
@@ -420,6 +422,7 @@ async fn send_preserves_multiline_body_and_literal_attachments_and_all_six_kinds
         let body = "  first\n\n雪 \"quoted\"\n";
         let out=run(&["msg","send","--to","owner","--kind",kind,"--body",body,"--attach","not a file","--attach","../brief","--task","t1","--format","json"],Some("%7"),vec![ok("msg.send",json!({"to":"owner","kind":kind,"body":body,"attachments":["not a file","../brief"],"task":"t1"}),json!({"message_id":"m5"}))],true).await;
         assert_eq!(out.stdout, b"{\"message_id\":\"m5\"}\n");
+        assert!(out.stderr.is_empty(), "{out:?}");
     }
 }
 
@@ -523,6 +526,111 @@ async fn assert_inbox_diagnostics(delivery: Value, line: &str) {
                 text.lines().find(|line| line.starts_with("delivery:")),
                 Some(line)
             );
+        }
+    }
+}
+
+// Break: absent content or a missing wait reason looks like an empty note, or text leaks into JSON.
+#[tokio::test]
+async fn inbox_text_explains_no_visible_content_or_wait_reason() {
+    let json = concat!(
+        r#"{"extra_result":true,"messages":[{"content":{"attachments":[],"body":"","from":"owner","kind":"report","#,
+        r#""task":null,"to":"alpha/worker"},"delivery":{"attempt":0,"blocked_by":"m2","confirmation":null,"pane":null,"#,
+        r#""phase":"waiting","reason":null,"retry_at":null,"session_id":null},"message_id":"m3","read_at":null,"#,
+        r#""sent_at":"2026-11-14T00:00:00Z","status":"queued"}],"next_after":null,"unread_count":1}"#,
+        "\n",
+    );
+    let result: Value = serde_json::from_str(json).unwrap();
+    let mut params = inbox();
+    params["for"] = json!("alpha/worker");
+    for format in ["json", "text"] {
+        let out = run(
+            &["inbox", "--for", "alpha/worker", "--format", format],
+            Some("%2"),
+            vec![ok("msg.inbox", params.clone(), result.clone())],
+            true,
+        )
+        .await;
+        if format == "json" {
+            assert_eq!(out.stdout, json.as_bytes());
+        } else {
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(
+                text.split_once('\n').unwrap().1,
+                concat!(
+                    "delivery: waiting blocked_by=m2 (wait reason not shown)\n",
+                    "(no message content shown)\n",
+                    "1 unread\n",
+                ),
+            );
+        }
+    }
+}
+
+// Break: the new placeholders replace a supplied reason, body, attachment, or task.
+#[tokio::test]
+async fn inbox_text_keeps_visible_content_and_explicit_wait_reason() {
+    for (body, attachments, task, rendered) in [
+        ("original body", json!([]), Value::Null, "  original body\n"),
+        (
+            "",
+            json!(["notes.md"]),
+            Value::Null,
+            "attach: notes.md\n  \n",
+        ),
+        ("", json!([]), json!("t1"), "task: t1\n  \n"),
+        (" \t", json!([]), Value::Null, "   \t\n"),
+    ] {
+        let mut entry = inbox_entry(body);
+        entry["status"] = json!("queued");
+        entry["content"]["attachments"] = attachments;
+        entry["content"]["task"] = task;
+        entry["delivery"] = json!({
+            "phase":"waiting","reason":"agent busy","attempt":0,"pane":null,"session_id":null,
+            "confirmation":null,"retry_at":null,"blocked_by":"m2"
+        });
+        let out = run(
+            &["inbox"],
+            None,
+            vec![ok(
+                "msg.inbox",
+                inbox(),
+                json!({"messages":[entry],"unread_count":1,"next_after":null}),
+            )],
+            true,
+        )
+        .await;
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.split_once('\n').unwrap().1,
+            format!("delivery: waiting blocked_by=m2 reason=agent busy\n{rendered}1 unread\n"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn inbox_help_explains_reporting_line_visibility() {
+    let out = run(&["inbox", "--help"], None, vec![], true).await;
+    let help = String::from_utf8(out.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("reporting-line reads may show only metadata"),
+        "{help}"
+    );
+}
+
+#[tokio::test]
+async fn ack_help_explains_manual_read_and_pending_delivery() {
+    for args in [&["ack", "--help"][..], &["msg", "ack", "--help"][..]] {
+        let out = run(args, None, vec![], true).await;
+        let help = String::from_utf8(out.stdout).unwrap();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for hint in [
+            "your own inbox",
+            "After reading the messages manually",
+            "cancel any pending automatic delivery",
+        ] {
+            assert!(help.contains(hint), "{args:?}: missing {hint:?} in {help}");
         }
     }
 }

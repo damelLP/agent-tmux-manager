@@ -49,8 +49,8 @@
 //! |---|---|---|
 //! | 1 | the agent is not ready, or not bound to this session | `Nothing` |
 //! | 2 | no turn end is on record (a turn runs, a dialog is open, or none was seen) | `Nothing` |
-//! | 3 | the idle session shows background work | `Nothing` |
-//! | 4 | this session was already attempted or excluded for starting at its line | `Nothing` |
+//! | 3 | the idle session shows background work | at the line `Flag` without a look-again, else `Nothing` |
+//! | 4 | this session has used up its attempts, has one running, is excluded for starting at its line, or is waiting for a newer turn end or a minute after a counted failure | `Nothing` |
 //! | 5 | the cache is cold | at the line `Flag`, else `Nothing` |
 //! | 6 | at the line, `"context"` off, idle rule not due | `Flag`, with a look-again at the idle limit if still in the future |
 //! | 7 | neither rule is due | `LookAgainAt(idle_since + idle limit)` before that time with `"idle"` on, else `Nothing` |
@@ -59,8 +59,8 @@
 //! | 10 | at the line, `"context"` on | `Run(ContextLine)` |
 //! | 11 | the idle rule is due | `Run(CacheExpiring)`, given up when the cache expires |
 //!
-//! - Row 4 bounds the cost: at most one save turn per session that nobody
-//!   asked for, whatever becomes of it.
+//! - Row 4 bounds the cost of save turns that nobody asked for. How many a
+//!   session gets is the caller's: it sets `attempted` when they are used up.
 //! - Row 5: a clear with no save turn cannot be undone and would rest on an
 //!   assumed cache life, so this policy never answers one, and a save turn on
 //!   a cold cache pays for the whole context. A cold session is left to a
@@ -83,9 +83,10 @@
 //!   If `worked` is false, the caller marks this session attempted instead
 //!   and drops the wake: neither rule may run later in a session that
 //!   started at or above its line.
-//! - `Run` is one handover. The caller remembers that it started one for the
-//!   session (row 4), tells the agent's manager how it ended, and for
-//!   `give_up_at` stops waiting at that time.
+//! - `Run` is one handover. The caller counts it for the session, sets
+//!   `attempted` while one runs and when its count is used up (row 4), tells
+//!   the agent's manager how it ended, and for `give_up_at` stops waiting at
+//!   that time.
 //! - Whether the owner is away. Nothing tells the caller yet.
 
 use crate::idle::{
@@ -226,7 +227,9 @@ pub struct AutoInput<'a> {
     pub background: bool,
     /// The session has ended a turn other than the one its start line began.
     pub worked: bool,
-    /// This session was already attempted or excluded for starting at its line.
+    /// This session has used up its attempts, has one running, is excluded
+    /// for starting at its line, or is waiting for a newer turn end or a
+    /// minute after a counted failure.
     pub attempted: bool,
     /// The owner has said he will not answer.
     pub away: bool,
@@ -268,11 +271,16 @@ pub fn auto_step(input: &AutoInput<'_>, now: DateTime<Utc>) -> AutoStep {
     let Some(idle_since) = input.idle_since.filter(|_| bound) else {
         return AutoStep::Nothing;
     };
+    let settings = input.settings;
+    let at_line = at_the_line(input.context_percent, settings.limits, now);
+    if input.background && at_line {
+        return AutoStep::Flag {
+            look_again_at: None,
+        };
+    }
     if input.background || input.attempted {
         return AutoStep::Nothing;
     }
-    let settings = input.settings;
-    let at_line = at_the_line(input.context_percent, settings.limits, now);
     let cache = settings.limits.cache.filter(|_| settings.idle);
     let look_again_at = cache
         .and_then(|cache| later(idle_since, cache.idle_limit))

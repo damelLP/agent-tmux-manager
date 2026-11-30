@@ -11,12 +11,12 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code may panic
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
 #[path = "support/control.rs"]
 mod control_support;
+use control_support::role::executable_fixture as executable;
 
 const STAND_IN_TMUX: &str = r#"#!/bin/sh
 [ "$1" = -u ] && shift
@@ -61,19 +61,15 @@ fn rig() -> Rig {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("path");
     std::fs::create_dir_all(&path).expect("mkdir PATH dir");
-    let tmux = path.join("tmux");
     let script = STAND_IN_TMUX.replace("DIR", &dir.path().display().to_string());
-    std::fs::write(&tmux, script).expect("write stand-in tmux");
-    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+    executable::write(&path.join("tmux"), &script, 0o755);
     let cli_path = dir.path().join("cli-path");
     std::fs::create_dir(&cli_path).unwrap();
-    let forbidden = cli_path.join("tmux");
-    std::fs::write(
-        &forbidden,
+    executable::write(
+        &cli_path.join("tmux"),
         "#!/bin/sh\necho 'CLI reached tmux' >&2\nexit 91\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&forbidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let daemon =
         control_support::Daemon::start(dir.path(), &path, Path::new(env!("CARGO_BIN_EXE_atmd")));
     std::fs::write(dir.path().join("tmux.log"), "").unwrap();

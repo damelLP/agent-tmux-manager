@@ -105,14 +105,18 @@
 //! 2.1.325 bundle confirms `1 shell` / `N shells`, auto/manual mode and an optional
 //! `← for agents` before or after the count. Counts are canonical positive ASCII
 //! digits, not a fixed numeric range. Monitor mixtures, other task labels and
-//! selectors below the footer stay Unknown. The notice keeps its observed two-cell
+//! selectors below the footer were Unknown then; later captures (`control.rs`)
+//! read monitor and mixed pills, the generic task pill and the passive
+//! background-agent list. The notice keeps its observed two-cell
 //! right margin relative to the border; neither its text elsewhere nor a novel
 //! notice is skipped. These forms do not change draft, turn or freshness rules.
 //! Manual-mode parsing belongs to the control consumer, so plain manual mode stays
 //! Unknown in the legacy observer; `⏸ manual mode on · N shells` counts because
 //! the pill frame is the bundle's own.
-//! Pill attributes rely on the 2.1.325 bundle's routing: with footer focus, a typed
-//! key or paste goes to the prompt, so staged-then-Enter submission still lands there.
+//! A Plain read cannot see pill attributes and relies on the 2.1.325 bundle's
+//! routing: with footer focus, a typed key or paste goes to the prompt, so
+//! staged-then-Enter submission still lands there. A Styled read refuses a footer
+//! row with an inverse cell: 2.1.331 draws a focused pill inverse (`control.rs`).
 //!
 //! Captured: Claude Code 2.1.325, 2026-11-17, read-only tmux capture-pane -p -e -N
 //! of an idle seat (supplied by the lead), redacted. `✔ Update installed · /restart
@@ -141,6 +145,26 @@
 //! survey unanswered and reached the composer unchanged. A bracketed paste of
 //! a lone `0` selected Dismiss; the framing alone did not prevent a choice.
 //! The opt-in readiness is for an inbox pointer paste only, not for Enter.
+//!
+//! Captured: Claude Code 2.1.330, 2026-11-23, tmux capture-pane -p -e -N of an
+//! idle lead pane and of a sealed rig seat (canned Messages API), sanitized.
+//! A turn that ends while background agents are pending prints
+//! `✻ Waiting for N background agent(s) to finish` where the done line would
+//! be. It is that turn's last row and is not redrawn when the agents finish,
+//! so it reads NotRunning only as the transcript tail: any later row, such as
+//! the next turn's prompt or spinner, makes it history. The offline bundle
+//! read adds workflow, budget and hidden-message forms; none was captured and
+//! all stay Unknown.
+//!
+//! Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (canned Messages API),
+//! tmux 3.8 capture-pane -p -e -N. `/clear` submitted while a background agent
+//! ran changed the session and emptied the transcript, but the agent kept
+//! running and its row stayed under the footer. When it finished, its result
+//! started a turn in the new session (`● Agent "…" finished`). So a message may
+//! be delivered beside a running helper, and a clear may not: [`clear_veto`]
+//! answers wherever the list is read. The same run showed the pasted `/clear`
+//! with its completion menu above the editor and the pill footer without
+//! `↓ to manage`, which the completion reader does not take.
 //!
 //! Fresh layout evidence does not establish that a particular clear completed.
 //! `/clear` remains in history after a successful clear. Consumers own temporal,
@@ -182,6 +206,22 @@ pub fn observe_screen(input: ScreenInput<'_>, cursor: Option<ScreenCursor>) -> S
 #[must_use]
 pub fn inbox_survey_ready(input: ScreenInput<'_>) -> bool {
     inspect(input, None).2
+}
+
+/// Why a clear must wait: the styled list witnesses a running helper, even
+/// when its task pill has the keys and the editor is unread. A count without
+/// the list, a selected row or a helper's view is not this evidence. `None`
+/// vetoes nothing and never permits a clear by itself.
+#[must_use]
+pub fn clear_veto(input: ScreenInput<'_>) -> Option<&'static str> {
+    let ScreenInput::Styled(text) = input else {
+        return None;
+    };
+    let screen = StyledScreen::parse(text).ok()?;
+    let text = screen.text().trim_end_matches([' ', '\n']);
+    let lines: Vec<_> = text.lines().map(|row| row.trim_end_matches(' ')).collect();
+    control::background_agent_witnessed(&lines, &screen)
+        .then_some("a background agent is still running")
 }
 
 const SURVEY_REFUSAL: &str =
@@ -389,13 +429,10 @@ fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<EditorRead> {
         styled.and_then(|s| control::background_agent_footer(lines, s))
     {
         let mut read = editor_facts(lines, styled, header_end, before_footer, footer)?;
-        // The selector can obscure input focus. Preserve positive running
-        // evidence only; neither staging nor the survey paste opt-in is safe.
-        if read.0.turn != TurnState::Running {
-            read.0.turn = TurnState::Unknown;
-        }
+        // The witnessed colours show the keys go to the main composer, so the
+        // turn and the staged draft stand as read. The list proves neither a
+        // fresh editor nor the survey paste opt-in.
         read.0.fresh_editor = FreshEditorEvidence::Unknown;
-        read.1 = None;
         read.2 = false;
         return Some(read);
     }
@@ -405,7 +442,8 @@ fn editor(lines: &[&str], styled: Option<&StyledScreen>) -> Option<EditorRead> {
     } else {
         (footer, before_footer)
     };
-    let footer = control::editor_footer(footer)?;
+    let sgr = styled.map(|screen| (screen, before_footer.len()));
+    let footer = control::editor_footer(footer, sgr)?;
     editor_facts(lines, styled, header_end, before_footer, footer)
 }
 
@@ -420,6 +458,7 @@ fn editor_facts(
     let below = before_footer.get(lower + 1..)?;
     // The captured status slot is adjacent to the rule, not arbitrary footer text.
     let below = match below.split_first() {
+        Some((row, _)) if control::artifact_footer_candidate(row) => return None,
         Some((row, rest)) if row.starts_with("  ") && !row.trim().is_empty() => rest,
         _ => below,
     };
@@ -497,6 +536,9 @@ fn editor_facts(
     } else {
         InputState::Draft
     };
+    if control::draft_task_footer(footer) && input != InputState::Draft {
+        return None;
+    }
     // Only captured, exactly aligned notices immediately above the border are
     // chrome. The remaining transcript still decides running/idle/unknown.
     let history_end = match lines.get(..top)?.last().zip(lines.get(top)) {
@@ -508,12 +550,24 @@ fn editor_facts(
         }
         _ => top,
     };
+    // The 2.1.332 survey can end with one right-aligned effort row before the rule.
+    let survey_rows = match lines.get(..history_end)? {
+        [before @ .., effort]
+            if effort.starts_with("  ")
+                && effort.chars().count().checked_add(2)
+                    == Some(lines.get(top)?.chars().count())
+                && effort_status(effort.trim_start_matches(' ')) =>
+        {
+            before
+        }
+        rows => rows,
+    };
     // Captured: Claude Code 2.1.327, 2026-11-22, tmux capture-pane -p -e -N.
-    let survey = match (styled, lines.get(..history_end)?) {
+    let survey = match (styled, survey_rows) {
         (
-            Some(_),
+            Some(screen),
             [prior @ .., "● How is Claude doing this session? (optional)", "  1: Bad    2: Fine   3: Good   0: Dismiss"],
-        ) => Some(prior),
+        ) => Some((prior, screen)),
         _ => None,
     };
     let history_end = recap_start(lines.get(..history_end)?).unwrap_or(history_end);
@@ -539,15 +593,19 @@ fn editor_facts(
     };
     let idle_history = match history.as_slice() {
         [] | ["❯ /clear"] => header_end.is_some(),
-        [.., line] => completed_spinner(line),
+        [.., line] => {
+            completed_spinner(line)
+                || waiting_for_agents(line)
+                || *line == "⎿ \u{a0}Interrupted · What should Claude do instead?"
+        }
     };
     let turn = if status.is_some_and(running_status) {
         TurnState::Running
     } else if idle_history
         || completed_stop_warning(lines.get(history_start..top)?, lines.get(top)?)
-        || history
-            .last()
-            .is_some_and(|last| completed_manual_compaction(history_rows, last))
+        || history.last().is_some_and(|last| {
+            completed_compaction(history_rows, last, styled.map(|s| (s, history_start)))
+        })
     {
         TurnState::NotRunning
     } else {
@@ -576,7 +634,15 @@ fn editor_facts(
         facts,
         draft.filter(|_| input == InputState::Draft),
         input == InputState::Empty
-            && survey.is_some_and(finished_before)
+            && survey.is_some_and(|(prior, screen)| {
+                // Drop only blank space before the survey; keep viewport row offsets for colour.
+                finished_before(prior)
+                    || prior
+                        .iter()
+                        .rposition(|row| !row.trim().is_empty())
+                        .and_then(|end| prior.get(..=end))
+                        .is_some_and(|rows| completed_idle_compaction(rows, screen, 0))
+            })
             && turn == TurnState::Unknown
             && !busy_footer,
         survey.is_some(),
@@ -673,6 +739,19 @@ fn completed_spinner(line: &str) -> bool {
     spinner_body(line).is_some_and(|body| body.contains(" for ") && body.contains(" · done "))
 }
 
+// Captured: Claude Code 2.1.330, 2026-11-23, tmux capture-pane -p -e -N. The
+// turn-end line while background agents are pending. It stays as drawn after
+// they finish, so only the transcript tail counts. The workflow, budget and
+// hidden-message forms (read offline, not captured) stay unknown.
+fn waiting_for_agents(line: &str) -> bool {
+    spinner_body(line)
+        .and_then(|body| {
+            body.strip_prefix("Waiting for ")?
+                .strip_suffix(" to finish")
+        })
+        .is_some_and(|n| control::task_count(n, "1 background agent", " background agents"))
+}
+
 // Captured: Claude Code 2.1.325 and 2.1.328, 2026-11-19, sealed local canned
 // Messages API, tmux 3.8. Both tails need a prior column-zero done spinner;
 // the action or notice is not completion evidence and never proves freshness.
@@ -698,7 +777,11 @@ fn completed_stop_warning(rows: &[&str], border: &str) -> bool {
         && finished_before(before)
 }
 
-fn completed_manual_compaction(history: &[&str], last: &str) -> bool {
+fn completed_compaction(
+    history: &[&str],
+    last: &str,
+    styled: Option<(&StyledScreen, usize)>,
+) -> bool {
     // Use the already determined last non-chrome row, but keep the raw row
     // boundaries and indentation to verify the whole compact action.
     let Some(rows) = history
@@ -708,6 +791,35 @@ fn completed_manual_compaction(history: &[&str], last: &str) -> bool {
     else {
         return false;
     };
+    completed_manual_compaction(rows)
+        || styled.is_some_and(|(s, start)| completed_idle_compaction(rows, s, start))
+}
+
+fn completed_idle_compaction(rows: &[&str], screen: &StyledScreen, start: usize) -> bool {
+    const NOTICE: &str = "● Compacted while idle, before the prompt cache expired ·\u{a0}turn off with \"idleCompaction\": false in settings.json";
+    let before = match rows {
+        [before @ .., NOTICE] => before,
+        // Keep one of the two indent spaces as the notice's separator.
+        [before @ .., head, tail]
+            if tail.starts_with("  ") && NOTICE.strip_prefix(*head) == tail.strip_prefix(' ') =>
+        {
+            before
+        }
+        _ => return false,
+    };
+    // The native notice is grey; ordinary assistant replies also start with a bullet.
+    let lines = screen.text().split_inclusive('\n');
+    let at: usize = lines.take(start + before.len()).map(str::len).sum();
+    let Some(after_bullet) = screen.text().get(at + "●".len()..) else {
+        return false;
+    };
+    // The text can start on a continuation, after the bullet row's padding.
+    let text_at = screen.text().len() - after_bullet.trim_start_matches([' ', '\n']).len();
+    screen.foreground_index_at(at) == Some(Some(246))
+        && screen.foreground_index_at(text_at) == Some(Some(246))
+}
+
+fn completed_manual_compaction(rows: &[&str]) -> bool {
     let (before, command, marker) = match rows {
         [before @ .., command, marker, pre, pre_end, post, post_end]
             if completed_compact_hook(pre, pre_end, "     PreCompact [")

@@ -11,6 +11,7 @@ use support as lifecycle;
 #[path = "support/message_delivery.rs"]
 mod delivery_support;
 
+use stand_in::control_support::role::executable_fixture as executable;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
 use atm_core::SessionStatus;
@@ -204,6 +205,82 @@ fn down_release_keeps_process_and_removes_tag() {
             .any(|e| e["kind"].as_str().unwrap().starts_with("control.")),
         "{events:?}"
     );
+    test.rig.close();
+}
+
+/// Losing the release record on daemon restart must not grant Owner authority.
+#[test]
+fn released_pane_stays_refused_after_daemon_restart() {
+    let mut rig = delivery_support::MessageRig::start(delivery_support::Confirmation::Generous);
+    let seat = rig.ready_agent("lead", StandInMode::Claude);
+    let process = process_identity(seat.pane.pid);
+    let server = rig.test.server();
+    rig.test
+        .rpc("agent.down", json!({"agent":seat.id,"kill":false}), None);
+    rig.test.rig.restart_daemon();
+
+    let agent = rig.test.agent(&seat.id); // Also fences startup reconciliation.
+    assert_eq!(agent["state"], "down");
+    assert!(agent["pane"].is_null());
+    assert_eq!(rig.test.server(), server);
+    assert_eq!(process_identity(seat.pane.pid), process);
+
+    let cursor = rig.test.cursor();
+    let args = ["away", "--format", "json"];
+    let refused = rig.atm(Some(&seat.pane), &args);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("this pane was released"),
+        "{refused:?}"
+    );
+    let events = rig.test.tail(cursor);
+    assert!(
+        !events.iter().any(|event| event["kind"] == "owner.away"),
+        "{events:?}"
+    );
+
+    // The same action from the ordinary owner context still commits a change.
+    let owner = rig.atm_json(None, &args);
+    assert_eq!(owner["changed"], true, "{owner}");
+    rig.test.rig.close();
+}
+
+/// Same-server re-adoption proves the incarnation, not just the pane number.
+#[test]
+fn same_server_adopt_records_verified_rebind_after_binding() {
+    let mut test = AgentRig::start(StandInMode::Claude);
+    let pane = test.shell_agent("lead", &support::config(StandInMode::Claude));
+    test.complete_fixture_turn(&pane);
+    let adopted = test.adopt("lead", &pane);
+    assert_eq!(adopted["state"], "ready");
+    let id = &adopted["agent_id"];
+    let cursor = test.cursor();
+    test.rpc("agent.down", json!({"agent":id,"kill":false}), None);
+    assert_eq!(test.adopt("lead", &pane)["agent_id"], *id);
+
+    let events = test.tail(cursor);
+    let release = events
+        .iter()
+        .find(|e| e["kind"] == "agent.pane_released")
+        .unwrap();
+    let bind = events
+        .iter()
+        .find(|e| e["kind"] == "agent.adopted")
+        .unwrap();
+    let verified = events
+        .iter()
+        .find(|e| e["kind"] == "pane.verified_rebind")
+        .unwrap();
+    assert!(release["body"]["server"].is_object());
+    assert_eq!(
+        verified["body"],
+        json!({"agent_id":id, "pane":pane.pane_id, "server":release["body"]["server"]})
+    );
+    assert!(bind["seq"].as_u64().unwrap() < verified["seq"].as_u64().unwrap());
+    assert!(test
+        .call("msg.inbox", json!({}), Some(pane.pane_id.clone()))
+        .is_ok());
     test.rig.close();
 }
 
@@ -697,11 +774,32 @@ fn up_is_ready_tagged_and_announced(mode: StandInMode, bound: bool) {
             },
         })
     );
+    // Ready does not fence the startup session's independent process and
+    // summary writes. Both must precede the no-write check, in either order.
+    if let Some(session) = agent["session_id"].as_str() {
+        let mut watch = delivery_support::Watch::on(&test.rig, started.cursor);
+        let first = watch.wait("startup session metadata", |e| {
+            e["body"]["session_id"] == session
+                && matches!(
+                    e["kind"].as_str(),
+                    Some("session.process" | "session.summary")
+                )
+        });
+        let remaining = if first["kind"] == "session.process" {
+            "session.summary"
+        } else {
+            "session.process"
+        };
+        watch.wait(remaining, |e| {
+            e["kind"] == remaining && e["body"]["session_id"] == session
+        });
+    }
     // A second up of an agent that is up is refused, with nothing done.
     let cursor = test.cursor();
     let again = test.up_from("lead", &started.placement);
     assert!(again.is_err(), "{again:?}");
-    assert!(test.tail(cursor).is_empty());
+    let tail = test.tail(cursor);
+    assert!(tail.is_empty(), "after {cursor}, {again:?}: {tail:?}");
     assert!(window(&pane.pane_id).ends_with(" 2 0"));
     test.rig.close();
 }
@@ -939,6 +1037,123 @@ fn respawn_uses_new_process_and_session() {
         killed[0]["body"],
         json!({"pane": new.pane_id, "action": {"method": "agent.down", "agent": id}})
     );
+    test.rig.close();
+}
+
+#[test]
+fn a_queued_save_request_is_not_typed_into_a_respawned_seat_pi() {
+    queued_save_does_not_reach_replacement(false);
+}
+
+#[test]
+fn a_queued_save_request_is_not_typed_after_up_of_a_down_seat_pi() {
+    queued_save_does_not_reach_replacement(true);
+}
+
+fn queued_save_does_not_reach_replacement(pane_lost_offline: bool) {
+    use delivery_support::{about, reference, Confirmation, MessageRig, Watch};
+
+    let mode = StandInMode::Pi;
+    let mut test = MessageRig::start(Confirmation::Generous).test;
+    let launcher = test.rig.launcher(mode);
+    test.rig.set_daemon_env("ATM_SPAWN_BIN", launcher);
+    test.rig.set_daemon_env("ATM_SPAWN_START_LINE", "on");
+    test.rig.restart_daemon();
+    assert_eq!(test.rpc("agent.list", json!({}), None), json!([]));
+    let config = support::started_config(mode);
+    let mut watch = Watch::on(&test.rig, test.cursor());
+    let started = Started::up(&test, "lead", &config);
+    let (id, old) = (started.id.as_str(), &started.pane);
+    let start_line = |e: &serde_json::Value| {
+        e["kind"] == "msg.sent"
+            && e["body"]["to"] == id
+            && e["body"]["body"] == "New session: run the shell command atm me"
+    };
+    let line = watch.wait("the original start line", start_line);
+    watch.wait(
+        "the original start line's receipt",
+        about("msg.delivered", &format!("m{}", line["seq"])),
+    );
+    // Leave the first prompt working on the manual clock: the save request
+    // can be admitted but the old session cannot take another prompt.
+    test.rig.wait_event(old, 0, |e| {
+        e["kind"] == "rendered" && e["state"] == "working" && e["draft"] == ""
+    });
+    test.rig
+        .wait_for_row(old, |r| r.status == SessionStatus::Working);
+    let params = json!({"agent": id, "timeout_ms": 1800000});
+    let handover = if pane_lost_offline {
+        let answer = test.rpc("agent.handover", params, Some(old.pane_id.clone()));
+        assert_eq!(answer["state"], "started");
+        None
+    } else {
+        Some(test.call_in_background("agent.handover", params))
+    };
+    let save = watch.wait("the held save request", |e| {
+        e["kind"] == "agent.save_requested" && e["body"]["agent_id"] == id
+    });
+    let save_id = save["body"]["message_id"].as_str().unwrap();
+    assert!(watch
+        .all(about("msg.delivery_attempted", save_id))
+        .is_empty());
+
+    let log = test.next_stand_in("lead-again", &config);
+    let placement = test.placement(&config);
+    let result = if pane_lost_offline {
+        // Leave durable mail but no handover job to cancel it. Reconciliation
+        // must record Down before the ordinary up, without an ATM take-down.
+        test.rig.stop_daemon();
+        assert_eq!(test.tag(&old.pane_id), id);
+        let server = test.server(); // verifies the private server's socket and pid
+        checked(test.rig.tmux(&["kill-pane", "-t", &old.pane_id]));
+        test.rig.start_daemon();
+        assert_eq!(test.server(), server);
+        watch = Watch::on(&test.rig, save["seq"].as_u64().unwrap());
+        watch.wait("the missing pane recorded down", |e| {
+            e["kind"] == "agent.down" && e["body"]["agent_id"] == id
+        });
+        assert_eq!(test.agent(id)["state"], "down"); // agent.list waits for reconciliation
+        test.up_from("lead", &placement).unwrap()
+    } else {
+        test.rpc(
+            "agent.respawn",
+            json!({"agent": id, "caller_server": test.server()}),
+            Some(placement),
+        )
+    };
+    let new = test
+        .rig
+        .observe_pane(result["pane"].as_str().unwrap().into(), mode, log);
+    let first = test.rig.wait_event(&new, 0, |e| e["kind"] == "accepted");
+    let line = watch.wait("the replacement start line", start_line);
+    if let Some(handover) = handover {
+        assert!(
+            handover.join().unwrap().is_err(),
+            "a killed session cannot save"
+        );
+    }
+    assert_eq!(
+        first["text"],
+        format!(
+            "[m{}] New session: run the shell command atm me",
+            line["seq"]
+        ),
+        "save request {save_id} must not reach the replacement pane"
+    );
+    watch.wait(
+        "the replacement start line's receipt",
+        about("msg.delivered", &format!("m{}", line["seq"])),
+    );
+    let save_line = reference(save_id);
+    let journal = test.rig.journal(&new);
+    assert!(journal.iter().any(|e| e == &first), "{journal:?}");
+    assert!(
+        journal.iter().all(|e| e["text"] != save_line),
+        "{journal:?}"
+    );
+    assert!(watch
+        .all(about("msg.delivery_attempted", save_id))
+        .is_empty());
     test.rig.close();
 }
 
@@ -1348,8 +1563,7 @@ fn stop_during_a_start_that_draws_no_screen_does_not_overrun() {
     let mut test = AgentRig::start(StandInMode::Pi);
     // A harness that never draws: it only stays in the foreground.
     let silent = test.rig.root().join("bin/silent");
-    std::fs::write(&silent, "#!/bin/sh\nexec tail -f /dev/null\n").unwrap();
-    std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    executable::write(&silent, "#!/bin/sh\nexec tail -f /dev/null\n", 0o755);
     test.rig.set_daemon_env("ATM_SPAWN_BIN", &silent);
     test.rig.restart_daemon();
     assert_eq!(test.rpc("agent.list", json!({}), None), json!([]));

@@ -85,7 +85,7 @@ async function agentFiles(page,rig,direct,dom,shot) {
   await thumb.click();
   assert.deepEqual(await viewer.locator('img').evaluate(dimensions),[360,200]);
   assert.ok(fileGets.filter(query=>query.get('p')===image).every(query=>query.get('thumb')==='1'));
-  await shot('agent-preview');await close();await viewer.waitFor({state:'hidden'});
+  await shot('agent-preview');await viewer.getByRole('button',{name:'Back to conversation'}).click();await viewer.waitFor({state:'hidden'});
   unlinkSync(report); // A report may change between HEAD and GET.
   await open.click();
   const retry=viewer.getByRole('link',{name:'Download'});
@@ -201,7 +201,7 @@ export async function photosBrowser(browser,rig,wire,{direct,directRoot},dom) {
     assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight];}),[1229,2048]);
     await shot('thumbnail');await image.click();
     await dom(page,'#photo-view[open] img');
-    await page.getByRole('dialog').getByRole('button',{name:'Close'}).click();
+    await page.getByRole('dialog').getByRole('button',{name:'Back to conversation'}).click();
     await dom(page,'#photo-view:not([open])');assert.equal(new URL(page.url()).origin,rig.origin);
     await page.locator(`#posts [data-post-id="${directRoot}"]`).getByRole('button',{name:/^\d+ replies/}).click();
     await dom(page,'#thread-form:not([hidden]) .attach-plus');

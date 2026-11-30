@@ -5,6 +5,7 @@ use support::decision_world::World;
 
 fn change(w: &mut World, id: &TaskId, state: TaskState) {
     w.event(OrgEvent::TaskStateChanged(TaskStateChanged {
+        owes: vec![],
         task_id: id.clone(),
         state,
         reason: None,
@@ -141,12 +142,14 @@ fn redo_requires_reassigned_accepted_result_and_exact_repeat_does_not_reset() {
     assert_eq!(w.state, before);
     for what in [TaskSubmission::Plan, TaskSubmission::Result] {
         w.event(OrgEvent::TaskSubmitted(TaskSubmitted {
+            owes: vec![],
             task_id: t.clone(),
             what,
             files: vec![],
             by: "gamma/chief".parse().unwrap(),
         }));
         w.event(OrgEvent::TaskVerdict(TaskVerdictGiven {
+            owes: vec![],
             task_id: t.clone(),
             verdict: TaskVerdict::Accepted,
             review_task: None,
@@ -299,12 +302,14 @@ fn shared_redo_credits_each_overrule_once_and_cancellation_is_not_success() {
     w.assign(&child, "gamma/chief").unwrap();
     for _ in 0..2 {
         w.event(OrgEvent::TaskSubmitted(TaskSubmitted {
+            owes: vec![],
             task_id: child.clone(),
             what: TaskSubmission::Result,
             files: vec![],
             by: "gamma/chief".parse().unwrap(),
         }));
         w.event(OrgEvent::TaskVerdict(TaskVerdictGiven {
+            owes: vec![],
             task_id: child.clone(),
             verdict: TaskVerdict::Accepted,
             review_task: None,
@@ -547,6 +552,7 @@ fn populated_review_and_accepted_work_clear_attempt_fields_but_keep_evidence() {
     w.assign(&reviewer, "gamma/chief").unwrap();
     change(&mut w, &reviewer, TaskState::Working);
     w.event(OrgEvent::TaskSubmitted(TaskSubmitted {
+        owes: vec![],
         task_id: in_review.clone(),
         what: TaskSubmission::Result,
         files: vec![file("report.md", TaskFileKind::Report)],
@@ -669,6 +675,7 @@ fn a_redo_notice_sent_as_a_wake_counts_as_sent() {
     let notes = w.state.redo_notices();
     assert_eq!(notes.len(), 2);
     let post = w.event(OrgEvent::ChannelPosted(PostContent {
+        notice: None,
         channel: ChannelId::Project("alpha".parse().unwrap()),
         author: Address::System,
         session_id: None,
@@ -717,6 +724,7 @@ fn redo_notices_skip_a_task_whose_redo_step_is_posted() {
         w.state.redo_notices()
     );
     w.event(OrgEvent::ChannelPosted(PostContent {
+        notice: None,
         channel: ChannelId::Project("alpha".parse().unwrap()),
         author: Address::System,
         session_id: None,

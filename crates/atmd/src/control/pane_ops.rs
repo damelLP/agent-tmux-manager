@@ -15,6 +15,7 @@ use super::{
 use crate::control::{ControlError, SpawnContext};
 use atm_org::AgentId;
 use atm_tmux::{PaneDirection, PaneInfo, TmuxClient, TmuxError};
+use std::{future::Future, pin::Pin};
 use tokio::time::Instant;
 
 pub(super) const FORMAT: &str = "ATM-PANE-v2\t#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{pane_active}\t#{pane_dead}\t#{pane_in_mode}\t#{bracket_paste_flag}\t#{cursor_x}\t#{cursor_y}\t\t#{?#{m/r:[[:cntrl:]],#{pane_current_command}},,#{pane_current_command}}\t#{pane_synchronized}\t#{pane_input_off}";
@@ -29,7 +30,9 @@ pub(super) const CAPTURE_MARKER: &str = "ATM-CAPTURE-v1";
 pub(super) const TAG_MARKER: &str = "ATM-TAG-v1";
 pub(super) const TAG_END: &str = "ATM-TAG-END-v1";
 pub(in crate::control) type Guard = Box<dyn FnOnce(&PaneCapture) -> bool + Send>;
-pub(in crate::control) enum Input {
+pub(crate) type InputProof = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub(crate) type KillProof = (InputProof, Box<dyn FnOnce() -> bool + Send>);
+pub(crate) enum Input {
     Key(PaneKey),
     LiteralKey(char),
     Paste(String),
@@ -43,7 +46,7 @@ pub(in crate::control) enum Action {
         pane: PaneId,
         expected: AgentId,
         input: Input,
-        guard: Option<(CaptureFormat, Guard)>,
+        guard: Option<(CaptureFormat, Guard, Option<InputProof>)>,
     },
     Split(SpawnContext, PaneDirection, String),
     Kill(
@@ -51,6 +54,7 @@ pub(in crate::control) enum Action {
         AgentId,
         serde_json::Value,
         chrono::DateTime<chrono::Utc>,
+        Option<KillProof>,
     ),
 }
 pub(in crate::control) enum Output {
@@ -63,7 +67,7 @@ pub(in crate::control) enum Output {
 impl Action {
     pub(super) fn audit(&self) -> Option<(atm_org::OrgCommand, chrono::DateTime<chrono::Utc>)> {
         match self {
-            Self::Kill(pane, _, action, now) => Some((
+            Self::Kill(pane, _, action, now, _) => Some((
                 atm_org::OrgCommand::ControlKilled(atm_org::ControlAudit {
                     pane: pane.to_string(),
                     action: action.clone(),
@@ -98,7 +102,10 @@ impl Action {
             Self::Inspect(_) | Self::Capture(..) => true,
             Self::Tag(..) => matches!(kind, Up | Adopt | Respawn),
             Self::Untag(..) | Self::Kill(..) => matches!(kind, Down | Respawn),
-            Self::Input { .. } => matches!(kind, Up | Respawn | Clear | Delivery),
+            Self::Input { guard, .. } => {
+                matches!(kind, Up | Respawn | Clear | Delivery)
+                    || (kind == Model && guard.is_some())
+            }
             Self::Split(..) => matches!(kind, Up | Respawn),
         }
     }
@@ -186,12 +193,24 @@ pub(super) async fn execute(
                 .map_err(|source| tmux(&pane, "remove local tag", source))?;
             Ok(Output::Done)
         }
-        Action::Kill(pane, expected, _, _) => {
+        Action::Kill(pane, expected, _, _, proof) => {
+            let check = if let Some((memory, check)) = proof {
+                if !memory.await {
+                    return Err(ReservationError::ScreenChanged { pane });
+                }
+                Some(check)
+            } else {
+                None
+            };
             check_tag(
                 &pane,
                 &ExpectedTag::Agent(expected),
                 &present(client, &pane).await?,
             )?;
+            // Registry evidence can arrive during either the file or tag read.
+            if check.is_some_and(|check| !check()) {
+                return Err(ReservationError::ScreenChanged { pane });
+            }
             client
                 .kill_pane(pane.as_str())
                 .await
@@ -205,8 +224,17 @@ pub(super) async fn execute(
             guard,
         } => {
             let expected = ExpectedTag::Agent(expected);
-            if let Some((format, check)) = guard {
-                let fresh = capture(client, &pane, format).await?;
+            if let Some((format, check, proof)) = guard {
+                let mut fresh = capture(client, &pane, format).await?;
+                if let Some(proof) = proof {
+                    check_tag(&pane, &expected, &fresh.inspection)?;
+                    if !proof.await {
+                        return Err(ReservationError::ScreenChanged { pane });
+                    }
+                    // File evidence can take time. Don't send against screen
+                    // or focus evidence from before it, even in this actor turn.
+                    fresh = capture(client, &pane, format).await?;
+                }
                 check_tag(&pane, &expected, &fresh.inspection)?;
                 check_input(&pane, &fresh.inspection, &input)?;
                 // A consumer predicate is required to be pure and quick. Treat a

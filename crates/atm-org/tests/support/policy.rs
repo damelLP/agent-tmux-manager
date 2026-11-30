@@ -45,6 +45,7 @@ pub fn direct(to: &str) -> PostTarget {
 }
 pub fn request(target: PostTarget, author: &str, body: &str) -> PostRequest {
     PostRequest {
+        notice: None,
         target,
         author: addr(author),
         kind: MessageKind::Note,

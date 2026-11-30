@@ -8,7 +8,9 @@
 
 pub mod error_code;
 pub mod message;
+mod peer_frame;
 pub mod version;
 
 pub use message::{ClientMessage, DaemonMessage, MessageType, ResponseError, ResponsePayload};
+pub use peer_frame::{PeerFrame, SeatListEntry, SeatListHead};
 pub use version::ProtocolVersion;

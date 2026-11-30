@@ -71,6 +71,8 @@ pub struct PostRequest {
     pub groups: GroupDirectory,
     pub decision: Option<DecisionStep>,
     pub client_key: Option<String>,
+    /// Internal automatic task-notice identity; not a post RPC parameter.
+    pub notice: Option<NoticeKey>,
     pub also_in_chat: bool,
     /// Wake nobody unless tagged.
     pub no_route: bool,
@@ -152,6 +154,10 @@ pub enum ChannelRefusal {
     },
     #[error("invalid edited body: {0}")]
     InvalidEditBody(&'static str),
+    #[error("post does not match the task notice slot")]
+    NoticeMismatch,
+    #[error("unknown task notice purpose")]
+    UnknownNoticePurpose,
 }
 
 /// `[router]` in the atm config. Unknown keys are errors.
@@ -666,6 +672,38 @@ impl OrgState {
     }
 
     fn decide_post(&self, request: &PostRequest) -> Result<Vec<OrgEvent>, Refusal> {
+        if let Some(key) = request.notice {
+            let (by, slot) = self.notice_identity(key)?;
+            let project = match (slot.kind, by, &slot.to) {
+                (MessageKind::Report, Address::Agent(submitter), _) => Some(&submitter.project),
+                (_, _, Address::Agent(reader)) => Some(&reader.project),
+                _ => None,
+            };
+            let canonical_target = match &request.target {
+                PostTarget::Direct(to) => to == &slot.to,
+                PostTarget::Channel(ChannelId::Project(id)) => project == Some(id),
+                _ => false,
+            };
+            if !canonical_target
+                || by != &request.author
+                || request.kind != slot.kind
+                || request.task.as_ref() != Some(&slot.task)
+                || request.tags != [slot.to.to_string()]
+                || !request.internal
+                || !request.no_route
+                || !request.groups.is_empty()
+                || request.client_key.is_some()
+                || request.decision.is_some()
+                || request.also_in_chat
+            {
+                return Err(ChannelRefusal::NoticeMismatch.into());
+            }
+            // A canonical preferred or direct repeat means the same original
+            // post, even if that target would now refuse a fresh append.
+            if self.notice_post(key).is_some() {
+                return Ok(vec![]);
+            }
+        }
         if request.also_in_chat && !matches!(request.target, PostTarget::Reply(_)) {
             return Err(Refusal::InvalidValue {
                 field: "also_in_chat",
@@ -770,6 +808,7 @@ impl OrgState {
             route,
             decision: request.decision.clone(),
             client_key: request.client_key.clone(),
+            notice: request.notice,
             also_in_chat: request.also_in_chat,
         });
         self.validate_event(&event)?;
@@ -781,9 +820,9 @@ impl OrgState {
     fn post_channel(&self, root: MessageId) -> Result<ChannelId, Refusal> {
         let channel = match channel_query::post(self, root) {
             Some(post) => Some(post.content.channel.clone()),
-            None => self
-                .message(&root)
-                .and_then(|m| ChannelId::direct(m.content.from.clone(), m.content.to.clone())),
+            None => self.message(&root).and_then(|m| {
+                ChannelId::direct(m.content.from.local()?.clone(), m.content.to.clone())
+            }),
         };
         match channel {
             Some(channel) if channel.is_known() => Ok(channel),

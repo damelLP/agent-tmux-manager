@@ -191,7 +191,7 @@ async fn observe(
     now: DateTime<Utc>,
 ) {
     match event {
-        SessionEvent::Updated { session } => update(entries, recovered, &session),
+        SessionEvent::Updated { session, .. } => update(entries, recovered, &session),
         SessionEvent::Registered { session_id, .. } => {
             // Registered has no snapshot. The next Updated normally supplies
             // it; lookup also handles generic registration that has no update.

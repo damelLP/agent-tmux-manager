@@ -30,10 +30,20 @@ pub fn observe_control_screen(
     input: ScreenInput<'_>,
     cursor: Option<ScreenCursor>,
 ) -> ControlScreen {
+    observe(input, cursor.is_none(), None)
+}
+
+/// Full Styled viewport read with `(cursor, width, height)` from the same capture.
+#[must_use]
+pub fn observe_control_viewport(input: ScreenInput<'_>, view: View) -> ControlScreen {
+    observe(input, false, Some(view))
+}
+
+fn observe(input: ScreenInput<'_>, allow_plain: bool, view: Option<View>) -> ControlScreen {
     let mut result = ControlScreen::default();
     let decoded;
     let (text, styled) = match input {
-        ScreenInput::Plain(text) if cursor.is_none() => (text, None),
+        ScreenInput::Plain(text) if allow_plain => (text, None),
         ScreenInput::Styled(text) => {
             #[cfg(test)]
             DECODE_COUNT.with(|count| count.set(count.get() + 1));
@@ -48,7 +58,7 @@ pub fn observe_control_screen(
     if text.chars().any(|c| c.is_control() && c != '\n') {
         return result;
     }
-    result.facts = inspect_prepared(text, styled).0;
+    result.facts = inspect_prepared(text, styled, view).0;
     if result.facts.dialog != DialogState::None {
         return result;
     }

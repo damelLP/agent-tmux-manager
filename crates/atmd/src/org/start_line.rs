@@ -8,7 +8,8 @@
 //! Only the lifecycle flows queue it, inside the agent's reservation, so
 //! two checks for one agent never interleave. Clear queues it after the
 //! Ready proof but before the Ready write, so it heads delivery in the
-//! replacement editor. Start and respawn still queue it after Ready.
+//! replacement editor. A saved respawn does likewise; ordinary starts and
+//! respawns still queue their line after Ready.
 //! This allows at most one open start line per agent and none
 //! for a session that has already received one. Adopt, the restart check and
 //! the observer's binds queue nothing. `ATM_SPAWN_START_LINE=off` in the
@@ -19,7 +20,8 @@
 //!   the observer's later recovery of that agent to Ready. An interruption
 //!   after a clear queues its line can still leave the clear Stuck.
 //! - A clear's open start line precedes ordinary delivery until it is
-//!   delivered or finally failed. Start and respawn keep their usual order.
+//!   delivered or finally failed, as does a saved respawn's resume line.
+//!   Plain starts and respawns keep their usual order.
 //! - A crash before the line's write, or a failed write (logged), can lose
 //!   the line. An open line held for the owner blocks a new one until he
 //!   retries or gives up, and giving up queues no replacement.
@@ -40,6 +42,7 @@
 
 use super::agents::AgentRuntime;
 use super::message_delivery::inbox_reference;
+use crate::eventlog::OrgSequence;
 use atm_core::SessionId;
 use atm_org::{
     Address, AgentId, DeliveryStatus, MessageContent, MessageId, MessageKind, OrgCommand, OrgState,
@@ -54,6 +57,12 @@ pub(super) fn resume_fits(columns: usize, next: MessageId) -> bool {
     // and three cells for chrome: Claude/Codex have two-cell prompts, and
     // pi 1.5.2's default editor reserves a cursor cell.
     columns >= resume_reference(next).len() + 1 + 3
+}
+
+pub(super) fn resume_fits_after(columns: usize, sequence: OrgSequence, head: u64) -> bool {
+    sequence
+        .expected_next(head)
+        .is_some_and(|next| resume_fits(columns, MessageId::new(next)))
 }
 
 /// The `ATM_SPAWN_*` variable that turns start lines off when it is `off`.
@@ -76,10 +85,12 @@ pub fn start_line(agent: &AgentId) -> MessageContent {
 
 /// The copy to type for a complete canonical note, including historical
 /// plain notes. Nobody but the daemon sends as `system`.
-fn start_copy(content: &MessageContent) -> Option<&'static str> {
+fn start_copy<Author: PartialEq<Address>>(
+    content: &MessageContent<Author>,
+) -> Option<&'static str> {
     let MessageContent {
         delivery_notice: None,
-        from: Address::System,
+        from,
         to: Address::Agent(_),
         kind: MessageKind::Note,
         body,
@@ -91,7 +102,7 @@ fn start_copy(content: &MessageContent) -> Option<&'static str> {
     else {
         return None;
     };
-    if !attachments.is_empty() {
+    if *from != Address::System || !attachments.is_empty() {
         return None;
     }
     match body.as_str() {
@@ -102,8 +113,12 @@ fn start_copy(content: &MessageContent) -> Option<&'static str> {
 }
 
 #[must_use]
-pub fn is_start_line(content: &MessageContent) -> bool {
+pub fn is_start_line<Author: PartialEq<Address>>(content: &MessageContent<Author>) -> bool {
     start_copy(content).is_some()
+}
+
+pub(super) fn is_resume_line<Author: PartialEq<Address>>(content: &MessageContent<Author>) -> bool {
+    start_copy(content) == Some(RESUME_LINE)
 }
 
 /// The current line typed for a plain start, including historical notes.
@@ -115,7 +130,10 @@ pub fn start_reference(id: MessageId) -> String {
 /// The one line typed for message `id`: the start line's own text, or the
 /// inbox reference of any other message.
 #[must_use]
-pub fn delivery_line(id: MessageId, content: &MessageContent) -> String {
+pub fn delivery_line<Author: PartialEq<Address>>(
+    id: MessageId,
+    content: &MessageContent<Author>,
+) -> String {
     match start_copy(content) {
         Some(RESUME_LINE) => resume_reference(id),
         Some(_) => start_reference(id),
@@ -191,8 +209,9 @@ impl AgentRuntime {
             }
             let mut line = start_line(id);
             let fits = resume_cols.is_some_and(|cols| {
-                seq.checked_add(1)
-                    .is_some_and(|next| resume_fits(cols, MessageId::new(next)))
+                self.org
+                    .journal_sequence()
+                    .is_ok_and(|sequence| resume_fits_after(cols, sequence, seq))
             });
             if fits {
                 line.body = RESUME_LINE.into();

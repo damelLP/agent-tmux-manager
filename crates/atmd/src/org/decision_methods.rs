@@ -132,6 +132,7 @@ pub fn register_decision_methods(
     register!("decision.list", list, parse_params, validate_list);
     register!("decision.get", get, parse_params, validate_get);
     register!("decision.resolve", resolve, parse_resolve);
+    router.mark_task_write("decision.resolve")?;
     register!(
         "decision.withdraw",
         withdraw,

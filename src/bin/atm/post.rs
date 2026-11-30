@@ -140,6 +140,14 @@ pub(super) async fn cmd_post(args: PostArgs) -> Result<()> {
     } else if params.channel.is_none() && params.reply_to.is_none() {
         params.channel = Some(ChannelId::Project(default_project().await?));
     }
+    if params.to == Some(Address::Owner)
+        || params.tags.iter().any(|tag| tag == "owner")
+        || atm_org::mention::parse_mentions(&params.body)
+            .iter()
+            .any(|token| token.project.is_none() && token.name == "owner")
+    {
+        super::post_files::rewrite(&mut params.attachments).await;
+    }
     let (result, raw) = msg::request("channel.post", params, POST_TIMEOUT)
         .await
         .map_err(|error| {

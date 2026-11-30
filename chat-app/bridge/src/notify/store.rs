@@ -11,7 +11,7 @@ use anyhow::{ensure, Result};
 const KEY: &str = ".vapid.pem";
 const SLOT: &str = ".subscription";
 
-fn load(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn load(path: &Path, cap: usize) -> Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -27,12 +27,13 @@ fn load(path: &Path) -> Result<Option<Vec<u8>>> {
         "notification state is not private"
     );
     let mut data = Vec::new();
-    file.take(4097).read_to_end(&mut data)?;
-    ensure!(data.len() <= 4096, "notification state too large");
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= cap, "notification state too large");
     Ok(Some(data))
 }
 
-fn save(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn save(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
@@ -60,7 +61,7 @@ pub(super) fn open(dir: &Path, excluded: Vec<PathBuf>) -> Result<(Key, Option<En
             Err(e) => return Err(e.into()),
         }
     }
-    let key = match load(&dir.join(KEY))? {
+    let key = match load(&dir.join(KEY), 4096)? {
         Some(pem) => Key::private_key_from_pem(&pem)?,
         None => {
             let key = push::new_key()?;
@@ -75,7 +76,7 @@ pub(super) fn open(dir: &Path, excluded: Vec<PathBuf>) -> Result<(Key, Option<En
         key.group().curve_name() == Some(openssl::nid::Nid::X9_62_PRIME256V1),
         "wrong notification key curve"
     );
-    let endpoint = load(&dir.join(SLOT))?
+    let endpoint = load(&dir.join(SLOT), 4096)?
         .map(|bytes| Endpoint::parse(std::str::from_utf8(&bytes)?))
         .transpose()?;
     Ok((key, endpoint))

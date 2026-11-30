@@ -160,9 +160,13 @@ verified separately.
   Before refusing an inaccessible ambiguous identity, preflight rechecks procfs
   state: only an absent PID or a well-formed single-threaded zombie (`Z`, one
   thread) is treated as exited. Non-dumpable zombies can still deny exe/environ
-  reads while exposing empty argv. A zombie leader with live workers is not
-  exempt; live, malformed or unreadable state still refuses, including a live
-  PID reused between inspection and the recheck.
+  reads while exposing empty argv. This can start just before the zombie state:
+  for a single running thread already flagged as exiting (`PF_EXITING`), preflight
+  waits on its pidfd once, for at most one second. The pidfd must still name the
+  observed PID. After kernel exit readiness, the PID must be absent or still name
+  a single-threaded zombie on that same pidfd with the original start time.
+  Without pidfd support, only the original absence and zombie proofs apply.
+  A timeout, live worker, reused live PID or unrecognised state still refuses.
 
 ## Rollout in one command
 

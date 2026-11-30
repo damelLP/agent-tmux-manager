@@ -1,6 +1,6 @@
 //! Driver proofs reuse the real VW1 client/private peer; clock-only proofs use channels.
 use super::*;
-use crate::tui_work::WorkController;
+use crate::{tui::test_terminal, tui_work::WorkController};
 use atm_tui::{
     control::ControlNotice,
     work::{Generation, WorkEffect, WorkInput, WorkState},
@@ -822,46 +822,10 @@ async fn gw_keeps_tab_selection_filter_and_work_polling() {
     drop(held);
 }
 
-// Break caught: a dropped controller retains an RPC/timer and admits work after its owner exits.
-struct StdoutRestore(i32);
-impl Drop for StdoutRestore {
-    fn drop(&mut self) {
-        unsafe {
-            libc::dup2(self.0, libc::STDOUT_FILENO);
-            libc::close(self.0);
-        }
-    }
-}
-
 // Break caught: numbered tab actions are parsed but never dispatched, or change session identity.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn numbered_gt_selects_exact_tab_without_canceling_wake() {
-    if std::env::var_os("ATM_TAB_LOOP_CHILD").is_none() {
-        let result = guarded(tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tui_decisions_tests::tui_work_tests::numbered_gt_selects_exact_tab_without_canceling_wake", "--nocapture"])
-            .env("ATM_TAB_LOOP_CHILD", "1").kill_on_drop(true).output()).await.unwrap();
-        assert!(
-            result.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        return;
-    }
     use atm_tui::app::{App, AppView};
-    use std::os::fd::AsRawFd;
-    tokio::time::pause();
-    let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
-    assert!(saved >= 0);
-    let restore = StdoutRestore(saved);
-    let sink = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/null")
-        .unwrap();
-    assert_eq!(
-        unsafe { libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) },
-        libc::STDOUT_FILENO
-    );
     for compact in [false, true] {
         for (keys, before, after) in [
             ("2gt", AppView::Work, AppView::Sessions),
@@ -885,13 +849,7 @@ async fn numbered_gt_selects_exact_tab_without_canceling_wake() {
                 ..Default::default()
             }]);
             app.select_go_to(1);
-            let mut terminal = Terminal::with_options(
-                ratatui::backend::CrosstermBackend::new(std::io::stdout()),
-                ratatui::TerminalOptions {
-                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
-                },
-            )
-            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
             let (commands, _requests) = mpsc::unbounded_channel();
             let control = ControlHandle::new(commands.clone());
             let (input, mut events) = mpsc::unbounded_channel();
@@ -924,7 +882,6 @@ async fn numbered_gt_selects_exact_tab_without_canceling_wake() {
             assert_eq!(app.selected_session().unwrap().id.as_str(), "tab-seat");
         }
     }
-    drop(restore);
 }
 
 // Each cursor-hide write is one completed non-editing frame in ratatui 0.29.
@@ -941,7 +898,6 @@ fn replay_draws(file: &std::fs::File) -> usize {
 
 async fn replay_draw_sample(recorded: &[DaemonMessage], burst: u64, ahead: u64) -> Vec<Value> {
     use atm_tui::{app::App, control::ControlNotice};
-    use std::os::fd::AsRawFd;
     let seq = |frame: &DaemonMessage| match frame {
         DaemonMessage::Event { seq, .. } => *seq,
         _ => panic!("not a recorded event"),
@@ -951,20 +907,7 @@ async fn replay_draw_sample(recorded: &[DaemonMessage], burst: u64, ahead: u64) 
     methods.push("session.windows");
     let (mut rig, mut peer) = Rig::start(&methods).await;
     let capture = tempfile::tempfile().unwrap();
-    let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
-    assert!(saved >= 0);
-    let restore = StdoutRestore(saved);
-    assert_eq!(
-        unsafe { libc::dup2(capture.as_raw_fd(), libc::STDOUT_FILENO) },
-        libc::STDOUT_FILENO
-    );
-    let mut terminal = Terminal::with_options(
-        ratatui::backend::CrosstermBackend::new(std::io::stdout()),
-        ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
-        },
-    )
-    .unwrap();
+    let mut terminal = test_terminal::with_writer(&capture, 100, 24);
     let mut source = std::mem::replace(&mut rig._events, mpsc::unbounded_channel().1);
     let (input_tx, mut events) = mpsc::unbounded_channel();
     let control = ControlHandle::new(rig.commands.clone());
@@ -1127,11 +1070,10 @@ async fn replay_draw_sample(recorded: &[DaemonMessage], burst: u64, ahead: u64) 
     let frames = terminal.get_frame().count();
     let counted = replay_draws(&capture);
     drop(terminal);
-    drop(restore);
     rig.stop().await;
     assert_eq!(
         counted, frames,
-        "stdout draw count must match actual ratatui frame count"
+        "captured draw count must match actual ratatui frame count"
     );
     result.unwrap_or_else(|error| std::panic::resume_unwind(error))
 }
@@ -1227,38 +1169,13 @@ async fn work_join_recorded_replay_and_actual_draws() {
 }
 
 // Break caught: w/r/modal/session events block on Work reads, or quit/EOF/render error retains them.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn work_event_loop_keeps_input_live_and_cancels_reads() {
-    if std::env::var_os("ATM_WORK_LOOP_CHILD").is_none() {
-        let result = guarded(tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tui_decisions_tests::tui_work_tests::work_event_loop_keeps_input_live_and_cancels_reads", "--nocapture"])
-            .env("ATM_WORK_LOOP_CHILD", "1").kill_on_drop(true).output()).await.unwrap();
-        assert!(
-            result.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        return;
-    }
-    use std::os::fd::AsRawFd;
-    // No socket/process I/O under this paused clock: only channels and synchronous stdio.
-    tokio::time::pause();
+    // Only the in-memory backend and channels run under this paused clock.
     for exit in ["quit", "closed", "render"] {
-        let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
-        assert!(saved >= 0);
-        let restore = StdoutRestore(saved);
-        let full = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
-        let mut terminal = Terminal::with_options(
-            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
-            ratatui::TerminalOptions {
-                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
-            },
-        )
-        .unwrap();
+        let failed = std::cell::Cell::new(false);
+        let mut terminal =
+            test_terminal::with_writer(test_terminal::FallibleWriter::new(&failed), 100, 24);
         let (commands, mut requests) = mpsc::unbounded_channel();
         let control = ControlHandle::new(commands.clone());
         let (input, mut events) = mpsc::unbounded_channel();
@@ -1331,10 +1248,7 @@ async fn work_event_loop_keeps_input_live_and_cancels_reads() {
                 "quit" => input.send(input_key('q')).unwrap(),
                 "closed" => drop(input),
                 "render" => {
-                    assert_eq!(
-                        unsafe { libc::dup2(full.as_raw_fd(), libc::STDOUT_FILENO) },
-                        libc::STDOUT_FILENO
-                    );
+                    failed.set(true);
                     input.send(Event::Resize(100, 24)).unwrap();
                 }
                 _ => panic!("unknown exit proof"),
@@ -1357,7 +1271,7 @@ async fn work_event_loop_keeps_input_live_and_cancels_reads() {
             )
         })
         .await;
-        drop(restore);
+        failed.set(false); // Let ratatui restore the virtual cursor on drop.
         assert_eq!(result.is_err(), exit == "render");
         assert_eq!(app.view, atm_tui::app::AppView::Work);
         assert_eq!(app.work_grouping, atm_tui::work::WorkGrouping::Threads);
@@ -1487,27 +1401,13 @@ async fn work_event_loop_disconnect_reconnect_keeps_work_visible() {
         );
         return;
     }
-    use std::os::fd::AsRawFd;
-    let mut terminal = Terminal::with_options(
-        ratatui::backend::CrosstermBackend::new(std::io::stdout()),
-        ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
-        },
-    )
-    .unwrap();
     // A socketpair observes actual rendering: quit cannot race the windows reply.
-    // This child runs exactly one test, so stdout redirection is process-local.
-    let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
-    assert!(saved >= 0);
-    let restore = StdoutRestore(saved);
     let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    // Preserve stdout's buffering: per-symbol socket writes can fill the send
+    // queue before the reader on this same runtime thread can drain it.
+    let mut terminal = test_terminal::with_writer(std::io::LineWriter::new(writer), 100, 24);
     reader.set_nonblocking(true).unwrap();
     let mut screen = tokio::net::UnixStream::from_std(reader).unwrap();
-    assert_eq!(
-        unsafe { libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) },
-        libc::STDOUT_FILENO
-    );
-    drop(writer);
     let (rendered, render_ready) = tokio::sync::oneshot::channel();
     let capture = tokio::spawn(async move {
         let mut rendered = Some(rendered);
@@ -1633,7 +1533,7 @@ async fn work_event_loop_disconnect_reconnect_keeps_work_visible() {
     cancel.cancel();
     guarded(client_run).await.unwrap();
     guarded(bridge).await.unwrap();
-    drop(restore);
+    drop(terminal); // Close the writer so the capture task can drain to EOF.
     guarded(capture).await.unwrap();
     result.unwrap();
     script_result.unwrap();

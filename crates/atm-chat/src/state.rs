@@ -393,10 +393,10 @@ impl ChatState {
                                 if let Some(row) = self.rows.get(&id).filter(|row| {
                                     row.content.to == Address::Owner && row.read_at.is_none()
                                 }) {
-                                    *self
-                                        .unread_by_sender
-                                        .entry(row.content.from.clone())
-                                        .or_default() += 1;
+                                    if let Some(from) = row.content.from.local() {
+                                        *self.unread_by_sender.entry(from.clone()).or_default() +=
+                                            1;
+                                    }
                                     ids.insert(id);
                                 }
                             }
@@ -1122,7 +1122,7 @@ impl ChatState {
     }
     fn observe_replies(&mut self, rows: &[InboxEntry]) {
         for row in rows {
-            if let Address::Agent(agent) = &row.content.from {
+            if let Some(Address::Agent(agent)) = row.content.from.local() {
                 if row.content.to == Address::Owner
                     && self
                         .turn_heads
@@ -1280,7 +1280,7 @@ impl ChatState {
                         .current
                         .selected
                         .and_then(|id| self.row(&id))
-                        .map(counterpart);
+                        .and_then(counterpart);
                     if let Some(target) = target {
                         self.open_thread(ThreadKey::Direct(target), effects);
                         if self.can_compose() {
@@ -1295,7 +1295,7 @@ impl ChatState {
                             .current
                             .selected
                             .and_then(|id| self.row(&id))
-                            .map(counterpart);
+                            .and_then(counterpart);
                         if let Some(target) = target {
                             self.open_thread(ThreadKey::Direct(target), effects);
                         }
@@ -1534,11 +1534,11 @@ fn in_thread(thread: &ThreadKey, row: &InboxEntry) -> bool {
         }
     }
 }
-fn counterpart(row: &InboxEntry) -> Address {
+fn counterpart(row: &InboxEntry) -> Option<Address> {
     if row.content.from == Address::Owner {
-        row.content.to.clone()
+        Some(row.content.to.clone())
     } else {
-        row.content.from.clone()
+        row.content.from.local().cloned()
     }
 }
 pub(crate) fn delivery_label(row: &InboxEntry) -> String {

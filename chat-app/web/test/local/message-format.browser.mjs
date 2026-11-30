@@ -13,7 +13,7 @@ const markup=['## Review *ready*','**Passed @owner** in the *chat smoke*.','> Fo
 test.each(['main','thread','DM'])('renders the report in %s',scope=>withChat(browser,async(page,server)=>{
   const channel=scope==='DM'?direct:'demo';
   const root=scope!=='main'&&server.fake.inject(channel,'Literal <b>root</b>');
-  const report=server.fake.inject(channel,markup+(scope==='main'?'\n@demo/chief':''),{thread:root?.id??null,mentions:['owner'],kind:'report'});
+  const report=server.fake.inject(channel,markup+(scope==='main'?'\n@demo/chief':''),{thread:root?.id??null,...(scope==='DM'&&{also_in_chat:true}),mentions:['owner'],kind:'report'});
   await openChannel(page,server,channel);
   if(scope==='thread') await openThread(page,root.id);
   const row=await waitForPost(page,report.id,scope==='thread'?'replies':'posts'), body=row.locator('.body');
@@ -33,7 +33,7 @@ test.each(['main','thread','DM'])('renders the report in %s',scope=>withChat(bro
     ['https://example.test/smoke','https://example.test/smoke','_blank','noopener noreferrer'],
   ]);
   if(scope==='DM') {
-    expect(await row.locator('.quote').textContent()).toBe('In reply to demo lead: Literal <b>root</b>');
+    expect(await row.locator('.quote').textContent()).toBe('Replied in a thread · Literal <b>root</b>');
     expect(await row.locator('.quote b').count()).toBe(0);
   }
 }));

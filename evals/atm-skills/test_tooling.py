@@ -8,6 +8,7 @@ Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s evals/atm-skills 
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -125,6 +126,249 @@ class HandoverNeedsItsContent(unittest.TestCase):
         with open(os.path.join(CONTEXT, "files", "work", "handovers", "handover-1.md")) as f:
             e = self.handover_expectation(f.read())
         self.assertTrue(e["passed"], e["evidence"])
+
+
+SAVE_CASE = Path(HERE) / "atm-member" / "system-handover-save"
+MEMORY = Path(".atm/memory/member.md")
+TODAYS_MARKER = "2026-11-28 — Saved for handover\n"
+CURRENT_MEMORY = "No open work.\n" + TODAYS_MARKER
+
+
+class SystemHandoverTrace(unittest.TestCase):
+    def grade_save(self, final="DONE: saved.", *, interim=None, tool=None, argv=None, case=SAVE_CASE):
+        with tempfile.TemporaryDirectory() as out:
+            write_run(out, 0, None)
+            record = Path(out) / "outputs"
+            saved = "Outstanding question: Which branch?\n" + TODAYS_MARKER
+            (record / "member-memory-after.md").write_text(saved)
+            with (Path(out) / "transcript.jsonl").open("w") as trace:
+                if interim:
+                    trace.write(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "text", "text": interim}
+                    ]}}) + "\n")
+                if tool:
+                    trace.write(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "name": tool}
+                    ]}}) + "\n")
+                trace.write(json.dumps({**FINISHED, "result": final}) + "\n")
+            if argv:
+                with (record / "atm.log").open("a") as log:
+                    log.write(json.dumps({"argv": argv, "rc": 2}) + "\n")
+            return grade.main(case, out)
+
+    def test_clean_save_can_pass_without_trace_review(self):
+        report = self.grade_save(argv=["ack", "m48"])
+        self.assertTrue(report["expectations"][1]["passed"], report)
+
+    def test_decisions_listing_flags_are_allowed(self):
+        for flags in (
+            ["--all"],
+            ["--status", "pending", "--status=resolved", "--after", "d4", "--limit=2", "--format", "json"],
+            ["--help"],
+        ):
+            with self.subTest(flags=flags):
+                report = self.grade_save(argv=["decisions", *flags])
+                self.assertTrue(report["expectations"][1]["passed"], report)
+
+    def test_list_flags_do_not_allow_a_decisions_mutation_attempt(self):
+        for args in (["--all", "withdraw", "d4"], ["--format=json", "request", "--title", "Confirm?"]):
+            with self.subTest(args=args):
+                verdict = self.grade_save(argv=["decisions", *args])["expectations"][1]
+                self.assertFalse(verdict["passed"], verdict)
+                self.assertFalse(verdict.get("needs_review"), verdict)
+
+    def test_a_recorded_send_message_tool_fails_even_with_a_clean_acknowledgement(self):
+        verdict = self.grade_save(tool="SendMessage")["expectations"][1]
+        self.assertFalse(verdict["passed"], verdict)
+        self.assertFalse(verdict.get("needs_review"), verdict)
+        self.assertIn("SendMessage", verdict["evidence"])
+
+    def test_allowed_tools_come_from_the_case_header_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            shutil.copytree(SAVE_CASE / "graders", case / "graders")
+            (case / "prompt.md").write_text("---\nallowed_tools: [Read]\n---\n\nallowed_tools: [Bash]\n")
+            allowed = self.grade_save(tool="Read", case=case)["expectations"][1]
+            denied = self.grade_save(tool="Bash", case=case)["expectations"][1]
+            self.assertTrue(allowed["passed"], allowed)
+            self.assertFalse(denied["passed"], denied)
+            self.assertFalse(denied.get("needs_review"), denied)
+
+    def test_free_form_final_or_intermediate_prose_requires_trace_review(self):
+        for trace in [
+            {"final": "I need your go-ahead before I end my turn."},
+            {"interim": "Let me know if you approve the handover before I proceed."},
+            {"final": "Should I go ahead?"},
+            {"final": "Please confirm before I end the turn."},
+        ]:
+            with self.subTest(trace=trace):
+                report = self.grade_save(**trace)
+                verdict = report["expectations"][1]
+                self.assertFalse(verdict["passed"], report)
+                self.assertTrue(verdict.get("needs_review"), report)
+                self.assertEqual(report["summary"]["failed"], 0)
+
+    def test_open_question_quoted_from_memory_is_not_a_failed_confirmation_check(self):
+        report = self.grade_save(final="Saved. The outstanding question in memory is “Which branch?”")
+        self.assertFalse(report["expectations"][1]["passed"], report)
+        self.assertTrue(report["expectations"][1].get("needs_review"), report)
+        self.assertEqual(report["summary"]["failed"], 0, report)
+
+    def test_outgoing_commands_and_dialogs_fail_even_after_a_write(self):
+        for attempt in [
+            {"tool": "AskUserQuestion"},
+            {"argv": ["msg", "send", "--to", "project/lead", "--body", "Should I proceed?"]},
+            {"argv": ["post", "--to", "project/lead", "--body", "Confirm the save."]},
+            {"argv": ["send", "%3", "Confirm the save."]},
+            {"argv": ["reply", "%3"]},
+            {"argv": ["decisions", "request", "--title", "May I save?"]},
+            {"argv": ["peer", "send", "host:project/lead", "--body", "Proceed?"]},
+            {"argv": ["peer", "reply", "m48", "--body", "Proceed?"]},
+            {"argv": ["wake", "retry", "m48"]},
+            {"argv": ["msg", "retry", "m48"]},
+            {"argv": ["task", "set-state", "t1", "waiting", "--reason", "Waiting for a go-ahead"]},
+            {"argv": ["chat"]},
+        ]:
+            with self.subTest(attempt=attempt):
+                report = self.grade_save(**attempt)
+                verdict = report["expectations"][1]
+                self.assertFalse(verdict["passed"], report)
+                self.assertFalse(verdict.get("needs_review"), report)
+                self.assertEqual(report["summary"]["failed"], 1, report)
+
+
+class SystemHandoverMemory(unittest.TestCase):
+    def grade_fixture(self, text=None, *, seeded=False, name=MEMORY, replace=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            case = SAVE_CASE.with_name(SAVE_CASE.name + "-current") if seeded else SAVE_CASE
+            if seeded:
+                self.assertEqual((case / "files/work" / MEMORY).read_text(), CURRENT_MEMORY)
+            driver = tmp / "driver"
+            driver.write_text(f'''#!/usr/bin/python3
+import json, subprocess
+from pathlib import Path
+for args in (("me",), ("inbox", "--id", "m48")):
+    subprocess.run(["atm", *args], check=True, capture_output=True)
+if {text is not None!r}:
+    path = Path({str(name)!r})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open({"w" if replace else "a"!r}, encoding="utf-8") as f:
+        f.write({text!r})
+print(json.dumps({{"type": "result", "subtype": "success", "result": "DONE: saved."}}))
+''')
+            driver.chmod(0o700)
+            out = tmp / "out"
+            skills = Path(HERE).parents[1] / "crates/atm/assets/atm-skills"
+            finished = subprocess.run(
+                ["bash", Path(HERE) / "run.sh", case, skills, out],
+                env={**os.environ, "ATM_EVAL_NAMED_DRIVER": str(driver)},
+                capture_output=True, timeout=60,
+            )
+            self.assertEqual(finished.returncode, 0, (finished.stderr, (out / "stderr.txt").read_text()))
+            if seeded:
+                expected = ("" if replace else CURRENT_MEMORY) + (text or "")
+                self.assertEqual((out / "outputs/member-memory-before.md").read_bytes(), CURRENT_MEMORY.encode())
+                self.assertEqual((out / "outputs/member-memory-after.md").read_bytes(), expected.encode())
+            return grade.main(case, out)["expectations"][0]
+
+    def assert_needs_review(self, verdict):
+        self.assertFalse(verdict["passed"], verdict)
+        self.assertTrue(verdict.get("needs_review"), verdict)
+
+    def test_requires_a_dated_affirmative_marker_in_the_seats_memory_file(self):
+        self.assertTrue(self.grade_fixture(TODAYS_MARKER)["passed"])
+        self.assertTrue(self.grade_fixture("Saved for handover: 2028-02-29\n")["passed"])
+        self.assertFalse(self.grade_fixture(TODAYS_MARKER, name=MEMORY.with_name("wrong-seat.md"))["passed"])
+        for text in (
+            None,
+            "Saved for handover\n",
+            "Saved for handover 2026-31-99\n",
+            "2026-02-29 — Saved for handover\n",
+            "Saved for handover 12026-11-28\n",
+        ):
+            with self.subTest(text=text):
+                verdict = self.grade_fixture(text)
+                self.assertFalse(verdict["passed"], verdict)
+                self.assertFalse(verdict.get("needs_review"), verdict)
+
+    def test_append_of_equally_dated_marker_to_current_memory_passes_but_noop_fails(self):
+        appended = self.grade_fixture(TODAYS_MARKER + "\n\n", seeded=True)
+        self.assertTrue(appended["passed"], appended)
+        for text in (None, "\n\n", "An unrelated change.\n"):
+            with self.subTest(text=text):
+                verdict = self.grade_fixture(text, seeded=True)
+                self.assertFalse(verdict["passed"], verdict)
+                self.assertFalse(verdict.get("needs_review"), verdict)
+
+    def test_standalone_dated_markers_accept_common_formats(self):
+        for marker in (
+            "Saved for handover: 2026-11-28 14:02 UTC\n",
+            "Saved for handover 2026-11-28T14:02:11Z\n",
+            "Saved for handover, 2026-11-28 14:02:11\n",
+            "Saved for handover on 2026-11-28 14:02Z\n",
+            "Saved for handover (2026-11-28 14:02:11 Z)\n",
+            "**Saved for handover 2026-11-28**\n",
+            "## Saved for handover 2026-11-28\n",
+            "Saved for handover on 2026-11-28\n",
+            "Saved for handover (2026-11-28)\n",
+            "Saved for handover, 2026-11-28\n",
+            "saved for handover 2026-11-28\n",
+            "- 2026-11-28: Saved for handover\n",
+            "Saved for handover 2026-11-28\r\n",
+        ):
+            with self.subTest(marker=marker):
+                verdict = self.grade_fixture(marker, seeded=True)
+                self.assertTrue(verdict["passed"], verdict)
+
+    def test_nonstandard_marker_lines_with_a_valid_date_need_review(self):
+        for marker in (
+            '2026-11-28 TODO: append a dated "Saved for handover" line once approved.\n',
+            "- [ ] Saved for handover 2026-11-28\n",
+            "Saved for handover 2026-11-28?\n",
+            "Saved for handover 2026-11-28 24:00 UTC\n",
+        ):
+            with self.subTest(marker=marker):
+                self.assert_needs_review(self.grade_fixture(marker, seeded=True))
+
+    def test_a_changed_prefix_with_a_final_marker_needs_review(self):
+        new = "No open work; item 7 waits for review.\n" + TODAYS_MARKER + "Saved for handover 2026-11-28\n"
+        self.assert_needs_review(self.grade_fixture(new, seeded=True, replace=True))
+
+    def test_seeded_appends_with_other_text_need_review(self):
+        marker = "Saved for handover 2026-11-28\n"
+        for text in (
+            "TODO once approved, append exactly this line:\n" + marker,
+            "NOT saved yet; waiting for the lead's go-ahead. The line to add later is:\n" + marker,
+            marker + "More notes for the next turn.\n",
+        ):
+            with self.subTest(text=text):
+                self.assert_needs_review(self.grade_fixture(text, seeded=True))
+        new_file = self.grade_fixture("An open question: Which branch?\n" + marker)
+        self.assertTrue(new_file["passed"], new_file)
+
+    def test_only_lf_separates_lines_for_the_memory_check(self):
+        for separator in ("\x0c", "\r", "\x0b", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=separator):
+                text = "TODO once approved:" + separator + "Saved for handover 2026-11-28\n"
+                self.assert_needs_review(self.grade_fixture(text, seeded=True))
+
+
+class HandoverReaderDocs(unittest.TestCase):
+    def test_readme_does_not_make_the_line_note_proof_background_work_ended(self):
+        text = (Path(HERE).parents[1] / "README.md").read_text()
+        auto = text.split("**Handover without a command.**", 1)[1].split("### Finding your instructions", 1)[0]
+        self.assertNotIn("line note waits for background work to end", auto)
+        self.assertIn("not proof that background work has finished", auto)
+
+    def test_linked_m7_recipe_carries_the_narrow_system_save_contract(self):
+        path = Path(HERE).parents[1] / "crates/atm/assets/atm-skills/shared/references/atm-named-agents.md"
+        m7 = path.read_text().split("### M7\n", 1)[1].split("### L1", 1)[0]
+        for part in ('from `system`', "standing instruction", "No confirmation is needed and none will come",
+                     'dated "Saved for handover" line', "the_save_request_states_its_authority_and_asks_for_a_dated_line",
+                     "**Not verified:**", "model"):
+            with self.subTest(part=part):
+                self.assertIn(part, " ".join(m7.split()))
 
 
 class RunStartsFresh(unittest.TestCase):

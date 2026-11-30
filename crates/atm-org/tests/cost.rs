@@ -182,6 +182,7 @@ fn unknown_open_task_does_not_make_an_ambiguous_assignment_look_unique() {
             r.seq,
             r.now,
             &OrgEvent::TaskStateChanged(TaskStateChanged {
+                owes: vec![],
                 task_id: b,
                 state: TaskState::Unknown,
                 reason: None,

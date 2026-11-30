@@ -22,6 +22,7 @@ impl OrgHandle {
             command: Box::new(OrgCommand::ObserveTaskUsage(input)),
             now,
             caller_pane: None,
+            stamp_notices: false,
             reply,
         })
     }

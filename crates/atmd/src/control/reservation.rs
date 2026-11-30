@@ -134,6 +134,7 @@ pub(super) mod jobs;
 pub(super) mod kill_audit;
 #[path = "pane_ops.rs"]
 pub(super) mod pane_ops;
+pub(crate) use pane_ops::{Input as ReservedInput, InputProof, KillProof};
 #[path = "reservation_state.rs"]
 pub(super) mod state;
 
@@ -184,6 +185,7 @@ pub enum ReservationKind {
     Up,
     Adopt,
     Clear,
+    Model,
     Respawn,
     Down,
     Delivery,
@@ -712,13 +714,8 @@ impl Reservation {
     where
         P: FnOnce(&PaneCapture) -> bool + Send + 'static,
     {
-        self.effect(pane_ops::Action::Input {
-            pane: pane.clone(),
-            expected,
-            input: pane_ops::Input::Key(key),
-            guard: Some((format, Box::new(check))),
-        })
-        .await
+        self.input_guarded(pane, expected, ReservedInput::Key(key), format, check, None)
+            .await
     }
 
     /// Send one printable ASCII character (space through `~`), never an Enter
@@ -755,7 +752,7 @@ impl Reservation {
             pane: pane.clone(),
             expected,
             input: pane_ops::Input::LiteralKey(key),
-            guard: Some((format, Box::new(check))),
+            guard: Some((format, Box::new(check), None)),
         })
         .await
     }
@@ -780,11 +777,36 @@ impl Reservation {
     where
         P: FnOnce(&PaneCapture) -> bool + Send + 'static,
     {
+        self.input_guarded(
+            pane,
+            expected,
+            ReservedInput::Paste(text),
+            format,
+            check,
+            None,
+        )
+        .await
+    }
+
+    /// Like the pure guard, with optional bounded evidence resolved inside
+    /// the reserved action. The final screen check is still on a fresh capture.
+    pub(crate) async fn input_guarded<P>(
+        &self,
+        pane: &PaneId,
+        expected: AgentId,
+        input: ReservedInput,
+        format: CaptureFormat,
+        check: P,
+        proof: Option<InputProof>,
+    ) -> Result<(), ReservationError>
+    where
+        P: FnOnce(&PaneCapture) -> bool + Send + 'static,
+    {
         self.effect(pane_ops::Action::Input {
             pane: pane.clone(),
             expected,
-            input: pane_ops::Input::Paste(text),
-            guard: Some((format, Box::new(check))),
+            input,
+            guard: Some((format, Box::new(check), proof)),
         })
         .await
     }
@@ -842,8 +864,25 @@ impl Reservation {
         action: serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<(), ReservationError> {
+        self.kill_proven(pane, expected, action, now, None).await
+    }
+
+    pub(crate) async fn kill_proven(
+        &self,
+        pane: &PaneId,
+        expected: AgentId,
+        action: serde_json::Value,
+        now: DateTime<Utc>,
+        proof: Option<KillProof>,
+    ) -> Result<(), ReservationError> {
         match self
-            .operation(pane_ops::Action::Kill(pane.clone(), expected, action, now))
+            .operation(pane_ops::Action::Kill(
+                pane.clone(),
+                expected,
+                action,
+                now,
+                proof,
+            ))
             .await?
         {
             pane_ops::Output::Audit(audit) => {

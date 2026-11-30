@@ -33,7 +33,7 @@ use crate::{
     eventlog::{Envelope, EventLogError},
     org::{
         agent_screen::{agent_screen, PaneBaseline},
-        agent_screen_tests::body,
+        agent_screen_tests::{body, replay_pi, synthetic_body},
         agents::{spawn_agents_with, AgentHandle},
         message_delivery_gate::{Effect, GatedTmux},
         message_evidence::{AttemptScope, MessageEvidence},
@@ -63,7 +63,7 @@ use atm_tmux::{mock::MockCall, PaneInfo, TmuxError};
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -1519,6 +1519,7 @@ struct Rig {
     registry_stop: CancellationToken,
     registry_tasks: Option<crate::registry::RegistryTasks>,
     cancel: CancellationToken,
+    snapshot_clones: Arc<AtomicUsize>,
 }
 
 impl Rig {
@@ -1578,7 +1579,8 @@ impl Rig {
         let org_stop = cancel.child_token();
         let next = Arc::new(AtomicU64::new(base));
         let held = gate.clone();
-        tokio::spawn(crate::org::actor::run(
+        let snapshot_clones = Arc::new(AtomicUsize::new(0));
+        let actor = crate::org::actor::run(
             OrgState::default(),
             receive,
             health,
@@ -1594,7 +1596,8 @@ impl Rig {
                     Ok::<u64, EventLogError>(seq)
                 }
             },
-        ));
+        );
+        tokio::spawn(crate::org::actor::SNAPSHOT_CLONES.scope(snapshot_clones.clone(), actor));
         // Opt-in FIFO seam for the race probe only. Other rigs talk to the
         // writer directly, including tests about its queue being full.
         let requests = if unreadable == UnreadableFixture::RebindBeforeNote {
@@ -1617,6 +1620,7 @@ impl Rig {
                                 }),
                                 now: utc(),
                                 caller_pane: None,
+                                stamp_notices: false,
                                 reply,
                             })
                             .await
@@ -1832,7 +1836,12 @@ impl Rig {
             registry_stop,
             registry_tasks: Some(registry_tasks),
             cancel,
+            snapshot_clones,
         }
+    }
+
+    fn snapshot_clones(&self) -> usize {
+        self.snapshot_clones.load(Ordering::Relaxed)
     }
 
     /// No agent service: for the tests of the rig's own parts.
@@ -2236,6 +2245,10 @@ fn baseline() -> PaneBaseline {
 /// %1 as tmux reports it with pi in the foreground: a styled capture of an
 /// adapter fixture, tagged for the worker, no client focused on the pane.
 fn pi(fixture: &str) -> PaneCapture {
+    replay_pi(pane_frame(fixture), Harness::Pi)
+}
+
+fn pane_frame(fixture: &str) -> PaneCapture {
     let text = body(fixture);
     let inspection = PaneInspection::new(
         PaneInfo {
@@ -2285,10 +2298,11 @@ const DRAFT: &str =
 /// order of the executor's steps. What each harness really shows with the
 /// reference staged is the adapters' own fixtures' to say.
 fn drafted(draft: &str) -> PaneCapture {
-    with(pi(DRAFT), |capture| {
+    let capture = with(pane_frame(DRAFT), |capture| {
         assert_eq!(capture.text.matches("/new").count(), 1);
         capture.text = capture.text.replace("/new", draft);
-    })
+    });
+    replay_pi(capture, Harness::Pi)
 }
 
 /// The reference of `id` as the editor's draft, which the real pi matcher
@@ -2325,7 +2339,7 @@ fn codex_baseline() -> PaneBaseline {
 }
 
 fn codex_frame(fixture: &str) -> PaneCapture {
-    with(pi(fixture), |capture| {
+    with(pane_frame(fixture), |capture| {
         capture.inspection.foreground_command = Some("codex".into());
     })
 }
@@ -2622,6 +2636,38 @@ async fn attempt_append_precedes_paste() {
     assert_eq!(snapshot.live.hold_since, None);
     guarded(rig.org.snapshot()).await.unwrap();
     assert_eq!(rig.org.status().unwrap(), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_attempt_cannot_paste_a_save_failed_at_rebind() {
+    let mut rig = Rig::hand().await;
+    let save =
+        crate::org::agent_handover::save_request(&worker(), std::path::Path::new("worker.md"));
+    let id = rig
+        .queue_observed(OrgCommand::SendMessage(save), idle_observation())
+        .await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(rig.step(id), DeliveryStep::PasteNow { attempt: 1 });
+    rig.script(&[pi(IDLE)]);
+    let mut held = rig.capture_barrier.arm(0);
+    let delivery = rig.spawn_deliver(id);
+    held.entered().await;
+    rig.commit(OrgCommand::SessionBound {
+        agent_id: worker(),
+        session_id: "s2".into(),
+    })
+    .await;
+    // History deliberately lags the writer: work still sees the old PasteNow.
+    let mut writes = rig.committed.resubscribe();
+    drop(held);
+    let result = tokio::select! {
+        result = guarded(delivery) => result.unwrap(),
+        write = writes.recv() => panic!("writer admitted stale attempt: {:?}", write.unwrap()),
+    };
+    assert!(
+        matches!(result, Err(MessageError::Conflict(reason)) if reason == format!("message {id} attempt 1 was not committed by this run"))
+    );
+    assert_eq!((rig.pastes(), rig.keys()), (0, 0));
 }
 
 /// The log already holds this attempt and history has not folded it: the
@@ -3377,7 +3423,9 @@ async fn final_no_effect_attempt_is_not_left_to_policy_without_history_record() 
 async fn final_no_effect_attempt_ends_failed_with_one_owner_notice() {
     let effects = Effects {
         deliver: Arc::new(|rt, id, deadline| Box::pin(deliver(rt, id, deadline))),
-        observe: Arc::new(|_, _| Box::pin(async { Ok((idle_observation(), None, None, None)) })),
+        observe: Arc::new(|_, _| {
+            Box::pin(async { Ok((idle_observation(), None, None, None, false)) })
+        }),
         retract: no_retract(),
     };
     let mut rig = Rig::start(Fold::Service, true, one_attempt(), Some(effects)).await;
@@ -3422,7 +3470,9 @@ async fn final_no_effect_attempt_ends_failed_with_one_owner_notice() {
 async fn final_no_effect_attempt_with_a_work_error_ends_failed() {
     let effects = Effects {
         deliver: Arc::new(|rt, id, deadline| Box::pin(deliver(rt, id, deadline))),
-        observe: Arc::new(|_, _| Box::pin(async { Ok((idle_observation(), None, None, None)) })),
+        observe: Arc::new(|_, _| {
+            Box::pin(async { Ok((idle_observation(), None, None, None, false)) })
+        }),
         retract: no_retract(),
     };
     let mut rig = Rig::start(Fold::Service, true, one_attempt(), Some(effects)).await;
@@ -4123,6 +4173,75 @@ async fn session_changed_before_enter_no_key() {
 // The guard on real frames
 // ---------------------------------------------------------------------------
 
+const CLAUDE_IDLE_COMPACTED: &str = include_str!(
+    "../../../atm-claude-adapter/tests/fixtures/claude_idle_compacted_2.1.332_130.styled.txt"
+);
+
+fn idle_compacted_claude_draft(draft: &str) -> String {
+    // Synthetic: insert an unsent draft in the captured editor, leaving its cursor after the text.
+    body(CLAUDE_IDLE_COMPACTED).replacen("❯\u{a0}\x1b[7m ", &format!("❯\u{a0}{draft}\x1b[7m "), 1)
+}
+
+fn idle_compacted_claude_guard(
+    input: GuardedInput,
+    frame: &str,
+    reference: &str,
+) -> DeliveryGuardFacts {
+    use crate::org::agent_screen_tests::{capture, ROOT};
+    let screen = agent_screen(Harness::ClaudeCode).unwrap();
+    let baseline = PaneBaseline::adopted(ROOT)
+        .with_harness("claude".into())
+        .unwrap();
+    let frame =
+        capture(frame, CaptureFormat::Ansi, Some(ROOT), Some("claude")).with_focus(Some(false));
+    guard_facts(input, &frame, screen, &baseline, reference)
+}
+
+#[test]
+fn idle_compacted_claude_allows_paste_into_empty_editor() {
+    let reference = inbox_reference(MessageId::new(123));
+    let facts = idle_compacted_claude_guard(GuardedInput::Paste, CLAUDE_IDLE_COMPACTED, &reference);
+    assert!(guard_allows_input(&facts), "{facts:?}");
+}
+
+#[test]
+fn idle_compacted_claude_allows_enter_for_exact_staged_reference() {
+    let reference = inbox_reference(MessageId::new(123));
+    let staged = idle_compacted_claude_draft(&reference);
+    let facts = idle_compacted_claude_guard(GuardedInput::Enter, &staged, &reference);
+    assert!(guard_allows_input(&facts), "{facts:?}");
+}
+
+#[test]
+fn idle_compacted_claude_refuses_foreign_draft_busy_and_unknown() {
+    let reference = inbox_reference(MessageId::new(123));
+    let foreign = idle_compacted_claude_draft("my unsent draft");
+    for action in [GuardedInput::Paste, GuardedInput::Enter] {
+        let facts = idle_compacted_claude_guard(action, &foreign, &reference);
+        assert_eq!(facts.screen.input, InputState::Draft);
+        assert_eq!(facts.staged, Some(false));
+        assert!(!guard_allows_input(&facts), "foreign draft: {facts:?}");
+    }
+
+    let staged = idle_compacted_claude_draft(&reference);
+    for (editor, frame) in [
+        ("empty", body(CLAUDE_IDLE_COMPACTED)),
+        ("exact staged", staged.as_str()),
+        ("foreign draft", foreign.as_str()),
+    ] {
+        // Synthetic: change only the footer or the notice in the captured layout.
+        let busy = frame.replacen(" · ← for agents", " · esc to interrupt · ← for agents", 1);
+        let unknown = frame.replacen("Compacted while idle,", "Compacted while away,", 1);
+        for (state, frame) in [("busy footer", busy), ("unknown transcript", unknown)] {
+            for action in [GuardedInput::Paste, GuardedInput::Enter] {
+                let facts = idle_compacted_claude_guard(action, &frame, &reference);
+                assert_eq!(facts.screen.turn, TurnState::Unknown, "{editor}, {state}");
+                assert!(!guard_allows_input(&facts), "{editor}, {state}: {facts:?}");
+            }
+        }
+    }
+}
+
 /// `guard_facts` reads one capture once: the control read's facts and its
 /// dialog, the staged match and the pane's flags. With pi in the foreground
 /// the real idle frame allows a paste; with the shell there every screen
@@ -4628,8 +4747,11 @@ fn real_staged_reference_frames_allow_enter_only_unwrapped() {
         let screen = agent_screen(harness).unwrap();
         let baseline = (PaneBaseline::adopted(100).with_harness(command.into())).unwrap();
         let allows = |input, fixture: &str, reference: &str| {
-            let capture = shot_of(fixture, CaptureFormat::Ansi, Some(100), Some(command))
-                .with_focus(Some(false));
+            let capture = replay_pi(
+                shot_of(fixture, CaptureFormat::Ansi, Some(100), Some(command)),
+                harness,
+            )
+            .with_focus(Some(false));
             guard_allows_input(&guard_facts(input, &capture, screen, &baseline, reference))
         };
         for (wrapped, (id, empty, staged)) in [false, false, true].into_iter().zip(frames) {
@@ -5617,9 +5739,9 @@ async fn a_start_line_is_typed_and_confirmed_as_its_own_text() {
     );
 }
 
-/// Synthetic: narrow editor frames using the adapters' recognized chrome,
-/// with ASCII start text wrapped at the pane edge. These are matcher/guard
-/// boundary checks, not captures of the harnesses' own wrapping algorithms.
+/// Synthetic: narrow matcher/guard boundary frames. Claude uses the
+/// recognized chrome and an ASCII split; pi uses stock pi 1.5.2 Editor.render,
+/// one reserved cell, captured offline as Styled in private tmux.
 /// Break caught: a wrapped draft authorizes Enter without an exact staged match.
 #[test]
 fn wrapped_start_lines_do_not_authorize_enter() {
@@ -5632,12 +5754,14 @@ fn wrapped_start_lines_do_not_authorize_enter() {
         (start.as_str(), Harness::ClaudeCode, "claude", 50_u16, false),
         (start.as_str(), Harness::ClaudeCode, "claude", 49, true),
         (start.as_str(), Harness::ClaudeCode, "claude", 40, true),
-        (start.as_str(), Harness::Pi, "pi", 48, false),
+        (start.as_str(), Harness::Pi, "pi", 49, false),
+        (start.as_str(), Harness::Pi, "pi", 48, true),
         (start.as_str(), Harness::Pi, "pi", 47, true),
         (start.as_str(), Harness::Pi, "pi", 40, true),
         (resume, Harness::ClaudeCode, "claude", 82, false),
         (resume, Harness::ClaudeCode, "claude", 81, true),
-        (resume, Harness::Pi, "pi", 80, false),
+        (resume, Harness::Pi, "pi", 81, false),
+        (resume, Harness::Pi, "pi", 80, true),
         (resume, Harness::Pi, "pi", 79, true),
     ] {
         let prefix = if harness == Harness::ClaudeCode {
@@ -5660,9 +5784,38 @@ fn wrapped_start_lines_do_not_authorize_enter() {
             ),
             _ => format!("{editor}/project\n0.0%/272k\n"),
         };
+        // Synthetic: cursor per stock pi 1.5.2 renderer, measured on these frames.
+        let (text, cursor) = if harness == Harness::Pi {
+            macro_rules! pi_frame {
+                ($name:literal) => {
+                    include_str!(concat!(
+                        "../../tests/fixtures/pi/",
+                        $name,
+                        "-1.5.2.styled.txt"
+                    ))
+                };
+            }
+            let (fixture, cursor) = match columns {
+                40 => (pi_frame!("start-40"), (14, 2)),
+                47 => (pi_frame!("start-47"), (2, 2)),
+                48 => (pi_frame!("start-48"), (2, 2)),
+                49 => (pi_frame!("start-49"), (48, 1)),
+                79 => (pi_frame!("resume-79"), (5, 2)),
+                80 => (pi_frame!("resume-80"), (5, 2)),
+                81 => (pi_frame!("resume-81"), (80, 1)),
+                _ => panic!("unexpected pi fixture width: {columns}"),
+            };
+            (synthetic_body(fixture).to_owned(), Some(cursor))
+        } else {
+            (text, None)
+        };
         let mut capture =
             shot_of(&text, CaptureFormat::Ansi, Some(100), Some(command)).with_focus(Some(false));
         capture.inspection.pane.width = columns;
+        if let Some((column, row)) = cursor {
+            capture.inspection.cursor_column = column;
+            capture.inspection.cursor_row = row;
+        }
         let screen = agent_screen(harness).unwrap();
         let baseline = PaneBaseline::adopted(100)
             .with_harness(command.into())

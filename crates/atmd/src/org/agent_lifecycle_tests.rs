@@ -237,7 +237,97 @@ async fn down_kill_false_untags_and_keeps_program() {
         Some("taken down; %1 released with its program running")
     );
     let kinds = committed_kinds(&mut committed);
-    assert_eq!(kinds, ["agent.down"], "no kill audit: nothing was killed");
+    assert_eq!(kinds, ["agent.pane_released", "agent.down"], "no kill audit: nothing was killed");
+}
+
+#[tokio::test]
+async fn a_release_fails_the_queued_save() {
+    let (rig, agents) = pinned_ready().await;
+    let save = rig.queue_save(&lead()).await;
+    let mut committed = rig.org.committed.subscribe();
+    script_release(&rig);
+    down(&agents, false).await.unwrap();
+    let state = rig.org.snapshot().await.unwrap();
+    assert_eq!(state.agent(&lead()).unwrap().status, AgentStatus::Down);
+    assert_eq!(state.message(&save).unwrap().status, atm_org::DeliveryStatus::Failed);
+    assert_eq!(committed_kinds(&mut committed), ["agent.pane_released", "msg.delivery_failed", "agent.down"]);
+}
+
+#[tokio::test]
+async fn release_removes_caller_authority_but_preserves_other_owner_contexts() {
+    use crate::org::{message_inbox::caller_address, messages::MessageError};
+    use crate::server::methods::{CallContext, CallerId, CallerPane};
+    use atm_org::Address;
+
+    let (rig, agents) = ready_agent().await;
+    let context = |pane: Option<&str>| CallContext {
+        client_id: CallerId("test-policy".into()),
+        from_pane: pane.map(|id| CallerPane(id.into())),
+    };
+    let before = rig.org.snapshot().await.unwrap();
+    assert_eq!(caller_address(&before, &context(Some("%1"))).unwrap(), Address::Agent(lead()));
+    rig.inspect_only("%1", "p/lead");
+    rig.client.script_tag_check(&tagged("%1", Some("p/lead"))).unwrap();
+    rig.client.script_inspect(&pane("%1"), Some(&tagged("%1", None))).unwrap();
+    down(&agents, false).await.unwrap();
+
+    let state = rig.org.snapshot().await.unwrap();
+    assert!(matches!(caller_address(&state, &context(Some("%1"))), Err(MessageError::Refused(_))),
+        "the local attribution policy must refuse a released pane");
+    for owner in [Some("%99"), None] {
+        assert_eq!(caller_address(&state, &context(owner)).unwrap(), Address::Owner);
+    }
+    assert!(matches!(caller_address(&state, &context(Some("bad"))), Err(MessageError::InvalidParams(_))));
+
+    // Exercise the sole writer's caller gate independently of any RPC. The
+    // command is already satisfied and would otherwise be a no-op.
+    let seq = rig.org.status().unwrap();
+    let result = rig.org.execute_command(
+        OrgCommand::Down { agent_id: lead(), reason: "test no-op".into() },
+        chrono::Utc::now(),
+        Some("%1".into()),
+    ).await;
+    assert!(matches!(result, Err(crate::org::OrgServiceError::Refused(atm_org::Refusal::ReleasedPane))));
+    assert_eq!(rig.org.status().unwrap(), seq);
+}
+
+#[tokio::test]
+async fn release_records_observed_server_before_untag() {
+    let (rig, agents) = ready_agent().await;
+    let server_pid = std::process::id();
+    let mut committed = rig.org.committed.subscribe();
+    rig.inspect_only("%1", "p/lead");
+    rig.client.script_release_server(&pane("%1"), &format!("%1\t100\t{server_pid}\t725\n")).unwrap();
+    rig.client.script_tag_check(&tagged("%1", Some("p/lead"))).unwrap();
+    rig.client.script_inspect(&pane("%1"), Some(&tagged("%1", None))).unwrap();
+    let result = down(&agents, false).await;
+
+    let release = committed.try_recv().unwrap();
+    assert_eq!(release.kind, "agent.pane_released");
+    assert_eq!(release.body.get("server"), Some(&serde_json::json!({"pid":server_pid,"started":725})));
+    result.unwrap();
+    assert_eq!(rig.client.pending_reads(&pane("%1")).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unverified_rebind_keeps_an_unknown_release_denied() {
+    use crate::org::message_inbox::address_for_pane;
+
+    let (rig, agents) = ready_agent().await;
+    rig.inspect_only("%1", "p/lead");
+    rig.client.script_tag_check(&tagged("%1", Some("p/lead"))).unwrap();
+    rig.client.script_inspect(&pane("%1"), Some(&tagged("%1", None))).unwrap();
+    down(&agents, false).await.unwrap();
+
+    rig.command(OrgCommand::Adopt { agent_id: lead(), pane: "%1".into(), session_id: None }).await;
+    let proof = atm_org::PaneRebind {
+        agent_id: lead(), pane: "%1".into(),
+        server: atm_org::ReleaseServer { pid: 200.try_into().unwrap(), started: 725.try_into().unwrap() },
+    };
+    assert!(rig.org.execute(OrgCommand::VerifyPaneRebind(proof), chrono::Utc::now()).await.unwrap().is_empty());
+    let state = rig.org.snapshot().await.unwrap();
+    assert_eq!(state.released_panes().get("%1"), Some(&None));
+    assert_eq!(address_for_pane(&state, Some("%1")), Err(atm_org::Refusal::ReleasedPane));
 }
 
 #[tokio::test]
@@ -566,6 +656,9 @@ impl Adoption {
             .with_foreground_process(None, Some(command.into()));
         inspection.local_agent_tag = tag.map(Into::into);
         inspection.pane.height = text.lines().count().max(1) as u16;
+        if command == "pi" {
+            replay_pi_metadata(text, &mut inspection);
+        }
         inspection
     }
     /// The first read of an adopt of an untagged pane: its inspection. An
@@ -2132,6 +2225,8 @@ fn harness_row(id: &str, child: bool, harness: Harness) -> crate::registry::Pane
         process_start: None,
         start: None,
         harness_version: None,
+        live_model: None,
+        context_used: 0,
     }
 }
 

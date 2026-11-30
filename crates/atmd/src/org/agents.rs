@@ -18,7 +18,9 @@
 //! zero remains delayed until summary persistence. Nonzero decreases are live.
 
 use super::agent_flow::{adopt_baseline, classify_pane, PaneShape};
-use super::agent_lifecycle::{deadline_answer, pin, stuck_record, ClearAttempt, SavedSeat};
+use super::agent_lifecycle::{
+    deadline_answer, pin, stuck_record, ClearAttempt, ClearOutcome, SavedSeat,
+};
 pub use super::agent_methods::register_agent_methods;
 pub use super::agent_screen::{agent_screen, foreground, AgentScreen, Foreground, PaneBaseline};
 pub use super::agent_types::*;
@@ -29,11 +31,12 @@ use super::{
     agent_unreadable::{foreground_session, ScreenEpisodes, ScreenSample},
     department_directory::DepartmentFiles,
     reporting_line::ReportingFiles,
-    session_process::{process_confirmed, ProcessClock},
+    session_process::{process_confirmed, ProcessClock, SessionBinding},
     OrgHandle, OrgServiceError,
 };
 use crate::control::reservation::{
-    CaptureFormat, PaneId, Quarantine, Reservation, ReservationKind, ReservationRequest, WaitPolicy,
+    CaptureFormat, PaneId, Quarantine, Reservation, ReservationError, ReservationKind,
+    ReservationRequest, WaitPolicy,
 };
 use crate::server::methods::CallContext;
 use crate::{
@@ -60,7 +63,7 @@ use tokio_util::sync::CancellationToken;
 const LIFECYCLE_CAPACITY: usize = 32;
 const LIST_BUDGET: Duration = Duration::from_secs(5);
 // The list's read of the quarantined operations, inside `LIST_BUDGET`.
-const QUARANTINE_BUDGET: Duration = Duration::from_secs(1);
+pub(super) const QUARANTINE_BUDGET: Duration = Duration::from_secs(1);
 const OBSERVE_BUDGET: Duration = Duration::from_secs(30);
 const MIN_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
 // U8c has 32 active+parked slots. Observers use at most a quarter, leaving
@@ -246,6 +249,39 @@ impl AgentRuntime {
         if let Ok(mut baselines) = self.baselines.lock() {
             baselines.remove(agent);
         }
+    }
+}
+
+/// Durable facts from one writer turn, before reading the live pane rows.
+pub(super) struct RecipientFacts {
+    status: AgentStatus,
+    pane: Option<String>,
+    session_id: Option<SessionId>,
+    excluded: Option<SessionId>,
+    bound_at: Option<chrono::DateTime<chrono::Utc>>,
+    harness: Option<Harness>,
+    process: Option<SessionProcess>,
+}
+
+impl RecipientFacts {
+    pub(super) fn read(state: &OrgState, id: &AgentId) -> Option<Self> {
+        let agent = state.agent(id)?;
+        Some(Self {
+            status: agent.status,
+            pane: agent.pane.clone(),
+            session_id: agent.session_id.clone(),
+            excluded: agent.excluded_session_id.clone(),
+            bound_at: agent.bound_at,
+            harness: agent
+                .pane
+                .as_ref()
+                .and_then(|_| recorded_harness(state, agent)),
+            process: agent
+                .session_id
+                .as_ref()
+                .and_then(|id| state.session_process(id))
+                .cloned(),
+        })
     }
 }
 
@@ -562,7 +598,7 @@ impl AgentHandle {
         let waiting = super::agent_lifecycle::Waiting::default();
         let (work, cleanup) = (rt.clone(), rt.clone());
         let (why, record, whose) = (waiting.clone(), waiting.clone(), id.clone());
-        let mut result = self
+        let (pane, ready) = self
             .lifecycle_for(
                 p.caller_server,
                 request,
@@ -571,8 +607,12 @@ impl AgentHandle {
             )
             .await
             .map_err(|error| deadline_answer(error, &whose, stuck_record(&record)))?;
-        result.warning = warning;
-        Ok(result)
+        Ok(UpResult {
+            agent_id: ready.result.agent_id,
+            pane,
+            state: atm_org::AgentStatus::Ready,
+            warning,
+        })
     }
     pub async fn adopt(&self, p: AdoptParams) -> Result<AdoptResult, AgentError> {
         const OPERATION: &str = "agent.adopt";
@@ -624,21 +664,104 @@ impl AgentHandle {
         }
     }
 
+    pub(super) async fn model(
+        &self,
+        params: ModelParams,
+        caller: CallContext,
+    ) -> Result<ClearResult, AgentError> {
+        const OPERATION: &str = "agent.model";
+        let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
+        if !matches!(*self.inner.ready.borrow(), Some(Ok(()))) {
+            return Err(self.unavailable(OPERATION));
+        }
+        let rt = self
+            .inner
+            .runtime
+            .as_ref()
+            .ok_or_else(|| self.unavailable(OPERATION))?;
+        let id = params.agent.clone();
+        let state = rt.org.snapshot().await?;
+        let agent = state
+            .agent(&id)
+            .ok_or_else(|| AgentError::NotFound(format!("agent {id} was not found")))?;
+        let pane = agent
+            .pane
+            .as_ref()
+            .map(PaneId::parse)
+            .transpose()?
+            .ok_or_else(|| AgentError::Refused(format!("agent {id} has no pane")))?;
+        let request = ReservationRequest::new(
+            id.clone(),
+            Some(pane.clone()),
+            ReservationKind::Model,
+            WaitPolicy::Wait,
+            deadline,
+        );
+        let departments = self
+            .hiring
+            .as_ref()
+            .map(|hiring| hiring.departments.clone());
+        let (work, cleanup) = (rt.clone(), rt.clone());
+        let progress = super::agent_model::ModelProgress::default();
+        let (work_progress, cleanup_progress, whose) =
+            (progress.clone(), progress.clone(), id.clone());
+        self.lifecycle(
+            request,
+            move |r| async move {
+                work.switch_model(&r, params, &caller, departments, &work_progress, pane)
+                    .await
+            },
+            move |_, _| async move { cleanup_progress.settle(&cleanup, &whose).await },
+        )
+        .await
+        .map_err(|error| deadline_answer(error, &id, stuck_record(&progress.waiting)))
+    }
+
+    /// One clear attempt of a saved handover. `rows` is the job's registry
+    /// evidence since the save; the attempt types nothing unless every event
+    /// in it leaves the saved session idle on its pane.
     pub(super) async fn clear_handover(
         &self,
         saved: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
         retry_before: Option<Instant>,
         finish_by: Instant,
     ) -> Result<ClearAttempt, AgentError> {
-        self.clear_once(
+        let attempt = self.clear_once(
             saved.agent.clone(),
             ClearMode::Handover {
                 saved,
+                rows,
                 retry_before,
                 finish_by,
             },
-        )
-        .await
+        );
+        match attempt.await {
+            // Refused at admission, before anything ran: another operation
+            // holds the pane for now. A look that waits, not the job's end.
+            Err(AgentError::Reservation(ReservationError::Busy { .. }))
+                if retry_before.is_some() =>
+            {
+                Ok(ClearAttempt::Blocked("another operation holds the pane"))
+            }
+            attempt => attempt,
+        }
+    }
+
+    /// Why a clear of `agent` would have to wait now although its editor is
+    /// safe: [`AgentScreen::clear_veto`] on one fresh read-only capture. A
+    /// harness with no such state is not captured.
+    pub(super) async fn clear_veto(
+        &self,
+        agent: &AgentId,
+    ) -> Result<Option<&'static str>, AgentError> {
+        let to = self.recipient(agent).await?;
+        let Some(rt) = (self.inner.runtime.as_ref()).filter(|_| to.screen.vetoes_clear()) else {
+            return Ok(None);
+        };
+        let format = to.screen.capture_format();
+        let capture = rt.control.observe(&to.pane, format).await?;
+        Ok(to.screen.clear_veto(&capture, &to.baseline))
     }
 
     pub(super) fn set_handover_wait(&self, saved: &SavedSeat, reason: Option<String>) {
@@ -679,11 +802,12 @@ impl AgentHandle {
             }
             ClearMode::Handover {
                 saved,
+                rows,
                 retry_before,
                 finish_by,
             } => (
                 Some(saved.pane.clone()),
-                Some(saved),
+                Some((saved, rows)),
                 retry_before,
                 finish_by,
             ),
@@ -704,6 +828,7 @@ impl AgentHandle {
         let (work, cleanup) = (rt.clone(), rt.clone());
         let (whose, why) = (id.clone(), waiting.clone());
         let (record, cleaning) = (waiting.clone(), id.clone());
+        let (saved, rows) = saved.unzip();
         let saved_handover = saved.is_some();
         self.lifecycle(
             request,
@@ -713,7 +838,7 @@ impl AgentHandle {
                     &id,
                     pane.as_ref(),
                     &waiting,
-                    saved.as_ref(),
+                    saved.as_ref().zip(rows),
                     retry_before,
                 )
                 .await
@@ -728,6 +853,19 @@ impl AgentHandle {
         p: RespawnParams,
         caller: CallContext,
     ) -> Result<RespawnResult, AgentError> {
+        let (pane, ready) = self.replace(p, caller, None).await?;
+        Ok(RespawnResult {
+            agent_id: ready.result.agent_id,
+            pane,
+        })
+    }
+
+    pub(super) async fn replace(
+        &self,
+        p: RespawnParams,
+        caller: CallContext,
+        saved: Option<(SavedSeat, broadcast::Receiver<SessionEvent>)>,
+    ) -> Result<(String, ClearOutcome), AgentError> {
         const OPERATION: &str = "agent.respawn";
         let deadline = Instant::now() + Duration::from_secs(60);
         let projects = self.projects(OPERATION)?;
@@ -771,28 +909,24 @@ impl AgentHandle {
         let waiting = super::agent_lifecycle::Waiting::default();
         let replace = super::agent_lifecycle::Replace {
             reserved: old.clone(),
+            saved,
             effect: super::agent_lifecycle::Effect::default(),
         };
         let (work, cleanup) = (rt.clone(), rt.clone());
         let (why, changed) = (waiting.clone(), replace.effect.clone());
         let (record, whose) = (waiting.clone(), id.clone());
-        let started = self
-            .lifecycle_for(
-                p.caller_server,
-                request,
-                move |r| async move { work.up(&r, launch, Some(replace), &waiting).await },
-                move |_, _| async move {
-                    cleanup
-                        .settle_respawn(&id, old.as_ref(), &changed, &why)
-                        .await
-                },
-            )
-            .await
-            .map_err(|error| deadline_answer(error, &whose, stuck_record(&record)))?;
-        Ok(RespawnResult {
-            agent_id: started.agent_id,
-            pane: started.pane,
-        })
+        self.lifecycle_for(
+            p.caller_server,
+            request,
+            move |r| async move { work.up(&r, launch, Some(replace), &waiting).await },
+            move |_, _| async move {
+                cleanup
+                    .settle_respawn(&id, old.as_ref(), &changed, &why)
+                    .await
+            },
+        )
+        .await
+        .map_err(|error| deadline_answer(error, &whose, stuck_record(&record)))
     }
     pub async fn down(&self, p: DownParams) -> Result<DownResult, AgentError> {
         const OPERATION: &str = "agent.down";
@@ -822,8 +956,15 @@ impl AgentHandle {
         self.lifecycle(
             request,
             move |r| async move {
-                work.down(&r, &p.agent, pane.as_ref(), p.kill, &effect, "agent.down")
-                    .await
+                work.down(
+                    &r,
+                    &p.agent,
+                    pane.as_ref(),
+                    p.kill.then_some("agent.down"),
+                    &effect,
+                    None,
+                )
+                .await
             },
             move |_, _| async move { cleanup.settle_down(&id, &changed).await },
         )
@@ -933,20 +1074,28 @@ impl AgentHandle {
             .runtime
             .as_ref()
             .ok_or_else(|| self.unavailable(OPERATION))?;
-        let (state, cursor) = rt.org.snapshot_at().await?;
-        let found = state
-            .agent(agent)
-            .ok_or_else(|| AgentError::NotFound(format!("agent {agent} was not found")))?;
+        let (found, cursor) = rt.org.recipient_at(agent).await?;
+        let found =
+            found.ok_or_else(|| AgentError::NotFound(format!("agent {agent} was not found")))?;
         let pane = found
             .pane
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| AgentError::Refused(format!("agent {agent} has no pane")))?;
         let sessions = timeout(LIST_BUDGET, rt.registry.pane_sessions(pane))
             .await
             .map_err(|_| AgentError::Timeout)?
             .map_err(|error| AgentError::Unavailable(format!("session registry: {error}")))?;
         let rows: Vec<SessionView> = sessions.iter().map(|row| row.view.clone()).collect();
-        let harness = harness(&state, found, &rows);
+        let binding = SessionBinding {
+            pane: Some(pane),
+            status: found.status,
+            session_id: found.session_id.as_ref(),
+            excluded: found.excluded.as_ref(),
+            bound_at: found.bound_at,
+        };
+        let harness = found
+            .harness
+            .unwrap_or_else(|| live_harness(&binding, &rows));
         let screen = agent_screen(harness).ok_or_else(|| {
             AgentError::Refused(format!(
                 "agent {agent}: no screen reader for harness {}",
@@ -954,10 +1103,10 @@ impl AgentHandle {
             ))
         })?;
         let mut unconfirmed = rows.iter().any(|row| {
-            matches_agent(found, row) && row.id.is_pending() && row.harness == harness.short_tag()
+            binding.matches(row) && row.id.is_pending() && row.harness == harness.short_tag()
         });
         let mut eligible = rows.into_iter().filter(|row| {
-            matches_agent(found, row) && !row.id.is_pending() && row.harness == harness.short_tag()
+            binding.matches(row) && !row.id.is_pending() && row.harness == harness.short_tag()
         });
         let mut session = eligible.next();
         let mut process_matched = false;
@@ -969,9 +1118,9 @@ impl AgentHandle {
         // After a daemon restart, the discovery row that is the recorded
         // session's own process stands for that session.
         if session.is_none() && unconfirmed {
-            let recorded = (found.session_id.as_ref()).and_then(|id| state.session_process(id));
+            let recorded = found.process.as_ref();
             let clock = recorded.is_none().then(ProcessClock::read).flatten();
-            if let Some(row) = process_confirmed(found, recorded, harness, &sessions, clock) {
+            if let Some(row) = process_confirmed(&binding, recorded, harness, &sessions, clock) {
                 session = (found.session_id.clone()).map(|id| SessionView {
                     id,
                     ..row.view.clone()
@@ -987,13 +1136,13 @@ impl AgentHandle {
         Ok(Recipient {
             cursor,
             status: found.status,
-            session_id: found.session_id.clone(),
+            session_id: found.session_id,
             pane: PaneId::parse(pane)?,
             harness,
             screen,
             baseline,
             shell_list_issue,
-            excluded: found.excluded_session_id.clone(),
+            excluded: found.excluded,
             session,
             unconfirmed,
             process_matched,
@@ -1025,6 +1174,7 @@ enum ClearMode {
     Standalone(u64),
     Handover {
         saved: SavedSeat,
+        rows: broadcast::Receiver<SessionEvent>,
         retry_before: Option<Instant>,
         finish_by: Instant,
     },
@@ -1538,6 +1688,7 @@ pub(super) fn quarantine_text(quarantine: &Quarantine) -> String {
         ReservationKind::Up => "up",
         ReservationKind::Adopt => "adopt",
         ReservationKind::Clear => "clear",
+        ReservationKind::Model => "model switch",
         ReservationKind::Respawn => "respawn",
         ReservationKind::Down => "down",
         ReservationKind::Delivery => "delivery",
@@ -1551,30 +1702,32 @@ pub(super) fn quarantine_text(quarantine: &Quarantine) -> String {
 }
 
 pub(super) fn matches_agent(agent: &Agent, row: &SessionView) -> bool {
-    agent.pane.is_some()
-        && row.tmux_pane == agent.pane
-        && row.parent_session_id.is_none()
-        && agent.excluded_session_id.as_ref() != Some(&row.id)
+    SessionBinding::from(agent).matches(row)
 }
 
 pub(super) fn harness(state: &OrgState, agent: &Agent, rows: &[SessionView]) -> Harness {
+    recorded_harness(state, agent).unwrap_or_else(|| live_harness(&agent.into(), rows))
+}
+
+fn recorded_harness(state: &OrgState, agent: &Agent) -> Option<Harness> {
     agent
         .role
         .as_ref()
         .map(|r| r.config.harness)
-        .or_else(|| state.agent_sessions(&agent.id).last().map(|s| s.harness))
-        .unwrap_or_else(|| {
-            let mut live = rows.iter().filter(|row| matches_agent(agent, row));
-            let first = live.next().map(|row| row.harness.as_str());
-            if live.all(|row| Some(row.harness.as_str()) == first) {
-                first
-                    .and_then(atm_core::find_harness_definition)
-                    .map(|d| d.harness)
-                    .unwrap_or_default()
-            } else {
-                Harness::Unknown
-            }
-        })
+        .or_else(|| state.latest_agent_session(&agent.id).map(|s| s.harness))
+}
+
+fn live_harness(binding: &SessionBinding<'_>, rows: &[SessionView]) -> Harness {
+    let mut live = rows.iter().filter(|row| binding.matches(row));
+    let first = live.next().map(|row| row.harness.as_str());
+    if live.all(|row| Some(row.harness.as_str()) == first) {
+        first
+            .and_then(atm_core::find_harness_definition)
+            .map(|d| d.harness)
+            .unwrap_or_default()
+    } else {
+        Harness::Unknown
+    }
 }
 
 pub(super) fn eligible_live_row<'a>(
@@ -1648,6 +1801,7 @@ pub(super) fn list_entry(state: &OrgState, agent: &Agent, rows: &[SessionView]) 
             .or_else(|| agent.role.as_ref().and_then(|r| r.config.model.clone())),
         cost_usd,
         reason: agent.reason.clone(),
+        held_twice: state.held_twice(&agent.id),
     }
 }
 
@@ -1820,7 +1974,7 @@ async fn dispatch_lifecycle(mut requests: mpsc::Receiver<LifecycleJob>, cancel: 
 }
 
 // Routing only: no OrgState/message history or cached readiness authority.
-struct AgentRoute {
+pub(super) struct AgentRoute {
     pane: Option<String>,
     binding: Option<SessionId>,
     excluded: Option<SessionId>,
@@ -1839,32 +1993,48 @@ impl AgentRoute {
     }
 }
 
+pub(super) type RouteEntries = BTreeMap<AgentId, AgentRoute>;
+
+pub(super) fn project_routes(state: &OrgState) -> RouteEntries {
+    state
+        .agents()
+        .filter(|a| a.status != AgentStatus::Down)
+        .map(|a| {
+            (
+                a.id.clone(),
+                AgentRoute {
+                    pane: a.pane.clone(),
+                    binding: a.session_id.clone(),
+                    excluded: a.excluded_session_id.clone(),
+                    harness: a.role.as_ref().map(|r| r.config.harness),
+                    ready: a.status == AgentStatus::Ready,
+                    revalidating: a.status == AgentStatus::Starting && a.session_id.is_some(),
+                },
+            )
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct AgentRoutes {
-    agents: BTreeMap<AgentId, AgentRoute>,
+    agents: RouteEntries,
     rows: HashMap<SessionId, String>,
     dirty: bool,
 }
 
 impl AgentRoutes {
+    async fn refresh_committed(&mut self, org: &OrgHandle) -> Result<(), OrgServiceError> {
+        self.dirty = true;
+        self.install(org.route_entries().await?);
+        Ok(())
+    }
+
     fn refresh(&mut self, state: &OrgState) {
-        self.agents = state
-            .agents()
-            .filter(|a| a.status != AgentStatus::Down)
-            .map(|a| {
-                (
-                    a.id.clone(),
-                    AgentRoute {
-                        pane: a.pane.clone(),
-                        binding: a.session_id.clone(),
-                        excluded: a.excluded_session_id.clone(),
-                        harness: a.role.as_ref().map(|r| r.config.harness),
-                        ready: a.status == AgentStatus::Ready,
-                        revalidating: a.status == AgentStatus::Starting && a.session_id.is_some(),
-                    },
-                )
-            })
-            .collect();
+        self.install(project_routes(state));
+    }
+
+    fn install(&mut self, agents: RouteEntries) {
+        self.agents = agents;
         self.rows.retain(|id, pane| {
             self.agents
                 .values()
@@ -1944,7 +2114,7 @@ impl AgentRoutes {
             return self.rebuild(rt).await;
         }
         match event {
-            Ok(SessionEvent::Updated { session }) => {
+            Ok(SessionEvent::Updated { session, .. }) => {
                 let mut ids = self.affected(&session.id, Some(&session));
                 self.own_ready_session(rt, &mut ids, Some(&session));
                 Ok(ids)
@@ -1996,6 +2166,7 @@ async fn observer(
         initial.iter().cloned().map(|id| (id, None)).collect();
     let mut active = BTreeSet::new();
     let mut jobs = JoinSet::new();
+    let mut retirement = JoinSet::new();
     let mut restart = initial.clone();
     let mut next_observation = BTreeMap::new();
     let mut backoff: BTreeMap<AgentId, Duration> = BTreeMap::new();
@@ -2096,14 +2267,24 @@ async fn observer(
                 }
             }
             _ = async { if let Some(at) = next_wake { tokio::time::sleep_until(at).await; } }, if next_wake.is_some() => {},
+            _ = retirement.join_next(), if !retirement.is_empty() => {},
             _ = revalidate.tick() => {
                 #[cfg(test)]
                 if rt.revalidation_paused.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
+                if retirement.is_empty() {
+                    let rt = rt.clone();
+                    retirement.spawn(async move {
+                        if let Err(error) = rt.retire_release_servers().await {
+                            tracing::debug!(%error, "Pane release retirement deferred");
+                        }
+                    });
+                }
                 // A seat in an unreadable episode is the diagnosis worker's. Once
-                // the worker is done with it (dormant), it is looked at again once
-                // a minute: its screen can become readable with no harness event.
+                // the worker is done with it (dormant), it is looked at again after
+                // 5, 10, 20 and 40 s and then once a minute: its screen can become
+                // readable with no harness event.
                 let now = Instant::now();
                 for (id, _) in routes.agents.iter().filter(|(id, route)| route.revalidating && (!rt.screens.unreadable(id) || rt.screens.take_relook(id, now))) {
                     pending.entry(id.clone()).or_insert(None);
@@ -2118,10 +2299,8 @@ async fn observer(
                         if !matches!(event.kind.as_str(), "agent.revalidation_requested" | "agent.editor_ready") {
                             if let Some(id) = &id { rt.screens.invalidate(id, event.seq); }
                         }
-                        routes.dirty = true;
-                        match rt.org.snapshot().await {
-                            Ok(state) => routes.refresh(&state),
-                            Err(error) => tracing::warn!(%error, "Agent routing refresh deferred"),
+                        if let Err(error) = routes.refresh_committed(&rt.org).await {
+                            tracing::warn!(%error, "Agent routing refresh deferred");
                         }
                         if matches!(event.kind.as_str(), "agent.up_requested" | "agent.adopted" | "agent.pane_created") {
                             if let Some(id) = id {
@@ -2558,6 +2737,10 @@ mod projection_join_tests {
 #[cfg(test)]
 #[path = "agent_health_tests.rs"]
 mod health_tests;
+
+#[cfg(test)]
+#[path = "agent_route_tests.rs"]
+mod route_tests;
 
 #[cfg(test)]
 mod fence_tests {

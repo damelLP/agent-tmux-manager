@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { snapshot, writeDisplay } from '../src/cache.ts';
 import { mentionChoices, sendControl } from '../src/composer.ts';
 import { fileHead as fetchHead, upload as fetchUpload } from '../src/photos.ts';
+import { createPreviews } from '../src/previews.ts';
 import { createSession, diagnose, resetForReplay } from '../src/session.ts';
 import type { SessionIO, SocketEvents } from '../src/session.ts';
 import { initial, reduce, roots, scopeKey, threadHead } from '../src/state.ts';
@@ -20,12 +22,12 @@ afterEach(()=>{ for (const s of sessions.splice(0)) s.stop(); vi.useRealTimers()
 function fixture(seed?:ChatState,onNavigate?:SessionIO['onNavigate'],agentList=false, outbox?:{save:(entries:readonly OutboxItem[])=>boolean; owned?:boolean}) {
   let s:ChatState;
   const renders:ChatState[]=[];
-  let frameHandler:(p:any,reply:(value:unknown)=>void,drop:()=>void,refuse:(code?:string)=>void)=>void = (p,reply) => {
+  let frameHandler:(p:any,reply:(value:unknown)=>void,drop:()=>void,refuse:(code?:string,message?:string)=>void)=>void = (p,reply) => {
     if (p.method === 'channel.list') reply({seq:15,channels:[channel]});
     if (p.method === 'channel.history') reply({seq:15,channel:'demo',posts:p.params.after ? [] : [row(10),row(9)],more:false});
     if (p.method === 'decision.list') reply({decisions:[q],next_after:null});
   };
-  let foreground=true, online=true;
+  let foreground=true, online=true, previews:SessionIO['previews'];
   let pong:(send:()=>void)=>void = send=>send();
   let offered:string[]=[];
   let beforeSend:(frame:any)=>void=()=>{};
@@ -42,10 +44,11 @@ function fixture(seed?:ChatState,onNavigate?:SessionIO['onNavigate'],agentList=f
         ...(agentList?['agent.list']:[]),...offered]});
       if (p.type === 'ping') pong(()=>respond({type:'pong',seq:p.seq}));
       if (p.type === 'request') frameHandler(p,result=>respond({type:'response',id:p.id,result}),events.close,
-        (code='refused')=>respond({type:'response',id:p.id,error:{code,message:'Synthetic diagnostic'}}));
+        (code='refused',message='Synthetic diagnostic')=>respond({type:'response',id:p.id,error:{code,message}}));
     }}; },
+    get previews(){return previews;},
     timer(fn,ms) { const id=setTimeout(fn,ms); return ()=>clearTimeout(id); },
-    online:()=>online, foreground:()=>foreground, probe:signal=>probe(signal), uuid:()=>uuid(),onNavigate,
+    online:()=>online, foreground:()=>foreground, now:()=>Date.now(), probe:signal=>probe(signal), uuid:()=>uuid(),onNavigate,
     upload:(blob,name,signal)=>upload(blob,name,signal),fileHead:fetchHead,saveOutbox:outbox?.save??(()=>true),purgeOutbox:()=>true,
   },next=>{s=next;renders.push(next);},seed);
   sessions.push(client);
@@ -56,15 +59,323 @@ function fixture(seed?:ChatState,onNavigate?:SessionIO['onNavigate'],agentList=f
     sockets.at(-1)?.open(); await drain();
   }
   return {client,sockets,sent,renders,event,start,state:()=>s,set offered(value:string[]){offered=value;},set frames(fn:typeof frameHandler){frameHandler=fn;},
-    set foreground(v:boolean){foreground=v;}, set online(v:boolean){online=v;},set beforeSend(fn:typeof beforeSend){beforeSend=fn;},
+    set previews(value:SessionIO['previews']){previews=value;},set foreground(v:boolean){foreground=v;}, set online(v:boolean){online=v;},set beforeSend(fn:typeof beforeSend){beforeSend=fn;},
     set probe(fn:typeof probe){probe=fn;},set pong(fn:typeof pong){pong=fn;},
     set upload(fn:typeof upload){upload=fn;},set uuid(fn:typeof uuid){uuid=fn;}};
 }
+
+const recipient='learning/subject-tutor', firstDm='learning/subject-tutor+owner', firstKey=scopeKey(firstDm);
+const firstRow={...channel,id:firstDm,section:'direct',kind:'direct',members:[{address:recipient},{address:'owner'}],last_post:'m22',unread:0,activity_seq:22};
+const directoryRows=[{agent_id:recipient,state:'ready',activity:null}];
+function firstContactFrames(options:{listed?:boolean;seq?:number}={}) {
+  // Supply normal list/history/questions and let the test control the lookups and receipt order separately.
+  return (p:any,reply:(r:unknown)=>void)=>{
+    if(p.method==='channel.list') reply({seq:options.seq??22,channels:[channel,...(options.listed?[firstRow]:[])]});
+    if(p.method==='channel.history') reply({seq:options.seq??22,channel:p.params.channel,posts:[],more:false});
+    if(p.method==='decision.list') reply({decisions:[],next_after:null});
+    if(p.method==='agent.list') reply(directoryRows);
+  };
+}
+function firstDraft(h:ReturnType<typeof fixture>,text='Could we start a lesson?') {
+  h.client.dispatch({type:'select',channel:firstDm,recipient});
+  h.client.dispatch({type:'draft',key:firstKey,text,start:text.length,end:text.length});
+}
+const postsSent=(h:ReturnType<typeof fixture>)=>h.sent.filter(({method})=>method==='channel.post').map(({params})=>params);
+
+const tree=(context_percentage:number,state='ready')=>({seq:22,projects:[{id:'learning',root:'/fixture/private-tree',
+  seats:[{agent_id:recipient,state,context_percentage}]}]});
+const contextCalls=(h:ReturnType<typeof fixture>)=>h.sent.filter(p=>p.method==='org.tree');
+const demand=(h:ReturnType<typeof fixture>,wanted=true)=>h.client.dispatch({type:'context-demand',wanted});
+function contextFixture(advertise=true) {
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+  const h=fixture(undefined,undefined,true), ordinary=firstContactFrames({listed:true});
+  const held:{reply:(value:unknown)=>void;refuse:(code?:string,message?:string)=>void}[]=[];
+  const peers=Array.from({length:99},(_,n)=>({id:`learning/peer-${n}+owner`,section:'direct',kind:'direct',members:[{address:`learning/peer-${n}`},{address:'owner'}],last_post:'m22',activity_seq:22,writable:true,unread:0,former:[]}));
+  h.offered=advertise?['org.tree']:[];
+  h.frames=(p,reply,_drop,refuse)=>{
+    if(p.method==='org.tree') held.push({reply,refuse});
+    else if(p.method==='channel.list') reply({seq:22,channels:[channel,firstRow,...peers]});
+    else if(p.method==='agent.list') reply([{agent_id:recipient,state:'ready',activity:'working'}]);
+    else if(p.method==='channel.post') reply({channel:firstDm,post_id:'m23',thread:null});
+    else ordinary(p,reply);
+  };
+  return {h,held,number:()=>h.state().context?.get(recipient)};
+}
+const tick=(ms:number)=>vi.advanceTimersByTimeAsync(ms);
+
+it('shares one optional, post-bootstrap snapshot for a rail of 100 peers, DM and Members',async()=>{
+  const {h,held,number}=contextFixture();
+  const pong=vi.fn();h.pong=reply=>{pong.mockImplementation(reply);};demand(h);
+  await h.start();expect(contextCalls(h)).toHaveLength(0);expect(h.state().phase).toBe('reconnecting');
+  pong();await drain();h.pong=reply=>reply();
+  expect(h.state().channels).toHaveLength(101);
+  expect(contextCalls(h).map(p=>p.params)).toEqual([{}]);
+  h.client.dispatch({type:'select',channel:firstDm});await drain();
+  for(let i=23;i<30;i++) h.event(i,'msg.delivered');
+  h.client.dispatch({type:'details',detail:{tab:'members'}});demand(h);await drain();
+  h.client.dispatch({type:'restore',view:{pane:'channel',channel:firstDm}});demand(h);await drain();
+  const act=h.sent.filter(p=>p.method==='agent.list').length;
+  await tick(10_000);expect(h.sent.filter(p=>p.method==='agent.list').length).toBeGreaterThan(act);
+  expect(contextCalls(h)).toHaveLength(1);held[0].reply(tree(79.9));await drain();expect(number()).toBe(79.9);
+  await tick(59_999);expect(contextCalls(h)).toHaveLength(1);
+  await tick(1);expect(contextCalls(h)).toHaveLength(2);
+  held[1].reply(tree(80));await drain();expect(number()).toBe(80); // No change to org seq.
+  await tick(60_000);held[2].reply(tree(80,'clearing'));await drain();
+  expect(number()).toBeUndefined();expect(h.state().context?.size).toBe(0);
+});
+
+it('discards a held sample across hide/show and resumes at settlement plus 60 s',async()=>{
+  const {h,held,number}=contextFixture();await h.start();expect(contextCalls(h)).toHaveLength(0);
+  demand(h);expect(contextCalls(h)).toHaveLength(1);
+  h.foreground=false;h.client.dispatch({type:'wake'});
+  await tick(2_000);h.foreground=true;h.client.dispatch({type:'wake'});h.client.dispatch({type:'wake'});await drain();
+  expect(contextCalls(h)).toHaveLength(1);
+  held[0].reply(tree(91));await drain();expect(number()).toBeUndefined();
+  await tick(59_999);expect(contextCalls(h)).toHaveLength(1);
+  await tick(1);held[1].reply(tree(0));await drain();expect(number()).toBe(0);
+  h.foreground=false;h.client.dispatch({type:'wake'});expect(number()).toBeUndefined();
+  const n=held.length;await tick(180_000);expect(contextCalls(h)).toHaveLength(n);
+  h.foreground=true;h.client.dispatch({type:'wake'});await drain();expect(contextCalls(h)).toHaveLength(n+1);
+  held.at(-1)?.reply(tree(72));await drain();expect(number()).toBe(72);
+  demand(h,false);expect(number()).toBeUndefined();await tick(60_000);expect(contextCalls(h)).toHaveLength(n+1);
+});
+
+it('fences old sockets, clears on identity loss/reset or stop, and samples only the new live link',async()=>{
+  const {h,held,number}=contextFixture();await h.start();demand(h);
+  expect(contextCalls(h)).toHaveLength(1);held[0].reply(tree(74));await drain();expect(number()).toBe(74);
+  await tick(60_000);h.sockets.at(-1)?.close();await drain();expect(number()).toBeUndefined();
+  await tick(1_000);h.sockets.at(-1)?.open();await drain();expect(contextCalls(h)).toHaveLength(3);
+  held[2].reply(tree(86));held[1].reply(tree(5));await drain();expect(number()).toBe(86);
+  h.probe=async()=> 'identity';h.sockets.at(-1)?.close();await drain();
+  expect(number()).toBeUndefined();expect(h.state().phase).toBe('identity');
+  expect(resetForReplay({...h.state(),context:new Map([[recipient,80]])}).context).toBeUndefined();
+  await tick(1_000);h.sockets.at(-1)?.open();await drain();expect(contextCalls(h)).toHaveLength(4);
+  h.client.stop();held[3].reply(tree(30));await drain();await tick(300_000);
+  expect(number()).toBeUndefined();expect(contextCalls(h)).toHaveLength(4);
+});
+
+it.each(['refused','oversize','timeout','send error'])('clears a failed sample without losing chat (%s) and backs off',async kind=>{
+  const {h,held,number}=contextFixture();await h.start();demand(h);
+  expect(contextCalls(h)).toHaveLength(1);held[0].reply(tree(42));await drain();expect(number()).toBe(42);
+  const attempts=vi.fn();h.beforeSend=f=>{if(f.method==='org.tree'){attempts();if(kind==='send error'&&attempts.mock.calls.length===1) throw new Error('Synthetic send failure');}};
+  await tick(60_000);
+  if(kind==='timeout') {await tick(29_999);expect(number()).toBe(42);await tick(1);}
+  if(kind==='refused') held[1].refuse();
+  if(kind==='oversize') held[1].refuse('refused','org.tree result exceeds 512 KiB');
+  await drain();expect(number()).toBeUndefined();expect(h.state().phase).toBe('live');expect(h.sockets).toHaveLength(1);
+  h.client.dispatch({type:'select',channel:firstDm});await drain();
+  h.client.dispatch({type:'draft',key:firstKey,text:'Chat still works',start:16,end:16});h.client.dispatch({type:'submit',key:firstKey});await drain();
+  expect(postsSent(h)).toMatchObject([{channel:firstDm,body:'Chat still works'}]);
+  await tick(119_999);expect(attempts).toHaveBeenCalledTimes(1);
+  await tick(1);held.at(-1)?.refuse();await drain();expect(attempts).toHaveBeenCalledTimes(2);
+  await tick(299_999);expect(attempts).toHaveBeenCalledTimes(2);
+  await tick(1);held.at(-1)?.reply(tree(86));await drain();expect(number()).toBe(86);
+  await tick(60_000);expect(attempts).toHaveBeenCalledTimes(4);
+});
+
+it('does not request an unadvertised tree or store an advertised tree in the display cache',async()=>{
+  const old=contextFixture(false);await old.h.start();demand(old.h);await tick(60_000);
+  expect(contextCalls(old.h)).toEqual([]);expect(old.h.state().phase).toBe('live');
+  const {h,held,number}=contextFixture();await h.start();demand(h);
+  expect(contextCalls(h)).toHaveLength(1);held[0].reply(tree(86));await drain();
+  expect(number()).toBe(86);
+  let saved='';writeDisplay({getItem:()=>null,setItem:(_key,v)=>{saved=v;},removeItem(){}},snapshot(h.state()));
+  expect(saved).not.toBe('');
+  expect(JSON.parse(saved)).toHaveProperty('channels');expect(JSON.parse(saved)).not.toHaveProperty('context');
+  expect(saved).not.toMatch(/context_percentage|private-tree/);
+});
+
+it('coalesces the optional directory read and ignores results from a lost link',async()=>{
+  const h=fixture(undefined,undefined,true), ordinary=firstContactFrames();
+  let respond:(value:unknown)=>void=()=>{};
+  h.frames=(p,reply)=>{if(p.method==='agent.list') respond=reply;else ordinary(p,reply);};
+  await h.start();
+  expect(h.sent.filter(p=>p.method==='agent.list')).toHaveLength(0);
+  expect(typeof h.client.directory).toBe('function');
+  const first=h.client.directory(), joined=h.client.directory();
+  expect(h.sent.filter(p=>p.method==='agent.list')).toHaveLength(1);
+  h.online=false;h.client.dispatch({type:'wake'});respond(directoryRows);
+  expect(await first).toBeUndefined();expect(await joined).toBeUndefined();
+  expect(h.state().channels.map(c=>c.id)).toEqual(['demo']);
+});
+
+it.each(['receipt first','watch first','peer first'])('settles first contact without shifting the draft scope (%s)',async order=>{
+  const h=fixture(undefined,undefined,true), projection={listed:false,seq:16}, ordinary=firstContactFrames(projection);
+  let respond:(value:unknown)=>void=()=>{};
+  h.frames=(p,reply)=>{if(p.method==='channel.post') respond=reply;else ordinary(p,reply);};
+  await h.start();const from=h.sent.length;
+  firstDraft(h);await drain();
+  expect(h.state()).toMatchObject({pane:'channel',channel:firstDm,recipient});
+  expect(h.sent.slice(from)).toEqual([]); // No history, seen, subscription or write just for opening.
+  h.client.dispatch({type:'submit',key:firstKey});await drain();
+  expect(postsSent(h)).toEqual([{to:recipient,body:'Could we start a lesson?',client_key:'a-deduplication-key'}]);
+  const post={channel:firstDm,author:'owner',client_key:'a-deduplication-key'};
+  h.event(17,'channel.posted',{...post,channel:'demo'});
+  h.event(18,'channel.posted',{...post,thread:'m9'});
+  expect(h.state().outbox.at(0)?.done).toBeUndefined();
+  const watch=()=>h.event(22,'channel.posted',post), receipt=()=>respond({post_id:'m22',channel:firstDm,thread:null});
+  const list=async()=>{projection.listed=true;projection.seq=22;h.client.dispatch({type:'refresh',source:'side'});await drain();};
+  if(order==='peer first') {await list();expect(h.state().channel).toBe(firstDm);expect(h.state().outbox.at(0)?.done).toBeUndefined();}
+  if(order==='watch first') {watch();await drain();expect(h.state().outbox.at(0)?.id).toBe('m22');}
+  receipt();await drain();
+  if(order==='receipt first') {expect(h.state().outbox.at(0)?.id).toBe('m22');watch();}
+  if(!projection.listed) await list();
+  expect(h.state().channels.filter(c=>c.id===firstDm)).toHaveLength(1);
+  expect(h.state().recipient).toBeUndefined();expect(h.state().channel).toBe(firstDm);
+  expect(h.state().drafts.has(firstKey)).toBe(false);expect(postsSent(h)).toHaveLength(1);
+});
+
+it('revalidates a restored offline target on lease acquisition and parks only a definite absence',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const item:OutboxItem={channel:firstDm,params:{to:recipient,body:'Saved for this tutor',client_key:'restored-key'}};
+  const h=fixture({...initial(false),outbox:[item]},undefined,true), ordinary=firstContactFrames();
+  h.online=false;await h.start();expect(postsSent(h)).toEqual([]);
+  let find:'timeout'|'missing'|'ready'='timeout';
+  h.frames=(p,reply,_drop,refuse)=>{
+    if(p.method==='agent.list') {if(find==='timeout') refuse('timeout');else reply(find==='missing'?[]:directoryRows);}
+    else if(p.method==='channel.post') refuse('not_found');else ordinary(p,reply);
+  };
+  h.online=true;h.client.dispatch({type:'wake'});h.sockets.at(-1)?.open();await drain();
+  expect(h.state().outbox).toEqual([item]);expect(postsSent(h)).toEqual([]);
+  find='missing';await vi.advanceTimersToNextTimerAsync();await drain();
+  expect(h.state().outbox).toMatchObject([{...item,failed:true}]);expect(postsSent(h)).toEqual([]);
+  find='ready';h.client.dispatch({type:'outbox-retry',id:'restored-key'});await drain();
+  expect(postsSent(h)).toEqual([item.params]);
+  expect(h.state().outbox).toMatchObject([{...item,failed:true}]);
+  h.probe=async()=> 'identity';h.sockets.at(-1)?.close();await drain();
+  expect(h.state()).toMatchObject({phase:'identity',pane:'home',outbox:[]});
+});
+
+it('parks an unlisted first contact on a link without agent.list until explicit retry',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+  const item:OutboxItem={channel:firstDm,params:{to:recipient,body:'Saved for this tutor',client_key:'original-key'}};
+  const h=fixture({...initial(),outbox:[item]}), ordinary=firstContactFrames();
+  h.frames=(p,reply)=>{if(p.method==='channel.post') reply({channel:firstDm,post_id:'m23',thread:null});else ordinary(p,reply);};
+  await h.start();await tick(40_000);
+  expect(h.state().phase).toBe('live');
+  expect(h.state().outbox).toMatchObject([{...item,failed:true}]);
+  expect(postsSent(h)).toEqual([]);expect(h.sent.some(p=>p.method==='agent.list')).toBe(false);
+  h.offered=['agent.list'];h.sockets.at(-1)?.close();await drain();await vi.advanceTimersToNextTimerAsync();
+  h.sockets.at(-1)?.open();await drain();
+  expect(h.state().phase).toBe('live');expect(postsSent(h)).toEqual([]);
+  h.client.dispatch({type:'outbox-retry',id:item.params.client_key});await drain();
+  expect(postsSent(h)).toEqual([item.params]);
+  expect(h.state().outbox).toEqual([]); // The confirmed receipt drains the durable queue.
+});
+
+it('can still send to a listed first-contact peer without agent.list',async()=>{
+  const item:OutboxItem={channel:firstDm,params:{to:recipient,body:'Saved for this tutor',client_key:'original-key'}};
+  const h=fixture({...initial(),outbox:[item]}), ordinary=firstContactFrames({listed:true});
+  h.frames=(p,reply)=>{if(p.method==='channel.post') reply({channel:firstDm,post_id:'m23',thread:null});else ordinary(p,reply);};
+  await h.start();
+  expect(postsSent(h)).toEqual([item.params]);expect(h.sent.some(p=>p.method==='agent.list')).toBe(false);
+});
+
+it('does not use a directory response to post while the foreground link is being verified',async()=>{
+  const h=fixture(undefined,undefined,true), ordinary=firstContactFrames();
+  let answerLookup:(value:unknown)=>void=()=>{}, answerPing=()=>{}, hold=true;
+  h.frames=(p,reply)=>{if(hold&&p.method==='agent.list') answerLookup=reply;else ordinary(p,reply);};
+  await h.start();firstDraft(h);h.client.dispatch({type:'submit',key:firstKey});await drain();
+  h.pong=reply=>{answerPing=reply;};h.client.dispatch({type:'wake'});
+  expect(h.state().phase).toBe('reconnecting');
+  answerLookup(directoryRows);await drain();expect(postsSent(h)).toEqual([]);
+  hold=false;answerPing();await drain();
+  expect(postsSent(h)).toEqual([{to:recipient,body:'Could we start a lesson?',client_key:'a-deduplication-key'}]);
+});
+
+it('never sends a first-contact tuple against a listed non-writable row, or retries it after a rollback',async()=>{
+  const item:OutboxItem={channel:firstDm,params:{to:recipient,body:'Same text',client_key:'exact-key'}};
+  for(const rollback of [false,true]) {
+    const h=fixture({...initial(),outbox:[{...item,...(rollback&&{floor:24})}]},undefined,true), ordinary=firstContactFrames();
+    h.frames=(p,reply)=>{
+      if(!rollback&&p.method==='channel.list') reply({seq:22,channels:[channel,{...firstRow,writable:false}]});
+      else ordinary(p,reply);
+    };
+    await h.start();expect(postsSent(h)).toEqual([]);expect(h.state().outbox).toMatchObject([{...item,failed:true}]);
+  }
+});
+
+it.each([
+  {retry:true,matching:true,settled:true}, {retry:true,matching:false,settled:false},
+  {retry:false,matching:true,settled:false}, // A first Send still in its lookup was never handed off.
+])('keeps only a proven prior send settled after a first-DM lookup is interrupted (retry: $retry, matching key: $matching)',async({retry,matching,settled})=>{
+  const h=fixture(undefined,undefined,true), rows={listed:false,seq:16}, ordinary=firstContactFrames(rows);
+  const lookup=Promise.withResolvers<void>(), client_key='first-file';let hold=!retry;
+  h.uuid=()=>client_key;h.upload=async()=>({path:'uploads/lesson.txt',size:6});
+  h.frames=(f,reply,_drop,refuse)=>{
+    if(f.method==='agent.list'&&hold) lookup.resolve();
+    else if(f.method==='channel.post') refuse('timeout');
+    else ordinary(f,reply);
+  };
+  await h.start();firstDraft(h);pick(h,'lesson.jpg',firstKey);
+  h.client.dispatch({type:'submit',key:firstKey});
+  if(retry) {
+    await drain();expect(h.state().attempts.get(firstKey)?.phase).toBe('unknown');
+    hold=true;h.client.dispatch({type:'submit',key:firstKey,retry:true});
+  }
+  await lookup.promise;
+  rows.seq=23;rows.listed=true;
+  h.event(23,'channel.posted',{author:'owner',channel:firstDm,thread:null,client_key:matching?client_key:'not-mine',attachments:['uploads/lesson.txt']});
+  await drain();expect(h.state().attempts.get(firstKey)?.phase).toBe('sending');
+  h.sockets.at(-1)?.close();await drain();
+  expect(postsSent(h)).toHaveLength(retry?1:0);
+  expect(h.state().attempts.get(firstKey)?.phase).toBe(retry&&!settled?'unknown':undefined);
+  expect(h.state().photos.has(firstKey)).toBe(!settled);expect(h.state().drafts.has(firstKey)).toBe(!settled);
+  expect(h.state().notices.has(firstKey)).toBe(!settled);
+});
+
+it('keeps a first attachment and explicit Retry pointed at the same recipient and key',async()=>{
+  const h=fixture(undefined,undefined,true), projection={listed:false,seq:16}, ordinary=firstContactFrames(projection);
+  const uploads:string[]=[];h.upload=async(_bytes,name)=>{uploads.push(name);return {path:'uploads/lesson.txt',size:6};};
+  let accept=false;
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.post') reply({channel:accept?firstDm:'demo',post_id:'m22',thread:null});else ordinary(p,reply);
+  };
+  await h.start();firstDraft(h);
+  h.client.dispatch({type:'pick',key:firstKey,name:'lesson.txt',blob:new Blob(['lesson']),photo:false});
+  h.client.dispatch({type:'submit',key:firstKey});await drain();
+  expect(h.state().attempts.get(firstKey)?.phase).toBe('unknown');
+  expect(h.state().drafts.get(firstKey)?.text).toBe('Could we start a lesson?');
+  projection.listed=true;projection.seq=22;h.client.dispatch({type:'refresh',source:'side'});await drain();
+  expect(h.state().recipient).toBeUndefined();
+  accept=true;h.client.dispatch({type:'submit',key:firstKey,retry:true});await drain();
+  const payload={to:recipient,body:'Could we start a lesson?',client_key:'a-deduplication-key',attachments:['uploads/lesson.txt']};
+  expect(postsSent(h)).toEqual([payload,payload]);expect(uploads).toEqual(['lesson.txt']);
+  expect(h.state().attempts.size).toBe(0);expect(h.state().drafts.has(firstKey)).toBe(false);
+});
 
 const editPost=(post:`m${bigint}`,body:string)=>({type:'post-change',method:'channel.edit',params:{post,body}} as const);
 const removePost=(post:`m${bigint}`)=>({type:'post-change',method:'channel.remove',params:{post}} as const);
 const ownerRow=(n:number,extra={})=>row(n,{author:'owner',legacy:false,...extra});
 const mutationCalls=(h:ReturnType<typeof fixture>)=>h.sent.filter(f=>['channel.edit','channel.remove','channel.react'].includes(f.method));
+
+it.each(['reaction','removal','identity','origin'] as const)('keeps preview writes and cards consistent after %s',async action=>{
+  const url='https://example.test/story', card={url,title:'Story',site:'Example'}, posts:unknown[]=[];
+  let cards=[card];
+  const previews=createPreviews(async(_input,init)=>{
+    if(init?.method==='POST') {posts.push(JSON.parse(String(init.body)));cards=[];}
+    return Response.json(init?.method==='GET'?{posts:{m10:cards}}:{cards});
+  },()=>{});
+  const h=fixture(), receipt=Promise.withResolvers<unknown>(), methods=['channel.react','channel.remove'];
+  h.previews=previews;h.offered=methods;
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:p.params.after?[]:[ownerRow(10,{body:url})],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(methods.includes(p.method)) void receipt.promise.then(reply);
+  };
+  await h.start();expect(previews.get('m10')).toEqual([card]);
+  if(action==='identity'||action==='origin') {
+    h.probe=async()=>action;h.sockets.at(-1)?.close();await drain();
+    expect(h.state().phase).toBe(action);expect(previews.get('m10')).toBeUndefined();
+  } else {
+    const change=action==='removal'?removePost('m10'):{type:'post-change',method:'channel.react',params:{post:'m10',emoji:'👍'}} as const;
+    h.client.dispatch(change);await drain();expect(mutationCalls(h).map(f=>f.method)).toEqual([change.method]);
+    expect(posts).toEqual([]);receipt.resolve({seq:16,post_id:'m10'});await drain();
+    expect(posts).toEqual(action==='removal'?[{post:'m10',urls:[]}]:[]);
+    expect(previews.get('m10')).toEqual(action==='removal'?undefined:[card]);
+  }
+});
 
 it('keeps old hello usable and gates each mutation on its own advertised method',async()=>{
   vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
@@ -685,6 +996,114 @@ it('retries a photo reply with the same paths and client key, without re-uploadi
   expect(h.state().photos.get(key)?.map(p=>p.name)).toEqual(['main.jpg']);
 });
 
+it.each([
+  ['different key',{client_key:'other-key'}], ['different channel',{channel:'another'}],
+  ['different thread',{thread:'m10'}], ['non-owner author',{author:'demo/lead'}],
+])('does not settle an unknown attachment from a Watch event with a %s',async(_kind,override)=>{
+  const thread=scopeKey('demo','m9'), params={reply_to:'m9' as const,body:'File draft',client_key:'attachment-key',attachments:['/store/1/one.jpg']};
+  const attempt={params,phase:'unknown' as const,revision:1};
+  const h=fixture({...initial(),attempts:new Map([[thread,attempt]])});await h.start();
+  const proof={author:'owner',channel:'demo',thread:'m9',client_key:params.client_key,attachments:params.attachments};
+  h.event(20,'channel.posted',{...proof,...override});await drain();
+  expect(h.state().attempts.get(thread)).toEqual(attempt);
+  h.event(21,'channel.posted',proof);await drain();
+  expect(h.state().attempts.has(thread)).toBe(false);
+});
+
+it.each([false,true])('settles an unknown attachment from Watch without sending again (draft revised: %s)',async revised=>{
+  const h=fixture();await h.start();
+  h.upload=async()=>({path:'/store/1/one.jpg',size:7});pick(h,'one.jpg');
+  h.client.dispatch({type:'draft',key,text:'Original draft',start:0,end:0});
+  let loseReceipt:()=>void=()=>{throw new Error('Missing handoff');};
+  h.frames=(f,_reply,_drop,refuse)=>{if(f.method==='channel.post')loseReceipt=()=>refuse('timeout');};
+  h.client.dispatch({type:'submit',key});await drain();
+  const sent=posts(h).at(0);
+  const proof={author:'owner',channel:'demo',thread:null,client_key:sent?.client_key,attachments:sent?.attachments};
+  expect(h.state().attempts.get(key)?.phase).toBe('sending');
+  expect(h.state().photos.get(key)?.map(p=>p.name)).toEqual(['one.jpg']);
+  loseReceipt();await drain();expect(h.state().attempts.get(key)?.phase).toBe('unknown');
+  if(revised) h.client.dispatch({type:'draft',key,text:'Newer draft',start:0,end:0});
+  h.event(21,'channel.posted',proof);await drain();
+  expect(h.state().attempts.has(key)).toBe(false);
+  expect(h.state().photos.has(key)).toBe(false);
+  expect(h.state().drafts.get(key)?.text).toBe(revised?'Newer draft':undefined);
+  expect(h.state().wakeSummary).toBeUndefined();
+  expect(posts(h)).toHaveLength(1);
+});
+
+it.each(['Send','Retry'])('remembers matching attachment Watch proof until %s loses its receipt',async action=>{
+  const h=fixture(), normal=firstContactFrames({seq:15}), lost:(()=>void)[]=[];
+  const upload=vi.fn<SessionIO['upload']>().mockResolvedValue({path:'/store/1/one.jpg',size:7});h.upload=upload;
+  h.frames=(f,reply,_drop,refuse)=>{
+    if(f.method==='channel.post') lost.push(()=>refuse('timeout'));else normal(f,reply);
+  };
+  await h.start();h.client.dispatch({type:'select',channel:'demo'});await drain();
+  pick(h,'one.jpg');const id=h.state().photos.get(key)?.at(0)?.id??'';
+  h.client.dispatch({type:'draft',key,text:'Original draft',start:0,end:0});
+  h.client.dispatch({type:'submit',key});await drain();
+  const sent=posts(h).at(0);
+  if(action==='Retry') {
+    lost[0]();await drain();expect(h.state().attempts.get(key)?.phase).toBe('unknown');
+    h.client.dispatch({type:'submit',key,retry:true});await drain();
+    expect(posts(h)).toEqual([sent,sent]);
+  }
+  h.event(20,'channel.posted',{author:'owner',channel:'demo',thread:null,client_key:sent?.client_key,attachments:sent?.attachments});await drain();
+  expect(h.state().attempts.get(key)?.phase).toBe('sending');
+  expect(h.client.photo(id)).toBe(jpeg);
+  if(action==='Retry') h.client.dispatch({type:'draft',key,text:'Newer draft',start:0,end:0});
+  lost.at(-1)?.();await drain(); // No second Watch event for an already consumed cursor.
+  expect(h.state().attempts.has(key)).toBe(false);
+  expect(h.state().photos.has(key)).toBe(false);expect(h.client.photo(id)).toBeUndefined();
+  expect(h.state().drafts.get(key)?.text).toBe(action==='Retry'?'Newer draft':undefined);
+  expect(h.state().wakeSummary).toBeUndefined();
+  expect(upload).toHaveBeenCalledTimes(1);expect(posts(h)).toHaveLength(action==='Retry'?2:1);
+});
+
+it.each([false,true])('leaves the attachment intact when same-scope text Watch proof reuses its key (receipt already lost: %s)',async alreadyLost=>{
+  const h=fixture(), normal=firstContactFrames({seq:15});
+  h.uuid=()=> 'forced-shared-key';h.upload=async()=>({path:'/store/1/one.jpg',size:7});
+  let loseReceipt:()=>void=()=>{throw new Error('Missing attachment handoff');};
+  h.frames=(f,reply,_drop,refuse)=>{
+    if(f.method!=='channel.post') normal(f,reply);
+    else if(f.params.attachments) loseReceipt=()=>refuse('timeout');
+  };
+  await h.start();h.client.dispatch({type:'select',channel:'demo'});await drain();
+  h.client.dispatch({type:'draft',key,text:'Text in the outbox',start:0,end:0});
+  h.client.dispatch({type:'submit',key});await drain();
+  expect(h.state().outbox.at(0)?.params.client_key).toBe('forced-shared-key');
+  pick(h,'one.jpg');const id=h.state().photos.get(key)?.at(0)?.id??'';
+  h.client.dispatch({type:'draft',key,text:'Keep this file draft',start:0,end:0});
+  h.client.dispatch({type:'submit',key});await drain();
+  expect(posts(h).at(1)).toMatchObject({client_key:'forced-shared-key',attachments:['/store/1/one.jpg']});
+  if(alreadyLost) {loseReceipt();await drain();expect(h.state().attempts.get(key)?.phase).toBe('unknown');}
+  h.event(20,'channel.posted',{author:'owner',channel:'demo',thread:null,client_key:'forced-shared-key',attachments:[]});await drain();
+  if(!alreadyLost) {expect(h.state().attempts.get(key)?.phase).toBe('sending');loseReceipt();await drain();}
+  expect(h.state().outbox.filter(o=>!o.done)).toHaveLength(0);
+  expect({attempt:h.state().attempts.get(key)?.phase,picks:h.state().photos.get(key)?.map(p=>p.name),
+    hasBlob:h.client.photo(id)===jpeg,draft:h.state().drafts.get(key)?.text})
+    .toEqual({attempt:'unknown',picks:['one.jpg'],hasBlob:true,draft:'Keep this file draft'});
+});
+
+it('does not carry attachment Watch proof into a fresh handoff after a definite failure',async()=>{
+  const h=fixture(), normal=firstContactFrames({seq:15});
+  h.upload=async()=>({path:'/store/1/one.jpg',size:7});
+  let loseReceipt:(code:string)=>void=()=>{throw new Error('Missing attachment handoff');};
+  h.frames=(f,reply,_drop,refuse)=>{
+    if(f.method==='channel.post') loseReceipt=refuse;else normal(f,reply);
+  };
+  await h.start();h.client.dispatch({type:'select',channel:'demo'});await drain();
+  pick(h,'one.jpg');h.client.dispatch({type:'submit',key});await drain();
+  const sent=posts(h).at(0);
+  h.event(20,'channel.posted',{author:'owner',channel:'demo',thread:null,client_key:sent?.client_key,attachments:sent?.attachments});await drain();
+  loseReceipt('invalid_params');await drain();
+  expect(h.state().attempts.has(key)).toBe(false);expect(h.state().photos.get(key)?.map(p=>p.name)).toEqual(['one.jpg']);
+  h.client.dispatch({type:'submit',key});await drain();
+  expect(posts(h)).toEqual([sent,sent]); // The retained pick reuses its upload path and key.
+  loseReceipt('timeout');await drain();
+  expect(h.state().attempts.get(key)?.phase).toBe('unknown');
+  expect(h.state().photos.get(key)?.map(p=>p.name)).toEqual(['one.jpg']);
+});
+
 it('reuses the uploaded path and key after a definite post refusal',async()=>{
   const h=fixture();let keys=0;h.uuid=()=>`attempt-${++keys}`;
   await h.start();pick(h,'one.jpg');
@@ -1127,6 +1546,57 @@ it.each(['invalid_params','unknown_method'])('a late keyed commit wins over a %s
   expect(posts(h)).toEqual(Array.from({length:2},()=>({channel:'demo',body:'Keep this body',client_key:'a-deduplication-key'})));
 });
 
+it.each([
+  ['reply',{reply_to:'m9'},['m8',undefined]],
+  ['channel post',{channel:'demo'},['m9']],
+] as const)('settles a restored %s only on a newer watch event for its exact thread',async(_kind,destination,wrongThreads)=>{
+  const item:OutboxItem={channel:'demo',params:{...destination,body:'Restored text',client_key:'restored'},floor:20};
+  let stored:readonly OutboxItem[]=[item], seq=15;
+  const h=fixture(initial(),undefined,false,{owned:false,save:items=>{stored=items;return true;}});
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq,channels:[channel]});
+    if(p.method==='channel.history') reply({seq,channel:'demo',posts:p.params.after?[]:[row(9)],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+  };
+  await h.start();
+  // The waiting tab's watch is behind the list sampled after it gets the lease.
+  seq=20;
+  h.client.dispatch({type:'outbox-open',items:stored});await drain();
+  expect(posts(h)).toEqual([item.params]);
+  const commit={author:'owner',channel:'demo',client_key:'restored'};
+  const exact={...commit,thread:item.params.reply_to};
+  h.event(seq,'channel.posted',exact);await drain();
+  expect(stored).toEqual([item]);
+  for(const thread of wrongThreads) {
+    h.event(++seq,'channel.posted',{...commit,thread});await drain();
+    expect(stored,`watch thread: ${thread??'omitted'}`).toEqual([item]);
+  }
+  h.event(++seq,'channel.posted',exact);await drain();
+  expect(stored).toEqual([]);
+});
+
+it('does not settle a queued follower from a matching watch event before its handoff',async()=>{
+  let stored:readonly OutboxItem[]=[];
+  let headReply:((value:unknown)=>void)|undefined;
+  const h=fixture(undefined,undefined,false,{save:items=>{stored=items;return true;}});
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:[],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.post'&&p.params.body==='Head') headReply=reply;
+  };
+  await h.start();queueText(h,'Head');queueText(h,'Follower');
+  expect(posts(h).map(p=>p.body)).toEqual(['Head']);
+  expect(stored).toHaveLength(2);
+  const follower=stored[1];expect(follower?.floor).toBeUndefined();
+  h.event(16,'channel.posted',{author:'owner',channel:'demo',client_key:follower?.params.client_key});await drain();
+  expect(stored).toHaveLength(2);
+  expect(headReply).toBeTypeOf('function');
+  headReply?.({channel:'demo',post_id:'m17'});await drain();
+  expect(posts(h).map(p=>p.body)).toEqual(['Head','Follower']);
+  expect(posts(h).at(1)).toEqual(follower?.params);
+});
+
 it('retires a watch-confirmed head without retry, but waits for its live receipt before a follower',async()=>{
   let stored:readonly OutboxItem[]=[], seq=15;
   const h=fixture(undefined,undefined,false,{save:items=>{stored=items;return true;}});
@@ -1227,7 +1697,9 @@ it('parks both restored destinations on an empty list without calling post or pr
   expect(h.sent.filter(p=>['channel.post','channel.history'].includes(p.method))).toEqual([]);
 });
 
-it.each(['home','thread'] as const)('rechecks a restored reply root from %s without blocking a valid follower',async pane=>{
+it.each([
+  ['home','not_found'],['thread','not_found'],['home','not_in_channel'],['home','unknown_channel'],['home','not the root'],
+] as const)('parks a restored reply root on %s with %s without blocking a valid follower',async (pane,code)=>{
   const seed=reduce({...initial(),listSeq:20,channel:'demo',pane,thread:pane==='thread'?'m9':undefined},
     {type:'history',key,seq:20,rows:[ownerRow(9) as never]});
   const queued:OutboxItem[]=[
@@ -1239,8 +1711,9 @@ it.each(['home','thread'] as const)('rechecks a restored reply root from %s with
   h.frames=(p,reply,_drop,refuse)=>{
     if(p.method==='channel.list') reply({seq:11,channels:[channel]});
     if(p.method==='channel.history') {
-      if(p.params.thread==='m9') refuse('not_found');
-      else reply({seq:11,channel:'demo',posts:[],more:false});
+      if(p.params.thread!=='m9') reply({seq:11,channel:'demo',posts:[],more:false});
+      else if(code==='not the root') reply({seq:11,channel:'demo',posts:[row(8)],more:false});
+      else refuse(code);
     }
     if(p.method==='decision.list') reply({decisions:[]});
     if(p.method==='channel.post') reply({post_id:'m12',channel:'demo',thread:p.params.reply_to??null});
@@ -1252,11 +1725,156 @@ it.each(['home','thread'] as const)('rechecks a restored reply root from %s with
   expect(stored).toHaveLength(1);
 });
 
-it('parks an unconfirmed handoff when the list rolls back below its floor',async()=>{
-  const h=fixture({...initial(),outbox:[{channel:'demo',params:{channel:'demo',body:'Old journal',client_key:'old-key'},floor:32}]});
+it.each(['timeout','unavailable','invalid_params','refused','wrong channel','empty page'])('backs off a restored reply root on %s before sending in order',async first=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const queued:OutboxItem[]=[
+    {channel:'demo',params:{reply_to:'m9',also_in_chat:true,body:' Queued reply\n',client_key:'reply-key'}},
+    {channel:'demo',params:{channel:'demo',body:'Follower',client_key:'next-key'}},
+  ];
+  let stored:readonly OutboxItem[]=queued, checks=0;
+  const h=fixture({...initial(),outbox:queued},undefined,false,{save:items=>{stored=items;return true;}});
+  h.frames=(p,reply,_drop,refuse)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.history') {
+      if(p.params.thread!=='m9') reply({seq:15,channel:'demo',posts:[],more:false});
+      else if(++checks>1) reply({seq:15,channel:'demo',posts:[row(9)],more:false});
+      else if(first==='wrong channel') reply({seq:15,channel:'other',posts:[row(9)],more:false});
+      else if(first==='empty page') reply({seq:15,channel:'demo',posts:[],more:false});
+      else refuse(first);
+    }
+    if(p.method==='channel.post') reply({channel:'demo',post_id:p.params.reply_to?'m16':'m17',thread:p.params.reply_to??null});
+  };
   await h.start();
-  expect(h.state().outbox).toMatchObject([{failed:true,params:{body:'Old journal'}}]);
+  expect(h.state().phase).toBe('live');
+  expect(checks).toBe(1);
   expect(posts(h)).toEqual([]);
+  expect(stored).toEqual(queued); // no park and no pre-handoff floor
+  await vi.advanceTimersByTimeAsync(3999);await drain();
+  expect(checks).toBe(1);
+  expect(posts(h)).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);await drain();
+  expect(checks).toBe(2);
+  expect(posts(h)).toEqual(queued.map(item=>item.params));
+  expect(stored).toEqual([]);
+});
+
+it('keeps shared reply history usable and declines a notice when root lookups time out',async()=>{
+  const h=fixture();
+  h.frames=(p,reply,_drop,refuse)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.history') {
+      if(p.params.thread) refuse('timeout');
+      else reply({seq:15,channel:'demo',posts:[row(12,{thread:'m9',also_in_chat:true})],more:false});
+    }
+  };
+  await h.start();
+  expect(h.state().phase).toBe('live');
+  expect(roots(h.state(),key)).toMatchObject([{id:'m12',thread:'m9',shared:true}]);
+  await expect(h.client.openNotice('demo','m9')).resolves.toBe(false);
+  expect(h.state().phase).toBe('live');
+});
+
+it.each([
+  ['reply receipt names another thread',{reply_to:'m9'},{channel:'demo',thread:'m8'}],
+  ['reply receipt omits its thread',{reply_to:'m9'},{channel:'demo'}],
+  ['channel post receipt names a thread',{channel:'demo'},{channel:'demo',thread:'m9'}],
+  ['receipt names another channel',{channel:'demo'},{channel:'other'}],
+] as const)('keeps the outbox row and retries its exact key when the %s',async(_kind,destination,wrongReceipt)=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const item:OutboxItem={channel:'demo',params:{...destination,body:'Text awaiting a receipt',client_key:'post-key'}};
+  let stored:readonly OutboxItem[]=[item], writes=0;
+  const h=fixture({...initial(),outbox:stored},undefined,false,{save:items=>{stored=items;return true;}});
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel,{...channel,id:'other'}]});
+    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:p.params.after?[]:[row(9)],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.post') reply({post_id:'m16',...(++writes===1?wrongReceipt:{channel:'demo',thread:item.params.reply_to})});
+  };
+  await h.start();
+  expect(posts(h)).toEqual([item.params]);
+  expect(stored).toEqual([{...item,floor:15}]);
+  await vi.runOnlyPendingTimersAsync();await drain();
+  expect(posts(h)).toEqual([item.params,item.params]);
+  expect(stored).toEqual([]);
+});
+
+it('keeps the watch-confirmed post id when a late receipt names a different id',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const h=fixture({...initial(),pane:'channel',channel:'demo'});
+  let seq=15, finishPost:((value:unknown)=>void)|undefined;
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq,channels:[channel]});
+    // Leave history behind the watch so the confirmed outbox row still stands in for the post.
+    if(p.method==='channel.history') reply({seq,channel:'demo',posts:[],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.post') finishPost=reply;
+  };
+  await h.start();queueText(h,'Confirmed by watch');
+  expect(finishPost).toBeTypeOf('function');
+  h.event(++seq,'channel.posted',{author:'owner',channel:'demo',client_key:posts(h).at(0)?.client_key});await drain();
+  expect(h.state().outbox).toMatchObject([{id:'m16',done:true}]);
+  finishPost?.({channel:'demo',post_id:'m17'});await drain();
+  expect(h.state().outbox).toMatchObject([{id:'m16',done:true}]);
+});
+
+it('parks a rolled-back handoff and uses a new floor on explicit Retry',async()=>{
+  const item:OutboxItem={channel:'demo',params:{channel:'demo',body:'Old journal',client_key:'old-key'},floor:32};
+  let stored:readonly OutboxItem[]=[item];
+  const h=fixture({...initial(),outbox:stored},undefined,false,{save:items=>{stored=items;return true;}});
+  await h.start();
+  expect(stored).toMatchObject([{failed:true,params:item.params}]);
+  expect(stored.at(0)?.floor).toBeUndefined();
+  expect(posts(h)).toEqual([]);
+  h.client.dispatch({type:'outbox-retry',id:item.params.client_key});await drain();
+  expect(posts(h)).toEqual([item.params]);
+  expect(stored.at(0)?.floor).toBe(15);
+  h.event(16,'channel.posted',{author:'owner',channel:'demo',client_key:item.params.client_key});await drain();
+  expect(stored).toEqual([]);
+});
+
+it('releases the writer immediately if the only send is waiting to retry',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const h=fixture();
+  h.frames=(p,reply,_drop,refuse)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:[],more:false});
+    if(p.method==='decision.list') reply({decisions:[]});
+    if(p.method==='channel.post') refuse('timeout');
+  };
+  await h.start();queueText(h,'Transient head');await drain();
+  expect(posts(h)).toHaveLength(1);
+  expect(h.state().outbox).toMatchObject([{params:{body:'Transient head'}}]);
+  const release=vi.fn();
+  h.client.dispatch({type:'outbox-close',release});await drain();
+  expect(release).toHaveBeenCalledTimes(1);
+  await vi.runOnlyPendingTimersAsync();await drain();
+  expect(posts(h)).toHaveLength(1);
+});
+
+it('does not send when the writer is asked to release during its reply-root read',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+  const item:OutboxItem={channel:'demo',params:{reply_to:'m9',body:'Reply awaiting its root',client_key:'reply-key'}};
+  let stored:readonly OutboxItem[]=[item], finishRead:(()=>void)|undefined;
+  const h=fixture({...initial(),outbox:stored},undefined,false,{save:items=>{stored=items;return true;}});
+  h.frames=(p,reply)=>{
+    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
+    if(p.method==='channel.history') {
+      if(p.params.thread==='m9') finishRead=()=>reply({seq:15,channel:'demo',posts:[row(9)],more:false});
+      else reply({seq:15,channel:'demo',posts:[],more:false});
+    }
+    if(p.method==='decision.list') reply({decisions:[]});
+  };
+  await h.start();
+  expect(finishRead).toBeTypeOf('function');
+  const release=vi.fn();
+  h.client.dispatch({type:'outbox-close',release});
+  expect(release).not.toHaveBeenCalled();
+  finishRead?.();await drain();
+  expect(posts(h)).toEqual([]);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(stored).toEqual([item]);
 });
 
 it('requeues a refused post behind the next in-flight send with the original key',async()=>{
@@ -1471,57 +2089,6 @@ it.each(['reconnecting','identity'] as const)('drops held decision state on %s w
   finish({changed:true,decision:{...q,status:'withdrawn'}});await drain();
   expect(h.state().answers.size).toBe(0);expect(h.state().decisions).toEqual([]);expect(writes(h)).toHaveLength(1);
   if(phase==='identity') expect(h.state().notices.has('d8')).toBe(false);
-});
-
-const keep=(id:`d${bigint}`,option='Yes')=>({id,option,pick:option} as const);
-const batch=(...ids:`d${bigint}`[])=>({type:'keep-all',picks:ids.map(id=>keep(id))} as const);
-
-it('keeps all serially, preserving the refusal and excluding new and pending rows',async()=>{
-  const h=fixture(), one=taken,two={...taken,id:'d9'},three={...taken,id:'d10'},late={...taken,id:'d11'},pending={...q,id:'d12'};
-  let open=[one,two,three,pending], finish=()=>{};
-  h.frames=(p,reply,_drop,refuse)=>{
-    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
-    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:[],more:false});
-    if(p.method==='decision.list') reply({decisions:open});
-    if(p.method==='decision.resolve') {
-      const close=(r:typeof taken)=>{open=open.filter(x=>x.id!==r.id);reply({changed:true,decision:{...r,status:'resolved',resolution:{option:'Yes'}}});};
-      if(p.params.id==='d8') finish=()=>close(one);
-      if(p.params.id==='d9') refuse();
-      if(p.params.id==='d10') close(three);
-    }
-  };
-  await h.start();h.client.dispatch(batch('d8','d9','d10'));await drain();
-  expect(writes(h).map(f=>f.params)).toEqual([{id:'d8',option:'Yes'}]);
-  expect(h.state().keepAll).toEqual({total:3,checked:0,kept:0,running:true});
-  h.client.dispatch(answer('No','d12'));open=[...open,late];h.event(17,'decision.taken_provisionally');await drain();
-  finish();await drain();
-  expect(writes(h).map(f=>f.params)).toEqual([{id:'d8',option:'Yes'},{id:'d9',option:'Yes'},{id:'d10',option:'Yes'}]);
-  expect(h.state().keepAll).toEqual({total:3,checked:3,kept:2,running:false});
-  expect(h.state().notices.get('d9')).toBe("Couldn't confirm that answer.");
-  expect(h.state().decisions.map(d=>d.id)).toEqual(['d9','d12','d11']);
-});
-
-it.each(['reconnecting','identity'] as const)('does not resume a batch after %s and never uses a changed pick',async phase=>{
-  const h=fixture(), two={...taken,id:'d9'},three={...taken,id:'d10'},four={...taken,id:'d11'};
-  let rows=[taken,two,three,four];h.probe=async()=>phase;
-  h.frames=(p,reply,drop)=>{
-    if(p.method==='channel.list') reply({seq:15,channels:[channel]});
-    if(p.method==='channel.history') reply({seq:15,channel:'demo',posts:[],more:false});
-    if(p.method==='decision.list') reply({decisions:rows});
-    if(p.method==='decision.resolve') {
-      if(p.params.id==='d8') {
-        rows=[{...two,provisional:{option:'No'}},three,four];
-        reply({changed:true,decision:{...taken,status:'resolved',resolution:{option:'Yes'}}});
-      }
-      if(p.params.id==='d10') drop();
-    }
-  };
-  await h.start();h.client.dispatch(batch('d8','d9','d10','d11'));await drain();
-  if(phase!=='identity') {h.client.dispatch({type:'wake'});h.sockets.at(-1)?.open();await drain();}
-  expect(writes(h).map(f=>f.params)).toEqual([{id:'d8',option:'Yes'},{id:'d10',option:'Yes'}]);
-  if(phase==='identity') {
-    expect(h.state().keepAll).toBeUndefined();expect(h.state().answers.size).toBe(0);expect(h.state().notices.size).toBe(0);
-  } else for(const id of ['d9','d10','d11']) expect(h.state().notices.get(id)).toBe("Couldn't confirm that answer.");
 });
 
 it('keeps the original unknown answer when Retry is invalidated before sending', async()=>{

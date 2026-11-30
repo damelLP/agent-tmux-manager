@@ -291,7 +291,7 @@ async fn test_event_subscription_hook_event_update() {
         .expect("event should be Some");
 
     match event {
-        SessionEvent::Updated { session } => {
+        SessionEvent::Updated { session, .. } => {
             assert_eq!(session.id.as_str(), "hook-event-test");
             assert_eq!(session.status_label, "working");
             assert_eq!(session.activity_detail, Some("Bash".to_string()));
@@ -1079,7 +1079,7 @@ async fn view_with_branch(
 ) -> Option<atm_core::SessionView> {
     timeout(EVENT_GUARD, async {
         loop {
-            if let SessionEvent::Updated { session } = events.recv().await.unwrap() {
+            if let SessionEvent::Updated { session, .. } = events.recv().await.unwrap() {
                 if session.id.as_str() == id && session.worktree_branch.as_deref() == Some(branch) {
                     return Some(*session);
                 }
@@ -1097,6 +1097,7 @@ async fn test_unrelated_refresh_cannot_satisfy_cwd_branch_wait() {
     unrelated.worktree_branch = Some("feature-x".into());
     events
         .send(SessionEvent::Updated {
+            sequence: 1,
             session: Box::new(atm_core::SessionView::from_domain(&unrelated)),
         })
         .unwrap();
@@ -1116,6 +1117,7 @@ async fn test_unrelated_refresh_cannot_satisfy_cwd_branch_wait() {
     target.worktree_branch = Some("main".into());
     events
         .send(SessionEvent::Updated {
+            sequence: 2,
             session: Box::new(atm_core::SessionView::from_domain(&target)),
         })
         .unwrap();
@@ -1131,6 +1133,7 @@ async fn test_unrelated_refresh_cannot_satisfy_cwd_branch_wait() {
     target.worktree_branch = Some("feature-x".into());
     events
         .send(SessionEvent::Updated {
+            sequence: 3,
             session: Box::new(atm_core::SessionView::from_domain(&target)),
         })
         .unwrap();

@@ -40,6 +40,7 @@ fn assign(state: &mut OrgState, seq: u64, id: &str, agent: &str) {
         seq,
         0,
         OrgEvent::TaskAssigned(TaskAssigned {
+            owes: vec![],
             task_id: id.parse().unwrap(),
             agent_id: agent.parse().unwrap(),
             by: Address::Owner,
@@ -52,6 +53,7 @@ fn task_state(state: &mut OrgState, seq: u64, id: &str, status: TaskState) {
         seq,
         0,
         OrgEvent::TaskStateChanged(TaskStateChanged {
+            owes: vec![],
             task_id: id.parse().unwrap(),
             state: status,
             reason: Some("SECRET task reason".into()),

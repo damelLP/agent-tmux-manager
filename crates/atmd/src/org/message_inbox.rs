@@ -12,7 +12,7 @@ use super::messages::MessageError;
 use crate::{control::reservation::PaneId, server::methods::CallContext};
 use atm_org::{
     channel_query::{post, wake_for},
-    AgentId, Message, MessageContent, OrgState, PostPresentation,
+    AgentId, Message, MessageContent, OrgState, PostPresentation, Refusal,
 };
 use chrono::{DateTime, Utc};
 
@@ -22,15 +22,15 @@ pub(super) const INBOX_PAGE_BYTES: usize = 512 * 1024;
 /// Room for the result's own fields around the entries.
 const PAGE_FRAME_BYTES: usize = 128;
 
-/// The agent bound to the caller's pane, else the owner. A Down agent holds no
-/// pane in the applied state, so it is no sender. A malformed pane is an
-/// error, never the owner.
+/// The agent bound to the caller's pane, else the owner. A released or
+/// malformed pane is an error, never the owner.
 pub(super) fn caller_address(
     state: &OrgState,
     caller: &CallContext,
 ) -> Result<Address, MessageError> {
     let pane = caller_pane(caller)?;
-    Ok(address_for_pane(state, pane.as_ref().map(PaneId::as_str)))
+    address_for_pane(state, pane.as_ref().map(PaneId::as_str))
+        .map_err(|refusal| MessageError::Refused(refusal.to_string()))
 }
 
 pub(super) fn caller_pane(caller: &CallContext) -> Result<Option<PaneId>, MessageError> {
@@ -45,9 +45,13 @@ pub(super) fn caller_pane(caller: &CallContext) -> Result<Option<PaneId>, Messag
 }
 
 /// The pane, if present, has already been validated by admission.
-pub(super) fn address_for_pane(state: &OrgState, pane: Option<&str>) -> Address {
-    pane.and_then(|pane| state.agent_for_pane(pane))
-        .map_or(Address::Owner, |agent| Address::Agent(agent.id.clone()))
+pub(super) fn address_for_pane(state: &OrgState, pane: Option<&str>) -> Result<Address, Refusal> {
+    if pane.is_some_and(|pane| state.pane_is_released(pane)) {
+        return Err(Refusal::ReleasedPane);
+    }
+    Ok(pane
+        .and_then(|pane| state.agent_for_pane(pane))
+        .map_or(Address::Owner, |agent| Address::Agent(agent.id.clone())))
 }
 
 /// What the scheduler knows about an undelivered message beyond its durable
@@ -140,6 +144,11 @@ pub(super) fn project_entry(
     InboxEntry {
         message_id: message.id,
         content,
+        origin: if managed {
+            None
+        } else {
+            message.origin.clone()
+        },
         sent_at: message.sent_at,
         status: message.status,
         read_at: message.read_at,
@@ -282,9 +291,10 @@ mod tests {
         let now = "2026-01-15T12:00:00Z".parse().unwrap();
         let message = Message {
             id: MessageId::new(42),
+            origin: None,
             content: MessageContent {
                 delivery_notice: None,
-                from: Address::Owner,
+                from: atm_org::MessageAuthor::Local(Address::Owner),
                 to: "alpha/worker".parse().unwrap(),
                 kind: MessageKind::Report,
                 body: "PRIVATE body\n\u{001b}\"\\é".repeat(4096),
@@ -687,6 +697,50 @@ mod tests {
         let parsed: InboxResult = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(to_value(parsed).unwrap(), plain);
         assert_eq!(state, before);
+    }
+
+    // Break: dropping the qualified sender or disclosing origin/body to a manager.
+    #[test]
+    fn managed_peer_inbox_keeps_qualified_author_without_origin_or_body() {
+        use serde_json::{json, to_value};
+        let mut state = wake_state();
+        let worker = "alpha/worker".parse().unwrap();
+        let origin = json!({"host":"tower","from":"alpha/lead","id":987654321});
+        let event = OrgEvent::from_parts(
+            "msg.peer_received",
+            &json!({"origin":origin,"to":"alpha/worker","body":"private peer text"}),
+        )
+        .unwrap()
+        .unwrap();
+        state
+            .apply(21, "2026-01-01T12:00:21Z".parse().unwrap(), &event)
+            .unwrap();
+        let full =
+            to_value(query(&state, "alpha/worker", json!({"id":"m21"}), None).unwrap()).unwrap();
+        assert_eq!(full["messages"][0]["origin"], origin);
+        assert_eq!(full["messages"][0]["content"]["body"], "private peer text");
+
+        let result = to_value(
+            query(
+                &state,
+                "alpha/lead",
+                json!({"for":"alpha/worker","id":"m21"}),
+                Some(&worker),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let managed = &result["messages"][0];
+        assert_eq!(managed["message_id"], "m21");
+        assert_eq!(
+            managed["content"],
+            json!({"from":"tower:alpha/lead","to":"alpha/worker","kind":"note","body":"","attachments":[],"task":null})
+        );
+        assert!(managed.get("origin").is_none());
+        let serialized = managed.to_string();
+        assert!(!serialized.contains("987654321"));
+        assert!(!serialized.contains("private peer text"));
+        assert_eq!(managed["delivery"], full["messages"][0]["delivery"]);
     }
 
     // Break: resolving by the requested inbox owner or altering old row IDs, unread filters, or errors.

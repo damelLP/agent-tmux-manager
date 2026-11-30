@@ -123,12 +123,13 @@ impl DecisionHandle {
             let changed = if params.agent.is_some() || params.clear {
                 !self
                     .org
-                    .execute(
+                    .execute_as(
                         OrgCommand::Owner(OwnerCommand::SetRelay {
                             by,
                             agent: params.agent,
                         }),
                         self.clock.now()?,
+                        &caller,
                     )
                     .await?
                     .is_empty()
@@ -180,9 +181,10 @@ impl DecisionHandle {
             };
             let events = self
                 .org
-                .execute(
+                .execute_as(
                     OrgCommand::Owner(OwnerCommand::Away { by, stacking_caps }),
                     self.clock.now()?,
+                    &caller,
                 )
                 .await?;
             let state = self.org.snapshot().await?;

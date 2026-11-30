@@ -318,7 +318,7 @@ fn history_rows_carry_replies_routing_and_decision() {
     assert_eq!(row(open).decision, None);
     let routing = |id: MessageId| match row(id).post {
         ChannelPost::Native(post) => post.routing(),
-        ChannelPost::Legacy(_) => panic!("native"),
+        ChannelPost::Legacy(..) => panic!("native"),
     };
     assert_eq!(routing(question), Routing::None);
     assert_eq!(routing(open), Routing::Pending);
@@ -336,7 +336,7 @@ fn history_mixes_legacy_and_native_posts_in_id_order() {
         .rows;
     let shown: Vec<_> = rows
         .iter()
-        .map(|r| (r.post.id(), matches!(r.post, ChannelPost::Legacy(_))))
+        .map(|r| (r.post.id(), matches!(r.post, ChannelPost::Legacy(..))))
         .collect();
     assert_eq!(shown, [(newer, true), (native, false), (old, true)]);
     assert_eq!(rows.last().unwrap().post.author(), &Address::Owner);

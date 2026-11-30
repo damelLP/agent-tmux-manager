@@ -1,5 +1,9 @@
 //! Synthetic org.report contract over private scripted sockets; no harness or tmux.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/executable.rs"]
+mod executable;
+
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -21,18 +25,15 @@ fn default_params() -> Value {
     json!({"project_id":null,"since":null,"until":null,"bucket":5,"after":null,"limit":100})
 }
 fn command(dir: &Path, args: &[&str], pane: Option<&str>) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for sub in ["home", "bin", "state", "tmux", "config", "gamma", "tmp"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for bin in ["atmd", "tmux", "git"] {
-        let p = dir.join("bin").join(bin);
-        std::fs::write(
-            &p,
+        executable::write(
+            &dir.join("bin").join(bin),
             "#!/bin/sh\nprintf fallback >> \"$ATM_REPORT_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     assert!(!dir.join("gamma/.git").exists());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atm"));
@@ -243,6 +244,25 @@ async fn report_renders_department_costs_after_projects_and_preserves_json() {
             "Cost is a lower bound;",
             &format!("\nDepartments:\n{WARN}Cost is a lower bound;"),
             1
+        )
+    );
+}
+
+// Break caught: populated department rows are hidden unless there's a warning.
+#[tokio::test]
+async fn report_renders_department_costs_without_a_warning() {
+    let mut value = fixture();
+    value["departments"] = json!([
+        {"id":"tools","title":"Tools","cost":{"microdollars":120000},"cost_unknown_tasks":0}
+    ]);
+    let out = result(&["report"], value).await;
+    success(&out);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        TEXT.replacen(
+            "Cost is a lower bound;",
+            "\nDepartments:\n  Tools (tools): $0.12 harness-reported\nCost is a lower bound;",
+            1,
         )
     );
 }

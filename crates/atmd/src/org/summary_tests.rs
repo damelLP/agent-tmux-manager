@@ -217,6 +217,7 @@ async fn full_actor_queue_keeps_dirty_summary_for_retry() {
     let live = view("retry", 0.01, Some("original"));
     events
         .send(SessionEvent::Updated {
+            sequence: 1,
             session: Box::new(live),
         })
         .unwrap();

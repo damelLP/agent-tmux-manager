@@ -165,7 +165,7 @@ impl Watch {
     /// Book one registry event, read at `now`.
     fn observe(&mut self, row: &SessionEvent, settings: &ReminderSettings, now: DateTime<Utc>) {
         let session = match row {
-            SessionEvent::Updated { session } => session,
+            SessionEvent::Updated { session, .. } => session,
             SessionEvent::Removed { session_id, .. } => {
                 self.seen.remove(session_id);
                 self.pending.remove(session_id);
@@ -429,6 +429,7 @@ async fn settle(
 async fn budget_wake(org: &OrgHandle, clock: &impl Fn() -> DateTime<Utc>) -> Option<DateTime<Utc>> {
     match super::task_budget::reconcile_budgets(org, clock()).await {
         Ok(wake) => wake,
+        Err(super::OrgServiceError::JournalExhausted) => None,
         Err(error) => {
             tracing::warn!(%error, "Task budgets deferred; a new snapshot precedes retry");
             if org.status().is_ok() {
@@ -512,6 +513,11 @@ async fn run(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CLOCK: super::messages::MessageClock;
+}
+
 /// Starts the single scheduler on registry, committed task and overrule events.
 /// None disables reminders only; budget deadlines still run. It runs until
 /// `cancel` or until the registry stops.
@@ -521,5 +527,16 @@ pub fn spawn_task_reminders(
     settings: impl Into<Option<ReminderSettings>>,
     cancel: CancellationToken,
 ) {
+    #[cfg(test)]
+    if let Ok(clock) = TEST_CLOCK.try_with(Clone::clone) {
+        tokio::spawn(run(
+            org,
+            rows,
+            settings.into(),
+            move || clock.now().unwrap(),
+            cancel,
+        ));
+        return;
+    }
     tokio::spawn(run(org, rows, settings.into(), Utc::now, cancel));
 }

@@ -17,6 +17,8 @@ use tokio::{
     process::Command,
 };
 
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/me_tasks.rs"]
 mod task_context;
 
@@ -25,18 +27,15 @@ fn fixture() -> Value {
 }
 
 fn command(dir: &Path, args: &[&str]) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for path in ["home", "tmux", "state", "bin", "config"] {
         std::fs::create_dir_all(dir.join(path)).unwrap();
     }
     for binary in ["tmux", "atmd"] {
-        let path = dir.join("bin").join(binary);
-        std::fs::write(
-            &path,
+        executable::write(
+            &dir.join("bin").join(binary),
             "#!/bin/sh\nprintf 'fallback\\n' >> \"$ATM_ME_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_atm"));
     command

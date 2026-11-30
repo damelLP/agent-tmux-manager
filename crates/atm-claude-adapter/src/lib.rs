@@ -284,6 +284,41 @@
 //!   an idle lead was followed by that `UserPromptSubmit` 53 ms later, so
 //!   no captured case needed a child event to mark the lead working.
 //!
+//! Seen with Claude Code 2.1.330, 2026-11-23, three sealed TUI runs with a
+//! fake Messages API and `atm setup`'s hooks (its screens are fixtures; see
+//! `screen` and the fixture README):
+//!
+//! - While a background `Agent` call's own request was held open, the
+//!   lead's row read idle after its `Stop` and the helper's row read
+//!   working, as on 2.1.310 and 2.1.317. A prompt submitted then, by atm or
+//!   by hand, sent a `UserPromptSubmit` on the lead's session with the
+//!   prompt unchanged, and the helper kept running.
+//! - When the helper's request was released, its result started a lead turn
+//!   that had ended within 0.6 s (fake API). For about 30 to 40 s after it
+//!   the footer carried `/tasks to see subagents`.
+//! - With `ANTHROPIC_BASE_URL` at a gateway, auto mode cannot run its
+//!   server-side check: the first tool call raised "Auto mode can't check
+//!   actions in this session" (Enter stays in auto mode), then a permission
+//!   dialog for the `Agent` call whose default choice is No. The footer
+//!   kept reading `⏵⏵ auto mode on`.
+//! - A user shell command (`! sleep`, then ctrl+b) counts in the footer as
+//!   `1 shell`; with a running helper beside it the pill read
+//!   `2 background tasks`.
+//! - `/clear` while a helper's request was held changed the lead's session
+//!   and left the helper running: the list kept its row, and the registry
+//!   kept no row for it. When it finished, its result started a turn in the
+//!   new session. So atm holds a clear while the list shows a helper.
+//! - Two `Agent` calls in one turn gave two child rows, both working beside
+//!   an idle lead, and the turn ended on `✻ Waiting for 2 background agents
+//!   to finish`.
+//! - With no background shell, the footer after the last helper ended read
+//!   `(shift+tab to cycle) · /tasks to see subagents` for about 30 s.
+//!
+//! Seen with Claude Code 2.1.331, 2026-11-23, one sealed TUI run of the same
+//! rig: the list with no pill, its draft and selection frames read as on
+//! 2.1.330, and a message was delivered beside the helper. The frames differ
+//! only in one colour reset, which lands on the blank row under the editor.
+//!
 //! Seen with Claude Code 2.1.317, 2026-11-03 to 11-05, sealed TUI runs
 //! with a fake Messages API and `atm setup`'s hooks (#150, not kept as
 //! fixtures):

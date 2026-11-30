@@ -744,6 +744,16 @@
     "rows": 80
   },
   {
+    "key": "claude.artifact-footer-idle",
+    "mode": "claude",
+    "state": "artifact-footer-idle",
+    "variant": "source-only",
+    "source": "crates/atm-claude-adapter/tests/fixtures/claude_artifact_footer_2.1.330.synthetic-idle.plain.txt",
+    "style": "crates/atm-claude-adapter/tests/fixtures/claude_artifact_footer_2.1.330.synthetic-idle.styled.txt",
+    "columns": 189,
+    "rows": 39
+  },
+  {
     "key": "claude.background-agent-list",
     "mode": "claude",
     "state": "background-agent-list",
@@ -751,6 +761,46 @@
     "source": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_list_version-not-recorded.plain.txt",
     "style": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_list_version-not-recorded.styled.txt",
     "columns": 189,
+    "rows": 40
+  },
+  {
+    "key": "claude.background-agent-wait",
+    "mode": "claude",
+    "state": "background-agent-wait",
+    "variant": "source-only",
+    "source": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_wait_tasks_120x40_2.1.330.plain.txt",
+    "style": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_wait_tasks_120x40_2.1.330.styled.txt",
+    "columns": 120,
+    "rows": 40
+  },
+  {
+    "key": "claude.background-agent-pill-focused",
+    "mode": "claude",
+    "state": "background-agent-pill-focused",
+    "variant": "source-only",
+    "source": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_pill_focused_120x40_2.1.330.plain.txt",
+    "style": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_pill_focused_120x40_2.1.330.styled.txt",
+    "columns": 120,
+    "rows": 40
+  },
+  {
+    "key": "claude.background-agent-no-pill",
+    "mode": "claude",
+    "state": "background-agent-no-pill",
+    "variant": "source-only",
+    "source": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_no_pill_120x40_2.1.330.plain.txt",
+    "style": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_no_pill_120x40_2.1.330.styled.txt",
+    "columns": 120,
+    "rows": 40
+  },
+  {
+    "key": "claude.background-agent-helper-selected",
+    "mode": "claude",
+    "state": "background-agent-helper-selected",
+    "variant": "source-only",
+    "source": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_child_selected_120x40_2.1.330.plain.txt",
+    "style": "crates/atm-claude-adapter/tests/fixtures/claude_background_agent_child_selected_120x40_2.1.330.styled.txt",
+    "columns": 120,
     "rows": 40
   }
 ]

@@ -49,6 +49,504 @@ where
     )
 }
 
+#[tokio::test]
+async fn a_binding_change_fails_open_saves_before_the_bind() {
+    for refuse_bind_append in [false, true] {
+        let mut seq = 0;
+        let (org, cancel, actor) = spawn(move |env| {
+            if refuse_bind_append
+                && env.kind == "agent.session_bound"
+                && env.body["session_id"] == "new"
+            {
+                return std::future::ready(Err(EventLogError::TimeoutBeforeHandover));
+            }
+            seq += 1;
+            std::future::ready(Ok(seq))
+        });
+        let agent: atm_org::AgentId = "demo/worker".parse().unwrap();
+        org.execute(project(), now()).await.unwrap();
+        org.execute(
+            OrgCommand::Adopt {
+                agent_id: agent.clone(),
+                pane: "%1".into(),
+                session_id: Some("old".into()),
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        let save =
+            super::super::agent_handover::save_request(&agent, std::path::Path::new("worker.md"));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let sent = org
+                .execute(OrgCommand::SendMessage(save.clone()), now())
+                .await
+                .unwrap();
+            ids.push(atm_org::MessageId::new(sent[0].seq));
+        }
+        let bind = |session: &str| OrgCommand::SessionBound {
+            agent_id: agent.clone(),
+            session_id: session.into(),
+        };
+        let changed = org.execute(bind("new"), now()).await;
+        if refuse_bind_append {
+            assert!(matches!(changed, Err(OrgServiceError::Timeout)));
+        } else {
+            let events = changed.unwrap();
+            assert_eq!(
+                events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+                [
+                    "msg.delivery_failed",
+                    "msg.delivery_failed",
+                    "agent.session_bound"
+                ]
+            );
+            for (event, id) in events.iter().zip(&ids) {
+                assert_eq!(event.body["message_id"], id.to_string());
+            }
+        }
+        let state = org.snapshot().await.unwrap();
+        let expected = if refuse_bind_append { "old" } else { "new" };
+        assert_eq!(
+            state
+                .agent(&agent)
+                .unwrap()
+                .session_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            expected
+        );
+        for id in ids {
+            assert_eq!(
+                state.message(&id).unwrap().status,
+                atm_org::DeliveryStatus::Failed
+            );
+        }
+        let next = org.execute(bind("another"), now()).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].kind, "agent.session_bound");
+        cancel.cancel();
+        actor.await.unwrap();
+    }
+}
+
+// This allocator exists only in the atmd unit-test executable. By default
+// it delegates to System without counting; a probe enables just its thread.
+mod allocation_probe {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static REQUESTED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct CountingSystem;
+
+    #[global_allocator]
+    static ALLOCATOR: CountingSystem = CountingSystem;
+
+    #[inline]
+    fn count(ptr: *mut u8, bytes: usize) -> *mut u8 {
+        if !ptr.is_null() {
+            let _ = REQUESTED.try_with(|counter| {
+                if let Some(total) = counter.get() {
+                    counter.set(Some(total.saturating_add(bytes)));
+                }
+            });
+        }
+        ptr
+    }
+
+    // SAFETY: System owns all allocation and deallocation. Counting only
+    // touches a const-initialized, destructor-free Cell and cannot unwind.
+    unsafe impl GlobalAlloc for CountingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller supplies System's required layout.
+            count(unsafe { System.alloc(layout) }, layout.size())
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller supplies System's required layout.
+            count(unsafe { System.alloc_zeroed(layout) }, layout.size())
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            // SAFETY: the original pointer and sizes are forwarded unchanged.
+            count(unsafe { System.realloc(ptr, layout, size) }, size)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the original pointer and layout are forwarded unchanged.
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    pub(super) fn measure<T>(request: impl FnOnce() -> T) -> (T, usize) {
+        struct Reset<'a>(&'a Cell<Option<usize>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+
+        REQUESTED.with(|counter| {
+            assert!(counter.get().is_none(), "nested allocation probe");
+            let _reset = Reset(counter);
+            counter.set(Some(0));
+            let result = request();
+            (result, counter.get().unwrap())
+        })
+    }
+}
+
+// Break caught: state.clone().agents() gives the right map but allocates a
+// copy of every history body and summary before projecting the pane facts.
+#[test]
+fn pane_admissions_does_not_allocate_a_copy_of_history() {
+    use atm_org::{Address, MessageContent, MessageKind, SessionSummary};
+
+    const ROWS: usize = 128;
+    const BODY_BYTES: usize = 16 * 1024;
+    const PROMPT_BYTES: usize = 4 * 1024;
+    const PAYLOAD_BYTES: usize = ROWS * (BODY_BYTES + PROMPT_BYTES);
+    // Allow request/response plumbing and the one-pane map ample room, but
+    // reject anything that allocates even 1/128 of the unrelated payload.
+    const LIMIT: usize = PAYLOAD_BYTES / 128;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (org, cancel, actor) = runtime.block_on(async {
+        let mut seq = 0;
+        let (org, cancel, actor) = spawn(move |_| {
+            seq += 1;
+            std::future::ready(Ok(seq))
+        });
+        org.execute(project(), now()).await.unwrap();
+        org.execute(
+            OrgCommand::Adopt {
+                agent_id: "demo/worker".parse().unwrap(),
+                pane: "%7".into(),
+                session_id: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        for i in 0..ROWS {
+            for command in [
+                OrgCommand::SendMessage(MessageContent {
+                    from: Address::Owner,
+                    to: Address::Owner,
+                    kind: MessageKind::Note,
+                    body: "x".repeat(BODY_BYTES),
+                    attachments: vec![],
+                    task: None,
+                    delivery_notice: None,
+                    post: None,
+                }),
+                OrgCommand::RecordSummary(SessionSummary {
+                    session_id: atm_core::SessionId::new(format!("unrelated-{i}")),
+                    pane: None,
+                    agent_id: None,
+                    harness: atm_core::Harness::Pi,
+                    model: None,
+                    cost: None,
+                    first_prompt: Some("y".repeat(PROMPT_BYTES)),
+                    started: now(),
+                    ended: Some(now()),
+                }),
+            ] {
+                assert_eq!(org.execute(command, now()).await.unwrap().len(), 1);
+            }
+        }
+        (org, cancel, actor)
+    });
+
+    // The only spawned task is the real writer, on this same thread. Measure
+    // a single mailbox round trip after seeding, not setup or shutdown.
+    let (panes, bytes) = allocation_probe::measure(|| runtime.block_on(org.pane_admissions()));
+    cancel.cancel();
+    runtime.block_on(actor).unwrap();
+    assert!(panes.unwrap().contains_key("%7"));
+    assert!(
+        bytes < LIMIT,
+        "pane admission allocated {bytes} bytes; limit {LIMIT}; seeded payload {PAYLOAD_BYTES} bytes"
+    );
+}
+
+#[tokio::test]
+async fn pane_admissions_are_bounded_by_current_bindings() {
+    use atm_org::{Address, MessageContent, MessageId, MessageKind, SessionSummary};
+
+    let mut seq = 0;
+    let (org, cancel, actor) = spawn(move |_| {
+        seq += 1;
+        std::future::ready(Ok(seq))
+    });
+    let clearing: atm_org::AgentId = "demo/worker".parse().unwrap();
+    let moved: atm_org::AgentId = "demo/moved".parse().unwrap();
+    for command in [
+        project(),
+        OrgCommand::Adopt {
+            agent_id: clearing.clone(),
+            pane: "%7".into(),
+            session_id: Some("old-session".into()),
+        },
+        OrgCommand::Clear {
+            agent_id: clearing.clone(),
+        },
+        OrgCommand::Adopt {
+            agent_id: moved.clone(),
+            pane: "%8".into(),
+            session_id: Some("before-move".into()),
+        },
+        OrgCommand::Down {
+            agent_id: moved.clone(),
+            reason: "moving".into(),
+        },
+        OrgCommand::Adopt {
+            agent_id: moved.clone(),
+            pane: "%9".into(),
+            session_id: Some("after-move".into()),
+        },
+    ] {
+        org.execute(command, now()).await.unwrap();
+    }
+    let before = org.pane_admissions().await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(!before.contains_key("%8"));
+    let facts = before.get("%7").unwrap();
+    assert_eq!(facts.clearing_agent.as_ref(), Some(&clearing));
+    assert_eq!(
+        facts.excluded_session_id.as_ref().unwrap().as_str(),
+        "old-session"
+    );
+    let facts = before.get("%9").unwrap();
+    assert_eq!(facts.clearing_agent, None);
+    assert_eq!(facts.excluded_session_id, None);
+
+    for i in 0..256 {
+        let session_id = atm_core::SessionId::new(format!("durable-{i}"));
+        let sent = org
+            .execute(
+                OrgCommand::SendMessage(MessageContent {
+                    from: Address::Owner,
+                    to: Address::Agent(moved.clone()),
+                    kind: MessageKind::Note,
+                    body: "x".repeat(2048),
+                    attachments: vec![],
+                    task: None,
+                    delivery_notice: None,
+                    post: None,
+                }),
+                now(),
+            )
+            .await
+            .unwrap();
+        let id = MessageId::new(sent.last().unwrap().seq);
+        for command in [
+            OrgCommand::Delivered {
+                message_id: id,
+                session_id: session_id.clone(),
+                confirmation: "fixture".into(),
+            },
+            OrgCommand::RecordSummary(SessionSummary {
+                session_id,
+                pane: Some("%50".into()),
+                agent_id: None,
+                harness: atm_core::Harness::Pi,
+                model: None,
+                cost: None,
+                first_prompt: Some("irrelevant prompt".repeat(128)),
+                started: now(),
+                ended: Some(now()),
+            }),
+        ] {
+            org.execute(command, now()).await.unwrap();
+        }
+    }
+    let full = org.snapshot().await.unwrap();
+    assert_eq!(full.messages().count(), 256);
+    assert!(full
+        .messages()
+        .all(|row| row.status == atm_org::DeliveryStatus::Delivered));
+    assert!(full.session_summary(&"durable-255".into()).is_some());
+    assert_eq!(
+        org.pane_admissions().await.unwrap(),
+        before,
+        "writer projection should not grow with durable history"
+    );
+    org.execute(OrgCommand::EditorReady { agent_id: clearing }, now())
+        .await
+        .unwrap();
+    let after = org.pane_admissions().await.unwrap();
+    let facts = after.get("%7").unwrap();
+    assert_eq!(facts.clearing_agent, None);
+    assert_eq!(
+        facts.excluded_session_id.as_ref().unwrap().as_str(),
+        "old-session"
+    );
+    cancel.cancel();
+    actor.await.unwrap();
+    assert!(org.pane_admissions().await.is_err());
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+fn peer_note() -> atm_org::PeerMessage {
+    atm_org::PeerMessage {
+        origin: atm_org::PeerOrigin {
+            host: "beta".parse().unwrap(),
+            from: "demo/worker".parse().unwrap(),
+            id: 1,
+        },
+        to: "demo/worker".parse().unwrap(),
+        body: "a peer note".into(),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+async fn prepare_named_seats(org: &OrgHandle) {
+    org.execute(project(), now()).await.unwrap();
+    for (name, pane) in [("demo/worker", "%7"), ("demo/other", "%8")] {
+        org.execute(
+            OrgCommand::Adopt {
+                agent_id: name.parse().unwrap(),
+                pane: pane.into(),
+                session_id: None,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+#[tokio::test]
+async fn peer_duplicate_reuses_committed_inbox_id_and_only_its_seat_can_reply() {
+    let mut seq = 0;
+    let (org, cancel, task) = spawn(move |_| {
+        seq += 1;
+        std::future::ready(Ok(seq))
+    });
+    prepare_named_seats(&org).await;
+    let note = peer_note();
+    let id = atm_org::MessageId::new(4);
+    assert_eq!(org.receive_peer(note.clone()).await.unwrap(), Some(id));
+    assert_eq!(org.receive_peer(note.clone()).await.unwrap(), Some(id));
+    assert_eq!(
+        org.receive_peer(atm_org::PeerMessage {
+            body: "changed".into(),
+            ..note.clone()
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        org.receive_peer(atm_org::PeerMessage {
+            origin: atm_org::PeerOrigin {
+                id: 2,
+                ..note.origin.clone()
+            },
+            to: "demo/missing".parse().unwrap(),
+            ..note.clone()
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(org.status().unwrap(), 4);
+    assert_eq!(
+        org.peer_seat("%7".into(), Some(id)).await.unwrap(),
+        Some((note.to, Some(note.origin)))
+    );
+    assert_eq!(org.peer_seat("%8".into(), Some(id)).await.unwrap(), None);
+    assert_eq!(
+        org.peer_seat("%7".into(), Some(atm_org::MessageId::new(3)))
+            .await
+            .unwrap(),
+        None
+    );
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+#[tokio::test]
+async fn peer_lookup_denies_a_marked_pane_before_down() {
+    let mut seq = 0;
+    let (org, cancel, task) = spawn(move |_| {
+        seq += 1;
+        std::future::ready(Ok(seq))
+    });
+    prepare_named_seats(&org).await;
+    let note = peer_note();
+    let id = org.receive_peer(note.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        org.peer_seat("%7".into(), Some(id)).await.unwrap(),
+        Some((note.to.clone(), Some(note.origin)))
+    );
+    org.execute(
+        OrgCommand::ReleasePane {
+            agent_id: note.to.clone(),
+            pane: "%7".into(),
+            server: None,
+        },
+        now(),
+    )
+    .await
+    .unwrap();
+    let state = org.snapshot().await.unwrap();
+    assert_eq!(state.agent_for_pane("%7").unwrap().id, note.to);
+    for message in [None, Some(id)] {
+        assert_eq!(org.peer_seat("%7".into(), message).await.unwrap(), None);
+    }
+    assert_eq!(
+        org.peer_seat("%8".into(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .to_string(),
+        "demo/other"
+    );
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+#[tokio::test]
+async fn uncertain_peer_commit_is_not_a_definitive_receipt() {
+    let mut seq = 0;
+    let (org, _, task) = spawn(move |envelope| {
+        seq += 1;
+        std::future::ready(if envelope.kind == "msg.peer_received" {
+            Err(EventLogError::TimeoutAfterHandover)
+        } else {
+            Ok(seq)
+        })
+    });
+    prepare_named_seats(&org).await;
+    let mut published = org.committed.subscribe();
+    assert!(matches!(
+        org.receive_peer(peer_note()).await,
+        Err(OrgServiceError::Unavailable(_))
+    ));
+    assert!(matches!(
+        published.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    task.await.unwrap();
+    assert!(org.receive_peer(peer_note()).await.is_err());
+}
+
 // Break caught: data and cursor are sampled in different actor turns, or
 // replay loses the sequence high-water of an unknown event.
 #[tokio::test]
@@ -123,6 +621,92 @@ async fn snapshot_at_matches_fold_and_replay_cursor() {
     let (state, cursor) = org.snapshot_at().await.unwrap();
     assert_eq!(state.projects().count(), 1);
     assert_eq!(cursor, 2);
+    cancel.cancel();
+}
+
+fn seed_journal(state: &std::path::Path, segments: &[(u64, &[u64])]) -> std::path::PathBuf {
+    let events = state.join("log/events");
+    std::fs::create_dir_all(&events).unwrap();
+    for (first, records) in segments {
+        let bytes: String = records
+            .iter()
+            .map(|seq| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"seq": seq, "ts": now(), "kind": "future.event", "body": {}})
+                )
+            })
+            .collect();
+        std::fs::write(events.join(format!("{first:08}.jsonl")), bytes).unwrap();
+    }
+    events
+}
+
+#[tokio::test]
+async fn journal_origin_rejects_a_hole_or_unsafe_number_without_rewriting() {
+    let base = 1_000_000_000;
+    let unsafe_number = 1 << 53;
+    for (fixture, bad) in [
+        (vec![(base, &[base, base + 2][..])], base + 2),
+        (vec![(base, &[base]), (base + 2, &[base + 2])], base + 2),
+        (vec![(base, &[base]), (base + 2, &[])], base + 2),
+        (vec![(unsafe_number, &[unsafe_number])], unsafe_number),
+        (vec![(unsafe_number, &[])], unsafe_number),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let events = seed_journal(dir.path(), &fixture);
+        let files = fixture
+            .iter()
+            .map(|(first, _)| events.join(format!("{first:08}.jsonl")));
+        let saved: Vec<_> = files
+            .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+            .collect();
+        let org = OrgHandle::open(dir.path().into(), CancellationToken::new()).await;
+        let error = org
+            .status()
+            .expect_err("opened an invalid organisation journal");
+        assert!(error.to_string().contains(&bad.to_string()), "{error}");
+        for (file, bytes) in saved {
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+        }
+    }
+}
+
+#[tokio::test]
+async fn journal_origin_empty_then_last_safe_commit_keeps_reads_healthy() {
+    if crate::eventlog::test_support::isolated(
+        "org::actor::tests::journal_origin_empty_then_last_safe_commit_keeps_reads_healthy",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let max = (1 << 53) - 1;
+    let events = seed_journal(dir.path(), &[(max, &[])]);
+    let marker = events.join(format!("{max:08}.jsonl"));
+    let cancel = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+    assert_eq!(org.snapshot_at().await.unwrap().1, 0);
+    let receipt = org.execute(project(), now()).await.unwrap();
+    assert_eq!(receipt.first().unwrap().seq, max);
+    let committed = std::fs::read(&marker).unwrap();
+    let next = OrgCommand::RegisterProject {
+        project_id: "other".parse().unwrap(),
+        root: "/other".into(),
+        move_root: false,
+    };
+    for _ in 0..2 {
+        assert!(org
+            .execute(next.clone(), now())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exhausted"));
+        let (state, head) = org.snapshot_at().await.unwrap();
+        assert_eq!(head, max);
+        assert_eq!(state.projects().count(), 1);
+        assert_eq!(std::fs::read(&marker).unwrap(), committed);
+        assert_eq!(std::fs::read_dir(&events).unwrap().count(), 2); // segment and lock
+    }
     cancel.cancel();
 }
 
@@ -377,6 +961,7 @@ async fn pending_append_is_not_replayed_or_released_live_before_apply() {
     });
     org.reads = Some(crate::org::watch::ReadAccess {
         reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
+        notice_attempts: Default::default(),
     });
     let mut watch = org.watch(vec![], 0).unwrap();
     let caller = org.clone();
@@ -444,6 +1029,7 @@ async fn watch_opened_between_broadcast_and_apply_misses_nothing() {
     });
     org.reads = Some(crate::org::watch::ReadAccess {
         reader: crate::org::storage::Reader::start(dir.path().into()).unwrap(),
+        notice_attempts: Default::default(),
     });
     let caller = org.clone();
     let first = tokio::spawn(async move { caller.execute(project(), now()).await });
@@ -735,7 +1321,7 @@ async fn failed_second_event_preserves_committed_prefix() {
         &mut state,
         &command,
         now(),
-        None,
+        Execution::default(),
         &health,
         &broadcast::channel(1024).0,
         &mut |envelope: Envelope| {
@@ -788,7 +1374,7 @@ async fn failed_accepted_cost_append_preserves_verdict_prefix() {
         &mut state,
         &command,
         now(),
-        None,
+        Execution::default(),
         &health,
         &broadcast::channel(8).0,
         &mut |e: Envelope| {
@@ -1100,7 +1686,7 @@ async fn accepted_cost_waits_for_its_append_before_publication_and_reply() {
         &mut state,
         &command,
         now(),
-        None,
+        Execution::default(),
         &health,
         &publication,
         &mut append,
@@ -1139,6 +1725,191 @@ async fn caller_timeout_does_not_cancel_a_later_commit() {
     assert_eq!(org.snapshot().await.unwrap().projects().count(), 1);
     cancel.cancel();
     task.await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+#[tokio::test]
+async fn installed_peer_projection_follows_the_writer_not_the_waiter() {
+    use atm_org::{Incarnation, PeerBound, PeerSeats, SeatEntry};
+    let own: Incarnation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+    let peer: Incarnation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap();
+    let list = PeerSeats {
+        incarnation: peer.clone(),
+        version: 19,
+        entries: vec![SeatEntry {
+            name: "demo/worker".parse().unwrap(),
+            number: 19,
+        }],
+    };
+    let (entered, mut boundary) = mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let (org, cancel, task) = spawn(move |envelope| {
+        let gate = gate.clone();
+        let entered = entered.clone();
+        async move {
+            match envelope.kind.as_str() {
+                "journal.incarnation_set" => Ok(1),
+                "peer.bound" => Ok(2),
+                "peer.seats_installed" => {
+                    entered.send(envelope).await.unwrap();
+                    gate.acquire().await.unwrap().forget();
+                    Ok(3)
+                }
+                other => panic!("unexpected append: {other}"),
+            }
+        }
+    });
+    org.execute(OrgCommand::SetJournalIncarnation(own.clone()), now())
+        .await
+        .unwrap();
+    org.execute(
+        OrgCommand::BindPeer(PeerBound {
+            host: "beta".parse().unwrap(),
+            incarnation: peer.clone(),
+        }),
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org.peer_hello().await.unwrap(), (Some(own.clone()), None));
+    let run = org.clone();
+    let offer = list.clone();
+    let waiter = tokio::spawn(async move {
+        run.execute(OrgCommand::InstallPeerSeats(offer), now())
+            .await
+    });
+    let candidate = boundary.recv().await.unwrap();
+    assert_eq!(
+        candidate.body,
+        serde_json::json!({"incarnation": peer, "version":19,"entries":[{"name":"demo/worker","number":19}]})
+    );
+    assert_eq!(org.status().unwrap(), 2);
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    let (reply, mut read) = oneshot::channel();
+    org.submit(Request::PeerHello(reply)).unwrap();
+    assert!(matches!(
+        read.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    release.add_permits(1);
+    assert_eq!(read.await.unwrap(), (Some(own), Some(list.clone())));
+    assert_eq!(
+        org.peer_diagnostic(0).await.unwrap().installed,
+        Some((peer, 19))
+    );
+    assert!(org
+        .execute(OrgCommand::InstallPeerSeats(list), now())
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(org.status().unwrap(), 3);
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "peer-directory"))]
+#[tokio::test]
+async fn uncertain_peer_facts_are_only_visible_after_real_replay() {
+    if crate::eventlog::test_support::isolated(
+        "org::actor::tests::uncertain_peer_facts_are_only_visible_after_real_replay",
+    ) {
+        return;
+    }
+    let own: atm_org::Incarnation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+    let peer: atm_org::Incarnation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap();
+    let pin = atm_org::PeerBound {
+        host: "beta".parse().unwrap(),
+        incarnation: peer.clone(),
+    };
+    let first = atm_org::PeerSeats {
+        incarnation: peer,
+        version: 0,
+        entries: vec![],
+    };
+    for (failing_kind, durable) in [
+        ("peer.bound", false),
+        ("peer.bound", true),
+        ("peer.seats_installed", false),
+        ("peer.seats_installed", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let log = crate::org::storage::detached_open(Duration::from_secs(60), move || {
+            crate::eventlog::EventLog::open(&path, crate::eventlog::Stream::Events)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        let mut closed = log.subscribe();
+        let (org, _, actor) = spawn(move |e| {
+            let log = log.clone();
+            async move {
+                if e.kind != failing_kind || durable {
+                    let number = log.append(e.ts, &e.kind, e.body).await?;
+                    if e.kind != failing_kind {
+                        return Ok(number);
+                    }
+                }
+                Err(EventLogError::WriteOutcomeUnknown {
+                    path: "events".into(),
+                    source: std::io::Error::other("lost terminal write result"),
+                })
+            }
+        });
+        org.execute(OrgCommand::SetJournalIncarnation(own.clone()), now())
+            .await
+            .unwrap();
+        let bind = OrgCommand::BindPeer(pin.clone());
+        let install = OrgCommand::InstallPeerSeats(first.clone());
+        let command = if failing_kind == "peer.bound" {
+            &bind
+        } else {
+            org.execute(bind.clone(), now()).await.unwrap();
+            &install
+        };
+        assert!(matches!(
+            org.execute(command.clone(), now()).await,
+            Err(OrgServiceError::Unavailable(_))
+        ));
+        assert!(
+            org.peer_hello().await.is_err(),
+            "unknown is not an empty head"
+        );
+        actor.await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(60), closed.recv())
+                .await
+                .unwrap()
+            {
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+                Err(err) => panic!("closure fence: {err}"),
+            }
+        }
+        let cancel = CancellationToken::new();
+        let reopened = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+        let list_was_committed = failing_kind == "peer.seats_installed" && durable;
+        assert_eq!(
+            reopened.peer_hello().await.unwrap(),
+            (Some(own.clone()), list_was_committed.then(|| first.clone()))
+        );
+        let pin_was_committed = failing_kind != "peer.bound" || durable;
+        assert_eq!(
+            reopened.snapshot().await.unwrap().bound_peer(),
+            pin_was_committed.then_some(&pin)
+        );
+        assert_eq!(
+            reopened
+                .execute(command.clone(), now())
+                .await
+                .unwrap()
+                .len(),
+            usize::from(!durable)
+        );
+        cancel.cancel();
+    }
 }
 
 #[tokio::test]

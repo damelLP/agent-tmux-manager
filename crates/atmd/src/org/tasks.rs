@@ -29,12 +29,14 @@ use super::{
     message_methods::validate_send,
     messages::{MessageError, SendParams},
     reporting_line::ReportingFiles,
+    task_notice_recovery::NoticeTiming,
     OrgHandle, OrgServiceError,
 };
 use crate::server::methods::{CallContext, MethodError};
 use atm_org::{
-    Address, AgentId, MessageContent, MessageId, MessageKind, OrgEvent, OrgState, Task, TaskActor,
-    TaskCommand, TaskCost, TaskFileKind, TaskId, TaskKind, TaskState, TaskSubmission, TaskVerdict,
+    Address, AgentId, MessageContent, MessageId, MessageKind, NoticeKey, OrgEvent, OrgState,
+    OwedNotice, Task, TaskActor, TaskCommand, TaskCost, TaskFileKind, TaskId, TaskKind, TaskState,
+    TaskSubmission, TaskVerdict,
 };
 use atm_protocol::ResponseError;
 use serde::{Deserialize, Serialize};
@@ -133,6 +135,71 @@ pub struct GetResult {
     pub usage: TaskCost,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_status: Option<atm_org::budget::BudgetStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notices: Option<OwedNoticeView>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NoticeOnlyGetResult {
+    pub task_id: TaskId,
+    pub notices: OwedNoticeView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeCursor {
+    Start,
+    After(NoticeKey),
+}
+
+impl Serialize for NoticeCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Start => serializer.serialize_str("start"),
+            Self::After(key) => key.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NoticeCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(word) if word == "start" => Ok(Self::Start),
+            serde_json::Value::Object(_) => serde_json::from_value(value)
+                .map(Self::After)
+                .map_err(serde::de::Error::custom),
+            _ => Err(serde::de::Error::custom(
+                "expected \"start\" or {fact,slot}",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OwedNoticeView {
+    pub owed: usize,
+    pub rows: Vec<OwedNoticeRow>,
+    pub omitted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<NoticeCursor>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OwedNoticeRow {
+    pub fact: u64,
+    pub slot: u64,
+    pub task: TaskId,
+    pub to: Address,
+    pub purpose: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tried: Option<NoticeAttempt>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeAttempt {
+    Refused(String),
+    Failed(String),
 }
 
 /// Canonical task sequence; legacy free-text message references are not task IDs.
@@ -166,9 +233,30 @@ pub fn notification(
     event: &OrgEvent,
     state: &OrgState,
 ) -> Result<Option<MessageContent>, TaskError> {
+    primary_notice(event, &|id| state.task(id))
+}
+
+fn found<'a>(
+    read: &impl Fn(&TaskId) -> Option<&'a Task>,
+    id: &TaskId,
+) -> Result<&'a Task, TaskError> {
+    read(id).ok_or_else(|| TaskError::NotFound(format!("unknown task {id}")))
+}
+
+#[derive(Clone, Copy)]
+struct Recipe {
+    purpose: &'static str,
+    change: Option<&'static str>,
+    state: Option<TaskState>,
+}
+
+fn primary_notice<'a>(
+    event: &OrgEvent,
+    read: &impl Fn(&TaskId) -> Option<&'a Task>,
+) -> Result<Option<MessageContent>, TaskError> {
     let (id, from, to, kind, body, attachments) = match event {
         OrgEvent::TaskAssigned(assigned) => {
-            let t = task(state, &assigned.task_id)?;
+            let t = found(read, &assigned.task_id)?;
             let files = unique_paths(
                 t.files
                     .iter()
@@ -193,7 +281,7 @@ pub fn notification(
             )
         }
         OrgEvent::TaskSubmitted(submitted) => {
-            let t = task(state, &submitted.task_id)?;
+            let t = found(read, &submitted.task_id)?;
             let files = unique_paths(submitted.files.iter().map(|f| f.path.as_str()));
             let what = match submitted.what {
                 TaskSubmission::Plan => "plan",
@@ -222,7 +310,7 @@ pub fn notification(
             )
         }
         OrgEvent::TaskVerdict(verdict) => {
-            let t = task(state, &verdict.task_id)?;
+            let t = found(read, &verdict.task_id)?;
             // Coalesce against current state, not an exact-at-verdict snapshot:
             // a later same-state/reassignment cycle cannot be distinguished here.
             let what = match (verdict.verdict, t.state) {
@@ -278,11 +366,11 @@ fn notice(id: &TaskId, by: &Address, to: Address, change: &str) -> MessageConten
 }
 
 /// Invalidate only an actual lost binding; the identity snapshot is not evidence.
-fn transition_notices(
+fn transition_notices<'a>(
     event: &OrgEvent,
     before: Option<&Task>,
-    current: &OrgState,
-) -> Result<Vec<MessageContent>, TaskError> {
+    read: &impl Fn(&TaskId) -> Option<&'a Task>,
+) -> Result<Vec<(MessageContent, Recipe)>, TaskError> {
     let (id, by, change) = match event {
         OrgEvent::TaskAssigned(e) => (&e.task_id, &e.by, "assigned"),
         OrgEvent::TaskStateChanged(e) => match e.state {
@@ -296,8 +384,13 @@ fn transition_notices(
     };
     let before = before
         .ok_or_else(|| TaskError::Internal(format!("task {id} missing mutation before-image")))?;
-    let now = task(current, id)?;
+    let now = found(read, id)?;
     let mut notes = Vec::new();
+    let transition = |purpose| Recipe {
+        purpose,
+        change: Some(change),
+        state: None,
+    };
     let revoked = matches!(change, "assigned" | "open" | "cancelled")
         && before.agent_id.as_ref().is_some_and(|old| {
             if change == "cancelled" {
@@ -308,7 +401,10 @@ fn transition_notices(
         });
     if revoked {
         if let Some(old) = &before.agent_id {
-            notes.push(notice(id, by, Address::Agent(old.clone()), change));
+            notes.push((
+                notice(id, by, Address::Agent(old.clone()), change),
+                transition("lost"),
+            ));
         }
     }
     let withdrawn = change == "submission_withdrawn"
@@ -326,7 +422,7 @@ fn transition_notices(
         } else {
             before.creator.clone()
         };
-        notes.push(notice(id, by, creator, change));
+        notes.push((notice(id, by, creator, change), transition("changed")));
     }
     if before.state == TaskState::InReview {
         let review_id = before
@@ -334,7 +430,7 @@ fn transition_notices(
             .as_ref()
             .ok_or_else(|| TaskError::Internal(format!("task {id} missing prior review link")))?;
         if now.review_task.as_ref() != Some(review_id) {
-            let review = task(current, review_id)?;
+            let review = found(read, review_id)?;
             if review.kind == TaskKind::Review
                 && review.judges.as_ref() == Some(id)
                 && matches!(
@@ -351,12 +447,19 @@ fn transition_notices(
                         notice(id, by, Address::Agent(agent.clone()), "review_superseded");
                     note.body.push_str(&format!("\nReview task: atm task get {review_id}; re-check the judged task above before continuing."));
                     note.task = Some(review_id.clone());
-                    notes.push(note);
+                    notes.push((
+                        note,
+                        Recipe {
+                            purpose: "review_superseded",
+                            change: None,
+                            state: None,
+                        },
+                    ));
                 }
             }
         }
     }
-    notes.retain(|n| &n.to != by);
+    notes.retain(|(n, _)| &n.to != by);
     Ok(notes)
 }
 
@@ -386,32 +489,253 @@ fn carry_back_notice(
     })
 }
 
-fn notifications(
+fn compose_notices<'a>(
     event: &OrgEvent,
     before: Option<&Task>,
-    state: &OrgState,
-) -> Result<Vec<MessageContent>, TaskError> {
-    let mut contents: Vec<_> = notification(event, state)?.into_iter().collect();
-    for note in transition_notices(event, before, state)? {
+    read: &impl Fn(&TaskId) -> Option<&'a Task>,
+) -> Result<Vec<(MessageContent, Recipe)>, TaskError> {
+    let mut contents: Vec<_> = primary_notice(event, read)?
+        .into_iter()
+        .filter_map(|content| {
+            let (purpose, state) = match event {
+                OrgEvent::TaskAssigned(_) => ("brief", None),
+                OrgEvent::TaskSubmitted(_) => ("report", None),
+                OrgEvent::TaskVerdict(e) => ("answer", read(&e.task_id).map(|t| t.state)),
+                _ => return None,
+            };
+            Some((
+                content,
+                Recipe {
+                    purpose,
+                    state,
+                    change: None,
+                },
+            ))
+        })
+        .collect();
+    for (note, recipe) in transition_notices(event, before, read)? {
         if !contents
             .iter()
-            .any(|c| c.to == note.to && c.task == note.task)
+            .any(|(c, _)| c.to == note.to && c.task == note.task)
         {
-            contents.push(note);
+            contents.push((note, recipe));
         }
     }
     Ok(contents)
 }
 
-async fn enqueue(org: OrgHandle, content: MessageContent) -> Result<MessageId, TaskError> {
-    validate_send(&SendParams {
-        to: content.to.clone(),
-        kind: content.kind,
-        body: content.body.clone(),
-        attachments: content.attachments.clone(),
-        task: content.task.clone(),
+fn notifications(
+    event: &OrgEvent,
+    before: Option<&Task>,
+    state: &OrgState,
+) -> Result<Vec<MessageContent>, TaskError> {
+    Ok(compose_notices(event, before, &|id| state.task(id))?
+        .into_iter()
+        .map(|(content, _)| content)
+        .collect())
+}
+
+fn slots(event: &mut OrgEvent) -> Option<&mut Vec<OwedNotice>> {
+    match event {
+        OrgEvent::TaskAssigned(e) => Some(&mut e.owes),
+        OrgEvent::TaskSubmitted(e) => Some(&mut e.owes),
+        OrgEvent::TaskVerdict(e) => Some(&mut e.owes),
+        OrgEvent::TaskStateChanged(e) => Some(&mut e.owes),
+        _ => None,
+    }
+}
+
+const STAMP_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+tokio::task_local! {
+    // One optional stamp failure, scoped to the test writer future.
+    static FAIL_NEXT_NOTICE_STAMP: std::cell::Cell<bool>;
+}
+
+pub(super) fn stamp_notice_slots(
+    state: &OrgState,
+    event: &mut OrgEvent,
+    before: Option<&Task>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<(usize, &'static str, usize)>, TaskError> {
+    #[cfg(test)]
+    if FAIL_NEXT_NOTICE_STAMP
+        .try_with(std::cell::Cell::take)
+        .unwrap_or(false)
+    {
+        return Err(TaskError::Internal("injected notice stamp failure".into()));
+    }
+    let Some(after) = state
+        .task_notice_after(event, now)
+        .map_err(|e| TaskError::Internal(e.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let composed = compose_notices(event, before, &|id| after.task(id))?;
+    if composed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut size = serde_json::to_vec(&event.to_body())
+        .map_err(|_| TaskError::Internal("encoding task notice stamp".into()))?
+        .len();
+    let mut stamped = Vec::new();
+    let mut skipped = Vec::new();
+    for (ordinal, (content, recipe)) in composed.into_iter().enumerate() {
+        let task = content
+            .task
+            .ok_or_else(|| TaskError::Internal("task notice missing linked task".into()))?;
+        let slot = OwedNotice {
+            to: content.to,
+            purpose: recipe.purpose.into(),
+            kind: content.kind,
+            body: content.body,
+            attachments: content.attachments,
+            task,
+            state: recipe.state,
+            change: recipe.change.map(str::to_owned),
+            prior: (recipe.purpose == "changed" && recipe.change != Some("cancelled"))
+                .then(|| before.and_then(|task| task.agent_id.clone()))
+                .flatten(),
+        };
+        let bytes = serde_json::to_vec(&slot)
+            .map_err(|_| TaskError::Internal("encoding task notice slot".into()))?
+            .len();
+        // Empty owes is omitted; the first slot adds the field name and array
+        // delimiters, later slots add just a comma.
+        let next = size
+            + bytes
+            + if stamped.is_empty() {
+                b",\"owes\":[]".len()
+            } else {
+                1
+            };
+        if next > STAMP_BYTES {
+            skipped.push((ordinal, recipe.purpose, next));
+        } else {
+            size = next;
+            stamped.push(slot);
+        }
+    }
+    if let Some(owes) = slots(event) {
+        *owes = stamped;
+    }
+    Ok(skipped)
+}
+
+fn matching_slot(event: &OrgEvent, fact: u64, content: &MessageContent) -> Option<NoticeKey> {
+    let (by, owes) = match event {
+        OrgEvent::TaskAssigned(e) => (&e.by, &e.owes),
+        OrgEvent::TaskSubmitted(e) => (&e.by, &e.owes),
+        OrgEvent::TaskVerdict(e) => (&e.by, &e.owes),
+        OrgEvent::TaskStateChanged(e) => (&e.by, &e.owes),
+        _ => return None,
+    };
+    if by != &content.from {
+        return None;
+    }
+    let slot = owes.iter().position(|slot| {
+        slot.to == content.to
+            && slot.kind == content.kind
+            && Some(&slot.task) == content.task.as_ref()
     })?;
-    post_task_notice(&org, content, chrono::Utc::now()).await
+    Some(NoticeKey {
+        fact,
+        slot: u64::try_from(slot).ok()?,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct NoticeAttempts(
+    Arc<std::sync::Mutex<std::collections::BTreeMap<NoticeKey, NoticeFailure>>>,
+);
+
+#[derive(Debug, Clone)]
+struct NoticeFailure {
+    refused: bool,
+    reason: String,
+}
+
+pub(super) fn record_notice_failure(
+    org: &OrgHandle,
+    key: NoticeKey,
+    phase: &'static str,
+    error: &TaskError,
+) {
+    // Only render schema and policy diagnostics that cannot include the
+    // notice's body or attachments. Do not echo writer/filesystem errors.
+    let (refused, mut reason) = match error {
+        TaskError::Message(MessageError::InvalidParams(reason)) => (true, reason.clone()),
+        TaskError::Organisation(OrgServiceError::Refused(atm_org::Refusal::Channel(reason))) => {
+            (true, reason.to_string())
+        }
+        TaskError::Organisation(OrgServiceError::Refused(_)) => {
+            (true, "organisation refused notice".into())
+        }
+        TaskError::Organisation(OrgServiceError::JournalExhausted) => {
+            (false, "journal exhausted".into())
+        }
+        TaskError::Internal(reason) if reason == "untrusted task notice recipe" => {
+            (false, reason.clone())
+        }
+        TaskError::Timeout | TaskError::Organisation(OrgServiceError::Timeout) => {
+            (false, "notice attempt timed out".into())
+        }
+        _ => (false, "notice attempt not confirmed".into()),
+    };
+    if reason.len() > 1024 {
+        let end = (0..=1024)
+            .rev()
+            .find(|&index| reason.is_char_boundary(index))
+            .unwrap_or(0);
+        reason.truncate(end);
+    }
+    let Some(reads) = &org.reads else { return };
+    let Ok(mut previous) = reads.notice_attempts.0.lock() else {
+        return;
+    };
+    let failure = NoticeFailure { refused, reason };
+    match previous.entry(key) {
+        std::collections::btree_map::Entry::Vacant(only) => {
+            tracing::warn!(fact = key.fact, slot = key.slot, phase, refused = failure.refused, reason = %failure.reason, "Task notice attempt failed");
+            only.insert(failure);
+        }
+        std::collections::btree_map::Entry::Occupied(mut prior) => {
+            prior.insert(failure);
+        }
+    }
+}
+
+async fn enqueue(
+    org: OrgHandle,
+    content: MessageContent,
+    key: Option<NoticeKey>,
+) -> Result<MessageId, TaskError> {
+    send_notice(&org, content, key, &mut NoticeTiming(None)).await
+}
+
+pub(super) async fn send_notice(
+    org: &OrgHandle,
+    content: MessageContent,
+    key: Option<NoticeKey>,
+    timing: &mut NoticeTiming<'_>,
+) -> Result<MessageId, TaskError> {
+    let mut phase = "validate";
+    let result = async {
+        validate_send(&SendParams {
+            to: content.to.clone(),
+            kind: content.kind,
+            body: content.body.clone(),
+            attachments: content.attachments.clone(),
+            task: content.task.clone(),
+        })?;
+        post_task_notice(org, content, key, chrono::Utc::now(), &mut phase, timing).await
+    }
+    .await;
+    if let (Some(key), Err(error)) = (key, &result) {
+        record_notice_failure(org, key, phase, error);
+    }
+    result
 }
 
 pub(super) fn target(command: &TaskCommand) -> Option<TaskId> {
@@ -472,7 +796,7 @@ async fn execute_mutation<F, E, EF>(
 ) -> Result<MutationResult, TaskError>
 where
     F: FnOnce(TaskActor) -> TaskCommand,
-    E: FnMut(MessageContent) -> EF,
+    E: FnMut(MessageContent, Option<NoticeKey>) -> EF,
     EF: Future<Output = Result<MessageId, TaskError>>,
 {
     let state = org.snapshot().await?;
@@ -492,14 +816,22 @@ where
         } => (None, Some((fix_task.clone(), review_task.clone()))),
         _ => (None, None),
     };
+    // The retained worker owns this wait after its RPC timeout.
     let commit = org
-        .execute_task(command, chrono::Utc::now())
+        .execute_receipt(
+            atm_org::OrgCommand::Task(command),
+            chrono::Utc::now(),
+            caller.from_pane.map(|p| p.0),
+            carry_back.is_none(),
+        )
         .await
         .map_err(|source| match (&id, review, &source) {
             (
                 Some(task_id),
                 Some(review_task),
-                OrgServiceError::Timeout | OrgServiceError::Unavailable(_),
+                OrgServiceError::Timeout
+                | OrgServiceError::Unavailable(_)
+                | OrgServiceError::JournalExhausted,
             ) => TaskError::Verdict {
                 task_id: task_id.clone(),
                 review_task,
@@ -539,11 +871,20 @@ where
             let state = org.snapshot().await?;
             if let (Some((fix, review)), OrgEvent::TaskVerdict(verdict)) = (&carry_back, &event) {
                 let t = task(&state, &verdict.task_id)?;
-                return Ok(carry_back_notice(verdict, fix, review, t, envelope.ts)
-                    .into_iter()
-                    .collect());
+                return Ok::<_, TaskError>(
+                    carry_back_notice(verdict, fix, review, t, envelope.ts)
+                        .into_iter()
+                        .map(|content| (content, None))
+                        .collect(),
+                );
             }
-            notifications(&event, commit.before.as_ref(), &state)
+            Ok(notifications(&event, commit.before.as_ref(), &state)?
+                .into_iter()
+                .map(|content| {
+                    let key = matching_slot(&event, envelope.seq, &content);
+                    (content, key)
+                })
+                .collect::<Vec<_>>())
         }
         .await;
         let sent = match composed {
@@ -552,7 +893,7 @@ where
                 let mut queued = Vec::new();
                 let mut failures = Vec::new();
                 let mut first_error = None;
-                for content in contents {
+                for (content, key) in contents {
                     let audience = format!(
                         "{} ({})",
                         content.to,
@@ -562,7 +903,7 @@ where
                             .map(ToString::to_string)
                             .unwrap_or_default()
                     );
-                    match send(content).await {
+                    match send(content, key).await {
                         Ok(id) => queued.push(id),
                         Err(error) => {
                             let error = MethodError::from(error).0;
@@ -664,7 +1005,7 @@ impl TaskHandle {
             caller,
             self.files.clone(),
             make,
-            move |content| enqueue(sender.clone(), content),
+            move |content, key| enqueue(sender.clone(), content, key),
         ))
         .await
     }
@@ -686,26 +1027,143 @@ impl TaskHandle {
         &self,
         caller: CallContext,
         params: GetParams,
-    ) -> Result<GetResult, TaskError> {
+    ) -> Result<serde_json::Value, TaskError> {
         tokio::time::timeout(READ_BUDGET, async {
             let state = self.org.snapshot().await?;
             caller_address(&state, &caller)?;
-            let task = task(&state, &params.task_id)?;
-            let now = chrono::Utc::now();
-            let usage = state
-                .task_cost(&task.id, now)
-                .ok_or_else(|| TaskError::Internal("known task has no usage projection".into()))?;
-            let result = GetResult {
-                task: task.clone(),
-                budget_status: atm_org::budget::budget_status(&state, task, &usage, now),
-                usage,
-            };
-            bounded(&result)?;
-            Ok(result)
+            let attempts = self
+                .org
+                .reads
+                .as_ref()
+                .map(|access| &access.notice_attempts);
+            get(
+                &state,
+                &params.task_id,
+                params.notices_after,
+                attempts,
+                chrono::Utc::now(),
+            )
         })
         .await
         .map_err(|_| TaskError::Timeout)?
     }
+}
+
+fn get(
+    state: &OrgState,
+    id: &TaskId,
+    cursor: Option<NoticeCursor>,
+    attempts: Option<&NoticeAttempts>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<serde_json::Value, TaskError> {
+    let task = task(state, id)?;
+    let encoded =
+        |value| serde_json::to_value(value).map_err(|e| TaskError::Internal(e.to_string()));
+    if let Some(cursor) = cursor {
+        let after = match cursor {
+            NoticeCursor::Start => None,
+            NoticeCursor::After(key) => Some(key),
+        };
+        let base = encoded_size(&serde_json::json!({"task_id":id}))?;
+        let notices = notice_page(state, id, after, attempts, base)?
+            .filter(|page| page.omitted == 0 || !page.rows.is_empty())
+            .ok_or_else(|| TaskError::Refused("a task notice row does not fit the page".into()))?;
+        return serde_json::to_value(NoticeOnlyGetResult {
+            task_id: id.clone(),
+            notices,
+        })
+        .map_err(|e| TaskError::Internal(e.to_string()));
+    }
+    let usage = state
+        .task_cost(id, now)
+        .ok_or_else(|| TaskError::Internal("known task has no usage projection".into()))?;
+    let mut result = GetResult {
+        task: task.clone(),
+        budget_status: atm_org::budget::budget_status(state, task, &usage, now),
+        usage,
+        notices: None,
+    };
+    let base = encoded_size(&result)?;
+    if base > PAGE_BYTES {
+        bounded(&result)?;
+    }
+    result.notices = notice_page(state, id, None, attempts, base)?.filter(|page| page.owed > 0);
+    encoded(result)
+}
+
+fn notice_page(
+    state: &OrgState,
+    id: &TaskId,
+    after: Option<NoticeKey>,
+    attempts: Option<&NoticeAttempts>,
+    base: usize,
+) -> Result<Option<OwedNoticeView>, TaskError> {
+    let owed = state.owed_notices(Some(id), None).count();
+    let remaining = after.map_or(owed, |key| state.owed_notices(Some(id), Some(key)).count());
+    let mut view = OwedNoticeView {
+        owed,
+        rows: Vec::new(),
+        omitted: remaining,
+        next_after: (remaining > 0).then_some(NoticeCursor::Start),
+    };
+    let field = b",\"notices\":".len();
+    if base + field + encoded_size(&view)? > PAGE_BYTES {
+        return Ok(None);
+    }
+    let diagnostics = attempts.and_then(|attempts| attempts.0.lock().ok());
+    // Measure exact JSON: serialize each row once and update the small view
+    // metadata separately, without repeatedly encoding the task or old rows.
+    let mut row_bytes = 0;
+    for (key, task, _, slot, _) in state.owed_notices(Some(id), after).take(100) {
+        let purpose_end = clip_utf8(&slot.purpose, 256);
+        let purpose = slot
+            .purpose
+            .get(..purpose_end)
+            .unwrap_or_default()
+            .to_owned();
+        let tried = diagnostics
+            .as_ref()
+            .and_then(|attempts| attempts.get(&key))
+            .map(|attempt| {
+                if attempt.refused {
+                    NoticeAttempt::Refused(attempt.reason.clone())
+                } else {
+                    NoticeAttempt::Failed(attempt.reason.clone())
+                }
+            });
+        let row = OwedNoticeRow {
+            fact: key.fact,
+            slot: key.slot,
+            task: task.clone(),
+            to: slot.to.clone(),
+            purpose,
+            tried,
+        };
+        let bytes = encoded_size(&row)? + usize::from(!view.rows.is_empty());
+        let omitted = view.omitted.saturating_sub(1);
+        let next_after = (omitted > 0).then_some(NoticeCursor::After(key));
+        let metadata = OwedNoticeView {
+            owed,
+            rows: Vec::new(),
+            omitted,
+            next_after,
+        };
+        if base + field + encoded_size(&metadata)? + row_bytes + bytes > PAGE_BYTES {
+            break;
+        }
+        row_bytes += bytes;
+        view.rows.push(row);
+        view.omitted = omitted;
+        view.next_after = next_after;
+    }
+    Ok(Some(view))
+}
+
+fn clip_utf8(text: &str, limit: usize) -> usize {
+    (0..=limit.min(text.len()))
+        .rev()
+        .find(|&index| text.is_char_boundary(index))
+        .unwrap_or(0)
 }
 
 fn encoded_size(value: &impl Serialize) -> Result<usize, TaskError> {

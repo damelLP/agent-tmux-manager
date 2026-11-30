@@ -319,6 +319,71 @@ async fn wire_watch_unwatch_independent_of_unsubscribe_and_rewatch() {
 }
 
 #[tokio::test]
+async fn peer_facts_are_unfiltered_local_events_and_tail_records() {
+    use atm_org::{Incarnation, PeerBound, PeerSeats};
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), cancel.clone()).await;
+    let mut services = MethodServices::new(atmd::registry::spawn_registry());
+    services.org = org.clone();
+    let mut server = SocketServer::start(services).await;
+    let own: Incarnation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+    let peer: Incarnation = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap();
+    org.execute(OrgCommand::SetJournalIncarnation(own.clone()), now())
+        .await
+        .unwrap();
+    server.send(ClientMessage::watch(vec![], 0)).await;
+    let replay = serde_json::to_value(server.recv().await).unwrap();
+    assert_eq!(replay["type"], "event");
+    assert_eq!(replay["seq"], 1);
+    assert_eq!(replay["kind"], "journal.incarnation_set");
+    assert_eq!(replay["body"], json!({"incarnation":own}));
+    let live = [
+        (
+            OrgCommand::BindPeer(PeerBound {
+                host: "beta".parse().unwrap(),
+                incarnation: peer.clone(),
+            }),
+            "peer.bound",
+            json!({"host":"beta","incarnation":peer}),
+        ),
+        (
+            OrgCommand::InstallPeerSeats(PeerSeats {
+                incarnation: peer.clone(),
+                version: 0,
+                entries: vec![],
+            }),
+            "peer.seats_installed",
+            json!({"incarnation":peer,"version":0,"entries":[]}),
+        ),
+    ];
+    let mut expected =
+        vec![json!({"seq":1,"ts":replay["ts"],"kind":replay["kind"],"body": replay["body"]})];
+    for (seq, (command, kind, body)) in (2..).zip(live) {
+        org.execute(command, now()).await.unwrap();
+        let row = serde_json::to_value(server.recv().await).unwrap();
+        assert_eq!(row["type"], "event");
+        assert_eq!(row["seq"], seq);
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["body"], body);
+        expected.push(json!({"seq":seq,"ts":row["ts"],"kind":kind,"body":body}));
+    }
+    server
+        .send(ClientMessage::request(
+            "peer-tail".into(),
+            "log.tail".into(),
+            json!({}),
+            None,
+        ))
+        .await;
+    let tail = serde_json::to_value(server.recv().await).unwrap();
+    assert_eq!(tail["id"], "peer-tail");
+    assert_eq!(tail["result"], json!(expected));
+    server.stop().await;
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn wire_tail_oversized_envelope_and_id_are_explicit() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();

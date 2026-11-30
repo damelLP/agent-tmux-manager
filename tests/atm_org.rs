@@ -1,6 +1,9 @@
 //! Synthetic org.tree contract fixtures over a private socket; no daemon or harness.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/executable.rs"]
+mod executable;
+
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -38,18 +41,15 @@ fn tree() -> Value {
 }
 
 fn command(dir: &Path, args: &[&str], pane: Option<&str>) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     for sub in ["home", "bin", "state", "tmux", "config", "gamma", "tmp"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for binary in ["tmux", "atmd", "git"] {
-        let path = dir.join("bin").join(binary);
-        std::fs::write(
-            &path,
+        executable::write(
+            &dir.join("bin").join(binary),
             "#!/bin/sh\nprintf 'fallback\\n' >> \"$ATM_ORG_FALLBACK\"\nexit 99\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
     }
     assert!(!dir.join("gamma/.git").exists());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atm"));

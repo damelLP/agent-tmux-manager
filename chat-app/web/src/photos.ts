@@ -28,8 +28,10 @@ export async function preparePick(file:File,photo:boolean) {
 }
 
 export const fileUrl=(path:string)=>'/file?p='+encodeURIComponent(path);
-export function fileDetails(name:string,size?:number) {
-  const kind=/\.([a-z0-9]{1,12})$/i.exec(name)?.[1]?.toUpperCase()??'File';
+export const isPhoto=(name:string)=>/\.(jpe?g|png|webp|gif)$/i.test(name);
+export function fileDetails(name:string,size?:number,friendly=false) {
+  const ext=/\.([a-z0-9]{1,12})$/i.exec(name)?.at(1)?.toUpperCase()??'File';
+  const kind=friendly&&ext==='MD'?'Markdown':friendly&&ext==='TXT'?'Text':ext;
   if(size===undefined) return kind;
   const kib=size/1024;
   return kind+' · '+(kib>=1024 ? `${+(kib/1024).toFixed(1)} MiB` : kib>=1 ? `${+kib.toFixed(1)} KiB` : `${size} B`);

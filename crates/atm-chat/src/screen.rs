@@ -130,7 +130,12 @@ fn transcript(state: &ChatState, width: u16) -> Transcript {
                     "{} {} {} → {} · ",
                     row.message_id,
                     row.sent_at.format("%H:%M"),
-                    label(&address(&row.content.from)),
+                    label(
+                        &row.content
+                            .from
+                            .local()
+                            .map_or_else(|| row.content.from.to_string(), address)
+                    ),
                     label(&address(&row.content.to))
                 ),
                 Style::default().fg(color),

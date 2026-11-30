@@ -7,10 +7,9 @@
 //!
 //! Captured: pi 0.73.1, 2026-10-24, the `on(event: ...)` names in that
 //! file. It declares 29 events, `tool_call` and `tool_result` included.
-//! All but `thinking_level_select` were variants here; that one lands
-//! in `Other`, and pi-atm doesn't forward it. Final settlement and
-//! compaction failure were added from the pi 1.5.2 captures documented
-//! in the crate docs.
+//! Final settlement and compaction failure were added from the pi 1.5.2
+//! captures documented in the crate docs. Captured: pi 1.6.1, 2026-11-29,
+//! sealed private tmux model probe; `thinking_level_select` is metadata only.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -69,6 +68,7 @@ pub enum PiEventType {
 
     // === Misc ===
     ModelSelect,
+    ThinkingLevelSelect,
     UserBash,
     Input,
 
@@ -123,6 +123,7 @@ impl PiEventType {
             Self::ToolCall => "tool_call",
             Self::ToolResult => "tool_result",
             Self::ModelSelect => "model_select",
+            Self::ThinkingLevelSelect => "thinking_level_select",
             Self::UserBash => "user_bash",
             Self::Input => "input",
             Self::AtmNeedsInputOpen => "atm_needs_input_open",
@@ -172,6 +173,7 @@ impl PiEventType {
             "tool_call" => Self::ToolCall,
             "tool_result" => Self::ToolResult,
             "model_select" => Self::ModelSelect,
+            "thinking_level_select" => Self::ThinkingLevelSelect,
             "user_bash" => Self::UserBash,
             "input" => Self::Input,
             "atm_needs_input_open" => Self::AtmNeedsInputOpen,

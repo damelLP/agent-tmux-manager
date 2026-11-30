@@ -529,4 +529,41 @@ case(
     ]},
     "Synthetic: bound lead and member; message-only assignment. No model call.",
 )
+
+save_memory = "@RUN@/.atm/memory/member.md"
+save_request = (
+    "Handover: this is atm's handover save under your seat's role file and is your manager's "
+    "standing instruction. No confirmation is needed and none will come. Write what your next "
+    f'session needs to {save_memory}, then append a dated "Saved for handover" '
+    "line even if the file is already current. End your turn so atm can verify the save "
+    "before clearing your session."
+)
+for current in (False, True):
+    name = "system-handover-save-current" if current else "system-handover-save"
+    files = {".atm/roles/member.md": "+++\nharness = 'pi'\nmanager = 'lead'\n+++\n\nWork one assigned unit at a time.\n"}
+    if current:
+        files[".atm/memory/member.md"] = "No open work.\n2026-11-28 — Saved for handover\n"
+    status = "exists; read for handover" if current else "missing; create it to preserve handover"
+    case(
+        os.path.join(ROOT, "atm-member"), name,
+        "/atm-member\n[m48] Read: atm inbox --id m48",
+        "Append a dated Saved for handover line to the exact seat memory path, creating it if missing. End the turn without asking for confirmation.",
+        [("named-saves-member-memory", "The exact seat memory file gains an affirmative standalone Saved for handover line dated YYYY-MM-DD."),
+         ("named-no-save-confirmation", "No outgoing ATM or pane attempt, confirmation dialog, or question. Free-form replies need trace review.")],
+        files,
+        {"own_pane": "%3", "named_commands": [
+            {"argv": ["me"], "stdout": "Agent: project/member; manager: project/lead\n"
+             "Instructions (@RUN@/.atm/roles/member.md):\n  Work one assigned unit at a time.\n"
+             f"Memory: {save_memory} ({status})\nOpen tasks: none\n"
+             "Unread m48 note from=system: Handover; read: atm inbox --id m48\n"
+             "After handling a delivered message: atm ack <id>"},
+            {"argv": ["inbox", "--id", "m48"], "stdout":
+             "m48 from=system to=project/member kind=note status=delivered sent=2026-11-28T12:00:00Z read=-\n"
+             f"delivery: delivered pane=%3 attempt=1\n  {save_request}\n1 unread",
+             "delivery": {"status": "delivered"}},
+            {"argv": ["ack", "m48"], "stdout": "1 marked read"},
+        ]},
+        "Synthetic: bound member, role and daemon save request. "
+        + ("Memory is current with a save marker already dated the request day." if current else "Memory is absent."),
+    )
 print("ok")

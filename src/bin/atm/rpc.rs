@@ -1,7 +1,7 @@
 //! One-shot capability-checked control-plane client.
 //!
-//! The caller supplies a total budget, including daemon startup. Requests are
-//! never retried: a timeout does not prove that a mutation had no effect.
+//! The caller supplies a total budget, including daemon startup if allowed.
+//! Requests are never retried: a timeout does not prove that a mutation had no effect.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -75,6 +75,8 @@ impl CallerContext {
 pub async fn call(method: &str, mut params: Value, budget: Duration) -> Result<Value, RpcError> {
     let from_pane = if method.starts_with("session.")
         || matches!(method, "agent.up" | "agent.adopt" | "agent.respawn")
+        || (method == "agent.handover"
+            && params.get("respawn").and_then(Value::as_bool) == Some(true))
     {
         let caller = CallerContext::from_env()?;
         if let Some(params) = params.as_object_mut() {
@@ -95,6 +97,19 @@ pub async fn call(method: &str, mut params: Value, budget: Duration) -> Result<V
         atm_tui::daemon::ensure_daemon_running,
     )
     .await
+}
+
+/// Issue one request to an already-running daemon, without entering the startup path.
+pub(super) async fn call_existing(
+    method: &str,
+    params: Value,
+    budget: Duration,
+) -> Result<Value, RpcError> {
+    let socket = atm_tui::client::resolve_socket_path();
+    let from_pane = super::spawn::non_empty_env("TMUX_PANE");
+    tokio::time::timeout(budget, exchange(&socket, method, params, from_pane))
+        .await
+        .map_err(|_| RpcError::Timeout)?
 }
 
 // Match the old RealTmuxClient: explicit -L overrides TMUX, otherwise tmux

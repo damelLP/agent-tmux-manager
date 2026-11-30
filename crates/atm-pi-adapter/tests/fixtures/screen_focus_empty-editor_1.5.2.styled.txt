@@ -1,0 +1,25 @@
+Synthetic: Stock pi 1.5.2 editor-focused empty editor at 80x24, rendered offline and replayed in private tmux 3.8. Trailing grid padding trimmed.
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+ fixture history
+[32m────────────────────────────────────────────────────────────────────────────────
+[7m[39m [0m
+[32m────────────────────────────────────────────────────────────────────────────────
+[39m~/fixture
+5.0%/200k  fixture-model

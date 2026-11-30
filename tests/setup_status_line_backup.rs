@@ -14,6 +14,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{json, Value};
 
+#[path = "support/executable.rs"]
+mod executable;
+
 const CLAUDE: &str = ".claude/settings.json";
 const BACKUP: &str = ".config/atm/claude-statusline-backup.json";
 
@@ -141,11 +144,11 @@ fn setup_advisory_forwards_stdin_to_the_configured_hook_path() {
         .expect("setup offers removing the custom statusLine")
         .0;
     // Replace the installed hook with a stdin recorder; run the advertised command.
-    fs::write(
-        home.join(".local/bin/atm-hook"),
+    executable::write(
+        &home.join(".local/bin/atm-hook"),
         "#!/bin/sh\ncat > \"$HOME/forwarded.json\"\n",
-    )
-    .unwrap();
+        0o755,
+    );
     let input = br#"{"session_id":"advisory","model":{"id":"example"}}"#;
     let mut child = Command::new("/bin/sh")
         .args(["-c", example])

@@ -11,7 +11,6 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,6 +20,7 @@ use atm_protocol::{ClientMessage, DaemonMessage};
 
 #[path = "support/control.rs"]
 mod control_support;
+use control_support::role::executable_fixture as executable;
 
 /// The hook payloads of one Claude Code TUI session, as Claude wrote them
 /// to the hook's stdin. Captured: Claude Code 2.1.310, 2026-10-24, the run
@@ -193,15 +193,14 @@ fn atmd_notifies_once_per_permission_dialog() {
     let out = dir.path().join("calls");
     fs::create_dir_all(&out).unwrap();
     let recorder = dir.path().join("record");
-    fs::write(
+    executable::write(
         &recorder,
-        format!(
+        &format!(
             "#!/bin/sh\nf=$(mktemp '{}/call.XXXXXX') && printf '%s\\0' \"$@\" > \"$f\"\n",
             out.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     fs::create_dir_all(dir.path().join("config/atm")).unwrap();
     fs::write(
         dir.path().join("config/atm/config.toml"),

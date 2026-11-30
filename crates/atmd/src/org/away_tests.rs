@@ -406,12 +406,11 @@ async fn told(watch: &mut crate::org::EventWatch) -> Value {
 fn is_question_row(body: &Value) -> bool {
     body["to"] == "owner" && body["kind"] == "question"
 }
-fn today(content: &MessageContent) -> Option<MessageContent> {
-    let row = serde_json::to_value(content).unwrap();
-    (!is_question_row(&row)).then(|| MessageContent {
-        post: None,
-        ..content.clone()
-    })
+fn today(content: &MessageContent<atm_org::MessageAuthor>) -> Option<MessageContent> {
+    let mut content = content.to_local().unwrap();
+    let row = serde_json::to_value(&content).unwrap();
+    content.post = None;
+    (!is_question_row(&row)).then_some(content)
 }
 fn body(seq: u64, option: &str, text: &str) -> String {
     text.replace("d3", &format!("d{seq}"))
@@ -1153,6 +1152,7 @@ fn a_notice_sent_as_a_wake_counts_as_sent() {
     ]);
     let content = message(MessageKind::Answer, TAKEN);
     let post = atm_org::PostContent {
+        notice: None,
         channel: atm_org::ChannelId::Project("p".parse().unwrap()),
         author: Address::System,
         session_id: None,

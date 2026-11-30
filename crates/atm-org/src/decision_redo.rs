@@ -157,6 +157,7 @@ impl OrgState {
                     state: TaskState::Open,
                     reason: None,
                     by: resolution.by.clone(),
+                    owes: vec![],
                 }),
                 at,
             );

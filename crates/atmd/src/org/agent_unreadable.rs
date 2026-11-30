@@ -138,9 +138,15 @@ pub(super) fn foreground_session<'a>(
 }
 
 const MAX_CONFIRMATION_FAILURES: u8 = 12;
-/// How often the revalidation poll looks again at the seat of a dormant
-/// episode: its screen can become readable with no harness event (s3-5c S1).
+/// How often, at most, the revalidation poll looks again at the seat of a
+/// dormant episode: its screen can become readable with no harness event
+/// (s3-5c S1).
 const RELOOK_EVERY: Duration = Duration::from_secs(60);
+/// The wait before the first such look. Each look doubles the wait up to
+/// [`RELOOK_EVERY`], so a screen that turns readable soon after the report
+/// (an overlay closed) is seen within seconds, and a long episode still costs
+/// one look a minute (item 59).
+const RELOOK_FIRST: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Episode {
@@ -151,8 +157,10 @@ struct Episode {
     cold: Option<ForegroundSession>,
     reported: bool,
     failures: u8,
-    // Once dormant (`due` None): when the revalidation poll may look again.
+    // Once dormant (`due` None): when the revalidation poll may look again,
+    // and the wait that set that time.
     relook: Option<Instant>,
+    relook_wait: Duration,
 }
 
 #[derive(Default)]
@@ -214,6 +222,7 @@ impl ScreenEpisodes {
                 reported: false,
                 failures: 0,
                 relook: None,
+                relook_wait: RELOOK_FIRST,
             });
             since = entry.episode.as_ref().map(|ep| ep.since);
             true
@@ -242,14 +251,16 @@ impl ScreenEpisodes {
     }
 
     /// Whether the revalidation poll may look at the seat of a dormant
-    /// episode now; taking a look moves the next one a minute on. An episode
-    /// has a slot only once the worker is done with it.
+    /// episode now; taking a look moves the next one on by twice the last
+    /// wait, at most a minute. An episode has a slot only once the worker is
+    /// done with it.
     pub(super) fn take_relook(&self, id: &AgentId, now: Instant) -> bool {
         let mut taken = false;
         self.entries.send_if_modified(|entries| {
             let episode = entries.get_mut(id).and_then(|entry| entry.episode.as_mut());
             if let Some(ep) = episode.filter(|ep| ep.relook.is_some_and(|at| at <= now)) {
-                ep.relook = now.checked_add(RELOOK_EVERY);
+                ep.relook_wait = ep.relook_wait.saturating_mul(2).min(RELOOK_EVERY);
+                ep.relook = now.checked_add(ep.relook_wait);
                 taken = true;
             }
             // Nobody waits on the next look: no wake.
@@ -325,7 +336,7 @@ impl ScreenEpisodes {
                     match result {
                         Ok(Some(reported)) => {
                             (held.due, held.reported) = (None, reported);
-                            held.relook = Instant::now().checked_add(RELOOK_EVERY);
+                            held.relook = Instant::now().checked_add(RELOOK_FIRST);
                         }
                         Ok(None) => {
                             entry.seen = Some(Instant::now());
@@ -337,7 +348,7 @@ impl ScreenEpisodes {
                             held.due =
                                 (!exhausted).then(|| Instant::now() + Duration::from_secs(5));
                             held.relook = exhausted
-                                .then(|| Instant::now().checked_add(RELOOK_EVERY))
+                                .then(|| Instant::now().checked_add(RELOOK_FIRST))
                                 .flatten();
                         }
                     }
@@ -501,10 +512,13 @@ mod tests {
         );
     }
 
-    // s3-5c S1. Break: the poll re-looks while the worker still owns the
-    // episode, more often than once a minute, or never once it is dormant.
+    // s3-5c S1, item 59. Break: the poll re-looks while the worker still owns
+    // the episode, or never once it is dormant; it waits a whole minute for
+    // the first look, so a screen that turned readable right after the report
+    // (an overlay closed) leaves the seat Starting for a minute; or it never
+    // slows down, and a seat unreadable for hours is looked at every 5 s.
     #[test]
-    fn dormant_episode_gives_one_relook_a_minute() {
+    fn dormant_episode_relooks_after_5_10_20_40_s_then_once_a_minute() {
         let tracker = ScreenEpisodes::new(Duration::from_secs(120));
         let id: AgentId = "p/worker".parse().unwrap();
         let t0 = Instant::now();
@@ -521,16 +535,21 @@ mod tests {
             !tracker.take_relook(&id, later(3600)),
             "the worker's episode"
         );
-        // What the worker leaves when it is done with the episode.
+        // What the worker leaves when it is done with the episode at t=175:
+        // the first look 5 s later.
         tracker.entries.send_modify(|entries| {
             let episode = entries.get_mut(&id).unwrap().episode.as_mut().unwrap();
             (episode.due, episode.relook) = (None, Some(later(180)));
         });
-        assert!(!tracker.take_relook(&id, later(179)));
-        assert!(tracker.take_relook(&id, later(180)));
-        assert!(!tracker.take_relook(&id, later(181)), "taken: one a minute");
-        assert!(!tracker.take_relook(&id, later(239)));
-        assert!(tracker.take_relook(&id, later(240)));
+        // Each look moves the next one on by 10, 20, 40 and then 60 s.
+        let mut at = 180;
+        for gap in [10, 20, 40, 60, 60, 60] {
+            assert!(!tracker.take_relook(&id, later(at - 1)), "before {at}");
+            assert!(tracker.take_relook(&id, later(at)), "at {at}");
+            assert!(!tracker.take_relook(&id, later(at + 1)), "taken at {at}");
+            at += gap;
+        }
+        assert_eq!(at, 430);
         assert!(!tracker.take_relook(&"p/other".parse().unwrap(), later(240)));
     }
 }

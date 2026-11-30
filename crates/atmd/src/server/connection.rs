@@ -40,7 +40,7 @@ use super::methods::{
 };
 use super::MAX_TUI_CLIENTS;
 use crate::discovery::{DiscoveryResult, DiscoveryService};
-use crate::registry::{RegistryHandle, SessionEvent};
+use crate::registry::{LiveModel, RegistryHandle, SessionEvent};
 
 /// Type alias for subscriber writer handle
 pub type SubscriberWriter<W = OwnedWriteHalf> = Arc<Mutex<BufWriter<W>>>;
@@ -168,6 +168,8 @@ pub struct ConnectionHandler<R = OwnedReadHalf, W = OwnedWriteHalf> {
     /// task; its dropped call is how it learns that nobody takes its answer.
     caller_gone: CancellationToken,
     disconnect_monitor: Option<AsyncFd<OwnedFd>>,
+    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+    local_peer: Option<Arc<crate::peer_directory::LocalPeer>>,
 
     /// Forwards registry events while subscribed
     forwarder: Option<Forwarder>,
@@ -177,6 +179,8 @@ pub struct ConnectionHandler<R = OwnedReadHalf, W = OwnedWriteHalf> {
     org: crate::org::OrgHandle,
     message_evidence: Option<crate::org::message_evidence::MessageEvidence>,
     message_history: Option<crate::org::message_history::MessageHistoryHandle>,
+    /// This connection's provider-error note worker, started on first use.
+    turn_stops: Option<crate::org::turn_stop::TurnStops>,
     watcher: Option<Forwarder>,
 }
 
@@ -203,6 +207,12 @@ impl ConnectionHandler {
     /// request draining. A duplicate registration must not clear the writer's
     /// readiness. EOF alone is only a write-half-close and must preserve replies.
     pub(crate) fn with_disconnect_monitor(mut self) -> std::io::Result<Self> {
+        #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+        {
+            self.local_peer =
+                crate::peer_directory::LocalPeer::capture(self.reader.get_ref().as_ref())
+                    .map(Arc::new);
+        }
         self.disconnect_monitor = Some(AsyncFd::with_interest(
             self.reader
                 .get_ref()
@@ -269,12 +279,15 @@ where
             peer_failed: CancellationToken::new(),
             caller_gone: CancellationToken::new(),
             disconnect_monitor: None,
+            #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+            local_peer: None,
             forwarder: None,
             methods,
             raw: crate::org::RawHandle::default(),
             org: crate::org::OrgHandle::disabled("organisation service not configured"),
             message_evidence: None,
             message_history: None,
+            turn_stops: None,
             watcher: None,
         }
     }
@@ -654,7 +667,11 @@ where
                 };
                 let methods = Arc::clone(&self.methods);
                 let caller_gone = self.caller_gone.clone();
-                let scope = ConnectionScope(self.scope.0.subscribe());
+                let scope = ConnectionScope(
+                    self.scope.0.subscribe(),
+                    #[cfg(all(target_os = "linux", feature = "peer-directory"))]
+                    self.local_peer.clone(),
+                );
                 requests.spawn(async move {
                     let result = tokio::select! {
                         biased;
@@ -1124,16 +1141,14 @@ where
         );
 
         let accounting = raw_event.accounting_usage();
-        // The first event is genuine activity; any following events are
-        // derived metadata. Suppressed primary events yield no batch.
+        // Only a translated primary event participates in activity/delivery.
+        // The adapter can also report a model-only observation.
         let mut events = raw_event.to_lifecycle_events().into_iter();
-        let lifecycle = match events.next() {
-            Some(le) => le,
-            None => {
-                debug!(event = %raw_event.event, "pi event suppressed by adapter");
-                return Ok(());
-            }
-        };
+        let lifecycle = events.next();
+        if lifecycle.is_none() && raw_event.live_model().zip(raw_event.pid).is_none() {
+            debug!(event = %raw_event.event, "pi event suppressed by adapter");
+            return Ok(());
+        }
 
         // Pi events identify their session via the extension-injected
         // `session_id` field. If absent (older pi-atm read a property pi
@@ -1153,6 +1168,9 @@ where
                 })?,
         };
 
+        let Some(lifecycle) = lifecycle else {
+            return self.observe_pi_model(session_id, &raw_event).await;
+        };
         let mut proof = self
             .apply_message_lifecycle(
                 session_id.clone(),
@@ -1178,6 +1196,8 @@ where
                 .map_err(|e| ConnectionError::RegistryError(e.to_string()))?;
         }
 
+        self.observe_pi_model(session_id.clone(), &raw_event)
+            .await?;
         if let Some(usage) = accounting {
             self.observe_task_usage(
                 &session_id,
@@ -1187,6 +1207,49 @@ where
                 &mut proof,
             )
             .await;
+        }
+        // A settled run tells its seat's manager when its last reply died on a
+        // provider error. Bounded and nonwaiting, like task accounting.
+        if let (Some(stop), Some(pane)) = (raw_event.turn_stop(), raw_event.tmux_pane.clone()) {
+            let harness = atm_core::Harness::Pi;
+            if self.org.status().is_ok()
+                && self
+                    .message_parent_proven(&session_id, Some(&pane), harness, &mut proof)
+                    .await
+            {
+                let error = match stop {
+                    atm_pi_adapter::translate::TurnStop::Completed => None,
+                    atm_pi_adapter::translate::TurnStop::Error(class) => Some(class),
+                };
+                self.turn_stops
+                    .get_or_insert_with(|| self.org.turn_stops())
+                    .observe(session_id, pane, error, chrono::Utc::now());
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_pi_model(
+        &mut self,
+        session_id: SessionId,
+        raw: &RawPiEvent,
+    ) -> Result<(), ConnectionError> {
+        if let Some(((id, provider, context_window, thinking), pid)) = raw.live_model().zip(raw.pid)
+        {
+            self.registry
+                .observe_live_model(
+                    session_id,
+                    atm_core::Harness::Pi,
+                    pid,
+                    LiveModel {
+                        id: id.into(),
+                        provider: provider.into(),
+                        context_window,
+                        thinking: thinking.into(),
+                    },
+                )
+                .await
+                .map_err(|e| ConnectionError::RegistryError(e.to_string()))?;
         }
         Ok(())
     }
@@ -1592,7 +1655,7 @@ async fn forward_events<W: AsyncWrite + Unpin>(
         let session_id = match &event {
             SessionEvent::Registered { session_id, .. }
             | SessionEvent::Removed { session_id, .. } => session_id,
-            SessionEvent::Updated { session } => &session.id,
+            SessionEvent::Updated { session, .. } => &session.id,
         };
         if filter.as_ref().is_some_and(|filter| filter != session_id) {
             continue;
@@ -1630,7 +1693,9 @@ pub async fn send_event<W: AsyncWrite + Unpin>(
             // Just acknowledge registration happened
             return Ok(());
         }
-        SessionEvent::Updated { session } => DaemonMessage::session_updated((**session).clone()),
+        SessionEvent::Updated { session, .. } => {
+            DaemonMessage::session_updated((**session).clone())
+        }
         SessionEvent::Removed { session_id, .. } => {
             DaemonMessage::session_removed(session_id.clone())
         }
@@ -2344,7 +2409,7 @@ mod tests {
             inputs += usize::from(data["event"] == "input");
             handler.handle_pi_event(data).await.unwrap();
             while let Ok(event) = updates.try_recv() {
-                if let SessionEvent::Updated { session } = event {
+                if let SessionEvent::Updated { session, .. } = event {
                     if session.status == SessionStatus::Idle
                         && before.is_some_and(|s| s != SessionStatus::Idle)
                     {
@@ -4548,7 +4613,7 @@ mod tests {
             &handler.peer_failed,
         ));
         let mut event = updated("stuck");
-        if let SessionEvent::Updated { session } = &mut event {
+        if let SessionEvent::Updated { session, .. } = &mut event {
             session.first_prompt = Some("x".repeat(4 * 1024 * 1024));
         }
         tx.send(event).unwrap();
@@ -4993,6 +5058,7 @@ mod tests {
             Model::Sonnet4,
         );
         SessionEvent::Updated {
+            sequence: 1,
             session: Box::new(SessionView::from_domain(&domain)),
         }
     }

@@ -12,6 +12,7 @@
     "size": "node scripts/check-size.mjs"
   },
   "devDependencies": {
+    "terser": "5.51.4",
     "typescript": "5.9.3",
     "vite": "7.3.8",
     "vitest": "4.1.12",

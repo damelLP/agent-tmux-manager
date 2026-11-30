@@ -107,6 +107,7 @@ def render_state(catalog, assets, mode, frame, draft, variant, columns, rows, se
                 lines[i] = line[:len(line) - len(line.lstrip())] + visible(folder).replace("\n", "\\n")
                 if styled is not None:
                     styled[i] = lines[i]
+    pi_draft_column = None
     if frame in MODALS:
         # Selection mutations retain all surrounding capture text. Claude trust
         # has actual selected captures; never substitute its negative wording.
@@ -123,6 +124,9 @@ def render_state(catalog, assets, mode, frame, draft, variant, columns, rows, se
         if slot is not None:
             start, end, prefix = slot
             inserted = wrap(prefix + visible(draft), columns)
+            if mode == "pi":
+                # The appended text includes authored spaces but no padding.
+                pi_draft_column = cell_width(inserted[-1])
             # Preserve SGR for an exact captured draft; only synthetic editor
             # substitutions lose styling.
             if [line.rstrip(" ") for line in lines[start:end]] != [line.rstrip(" ") for line in inserted]:
@@ -169,5 +173,17 @@ def render_state(catalog, assets, mode, frame, draft, variant, columns, rows, se
         lines += padding
         if styled is not None:
             styled += padding
+    cursor = None
+    if mode == "pi" and frame not in MODALS and frame != "shell":
+        # Synthetic: cursor per stock pi 1.5.2 renderer. As the stand-in only
+        # appends input, the cursor follows the last row of the draft. Leave
+        # it unproven on a synthetic row that lacks room for the cursor cell.
+        start, end, _ = editor_slot(lines, mode)
+        if start < end:
+            column = pi_draft_column
+            if column is None:
+                column = cell_width(lines[end - 1].rstrip(" "))
+            if column < columns:
+                cursor = (column, end - 1)
     return replace(result, columns=columns, rows=rows, lines=tuple(lines),
-                   styled_lines=tuple(styled) if styled is not None else None)
+                   styled_lines=tuple(styled) if styled is not None else None, cursor=cursor)

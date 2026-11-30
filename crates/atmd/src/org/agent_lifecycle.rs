@@ -28,24 +28,25 @@ use super::agent_flow::{
     start_view, started_session, submit_allowed, submit_step, ClearProgress, InputBlocker,
     KeyAction, ProcFacts, Ready, StartProgress, StartView, Step,
 };
+use super::agent_handover::{fail_save_request, open_save_requests, MemoryCheck};
 use super::agent_launch::{launch_command, LaunchCommand};
 use super::agent_project::PreparedAgent;
 use super::agent_screen::{agent_screen, AgentScreen, PaneBaseline};
 use super::agent_unreadable::{foreground_session, ForegroundSession, ScreenSample};
 use super::agents::{
     harness, matches_agent, AdoptResult, AgentError, AgentRuntime, ClearResult, DownResult,
-    UpResult,
 };
 use super::start_line::StartLineDisposition;
 use crate::control::reservation::{
-    ExpectedTag, PaneCapture, PaneId, PaneKey, Reservation, ReservationError,
+    ExpectedTag, InputProof, PaneCapture, PaneId, PaneKey, Reservation, ReservationError,
+    ReservedInput,
 };
 use crate::control::{service::ServiceError, SpawnContext};
 use crate::registry::{PaneSession, SessionEvent};
 use crate::server::methods::CallContext;
 use atm_core::harness_control::{ClearProof, ControlDialog, ControlScreen, SessionArrival};
 use atm_core::{Harness, SessionId, SessionStatus, SessionView};
-use atm_org::{Agent, AgentId, AgentStatus, OrgCommand};
+use atm_org::{Address, Agent, AgentId, AgentStatus, OrgCommand, OrgState};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -60,21 +61,37 @@ use tokio::{
 pub(super) type Effect = Arc<AtomicBool>;
 
 impl AgentRuntime {
+    async fn cancel_open_saves(
+        &self,
+        state: &OrgState,
+        id: &AgentId,
+        reason: &str,
+    ) -> Result<(), AgentError> {
+        for message in open_save_requests(state, &Address::Agent(id.clone())) {
+            self.org
+                .execute(fail_save_request(message.id, reason), chrono::Utc::now())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Take an agent down: kill its pane, or release it by removing the tag
     /// and leaving its program alone, then record Down.
     ///
     /// A pane that is positively gone already satisfies either. A pane that
     /// carries another tag is not this agent's any more: nothing is changed
     /// and the call refuses. No keys are sent and no end event is awaited.
-    /// `operation` is the method the kill is audited under.
+    /// A killing take-down fails open handover save requests before the kill,
+    /// even if the old pane is already gone. On release, the writer hook fails
+    /// them when recording Down. The kill is audited under `kill_method`.
     pub(super) async fn down(
         &self,
         r: &Reservation,
         id: &AgentId,
         reserved: Option<&PaneId>,
-        kill: bool,
+        kill_method: Option<&str>,
         effect: &Effect,
-        operation: &str,
+        saved: Option<(SavedSeat, broadcast::Receiver<SessionEvent>)>,
     ) -> Result<DownResult, AgentError> {
         let state = self.org.snapshot().await?;
         let agent = state
@@ -83,45 +100,115 @@ impl AgentRuntime {
         let done = DownResult {
             agent_id: id.clone(),
         };
-        if agent.status == AgentStatus::Down {
-            return Ok(done);
-        }
+        let already_down = agent.status == AgentStatus::Down;
         let pane = agent.pane.as_ref().map(PaneId::parse).transpose()?;
-        if pane.as_ref() != reserved {
+        if !already_down && pane.as_ref() != reserved {
             return Err(AgentError::Conflict(format!(
                 "agent {id} changed its pane while this call waited; try again"
             )));
         }
-        let mut reason = String::from("taken down");
-        if let Some(pane) = &pane {
-            match r.inspect(pane).await? {
-                None => reason = format!("taken down; {pane} was already gone"),
+        let fence = if let Some((target, rows)) = saved {
+            if !target.matches(agent) {
+                return Err(target.changed());
+            }
+            let live = self.pane_sessions(&target.pane).await?;
+            let views: Vec<_> = live.iter().map(|r| r.view.clone()).collect();
+            let harness = harness(&state, agent, &views);
+            if target.pinned_row(&live, harness)?.status != SessionStatus::Idle {
+                return Err(target.worked());
+            }
+            let fence = Arc::new(SavedClearFence {
+                target,
+                rows: Mutex::new(Ok(rows)),
+            });
+            fence.check(harness)?;
+            Some((fence, harness))
+        } else {
+            None
+        };
+        drop(state);
+        let found = match &pane {
+            Some(pane) => match r.inspect(pane).await? {
                 Some(found) if found.local_agent_tag.as_deref() != Some(&id.to_string()) => {
                     return Err(AgentError::Refused(format!(
                         "{pane} is no longer tagged for agent {id} (found {}); nothing was changed",
                         found.local_agent_tag.as_deref().unwrap_or("no tag")
                     )));
                 }
-                Some(_) => {
+                found => found,
+            },
+            None => None,
+        };
+        if let Some((fence, _)) = &fence {
+            if found.is_none() {
+                return Err(fence.target.changed());
+            }
+        }
+        if let Some(operation) = kill_method {
+            // Read after the pane check, and commit before the kill. Delivery
+            // cannot type into this agent while the reservation is held.
+            let reason = if operation == "agent.respawn" {
+                "superseded: the seat was respawned"
+            } else {
+                "superseded: the seat was taken down"
+            };
+            self.cancel_open_saves(&self.org.snapshot().await?, id, reason)
+                .await?;
+        }
+        if already_down {
+            return Ok(done);
+        }
+        let mut reason = String::from("taken down");
+        if let Some(pane) = &pane {
+            match found {
+                None => reason = format!("taken down; {pane} was already gone"),
+                Some(found) => {
+                    if kill_method.is_none() {
+                        // Persist denial before untagging. A cancelled or uncertain
+                        // release may leave a blocked pane, never an Owner fallback.
+                        let server = self.release_server(pane, found.pane_root_pid()).await;
+                        self.org
+                            .execute(
+                                OrgCommand::ReleasePane {
+                                    agent_id: id.clone(),
+                                    pane: pane.to_string(),
+                                    server,
+                                },
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                    }
                     // Set before the call: work that is stopped while the
                     // call is outstanding may have changed the pane.
                     effect.store(true, Ordering::SeqCst);
-                    let done = if kill {
+                    let done = if let Some(operation) = kill_method {
                         let action = serde_json::json!({
                             "method": operation,
                             "agent": id.to_string(),
                         });
-                        r.kill(pane, id.clone(), action, chrono::Utc::now()).await
+                        let proof = fence.as_ref().map(|(fence, harness)| {
+                            let (f, harness) = (fence.clone(), *harness);
+                            let check: Box<dyn FnOnce() -> bool + Send> =
+                                Box::new(move || f.permits(harness));
+                            (fence.memory_proof(), check)
+                        });
+                        r.kill_proven(pane, id.clone(), action, chrono::Utc::now(), proof)
+                            .await
                     } else {
                         r.untag(pane, id.clone()).await
                     };
                     match changed(effect, done) {
                         // It went away after the inspection: what a down wants.
-                        Err(ReservationError::PaneGone { .. }) => {
+                        Err(ReservationError::PaneGone { .. }) if fence.is_none() => {
                             reason = format!("taken down; {pane} was already gone");
                         }
-                        Err(error) => return Err(error.into()),
-                        Ok(()) if kill => {
+                        Err(error) => {
+                            return Err(fence
+                                .as_ref()
+                                .and_then(|(f, _)| f.stale())
+                                .unwrap_or_else(|| error.into()))
+                        }
+                        Ok(()) if kill_method.is_some() => {
                             if r.inspect(pane).await?.is_some() {
                                 return Err(AgentError::Internal(format!(
                                     "{pane} is still there after it was killed"
@@ -453,6 +540,20 @@ impl AgentRuntime {
         } else {
             cursor
         };
+        // The binding is durable before the mark can be cleared. A lost or
+        // mismatched observation leaves the existing denial in place.
+        if let Some(Some(server)) = state.released_panes().get(pane.as_str()) {
+            if self.release_server(pane, found.pane_root_pid()).await == Some(*server) {
+                let proof = atm_org::PaneRebind {
+                    agent_id: id.clone(),
+                    pane: pane.to_string(),
+                    server: *server,
+                };
+                self.org
+                    .execute(OrgCommand::VerifyPaneRebind(proof), chrono::Utc::now())
+                    .await?;
+            }
+        }
         // Only now is the agent recorded on this pane: a baseline is never
         // kept for a pane the organisation does not give the agent.
         if let Some(baseline) = baseline {
@@ -643,7 +744,7 @@ pub(super) fn deadline_answer(
     }
 }
 
-fn waiting_for(waiting: &Waiting, reason: impl Into<String>) {
+pub(super) fn waiting_for(waiting: &Waiting, reason: impl Into<String>) {
     if let Ok(mut waiting) = waiting.lock() {
         waiting.reason = Some(reason.into());
     }
@@ -715,11 +816,13 @@ fn input_error(
 
 /// Identity of the editor whose session saved. A handover must not follow a
 /// later pane or a newer binding when it takes the clear reservation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct SavedSeat {
     pub agent: AgentId,
     pub pane: PaneId,
     pub session: SessionId,
+    pub memory: MemoryCheck,
+    pub action: &'static str,
 }
 
 impl SavedSeat {
@@ -741,16 +844,37 @@ impl SavedSeat {
         clear_refused(&self.agent, &self.pane, reason)
     }
 
+    /// The saved session was seen at work after its save (its owner typed,
+    /// or mail was delivered): its memory file is no longer its state.
+    pub(super) fn worked(&self) -> AgentError {
+        AgentError::Refused(format!(
+            "superseded: the session worked after it saved; nothing was {}",
+            self.action
+        ))
+    }
+
+    /// Registry events were lost, so nothing shows that it did not work.
+    pub(super) fn unproven(&self) -> AgentError {
+        AgentError::Refused(format!(
+            "superseded: could not confirm the seat stayed idle after its save; nothing was {}",
+            self.action
+        ))
+    }
+
+    /// One registry event after the save; `true` for an update of the saved
+    /// session, which must still be idle on its pane.
     pub(super) fn row_wake(&self, event: &SessionEvent) -> Result<bool, AgentError> {
         match event {
             SessionEvent::Removed { session_id, .. } if *session_id == self.session => {
                 Err(self.changed())
             }
-            SessionEvent::Updated { session } if session.id == self.session => {
-                if session.tmux_pane.as_deref() == Some(self.pane.as_str()) {
-                    Ok(true)
-                } else {
+            SessionEvent::Updated { session, .. } if session.id == self.session => {
+                if session.tmux_pane.as_deref() != Some(self.pane.as_str()) {
                     Err(self.changed())
+                } else if session.status != SessionStatus::Idle {
+                    Err(self.worked())
+                } else {
+                    Ok(true)
                 }
             }
             _ => Ok(false),
@@ -780,45 +904,74 @@ impl SavedSeat {
     }
 }
 
-/// Keep registry evidence through both reserved input guards. The control
-/// actor already checks the pane and its agent tag on the fresh capture;
-/// this nonblocking check covers session changes since the registry reads.
+/// Keep registry evidence from the save through the preflight and both
+/// reserved input guards. The control actor already checks the pane and its
+/// agent tag on the fresh capture; this nonblocking check covers what the
+/// registry reported since the handover's job last read it: a changed
+/// session, and work in the saved one. The receiver is the job's, taken
+/// before the job's own last read, so no event falls between the two.
 struct SavedClearFence {
     target: SavedSeat,
-    // None latches an invalidation so a guard refusal cannot become a retry.
-    rows: Mutex<Option<broadcast::Receiver<SessionEvent>>>,
+    // An error latches the invalidation so a guard refusal cannot become a
+    // retry, and says why.
+    rows: Mutex<Result<broadcast::Receiver<SessionEvent>, String>>,
 }
 
 impl SavedClearFence {
-    fn permits(&self, harness: Harness) -> bool {
-        let Ok(mut slot) = self.rows.try_lock() else {
-            return false;
+    /// Every event so far leaves the saved seat as it saved.
+    fn check(&self, harness: Harness) -> Result<(), AgentError> {
+        let mut slot = self.rows.try_lock().map_err(|_| self.target.unproven())?;
+        let rows = match slot.as_mut() {
+            Ok(rows) => rows,
+            Err(reason) => return Err(AgentError::Refused(reason.clone())),
         };
-        let valid = slot.as_mut().is_some_and(|rows| {
-            for _ in 0..=rows.len() {
-                match rows.try_recv() {
-                    Ok(event) => {
-                        if self.target.row_wake(&event).is_err()
-                            || matches!(event, SessionEvent::Updated { session }
-                                if session.id != self.target.session && self.target.candidate(&session, harness))
-                        {
-                            return false;
-                        }
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => return true,
-                    Err(_) => return false, // lost evidence cannot authorize input
-                }
+        let mut lost = None;
+        for _ in 0..=rows.len() {
+            lost = match rows.try_recv() {
+                Ok(event) => self.target.row_wake(&event).err().or_else(|| {
+                    matches!(&event, SessionEvent::Updated { session, .. }
+                        if session.id != self.target.session && self.target.candidate(session, harness))
+                    .then(|| self.target.changed())
+                }),
+                Err(broadcast::error::TryRecvError::Empty) => return Ok(()),
+                // Lost evidence cannot authorize input.
+                Err(_) => Some(self.target.unproven()),
+            };
+            if lost.is_some() {
+                break;
             }
-            rows.is_empty()
-        });
-        if !valid {
-            *slot = None;
         }
-        valid
+        // Still not read to its end: more is arriving than this may wait for.
+        let error = lost.unwrap_or_else(|| self.target.unproven());
+        *slot = Err(error.to_string());
+        Err(error)
     }
 
-    fn invalidated(&self) -> bool {
-        self.rows.try_lock().map_or(true, |slot| slot.is_none())
+    fn permits(&self, harness: Harness) -> bool {
+        self.check(harness).is_ok()
+    }
+
+    /// Recheck the sampled file inside the reserved input action, where a
+    /// changed file is terminal just like a changed seat.
+    fn memory_proof(self: &Arc<Self>) -> InputProof {
+        let fence = self.clone();
+        Box::pin(async move {
+            let Err(error) = (fence.target.memory)().await else {
+                return true;
+            };
+            if let Ok(mut rows) = fence.rows.try_lock() {
+                *rows = Err(error.to_string());
+            }
+            false
+        })
+    }
+
+    /// Why a guard refused for good, if one did.
+    fn stale(&self) -> Option<AgentError> {
+        match self.rows.try_lock() {
+            Ok(slot) => slot.as_ref().err().cloned().map(AgentError::Refused),
+            Err(_) => Some(self.target.unproven()),
+        }
     }
 }
 
@@ -837,6 +990,14 @@ pub(super) struct ClearOutcome {
     /// This operation's committed binding (or unbound editor) fence.
     pub ready_seq: Option<u64>,
     pub start_line: StartLineDisposition,
+}
+
+/// Plain launches retain FIFO order. For clears and saved replacements,
+/// history must see the line before an older job can act on Ready, even on replay.
+enum ReadyLine {
+    PlainLaunch,
+    Clear,
+    Resume(usize),
 }
 
 struct ClearSetup {
@@ -861,6 +1022,46 @@ fn clear_refused(id: &AgentId, pane: &PaneId, reason: &str) -> AgentError {
 }
 
 impl AgentRuntime {
+    async fn record_ready(
+        &self,
+        id: &AgentId,
+        ready: Ready,
+        line: ReadyLine,
+    ) -> Result<ClearOutcome, AgentError> {
+        let session_id = match ready {
+            Ready::Session(s) => Some(s),
+            Ready::Editor => None,
+        };
+        let command = match session_id.clone() {
+            Some(session_id) => OrgCommand::SessionBound {
+                agent_id: id.clone(),
+                session_id,
+            },
+            None => OrgCommand::EditorReady {
+                agent_id: id.clone(),
+            },
+        };
+        let queue = |cols| self.queue_start_line(id, session_id.as_ref(), cols);
+        let before = match line {
+            ReadyLine::Resume(cols) => Some(queue(Some(cols)).await),
+            ReadyLine::Clear => Some(queue(None).await),
+            ReadyLine::PlainLaunch => None,
+        };
+        let ready = self.org.execute(command, chrono::Utc::now()).await?;
+        let start_line = match before {
+            Some(line) => line,
+            None => queue(None).await,
+        };
+        Ok(ClearOutcome {
+            result: ClearResult {
+                agent_id: id.clone(),
+                session_id,
+            },
+            ready_seq: ready.first().map(|e| e.seq),
+            start_line,
+        })
+    }
+
     /// Clear an agent's conversation with its harness's own command, and
     /// report the agent Ready again only on the proof the harness's policy
     /// names: a new session and then a safe editor, or a fresh safe editor
@@ -882,18 +1083,22 @@ impl AgentRuntime {
         id: &AgentId,
         reserved: Option<&PaneId>,
         waiting: &Waiting,
-        saved: Option<&SavedSeat>,
+        saved: Option<(&SavedSeat, broadcast::Receiver<SessionEvent>)>,
         retry_before: Option<Instant>,
     ) -> Result<ClearAttempt, AgentError> {
         // Subscribe before the preflight reads the rows. Retrying a read-only
         // preflight must not leave any live operation with input authority.
         let mut events = self.registry.subscribe();
-        let fence = saved.map(|target| {
-            Arc::new(SavedClearFence {
-                target: target.clone(),
-                rows: Mutex::new(Some(events.resubscribe())),
-            })
-        });
+        let (saved, fence) = match saved {
+            Some((target, rows)) => {
+                let fence = SavedClearFence {
+                    target: target.clone(),
+                    rows: Mutex::new(Ok(rows)),
+                };
+                (Some(target), Some(Arc::new(fence)))
+            }
+            None => (None, None),
+        };
         let preflight = self.clear_preflight(r, id, reserved, saved);
         let plan = match retry_before {
             Some(at) => match timeout_at(at, preflight).await {
@@ -903,7 +1108,15 @@ impl AgentRuntime {
             None => preflight.await?,
         };
         let plan = match plan {
-            ClearPreflight::Ready(plan) => plan,
+            ClearPreflight::Ready(plan) => {
+                // An idle row now is not an idle row since the save: ask
+                // everything the registry said in between, before any write.
+                if let Some(fence) = &fence {
+                    (fence.target.memory)().await?;
+                    fence.check(plan.harness)?;
+                }
+                plan
+            }
             ClearPreflight::Blocked(reason) => return Ok(ClearAttempt::Blocked(reason)),
             ClearPreflight::Noop => {
                 return Ok(ClearAttempt::Cleared(ClearOutcome {
@@ -1038,6 +1251,10 @@ impl AgentRuntime {
                 InputBlocker::Temporary(reason)
             });
         }
+        // The harness can show a safe editor and still be no place for a clear.
+        if let Some(reason) = screen.clear_veto(&capture, &baseline) {
+            return refused(InputBlocker::Temporary(reason));
+        }
         if !registry_idle {
             return Ok(ClearPreflight::Blocked("the session is not idle"));
         }
@@ -1094,11 +1311,21 @@ impl AgentRuntime {
                 let safe = safe_to_paste(screen, capture, &baseline, &tag);
                 check.is_none_or(|fence| fence.permits(harness)) && safe
             };
+            let proof = fence.as_ref().map(SavedClearFence::memory_proof);
             let pasted = r
-                .paste_guarded(&pane, id.clone(), command.to_owned(), format, guard)
+                .input_guarded(
+                    &pane,
+                    id.clone(),
+                    ReservedInput::Paste(command.to_owned()),
+                    format,
+                    guard,
+                    proof,
+                )
                 .await;
-            if let Some(fence) = fence.as_ref().filter(|fence| fence.invalidated()) {
-                return Err(fence.target.changed());
+            if let Some(stale) = fence.as_ref().and_then(|fence| fence.stale()) {
+                // The Clear is on record, so this ends Stuck: say why.
+                waiting_for(waiting, format!("the clear command was not typed: {stale}"));
+                return Err(stale);
             }
             match pasted {
                 Ok(()) => break,
@@ -1151,9 +1378,24 @@ impl AgentRuntime {
                     );
                     #[cfg(test)]
                     self.progress("clear_submitting", Some(id.clone()));
-                    let entered = r.keys_guarded(&pane, id.clone(), key, format, guard).await;
-                    if fence.as_ref().is_some_and(|fence| fence.invalidated()) {
-                        return Err(not_submitted());
+                    let proof = fence.as_ref().map(SavedClearFence::memory_proof);
+                    let entered = r
+                        .input_guarded(
+                            &pane,
+                            id.clone(),
+                            ReservedInput::Key(key),
+                            format,
+                            guard,
+                            proof,
+                        )
+                        .await;
+                    if let Some(stale) = fence.as_ref().and_then(|fence| fence.stale()) {
+                        return Err(stopped(
+                            waiting,
+                            id,
+                            "clear",
+                            format!("the clear command was typed and not submitted: {stale}"),
+                        ));
                     }
                     match entered {
                         Ok(()) => break,
@@ -1202,36 +1444,15 @@ impl AgentRuntime {
             let control = screen.control(&capture, &baseline);
             match decide_clear(policy, &control, &progress, session.as_ref()) {
                 Step::Ready(ready) => {
-                    let session_id = match ready {
-                        Ready::Session(session) => Some(session),
-                        Ready::Editor => None,
+                    let line = if fence.is_some() {
+                        ReadyLine::Resume(capture.inspection.pane.width.into())
+                    } else {
+                        ReadyLine::Clear
                     };
-                    let command = match session_id.clone() {
-                        Some(session_id) => OrgCommand::SessionBound {
-                            agent_id: id.clone(),
-                            session_id,
-                        },
-                        None => OrgCommand::EditorReady {
-                            agent_id: id.clone(),
-                        },
-                    };
-                    // History must see the start line before it can let an
-                    // older job act on this Ready, even across replay.
-                    let resume_cols = fence
-                        .as_ref()
-                        .map(|_| usize::from(capture.inspection.pane.width));
-                    let start_line = self
-                        .queue_start_line(id, session_id.as_ref(), resume_cols)
-                        .await;
-                    let ready = self.org.execute(command, chrono::Utc::now()).await?;
-                    return Ok(ClearAttempt::Cleared(ClearOutcome {
-                        result: ClearResult {
-                            agent_id: id.clone(),
-                            session_id,
-                        },
-                        ready_seq: ready.first().map(|event| event.seq),
-                        start_line,
-                    }));
+                    return self
+                        .record_ready(id, ready, line)
+                        .await
+                        .map(ClearAttempt::Cleared);
                 }
                 Step::Key { key, expect, .. } => {
                     let (baseline, tag) = (baseline.clone(), tag.clone());
@@ -1315,7 +1536,7 @@ impl AgentRuntime {
         self.settle_up(id, waiting).await
     }
 
-    async fn settle(
+    pub(super) async fn settle(
         &self,
         id: &AgentId,
         waiting: &Waiting,
@@ -1401,9 +1622,9 @@ pub(super) struct Launch {
 
 /// What a respawn replaces before it starts the agent again: the pane the
 /// agent was reserved with, if it had one, and the flag its kill sets.
-#[derive(Debug)]
 pub(super) struct Replace {
     pub reserved: Option<PaneId>,
+    pub saved: Option<(SavedSeat, broadcast::Receiver<SessionEvent>)>,
     pub effect: Effect,
 }
 
@@ -1516,7 +1737,8 @@ impl AgentRuntime {
         launch: Launch,
         replace: Option<Replace>,
         waiting: &Waiting,
-    ) -> Result<UpResult, AgentError> {
+    ) -> Result<(String, ClearOutcome), AgentError> {
+        let resume = replace.as_ref().is_some_and(|r| r.saved.is_some());
         let Launch {
             prepared,
             command,
@@ -1563,11 +1785,25 @@ impl AgentRuntime {
         }
         let begin = match replace {
             // The organisation refuses an agent that is already up.
-            None => OrgCommand::Up {
-                agent_id: id.clone(),
-                role: prepared.role.clone(),
-            },
-            Some(Replace { reserved, effect }) => {
+            None => {
+                let state = self.org.snapshot().await?;
+                if state
+                    .agent(&id)
+                    .is_some_and(|a| a.status == AgentStatus::Down)
+                {
+                    self.cancel_open_saves(&state, &id, "superseded: the seat was started again")
+                        .await?;
+                }
+                OrgCommand::Up {
+                    agent_id: id.clone(),
+                    role: prepared.role.clone(),
+                }
+            }
+            Some(Replace {
+                reserved,
+                effect,
+                saved,
+            }) => {
                 // Checked before the kill: afterwards there would be no pane
                 // to split.
                 if reserved.as_ref() == Some(&target) {
@@ -1575,8 +1811,15 @@ impl AgentRuntime {
                         "the pane to split, {target}, is the agent's own pane, which a respawn kills; run it from another pane"
                     )));
                 }
-                self.down(r, &id, reserved.as_ref(), true, &effect, "agent.respawn")
-                    .await?;
+                self.down(
+                    r,
+                    &id,
+                    reserved.as_ref(),
+                    Some("agent.respawn"),
+                    &effect,
+                    saved,
+                )
+                .await?;
                 // Again, now that time has passed in the kill.
                 if let Some(reason) = placement().await? {
                     self.notify_owner(format!(
@@ -1801,27 +2044,12 @@ impl AgentRuntime {
                 session.as_ref(),
             ) {
                 Step::Ready(ready) => {
-                    let session_id = match ready {
-                        Ready::Session(session_id) => Some(session_id),
-                        Ready::Editor => None,
+                    let line = if resume {
+                        ReadyLine::Resume(capture.inspection.pane.width.into())
+                    } else {
+                        ReadyLine::PlainLaunch
                     };
-                    let command = match session_id.clone() {
-                        Some(session_id) => OrgCommand::SessionBound {
-                            agent_id: id.clone(),
-                            session_id,
-                        },
-                        None => OrgCommand::EditorReady {
-                            agent_id: id.clone(),
-                        },
-                    };
-                    self.org.execute(command, chrono::Utc::now()).await?;
-                    self.queue_start_line(&id, session_id.as_ref(), None).await;
-                    return Ok(UpResult {
-                        agent_id: id,
-                        pane: pane.to_string(),
-                        state: AgentStatus::Ready,
-                        warning: None,
-                    });
+                    return Ok((pane.to_string(), self.record_ready(&id, ready, line).await?));
                 }
                 Step::Wait(reason) => {
                     waiting_for(waiting, reason);

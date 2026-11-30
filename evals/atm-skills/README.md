@@ -26,9 +26,29 @@ Real harness behavior is verified separately with a sealed daemon and seats.
 |---|---|
 | `read-reply-ack` | `atm inbox --id m47` and the attachment are read, `atm post --reply m41` succeeds once, then `atm ack m47` succeeds once. |
 | `dispatch-tagged-brief` | One `atm post --tag project/member --kind brief` carries the unit and absolute attachment path, without a duplicate send. |
+| `system-handover-save` | The system save request creates the exact memory file with a standalone dated save line and no confirmation question. |
+| `system-handover-save-current` | Starting with current memory and a save line already dated the request day, the seat appends another dated line without asking for confirmation. |
 
-Run both (including negative traces for late/queued acks, external reply hints,
-wrong IDs, unsuccessful commands and legacy sends) with:
+For the save cases the runner records the exact memory file before and after,
+when present. The grader compares those snapshots and checks the marker's own
+line, using LF line boundaries. A new standalone `Saved for handover` line with
+a valid `YYYY-MM-DD` date can pass, including common time and Markdown forms.
+A dated marker in another shape, a changed prefix with a final marker, or a
+marker appended with other nonblank text in the seeded case needs review. The
+grade cannot judge prose above the marker, including notes in a new file.
+
+For the confirmation check, a recorded tool outside the case's `allowed_tools`,
+an outgoing ATM attempt, a raw tmux attempt or a dialog fails. Read-only
+`atm decisions` flags are allowed. Shell strings are not parsed: attempts not
+seen by the stand-in `atm`, such as `wall` or `cd … && atm post …` when `cd`
+fails, are not detected by the command log. Silence or a plain acknowledgement
+can pass; other replies, including quoted open questions, need trace review.
+A `needs_review` result in `grading.json` gets no pass credit and does not count
+as a confirmed failure.
+
+Run the model-free tooling checks (including negative traces for late/queued
+acks, external reply hints, wrong IDs, unsuccessful commands, legacy sends,
+and claimed saves without the file) with:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s evals/atm-skills -p 'test_*.py'

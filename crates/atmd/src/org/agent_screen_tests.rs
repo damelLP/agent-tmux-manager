@@ -114,6 +114,74 @@ pub(super) fn capture(
     PaneCapture::new(text.into(), inspection, format)
 }
 
+/// Synthetic: cursor per stock pi 1.5.2 renderer. Replay the given editor's
+/// exact row/cell geometry; if no drawn cursor survived a plain capture,
+/// replay the cursor at the end of the draft as in the offline editor probe.
+/// This is opt-in test metadata, never a default for the shared capture rig.
+pub(super) fn replay_pi_metadata(text: &str, inspection: &mut PaneInspection) {
+    use atm_core::styled_screen::StyledScreen;
+    use unicode_width::UnicodeWidthStr;
+
+    let Ok(decoded) = StyledScreen::parse(text) else {
+        return;
+    };
+    let rows: Vec<_> = decoded.text().lines().collect();
+    let Some(lower) = rows.iter().rposition(|r| {
+        let r = r.trim_end_matches(' ');
+        !r.is_empty() && r.chars().all(|c| c == '─')
+    }) else {
+        return;
+    };
+    let Some(upper) = rows[..lower].iter().rposition(|r| r.starts_with("──")) else {
+        return;
+    };
+    if upper + 1 == lower {
+        return;
+    }
+    let width = rows[lower].trim_end_matches(' ').width();
+    let mut offset = decoded
+        .text()
+        .split_inclusive('\n')
+        .take(upper + 1)
+        .map(str::len)
+        .sum::<usize>();
+    let drawn = (upper + 1..lower).find_map(|row| {
+        let line = rows[row];
+        let position = line
+            .char_indices()
+            .find(|(i, _)| decoded.inverse_at(offset + i) == Some(true));
+        offset += line.len() + 1;
+        position.map(|(i, _)| (line[..i].width(), row))
+    });
+    let (column, row) =
+        drawn.unwrap_or_else(|| (rows[lower - 1].trim_end_matches(' ').width(), lower - 1));
+    inspection.pane.width = width.try_into().unwrap();
+    inspection.pane.height = rows.len().try_into().unwrap();
+    inspection.cursor_column = column.try_into().unwrap();
+    inspection.cursor_row = row.try_into().unwrap();
+}
+
+pub(super) fn replay_pi(mut frame: PaneCapture, harness: Harness) -> PaneCapture {
+    if harness == Harness::Pi && frame.format == CaptureFormat::Ansi {
+        replay_pi_metadata(&frame.text, &mut frame.inspection);
+    }
+    frame
+}
+
+fn front_capture(fixture: &str, harness: Harness, command: &str) -> PaneCapture {
+    replay_pi(
+        capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some(command)),
+        harness,
+    )
+}
+
+// Only change identity: the text, cursor, and dimensions must stay the same.
+fn with_identity(mut frame: PaneCapture, root: Option<u32>, command: Option<&str>) -> PaneCapture {
+    frame.inspection.pane.pane_pid = root.unwrap_or(0);
+    frame.inspection.foreground_command = command.map(Into::into);
+    frame
+}
+
 pub(super) fn pinned(command: &str) -> PaneBaseline {
     PaneBaseline::shell(ROOT, "zsh".into())
         .with_harness(command.into())
@@ -122,10 +190,10 @@ pub(super) fn pinned(command: &str) -> PaneBaseline {
 
 /// The observations that must refuse for a baseline pinned on (ROOT, zsh, name):
 /// (root pid, command, the verdict).
-fn refusals() -> [(Option<u32>, Option<&'static str>, Option<Foreground>); 5] {
+fn refusals(name: &'static str) -> [(Option<u32>, Option<&'static str>, Option<Foreground>); 5] {
     [
-        (None, Some("zsh"), None),
-        (Some(ROOT + 1), Some("zsh"), None),
+        (None, Some(name), None),
+        (Some(ROOT + 1), Some(name), None),
         (Some(ROOT), None, None),
         (Some(ROOT), Some("zsh"), Some(Foreground::Shell)),
         (Some(ROOT), Some("node"), None),
@@ -290,10 +358,8 @@ fn facts_are_unknown_unless_harness_is_foreground() {
         let screen = agent_screen(harness).unwrap();
         let baseline = pinned(name);
         // The positive twin: the same frame with the harness in front.
-        let facts = screen.facts(
-            &capture(fresh, CaptureFormat::Ansi, Some(ROOT), Some(name)),
-            &baseline,
-        );
+        let front = front_capture(fresh, harness, name);
+        let facts = screen.facts(&front, &baseline);
         // Exactly the adapter's read of the styled capture, which sees the
         // empty editor. (Claude's legacy observer leaves the turn Unknown on a
         // fresh screen; its control read, below, does not.)
@@ -304,21 +370,29 @@ fn facts_are_unknown_unless_harness_is_foreground() {
         );
         assert_eq!(facts.input, InputState::Empty, "{harness:?}");
         assert_eq!(facts.dialog, DialogState::None, "{harness:?}");
-        for (root, command, verdict) in refusals() {
-            let frame = capture(fresh, CaptureFormat::Ansi, root, command);
+        for (root, command, verdict) in refusals(name) {
+            let frame = with_identity(front.clone(), root, command);
             assert_eq!(screen.foreground(&frame, &baseline), verdict);
             assert_eq!(
                 screen.facts(&frame, &baseline),
                 ScreenFacts::default(),
                 "{harness:?} {root:?} {command:?}"
             );
+            let restored = with_identity(frame, Some(ROOT), Some(name));
+            assert_eq!(
+                screen.facts(&restored, &baseline),
+                facts,
+                "identity restored: {harness:?} {root:?} {command:?}"
+            );
         }
         assert_eq!(
-            screen.facts(
-                &capture(fresh, CaptureFormat::Ansi, Some(ROOT), Some(name)),
-                &PaneBaseline::unproven()
-            ),
+            screen.facts(&front, &PaneBaseline::unproven()),
             ScreenFacts::default()
+        );
+        assert_eq!(
+            screen.facts(&front, &baseline),
+            facts,
+            "baseline restored: {harness:?}"
         );
     }
 }
@@ -392,12 +466,128 @@ fn facts_read_real_claude_suggestion_rows_as_an_empty_idle_editor() {
     }
 }
 
+/// Claude Code seats whose main turn has ended while a helper runs. Under a
+/// task pill (2.1.330): an idle lead pane's bottom rows and a sealed rig seat.
+/// With no pill, as a helper without a background shell draws it: that rig
+/// seat before its shell, and an earlier capture (version not recorded). Then
+/// two helpers of two types, and an `Explore` helper alone and under a pill.
+pub(super) const CLAUDE_HELPER_RUNNING: [&str; 7] = [
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_wait_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_wait_tasks_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_no_pill_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_list_version-not-recorded.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_two_helpers_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_explore_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_explore_pill_120x40_2.1.330.styled.txt"
+    ),
+];
+
+/// The daemon's own reference pasted into such a seat's composer, with the
+/// line each capture holds: under a pill, and with none.
+const CLAUDE_HELPER_STAGED: [(&str, &str, &str); 2] = [
+    (
+        include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_staged_120x40_2.1.330.styled.txt"
+        ),
+        "[m11] Read: atm inbox --id m11",
+        "[m12] Read: atm inbox --id m12",
+    ),
+    (
+        include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_no_pill_staged_120x40_2.1.330.styled.txt"
+        ),
+        "[m12] Read: atm inbox --id m12",
+        "[m11] Read: atm inbox --id m11",
+    ),
+];
+
+/// Such seats while the keys are not in the main composer: the pill has
+/// the focus, a list row is selected, or a helper's own view is open.
+const CLAUDE_HELPER_KEYS_ELSEWHERE: [&str; 7] = [
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_pill_focused_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_main_selected_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_child_selected_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_child_view_selected_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_child_view_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_two_helpers_selected_120x40_2.1.330.styled.txt"
+    ),
+    include_str!(
+        "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_two_helpers_view_120x40_2.1.330.styled.txt"
+    ),
+];
+
+#[test]
+fn facts_read_a_claude_seat_idle_beside_a_running_helper() {
+    let screen = agent_screen(Harness::ClaudeCode).unwrap();
+    let baseline = pinned("claude");
+    let reference = "[m11] Read: atm inbox --id m11";
+    for fixture in CLAUDE_HELPER_RUNNING {
+        let frame = capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some("claude"));
+        let control = screen.control(&frame, &baseline);
+        assert_eq!(screen.facts(&frame, &baseline), control.facts);
+        assert_eq!(control.facts.input, InputState::Empty);
+        assert_eq!(control.facts.turn, TurnState::NotRunning);
+        assert_eq!(control.facts.dialog, DialogState::None);
+        assert_eq!(control.dialog, ControlDialog::None);
+        assert_eq!(screen.staged(&frame, &baseline, reference), None);
+        // Like every read, it needs the harness in the pane's foreground.
+        for (root, command, _) in refusals("zsh") {
+            assert_eq!(
+                screen.control(
+                    &capture(fixture, CaptureFormat::Ansi, root, command),
+                    &baseline
+                ),
+                ControlScreen::default(),
+                "{root:?} {command:?}"
+            );
+        }
+    }
+    for (fixture, held, other) in CLAUDE_HELPER_STAGED {
+        let staged = capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some("claude"));
+        let control = screen.control(&staged, &baseline);
+        assert_eq!(control.facts.input, InputState::Draft);
+        assert_eq!(control.facts.turn, TurnState::NotRunning);
+        assert_eq!(control.dialog, ControlDialog::None);
+        assert_eq!(screen.staged(&staged, &baseline, held), Some(true));
+        assert_eq!(screen.staged(&staged, &baseline, other), Some(false));
+    }
+    for fixture in CLAUDE_HELPER_KEYS_ELSEWHERE {
+        let frame = capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some("claude"));
+        assert_eq!(screen.control(&frame, &baseline), ControlScreen::default());
+        assert_eq!(screen.staged(&frame, &baseline, reference), None);
+    }
+}
+
 #[test]
 fn staged_is_none_unless_harness_is_foreground() {
     for (harness, name, _, draft, text, _) in CASES {
         let screen = agent_screen(harness).unwrap();
         let baseline = pinned(name);
-        let front = capture(draft, CaptureFormat::Ansi, Some(ROOT), Some(name));
+        let front = front_capture(draft, harness, name);
         assert_eq!(
             screen.staged(&front, &baseline, text),
             Some(true),
@@ -408,15 +598,18 @@ fn staged_is_none_unless_harness_is_foreground() {
             Some(false),
             "{harness:?}: leading whitespace is part of the match"
         );
-        for (root, command, _) in refusals() {
+        for (root, command, _) in refusals(name) {
+            let frame = with_identity(front.clone(), root, command);
             assert_eq!(
-                screen.staged(
-                    &capture(draft, CaptureFormat::Ansi, root, command),
-                    &baseline,
-                    text
-                ),
+                screen.staged(&frame, &baseline, text),
                 None,
                 "{harness:?} {root:?} {command:?}"
+            );
+            let restored = with_identity(frame, Some(ROOT), Some(name));
+            assert_eq!(
+                screen.staged(&restored, &baseline, text),
+                Some(true),
+                "identity restored: {harness:?} {root:?} {command:?}"
             );
         }
     }
@@ -427,10 +620,8 @@ fn control_is_unknown_unless_harness_is_foreground() {
     for (harness, name, fresh, _, _, _) in CASES {
         let screen = agent_screen(harness).unwrap();
         let baseline = pinned(name);
-        let control = screen.control(
-            &capture(fresh, CaptureFormat::Ansi, Some(ROOT), Some(name)),
-            &baseline,
-        );
+        let front = front_capture(fresh, harness, name);
+        let control = screen.control(&front, &baseline);
         assert_eq!(control.dialog, ControlDialog::None, "{harness:?}");
         assert_eq!(control.facts.input, InputState::Empty, "{harness:?}");
         assert_eq!(
@@ -438,14 +629,18 @@ fn control_is_unknown_unless_harness_is_foreground() {
             atm_core::TurnState::NotRunning,
             "{harness:?}"
         );
-        for (root, command, _) in refusals() {
+        for (root, command, _) in refusals(name) {
+            let frame = with_identity(front.clone(), root, command);
             assert_eq!(
-                screen.control(
-                    &capture(fresh, CaptureFormat::Ansi, root, command),
-                    &baseline
-                ),
+                screen.control(&frame, &baseline),
                 ControlScreen::default(),
                 "{harness:?} {root:?} {command:?}"
+            );
+            let restored = with_identity(frame, Some(ROOT), Some(name));
+            assert_eq!(
+                screen.control(&restored, &baseline),
+                control,
+                "identity restored: {harness:?} {root:?} {command:?}"
             );
         }
     }
@@ -485,7 +680,8 @@ fn start_candidate_table() {
     for (harness, name, fresh, _, _, _) in CASES {
         let screen = agent_screen(harness).unwrap();
         let shell = PaneBaseline::shell(ROOT, "zsh".into());
-        let frame = |root, command| capture(fresh, CaptureFormat::Ansi, root, command);
+        let frame =
+            |root, command| replay_pi(capture(fresh, CaptureFormat::Ansi, root, command), harness);
         // The shell in front (right after the launch Enter, or a harness that
         // exited under a stale frame): nothing is read.
         assert_eq!(
@@ -587,6 +783,147 @@ fn hooks_valid_is_false_without_a_hook_list() {
     }
     // Codex's own validator decides; an empty list is not atm's eleven rows.
     assert!(!agent_screen(Harness::Codex).unwrap().hooks_valid(&[]));
+}
+
+pub(super) const PI_SEARCH_EMPTY: &str = include_str!(
+    "../../../atm-pi-adapter/tests/fixtures/screen_focus_empty-search_1.5.2.styled.txt"
+);
+const PI_EDITOR_EMPTY: &str = include_str!(
+    "../../../atm-pi-adapter/tests/fixtures/screen_focus_empty-editor_1.5.2.styled.txt"
+);
+const PI_SEARCH_DRAFT: &str = include_str!(
+    "../../../atm-pi-adapter/tests/fixtures/screen_focus_draft-search_1.5.2.styled.txt"
+);
+const PI_EDITOR_DRAFT: &str = include_str!(
+    "../../../atm-pi-adapter/tests/fixtures/screen_focus_draft-editor_1.5.2.styled.txt"
+);
+const PI_OCCLUDED: &str = include_str!(
+    "../../../atm-pi-adapter/tests/fixtures/screen_focus_occluded_9x12_1.5.2.styled.txt"
+);
+
+pub(super) fn synthetic_body(fixture: &str) -> &str {
+    let (label, text) = fixture.split_once('\n').expect("fixture provenance");
+    assert!(label.starts_with("Synthetic:"));
+    text
+}
+
+fn pi_viewport(fixture: &str, width: u16, (column, row): (u32, u32)) -> PaneCapture {
+    let mut frame = capture(
+        synthetic_body(fixture),
+        CaptureFormat::Ansi,
+        Some(ROOT),
+        Some("pi"),
+    );
+    frame.inspection.pane.width = width;
+    frame.inspection.cursor_column = column;
+    frame.inspection.cursor_row = row;
+    frame
+}
+
+#[test]
+fn pi_viewport_empty_search_never_reads_ready_but_shell_recognition_survives() {
+    // Synthetic: cursor per stock pi 1.5.2 renderer, before and after opening search.
+    let screen = agent_screen(Harness::Pi).unwrap();
+    let search = pi_viewport(PI_SEARCH_EMPTY, 80, (49, 2));
+    let editor = pi_viewport(PI_EDITOR_EMPTY, 80, (0, 20));
+    let baseline = pinned("pi");
+    assert_eq!(
+        screen.control(&editor, &baseline).facts.input,
+        InputState::Empty
+    );
+    assert!(
+        screen.recognises(&search),
+        "shell refusal is not an input permit"
+    );
+    assert_eq!(screen.control(&search, &baseline), ControlScreen::default());
+    let adopted = PaneBaseline::adopted(ROOT);
+    let ready = screen.start_candidate(&editor, &adopted).unwrap().1;
+    assert_eq!(ready, screen.control(&editor, &baseline));
+    assert_eq!(
+        screen.start_candidate(&search, &adopted).unwrap().1,
+        ControlScreen::default()
+    );
+    assert_eq!(screen.staged(&search, &baseline, "fixture draft"), None);
+}
+
+#[test]
+fn pi_viewport_search_draft_never_matches_staged() {
+    // Synthetic: cursor per stock pi 1.5.2 renderer for the same editor draft.
+    let screen = agent_screen(Harness::Pi).unwrap();
+    let baseline = pinned("pi");
+    let search = pi_viewport(PI_SEARCH_DRAFT, 80, (49, 2));
+    let editor = pi_viewport(PI_EDITOR_DRAFT, 80, (13, 20));
+    assert_eq!(
+        screen.control(&editor, &baseline).facts.input,
+        InputState::Draft
+    );
+    assert_eq!(
+        screen.staged(&editor, &baseline, "fixture draft"),
+        Some(true)
+    );
+    assert_eq!(
+        screen.staged(&editor, &baseline, "other draft"),
+        Some(false)
+    );
+    assert_eq!(screen.staged(&search, &baseline, "fixture draft"), None);
+    assert_eq!(screen.control(&search, &baseline), ControlScreen::default());
+}
+
+#[test]
+fn pi_viewport_occluded_search_is_refused_even_when_text_is_identical() {
+    // Synthetic: cursor per stock pi 1.5.2 renderer with all search chrome occluded.
+    let screen = agent_screen(Harness::Pi).unwrap();
+    let baseline = pinned("pi");
+    let editor = pi_viewport(PI_OCCLUDED, 9, (0, 8));
+    let search = pi_viewport(PI_OCCLUDED, 9, (8, 3));
+    assert_eq!(
+        screen.control(&editor, &baseline).facts.input,
+        InputState::Empty
+    );
+    assert_eq!(screen.control(&search, &baseline), ControlScreen::default());
+    assert_eq!(screen.staged(&search, &baseline, "fixture draft"), None);
+}
+
+#[test]
+fn pi_viewport_width_only_resize_refuses_even_with_in_body_cursor() {
+    // Synthetic: unchanged editor bytes/cursor with the 100-cell pane before repaint.
+    let screen = agent_screen(Harness::Pi).unwrap();
+    let baseline = pinned("pi");
+    let resized_empty = pi_viewport(PI_EDITOR_EMPTY, 100, (0, 20));
+    let resized_draft = pi_viewport(PI_EDITOR_DRAFT, 100, (13, 20));
+    for frame in [resized_empty, resized_draft] {
+        assert_eq!(screen.control(&frame, &baseline), ControlScreen::default());
+        assert_eq!(screen.staged(&frame, &baseline, "fixture draft"), None);
+    }
+}
+
+#[test]
+fn pi_viewport_old_origin_and_off_grid_cursors_are_refused() {
+    let screen = agent_screen(Harness::Pi).unwrap();
+    let baseline = pinned("pi");
+    // Synthetic: old scripted metadata, with the real fresh and staged viewports.
+    for (fixture, expected) in [
+        (PI_FRESH, "B_SENTINEL_0_event"),
+        (PI_DRAFT, "B_SENTINEL_0_event"),
+    ] {
+        let frame = capture(fixture, CaptureFormat::Ansi, Some(ROOT), Some("pi"));
+        assert_eq!(screen.control(&frame, &baseline), ControlScreen::default());
+        assert_eq!(screen.staged(&frame, &baseline, expected), None);
+    }
+    // Synthetic: top/lower border, one-past x, and one-past y in an otherwise valid draft.
+    for cursor in [(0, 19), (0, 21), (80, 20), (0, 24)] {
+        let frame = pi_viewport(PI_EDITOR_DRAFT, 80, cursor);
+        assert_eq!(
+            screen.control(&frame, &baseline),
+            ControlScreen::default(),
+            "{cursor:?}"
+        );
+        assert_eq!(
+            screen.staged(&frame, &baseline, "fixture draft"),
+            None,
+            "{cursor:?}"
+        );
+    }
 }
 
 // s3-5c. Break: atm sends a line-clearing key to a harness for which no real

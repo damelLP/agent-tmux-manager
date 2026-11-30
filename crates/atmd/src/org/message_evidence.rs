@@ -262,6 +262,28 @@ impl MessageEvidence {
         Ok(())
     }
 
+    /// Sealed integration observation: log only the stored guarded reference,
+    /// never the note body or a claim about a pane attempt.
+    #[cfg(debug_assertions)]
+    pub(super) fn trace_peer_wake(
+        &self,
+        id: MessageId,
+        recipient: &atm_org::AgentId,
+        origin: &atm_org::PeerOrigin,
+    ) {
+        if !tracing::enabled!(tracing::Level::TRACE) {
+            return;
+        }
+        let reference = self
+            .state()
+            .ok()
+            .and_then(|state| state.messages.get(&id).map(|entry| entry.expected.clone()));
+        if let Some(reference) = reference {
+            tracing::trace!(message_id = %id, %recipient, origin_host = %origin.host,
+                origin_id = origin.id, ?reference, "Guarded peer wake");
+        }
+    }
+
     /// A stale, inconsistent or ineligible scope, or a full store, refuses this
     /// caller only and leaves every retained scope, latch and receipt as it was.
     pub fn arm(&self, scope: AttemptScope) -> Result<(), MessageError> {

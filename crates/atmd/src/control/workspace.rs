@@ -657,13 +657,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn inject_hook_skips_only_reserved_chat_window() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("chosen-tmux");
         let log = dir.path().join("calls");
-        std::fs::write(
+        crate::executable_fixture::write(
             &fake,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
 shift
@@ -684,9 +683,8 @@ esac
 "#,
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let hooks = WorkspaceHooks {
             script_dir: dir.path().join("scripts"),
             socket: None,
@@ -745,14 +743,12 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn hook_scripts_execute_the_supplied_command_with_explicit_targets() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("chosen-tmux");
         let log = dir.path().join("calls");
-        std::fs::write(&fake, format!(
+        crate::executable_fixture::write(&fake, &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nshift\ncase $1 in\ndisplay-message) case $* in *window_name*) echo work;; *window_width*) echo 250;; *) echo '%6';; esac;;\nlist-panes) echo '%7:1:20:';;\nsplit-window) echo '%8';;\nesac\n", log.display()
-        )).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ), 0o755);
         let hooks = WorkspaceHooks {
             script_dir: dir.path().join("scripts"),
             socket: None,

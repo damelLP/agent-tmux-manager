@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_crates:
-        description: 'Publish to crates.io (set true to run the publish job)'
+        description: 'Publish to crates.io. Dispatch stops before any upload if tag v<version> already points at another commit.'
         required: true
         type: boolean
         default: false
@@ -29,6 +29,11 @@ on:
         default: true
       publish_atm_comms:
         description: 'Publish crate: atm-comms'
+        required: false
+        type: boolean
+        default: true
+      publish_atm_external_channels:
+        description: 'Publish crate: atm-external-channels'
         required: false
         type: boolean
         default: true
@@ -90,7 +95,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -104,6 +109,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       tag_exists: ${{ steps.meta.outputs.tag_exists }}
       should_release: ${{ steps.meta.outputs.should_release }}
+      is_main: ${{ steps.meta.outputs.is_main }}
 
     steps:
       - name: Checkout
@@ -162,6 +168,12 @@ jobs:
             fi
           fi
 
+          # Actions expressions compare strings case-insensitively.
+          is_main=false
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            is_main=true
+          fi
+          echo "is_main=$is_main" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
@@ -226,52 +238,18 @@ jobs:
           name: atm-${{ matrix.target }}
           path: atm-${{ matrix.target }}.tar.gz
 
-  release:
-    name: Create Release
-    needs: [prepare, build, publish]
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Create version tag
-        if: github.ref_type != 'tag' && needs.prepare.outputs.tag_exists != 'true'
-        run: |-
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag "${{ needs.prepare.outputs.tag }}" "$GITHUB_SHA"
-          git push origin "${{ needs.prepare.outputs.tag }}"
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Create release
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            artifacts/**/atm-*.tar.gz
-            scripts/install.sh
-          generate_release_notes: true
-
-  publish:
-    name: Publish to crates.io
+  publish_preflight:
+    name: Preflight crate publication
     needs: prepare
     runs-on: ubuntu-latest
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_crates == 'true') ||
-      (github.event_name == 'push' && needs.prepare.outputs.should_release == 'true')
-
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      (github.event_name == 'push' && needs.prepare.outputs.should_release == 'true' &&
+        (needs.prepare.outputs.is_main == 'true' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        needs.prepare.outputs.is_main == 'true' && inputs.publish_crates == true)
+    outputs:
+      publish_names: ${{ steps.plan.outputs.publish_names }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
 
     steps:
       - name: Checkout
@@ -290,18 +268,19 @@ jobs:
           EVENT_JSON="$GITHUB_EVENT_PATH"
 
           # Publish crates in dependency order so crates.io can resolve internal dependencies.
-          ORIGINAL_ORDER=("atm-core" "atm-org" "atm-comms" "atm-protocol" "atm-tmux" "atm-claude-adapter" "atm-pi-adapter" "atm-codex-adapter" "atmd" "atm-tui" "atm-chat" "atm")
+          ORIGINAL_ORDER=("atm-core" "atm-org" "atm-comms" "atm-external-channels" "atm-protocol" "atm-tmux" "atm-claude-adapter" "atm-pi-adapter" "atm-codex-adapter" "atmd" "atm-tui" "atm-chat" "atm")
 
           selected=()
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             # Using jq (available on GitHub ubuntu runners) to read the dispatch inputs.
-            for box in publish_atm_core publish_atm_org publish_atm_comms publish_atm_protocol publish_atm_tmux publish_atm_claude_adapter publish_atm_pi_adapter publish_atm_codex_adapter publish_atm_tui publish_atm_chat publish_atmd publish_atm; do
+            for box in publish_atm_core publish_atm_org publish_atm_comms publish_atm_external_channels publish_atm_protocol publish_atm_tmux publish_atm_claude_adapter publish_atm_pi_adapter publish_atm_codex_adapter publish_atm_tui publish_atm_chat publish_atmd publish_atm; do
               val=$(jq -r --arg k "$box" '.inputs[$k] // "false"' "$EVENT_JSON" 2>/dev/null || echo "false")
               if [ "$(echo "$val" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
                 case "$box" in
                   publish_atm_core) selected+=("atm-core");;
                   publish_atm_org) selected+=("atm-org");;
                   publish_atm_comms) selected+=("atm-comms");;
+                  publish_atm_external_channels) selected+=("atm-external-channels");;
                   publish_atm_protocol) selected+=("atm-protocol");;
                   publish_atm_tmux) selected+=("atm-tmux");;
                   publish_atm_claude_adapter) selected+=("atm-claude-adapter");;
@@ -346,11 +325,111 @@ jobs:
           fi
 
       - name: Show plan
+        env:
+          PUBLISH_NAMES: ${{ steps.plan.outputs.publish_names }}
+          DRY_RUN: ${{ steps.plan.outputs.dry_run }}
         run: |-
-          echo "Publish names: ${{ steps.plan.outputs.publish_names }}"
-          echo "Dry run: ${{ steps.plan.outputs.dry_run }}"
+          echo "Publish names: $PUBLISH_NAMES"
+          echo "Dry run: $DRY_RUN"
+
+      - name: Verify packages
+        if: steps.plan.outputs.dry_run == 'true'
+        run: cargo package --workspace
+
+  publish:
+    name: Publish to crates.io
+    needs: [prepare, publish_preflight, build]
+    runs-on: ubuntu-latest
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish_preflight.result == 'success' &&
+        needs.publish_preflight.outputs.publish_names != '' && needs.publish_preflight.outputs.dry_run == 'false' &&
+        ((github.event_name == 'push' && needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' &&
+          (needs.prepare.outputs.is_main == 'true' || startsWith(github.ref, 'refs/tags/v'))) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.prepare.outputs.is_main == 'true' &&
+          inputs.publish_crates == true && inputs.dry_run != true && needs.build.result == 'skipped')) }}
+    environment: release
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check version tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: &check_version_tag |-
+          set -euo pipefail
+          ref="refs/tags/$TAG"
+          git check-ref-format "$ref" || { echo '::error::Invalid version tag ref'; exit 1; }
+          head=$(git rev-parse HEAD) || { echo '::error::Could not determine checkout commit'; exit 1; }
+          test "$head" = "$GITHUB_SHA" || { echo '::error::Checkout does not match the workflow run commit'; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          if refs=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            timeout 30s git ls-remote --exit-code --tags -- \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}"); then
+            direct= peeled=
+            while IFS=$'\t' read -r oid name extra; do
+              if [[ ! "$oid" =~ ^[0-9a-f]{40}$ || -n "$extra" ]]; then
+                echo '::error::Malformed version tag lookup'
+                exit 1
+              fi
+              case "$name" in
+                "$ref")
+                  test -z "$direct" || { echo '::error::Duplicate version tag ref'; exit 1; }
+                  direct=$oid ;;
+                "$ref^{}")
+                  test -z "$peeled" || { echo '::error::Duplicate peeled version tag ref'; exit 1; }
+                  peeled=$oid ;;
+                *) echo '::error::Unexpected ref in version tag lookup'; exit 1 ;;
+              esac
+            done <<< "$refs"
+            if [[ -z "$direct" || "${peeled:-$direct}" != "$GITHUB_SHA" ]]; then
+              echo '::error::Version tag does not resolve to this run commit'
+              exit 1
+            fi
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 2 || -n "$refs" ]]; then
+              echo "::error::Could not verify version tag (exit $status)"
+              exit 1
+            fi
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check that no GitHub Release exists
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |-
+          set -euo pipefail
+          tag=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+            -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          if [ "$status" != 404 ]; then
+            echo "::error::Expected a confirmed missing GitHub Release (HTTP $status)"
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
       - name: Publish crates in order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          PUBLISH_NAMES: ${{ needs.publish_preflight.outputs.publish_names }}
         run: |-
           set -euo pipefail
 
@@ -383,13 +462,7 @@ jobs:
             return 1
           }
 
-          read -r -a pkgs <<< "${{ steps.plan.outputs.publish_names }}"
-
-          if [ "${{ steps.plan.outputs.dry_run }}" = "true" ]; then
-            echo "VERIFY: cargo package --workspace"
-            cargo package --workspace
-            exit 0
-          fi
+          read -r -a pkgs <<< "$PUBLISH_NAMES"
 
           for p in "${pkgs[@]}"; do
             version="$(crate_version "$p")"
@@ -408,5 +481,81 @@ jobs:
             wait_for_crate "$p" "$version"
           done
 
-      - name: Finished
-        run: echo "All requested crates processed."
+  github_release:
+    name: Create GitHub Release
+    needs: [prepare, build, publish]
+    runs-on: ubuntu-latest
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.prepare.result == 'success' &&
+        needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' &&
+        needs.publish.result == 'success' }}
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check version tag
+        id: tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: *check_version_tag
+
+      - name: Verify tag lookup result
+        env:
+          TAG_EXISTS: ${{ steps.tag.outputs.exists }}
+        run: |-
+          case "$TAG_EXISTS" in
+            true|false) ;;
+            *) echo '::error::Missing or invalid tag lookup result'; exit 1 ;;
+          esac
+
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: atm-*-unknown-linux-gnu
+
+      - name: Verify release assets
+        run: |-
+          set -euo pipefail
+          for asset in artifacts/atm-x86_64-unknown-linux-gnu/atm-x86_64-unknown-linux-gnu.tar.gz \
+                       artifacts/atm-aarch64-unknown-linux-gnu/atm-aarch64-unknown-linux-gnu.tar.gz scripts/install.sh; do
+            if [[ ! -f "$asset" || ! -s "$asset" || -L "$asset" ]]; then
+              echo "::error::Missing or invalid release asset: $asset"
+              exit 1
+            fi
+          done
+
+      - name: Create version tag
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |-
+          set -euo pipefail
+          # Create only: the API rejects an existing ref rather than moving it.
+          jq -cn --arg ref "refs/tags/$TAG" --arg sha "$GITHUB_SHA" '{ref: $ref, sha: $sha}' \
+            | curl --fail-with-body --silent --show-error --max-time 30 --request POST \
+                -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                --data-binary @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/refs" >&2
+
+      - name: Create release
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v0.1.15
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            artifacts/atm-x86_64-unknown-linux-gnu/atm-x86_64-unknown-linux-gnu.tar.gz
+            artifacts/atm-aarch64-unknown-linux-gnu/atm-aarch64-unknown-linux-gnu.tar.gz
+            scripts/install.sh
+          generate_release_notes: true

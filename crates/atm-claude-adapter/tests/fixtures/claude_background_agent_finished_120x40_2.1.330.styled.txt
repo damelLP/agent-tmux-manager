@@ -1,0 +1,41 @@
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40, sanitized.
+
+[38;5;246m  ⎿  [39mBackgrounded agent[38;5;246m (↓ to manage · ctrl+o to expand)[39m                                                                
+
+[38;5;220m●[39m [38;5;220mAuto mode can't check actions in this session. Its safety check runs on the server, and your requests go [39m             
+  [38;5;220mthrough 127.0.0.1:18457, which doesn't pass it through. Actions that need the check now ask for your approval.[39m        
+  [38;5;220mTo work without these prompts, switch permission mode with Shift+Tab. To use auto mode, ask whoever runs [39m             
+  [38;5;220m127.0.0.1:18457 to pass Claude Code's server-side safety check through: [39m                                              
+  [38;5;220mhttps://code.claude.com/docs/en/permission-modes#server-side-classifier-review[39m                                        
+                                                                                                                        
+[38;5;231m●[39m ok                                                                                                                    
+                                                                                                                        
+[38;5;246m✻[39m [38;5;246mWaiting for [1m1[0m[38;5;246m background agent to finish[39m                                                                              
+
+[38;5;211m[48;5;59m! [38;5;231msleep 1800[39m                                                                                                            
+[38;5;246m[49m  ⎿  [39mCommand was manually backgrounded by user with ID: xxxxxxxxx. Output is being written to: /fixture/xxxxxxxxxxxxxxxx
+     xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/tasks/xxxxxxxxx.output.     
+
+[38;5;246m[48;5;237m❯ [38;5;231mnext[39m                                                                                                                  
+[49m                                                                                                                        
+[38;5;231m●[39m ok                                                                                                                    
+
+[38;5;246m✻[39m [38;5;246mWaiting for [1m1[0m[38;5;246m background agent to finish[39m                  
+
+[38;5;246m[48;5;237m❯ [38;5;231mthird[39m                                                                                                                 
+
+[38;5;231m[49m●[39m ok                          
+
+[38;5;246m✻[39m [38;5;246mWaiting for [1m1[0m[38;5;246m background agent to finish[39m                  
+
+[38;5;114m●[39m Agent "Fixture helper task" finished[38;5;246m · 4m 56s[39m             
+
+[38;5;231m●[39m ok                                                                                                                    
+
+[38;5;246m✻[39m [38;5;246mCooked for 5m 41s · done 9:32 PM · 1 shell still running[39m                                                              
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7m [0m                                                                                                                     
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m                              
+  [38;5;220m⏵⏵ auto mode on[38;5;246m · [38;5;44m1 shell[38;5;246m · /tasks to see subagents · ↓ to manage[39m                                                     

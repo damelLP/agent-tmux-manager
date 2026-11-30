@@ -4,8 +4,8 @@ export type DecisionId = `d${bigint}`;
 export type Section = 'chief' | 'lead' | 'channel' | 'direct' | 'system';
 export type Mention = 'owner' | {seat:string} | {group:{project:string;name:string}};
 export type ChannelRow = {
-  id:string; kind:'project'|'direct'; section:Section; members:{address:string}[]; former:string[];
-  writable:boolean; activity_seq:number; unread:number; seen_through?:PostId;
+  id:string; kind:'project'|'direct'; section:Section; members:{address:string;state?:'down'|'starting'}[]; former:string[];
+  writable:boolean; activity_seq:number; unread:number; seen_through?:PostId; last_post?:PostId;
 };
 export const reactionEmoji = ['👍','✅','👀','❌'] as const;
 export type Emoji = typeof reactionEmoji[number];
@@ -22,11 +22,14 @@ export type DecisionRow = {
   request:{requester:string; title:string; context:string; options:string[]}; provisional?:{option:string};
 };
 export type Activity = 'working'|'attention_needed';
-type AgentRow = {agent_id:string;state:string;activity:Activity|'idle'|null};
-export type PostTarget = { channel:string; reply_to?:never; also_in_chat?:never } | { reply_to:PostId; channel?:never; also_in_chat?:true };
+export type AgentRow = {agent_id:string;state:string;activity:Activity|'idle'|null};
+export type PostTarget = {channel:string;to?:never;reply_to?:never;also_in_chat?:never}
+  | {reply_to:PostId;channel?:never;to?:never;also_in_chat?:true}
+  | {to:string;channel?:never;reply_to?:never;also_in_chat?:never};
 export type PostParams = PostTarget & {body:string;client_key:string;attachments?:string[]};
 export type Requests = {
   'agent.list':Record<string,never>;
+  'org.tree':Record<string,never>;
   'channel.list':Record<string,never>;
   'channel.history':{channel:string;thread?:PostId;before?:PostId;after?:PostId;limit?:number;include_shared_replies?:true};
   'channel.post':PostParams;
@@ -43,6 +46,7 @@ type PostReceipt = {seq:number;post_id:PostId};
 export type WakeFeedback = {woke:string[];unavailable:string[];unresolved:string[]};
 export type Results = {
   'agent.list':AgentRow[];
+  'org.tree':ReadonlyMap<string,number>;
   'channel.list':{seq:number;channels:ChannelRow[]};
   'channel.history':{seq:number;channel:string;posts:PostRow[];more:boolean};
   'channel.post':{post_id:PostId;channel:string;thread?:PostId;feedback?:WakeFeedback};
@@ -76,6 +80,12 @@ export const attachmentName=(path:string)=>path.match(/[^/\\]+$/)?.[0];
 export const record = (v:unknown):Record<string,unknown>|null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,unknown> : null;
 const text = (v:unknown):v is string => typeof v === 'string';
 export const named = (v:unknown):v is string => text(v) && v.length > 0;
+export const agentId = (v:unknown):v is string => text(v)&&/^[a-z\d][a-z\d-]{0,31}\/(?!(?:owner|system)$)[a-z\d][a-z\d-]{0,31}$/.test(v);
+export const dmId = (to:string) => `${to}+owner`;
+export function ownerPeer(c:ChannelRow) {
+  const peer=c.members.find(m=>m.address!=='owner')?.address;
+  return c.kind==='direct'&&c.members.length===2&&c.members.some(m=>m.address==='owner')&&agentId(peer)?peer:undefined;
+}
 export const count = (v:unknown):v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 export const postId = (v:unknown):v is PostId => text(v) && /^m(?:0|[1-9]\d{0,19})$/.test(v);
 const decisionId = (v:unknown):v is DecisionId => text(v) && /^d(?:0|[1-9]\d{0,19})$/.test(v);
@@ -87,7 +97,7 @@ function rows<T>(value:unknown, decode:(v:unknown)=>T|null):T[]|null {
   return all;
 }
 const strings = (v:unknown):string[]|null => Array.isArray(v) && v.every(text) ? v : null;
-type Posted = {id:PostId;key:string;channel:string;thread?:PostId};
+type Posted = {id:PostId;key:string;channel:string;thread?:PostId;hasAttachments:boolean};
 export type Frame = {type:'connected';methods:string[]} | {type:'pong';seq:number} | {type:'event';seq:number;kind:string;post?:PostId;posted?:Posted}
   | {type:'response';id:string;result:unknown} | {type:'response';id:string;error:string} | {type:'error'|'rejected'};
 export function parseFrame(raw:unknown):Frame|null {
@@ -104,7 +114,7 @@ export function parseFrame(raw:unknown):Frame|null {
   if (type === 'event' && count(seq) && text(kind) && topics.some(prefix=>kind.startsWith(prefix))) {
     const body=record(x.body), post=postMethod(kind)&&body?.post, key=body?.client_key, channel=body?.channel, thread=body?.thread;
     const posted:Posted|undefined=kind==='channel.posted'&&body?.author==='owner'&&named(key)&&named(channel)&&(thread==null||postId(thread))
-      ? {id:`m${BigInt(seq)}`,key,channel,...(postId(thread)&&{thread})}:undefined;
+      ? {id:`m${BigInt(seq)}`,key,channel,hasAttachments:!!strings(body.attachments)?.length,...(postId(thread)&&{thread})}:undefined;
     return {type,seq,kind,...(postId(post)&&{post}),...(posted&&{posted})};
   }
   if (type === 'error' || type === 'rejected') return {type};
@@ -117,12 +127,15 @@ export function parseFrame(raw:unknown):Frame|null {
 function channelRow(value:unknown):ChannelRow|null {
   const x = record(value);
   if (!x) return null;
-  const {id,kind,section,writable,activity_seq,unread,seen_through} = x;
-  const members = rows(x.members,v=>{ const address = record(v)?.address; return named(address) ? {address} : null; });
+  const {id,kind,section,writable,activity_seq,unread,seen_through,last_post} = x;
+  const members = rows<ChannelRow['members'][number]>(x.members,v=>{
+    const {address,state}=record(v)??{};
+    return named(address) ? {address,...((state==='down'||state==='starting')&&{state})} : null;
+  });
   const former = strings(x.former);
   if (!named(id) || (kind !== 'project' && kind !== 'direct') || !members || !former || typeof writable !== 'boolean'
     || !count(activity_seq) || !count(unread) || (section !== 'chief' && section !== 'lead' && section !== 'channel' && section !== 'direct' && section !== 'system')) return null;
-  return {id,kind,section,members,former,writable,activity_seq,unread,...(postId(seen_through) && {seen_through})};
+  return {id,kind,section,members,former,writable,activity_seq,unread,...(postId(seen_through) && {seen_through}),...(postId(last_post)&&{last_post})};
 }
 function mention(value:unknown):Mention|null {
   if (value === 'owner') return value;
@@ -164,8 +177,24 @@ function agentRow(value:unknown):AgentRow|null {
   const x=record(value);
   if(!x) return null;
   const {agent_id,state,activity}=x;
-  return named(agent_id) && named(state) && (activity===null || activity==='idle' || activity==='working' || activity==='attention_needed')
+  return agentId(agent_id) && named(state) && (activity===null || activity==='idle' || activity==='working' || activity==='attention_needed')
     ? {agent_id,state,activity} : null;
+}
+function contextValues(projects:unknown):Results['org.tree']|null {
+  if(!Array.isArray(projects)) return null;
+  const values=new Map<string,number>(), seen=new Set<string>();
+  for(const value of projects) {
+    const p=record(value);
+    if(!named(p?.id)||!Array.isArray(p.seats)) return null;
+    for(const value of p.seats) {
+      const seat=record(value), id=seat?.agent_id, n=seat?.context_percentage;
+      if(!agentId(id)) continue;
+      if(seen.has(id)) {values.delete(id);continue;}
+      seen.add(id);
+      if(id.startsWith(`${p.id}/`)&&seat?.state==='ready'&&typeof n==='number'&&n>=0&&n<=100) values.set(id,n);
+    }
+  }
+  return values;
 }
 function receiptNames(value:unknown,key:'to'|'text'):string[] {
   return Array.isArray(value)?value.flatMap(row=>{const name=record(row)?.[key];return named(name)?[name]:[];}):[];
@@ -176,6 +205,7 @@ function decode(method:Method,value:unknown):Results[Method]|null {
   if (!x) return null;
   const {seq,channel,post_id,thread,more,changed,through,next_after} = x;
   switch (method) {
+    case 'org.tree': return contextValues(x.projects);
     case 'channel.list': { const channels = rows(x.channels,channelRow); return count(seq) && channels ? {seq,channels} : null; }
     case 'channel.history': { const posts = rows(x.posts,postRow); return count(seq) && named(channel) && typeof more === 'boolean' && posts ? {seq,channel,posts,more} : null; }
     case 'channel.post': {

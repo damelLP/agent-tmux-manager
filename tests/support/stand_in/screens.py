@@ -18,14 +18,19 @@ class RenderedScreen:
     rows: int
     lines: tuple[str, ...]
     styled_lines: tuple[str, ...] | None
+    cursor: tuple[int, int] | None = None
 
     @property
     def terminal(self):
         # Absolute row positioning avoids LF at the bottom scrolling the frame.
         rows = self.lines if self.styled_lines is None else self.styled_lines
+        position = ""
+        if self.cursor is not None:
+            column, row = self.cursor
+            position = f"\x1b[{row + 1};{column + 1}H"
         return "\x1b[0m\x1b[2J" + "".join(
             f"\x1b[{row};1H{text}" for row, text in enumerate(rows, 1)
-        ) + "\x1b[0m"
+        ) + "\x1b[0m" + position
 
 
 def body(text):

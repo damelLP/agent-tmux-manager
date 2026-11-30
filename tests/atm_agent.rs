@@ -1,6 +1,9 @@
 //! Named-agent CLI contract against a private scripted RPC peer, not a harness.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/executable.rs"]
+mod executable;
+
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -30,16 +33,13 @@ async fn exchange(
 // probes; EOF and post-exit accept checks detect extra requests/connections.
 // A PATH atmd sentinel would not catch the preferred sibling executable.
 fn command(args: &[&str], dir: &Path, socket: &Path) -> Command {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let path = bin.join("tmux");
-    std::fs::write(
-        &path,
+    executable::write(
+        &bin.join("tmux"),
         "#!/bin/sh\nprintf 'fallback\\n' >> \"$ATM_AGENT_FALLBACK_MARKER\"\nexit 99\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let mut paths = vec![bin];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_atm"));
@@ -313,21 +313,33 @@ async fn agent_cli_help_describes_actions_and_kill() {
                     "adopt",
                     "Register an existing pane as a named agent without restarting its program",
                 ),
-                ("clear", "Clear an agent's current context in its existing pane"),
+                (
+                    "clear",
+                    "Clear an agent's current context in its existing pane",
+                ),
                 (
                     "handover",
                     "Ask an agent to save its state to its memory file, then clear its context",
                 ),
-                ("respawn", "Restart an agent in a new pane, closing its old pane if present"),
-                ("down", "Take an agent down, leaving its pane open unless --kill is passed"),
-                ("list", "List named agents and their status, optionally filtered by project"),
+                (
+                    "respawn",
+                    "Restart an agent in a new pane, closing its old pane if present",
+                ),
+                (
+                    "down",
+                    "Take an agent down, leaving its pane open unless --kill is passed",
+                ),
+                (
+                    "list",
+                    "List named agents and their status, optionally filtered by project",
+                ),
             ][..],
         ),
         (
             &["agent", "down", "--help"][..],
             &[(
                 "--kill",
-                "Close the pane and its program; without it the seat is released and the program keeps running",
+                "Close the pane and its program. A released pane cannot use ATM Owner authority",
             )][..],
         ),
     ] {
@@ -390,8 +402,8 @@ async fn agent_cli_timeout_boundaries_full_ids_and_down_default_are_transmitted(
             json!({"agent":id,"kill":false}),
             json!({"agent_id":id}),
             format!(
-                "{id}\nWithout --kill, any existing pane and its program keep running; \
-                 --kill closes them instead.\n"
+                "{id}\nReleasing a seat can leave its pane and program running. A released pane cannot use ATM Owner authority. \
+                 Use --kill when taking the seat down if you want its pane closed.\n"
             ),
         ),
         (
@@ -400,6 +412,13 @@ async fn agent_cli_timeout_boundaries_full_ids_and_down_default_are_transmitted(
             json!({"agent":id,"kill":false}),
             json!({"agent_id":id}),
             format!("{{\"agent_id\":\"{id}\"}}\n"),
+        ),
+        (
+            vec!["agent", "down", id, "--kill"],
+            "agent.down",
+            json!({"agent":id,"kill":true}),
+            json!({"agent_id":id}),
+            format!("{id}\n"),
         ),
     ] {
         let output = exchange(

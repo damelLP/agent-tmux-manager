@@ -20,6 +20,7 @@ members = [
     "crates/atm-core",
     "crates/atm-org",
     "crates/atm-comms",
+    "crates/atm-external-channels",
     "crates/atm-protocol",
     "crates/atm-tmux",
     "crates/atm-claude-adapter",
@@ -53,7 +54,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 # MSRV. The floor comes from dependencies (ratatui -> instability, darling).
 # Clippy reads it, so a std API newer than this fails `clippy -D warnings`
@@ -76,6 +77,7 @@ thiserror = "1.0"
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
+openssl = "0.10.81"
 async-trait = "0.1"
 # Non-blocking unix connect for the TUI's daemon probe (already in the tree via tokio)
 socket2 = "0.6"
@@ -112,17 +114,21 @@ insta = "1"
 proptest = "1"
 
 # Internal crates (version required for crates.io, path for local dev)
-atm-core = { version = "0.6.0", path = "crates/atm-core" }
-atm-org = { version = "0.6.0", path = "crates/atm-org" }
-atm-comms = { version = "0.6.0", path = "crates/atm-comms" }
-atm-protocol = { version = "0.6.0", path = "crates/atm-protocol" }
-atm-tmux = { version = "0.6.0", path = "crates/atm-tmux" }
-atm-claude-adapter = { version = "0.6.0", path = "crates/atm-claude-adapter" }
-atm-pi-adapter = { version = "0.6.0", path = "crates/atm-pi-adapter" }
-atm-codex-adapter = { version = "0.6.0", path = "crates/atm-codex-adapter" }
-atm-tui = { version = "0.6.0", path = "crates/atm" }
-atm-chat = { version = "0.6.0", path = "crates/atm-chat" }
-atmd = { version = "0.6.0", path = "crates/atmd" }
+atm-core = { version = "0.7.0", path = "crates/atm-core" }
+atm-org = { version = "0.7.0", path = "crates/atm-org" }
+atm-comms = { version = "0.7.0", path = "crates/atm-comms" }
+atm-external-channels = { version = "0.7.0", path = "crates/atm-external-channels" }
+atm-protocol = { version = "0.7.0", path = "crates/atm-protocol" }
+atm-tmux = { version = "0.7.0", path = "crates/atm-tmux" }
+atm-claude-adapter = { version = "0.7.0", path = "crates/atm-claude-adapter" }
+atm-pi-adapter = { version = "0.7.0", path = "crates/atm-pi-adapter" }
+atm-codex-adapter = { version = "0.7.0", path = "crates/atm-codex-adapter" }
+atm-tui = { version = "0.7.0", path = "crates/atm" }
+atm-chat = { version = "0.7.0", path = "crates/atm-chat" }
+atmd = { version = "0.7.0", path = "crates/atmd" }
+
+[features]
+peer-directory = ["atmd/peer-directory"]
 
 [dependencies]
 # Required for root package to compile the binaries

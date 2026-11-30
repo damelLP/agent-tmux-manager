@@ -33,6 +33,7 @@ use super::{
     message_methods::validate_content,
     messages::{MessageClock, MessageError, MessageHandle, Service},
     role_directory::{directory_projects, never_started, role_directory, RoleDirectory},
+    task_notice_recovery::NoticeTiming,
     tasks::TaskError,
     OrgHandle, OrgServiceError,
 };
@@ -48,7 +49,8 @@ use atm_org::{
     channel_policy::{resolve_mentions, GroupDirectory, Unresolvable},
     channel_query::{self, channels_for, client_key_post, missing_wakes, wake_for, ListScope},
     Address, AgentStatus, ChannelCommand, ChannelId, ChannelRefusal, MessageContent, MessageId,
-    MessageKind, OrgCommand, OrgEvent, OrgState, PostRequest, PostTarget, Refusal, Routing,
+    MessageKind, NoticeKey, OrgCommand, OrgEvent, OrgState, PostRequest, PostTarget, Refusal,
+    Routing,
 };
 use atm_protocol::error_code;
 use chrono::{DateTime, Utc};
@@ -61,7 +63,10 @@ use tokio_util::sync::CancellationToken;
 pub(super) async fn post_task_notice(
     org: &OrgHandle,
     mut content: MessageContent,
+    key: Option<NoticeKey>,
     now: DateTime<Utc>,
+    phase: &mut &'static str,
+    timing: &mut NoticeTiming<'_>,
 ) -> Result<MessageId, TaskError> {
     let project = match (content.kind, &content.from, &content.to) {
         (MessageKind::Report, Address::Agent(submitter), _) => Some(&submitter.project),
@@ -70,6 +75,7 @@ pub(super) async fn post_task_notice(
     };
     let post = |target| {
         OrgCommand::Channel(ChannelCommand::Post(Box::new(PostRequest {
+            notice: key,
             target,
             author: content.from.clone(),
             kind: content.kind,
@@ -87,41 +93,76 @@ pub(super) async fn post_task_notice(
     };
     let direct = || post(PostTarget::Direct(content.to.clone()));
     let committed = if let Some(project) = project {
+        *phase = "preferred";
         let preferred = post(PostTarget::Channel(ChannelId::Project(project.clone())));
-        match org.execute(preferred, now).await {
+        match timing.execute(org, preferred, now).await {
             Err(OrgServiceError::Refused(Refusal::Channel(
                 ChannelRefusal::UnknownChannel(_) | ChannelRefusal::NotMember(_),
-            ))) => org.execute(direct(), now).await?,
+            ))) => {
+                *phase = "direct";
+                timing.execute(org, direct(), now).await?
+            }
             result => result?,
         }
     } else {
-        org.execute(direct(), now).await?
+        *phase = "direct";
+        timing.execute(org, direct(), now).await?
     };
-    let post = committed
-        .first()
-        .filter(|e| e.kind == "channel.posted")
-        .map(|e| MessageId::new(e.seq))
-        .ok_or_else(|| TaskError::Internal("task notice committed no post".into()))?;
+    let mut known_wake = None;
+    let post = match (committed.as_slice(), key) {
+        ([event], _) if event.kind == "channel.posted" => MessageId::new(event.seq),
+        ([], Some(key)) => {
+            *phase = "original";
+            let state = timing.snapshot(org).await?;
+            let post = state
+                .notice_post(key)
+                .ok_or_else(|| TaskError::Internal("task notice has no original post".into()))?;
+            known_wake = wake_for(&state, post.id, &content.to);
+            content.from.clone_from(&post.content.author);
+            content.kind = post.content.kind;
+            content.body.clone_from(&post.content.body);
+            content.attachments.clone_from(&post.content.attachments);
+            content.task.clone_from(&post.content.task);
+            post.id
+        }
+        _ => return Err(TaskError::Internal("task notice committed no post".into())),
+    };
     content.post = Some(post);
-    let rows = org
-        .execute(OrgCommand::SendMessage(content.clone()), now)
-        .await?;
-    let wake = match rows.as_slice() {
-        [row] if row.kind == "msg.sent" => Some(MessageId::new(row.seq)),
-        // The repair can write the row before the inline command decides.
-        [] => wake_for(&org.snapshot().await?, post, &content.to),
-        _ => None,
-    }
-    .ok_or_else(|| TaskError::Internal(format!("task post {post} has no confirmed wake")))?;
+    let wake = if let Some(wake) = known_wake {
+        wake
+    } else {
+        *phase = "wake";
+        let rows = timing
+            .execute(org, OrgCommand::SendMessage(content.clone()), now)
+            .await?;
+        match rows.as_slice() {
+            [row] if row.kind == "msg.sent" => Some(MessageId::new(row.seq)),
+            // The repair can write the row before the inline command decides.
+            [] => {
+                *phase = "confirm";
+                wake_for(&timing.snapshot(org).await?, post, &content.to)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| TaskError::Internal(format!("task post {post} has no confirmed wake")))?
+    };
     if content.to == Address::Owner {
+        *phase = "heal";
         let heal = async {
-            for command in owner_heals(&org.snapshot().await?, &[content]) {
-                org.execute(command, now).await?;
+            for command in owner_heals(&timing.snapshot(org).await?, &[content]) {
+                timing.execute(org, command, now).await?;
             }
             Ok::<(), OrgServiceError>(())
         };
         if let Err(error) = heal.await {
-            tracing::warn!(%wake, %error, "Task wake committed but owner read heal not confirmed");
+            if timing.recovery() {
+                return Err(error.into());
+            }
+            if let Some(key) = key {
+                super::tasks::record_notice_failure(org, key, "heal", &TaskError::from(error));
+            } else {
+                tracing::warn!(%wake, %error, "Task wake committed but owner read heal not confirmed");
+            }
         }
     }
     Ok(wake)
@@ -192,9 +233,10 @@ async fn posted(
         }
     }
     let committed = service
-        .execute(OrgCommand::Channel(ChannelCommand::Post(Box::new(
-            request.clone(),
-        ))))
+        .execute_from(
+            OrgCommand::Channel(ChannelCommand::Post(Box::new(request.clone()))),
+            caller.from_pane.map(|pane| pane.0),
+        )
         .await?;
     let post = match committed.iter().find(|e| e.kind == "channel.posted") {
         Some(envelope) => MessageId::new(envelope.seq),
@@ -261,6 +303,7 @@ fn request(
     groups: GroupDirectory,
 ) -> PostRequest {
     PostRequest {
+        notice: None,
         target,
         author,
         kind: p.kind,
@@ -505,7 +548,7 @@ fn unread_owner_wakes(state: &OrgState) -> Vec<MessageContent> {
         .messages()
         .filter(|m| m.content.to == Address::Owner && m.content.post.is_some())
         .filter(|m| m.read_at.is_none())
-        .map(|m| m.content.clone())
+        .filter_map(|m| m.content.to_local())
         .collect()
 }
 
@@ -526,8 +569,8 @@ fn unless_refused(
 
 /// One pass, retried while the writer is healthy. A timeout, or a full request
 /// queue (`Unavailable` while the writer's status is fine), backs off and tries
-/// again: every write is decide-checked, so a retry writes nothing twice. Only
-/// a writer that has stopped ends it.
+/// again: every write is decide-checked, so a retry writes nothing twice.
+/// Terminal exhaustion and an unhealthy writer are not retried.
 pub(super) async fn pass(
     org: &OrgHandle,
     now: DateTime<Utc>,
@@ -576,9 +619,10 @@ pub(crate) fn spawn_wake_repair(
             let mut startup = true;
             loop {
                 let now = clock.now().map_err(|error| error.to_string())?;
-                pass(&org, now, std::mem::take(&mut startup))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                match pass(&org, now, std::mem::take(&mut startup)).await {
+                    Err(error @ OrgServiceError::JournalExhausted) => return Ok(error.to_string()),
+                    result => result.map_err(|error| error.to_string())?,
+                }
                 let _ = health.send_replace(Ok(cursor));
                 let Some(event) = events.next().await.map_err(|error| error.to_string())? else {
                     return Err("channel watch closed".to_owned());
@@ -588,11 +632,11 @@ pub(crate) fn spawn_wake_repair(
         };
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => Ok(()),
+            () = cancel.cancelled() => Ok("wake repair stopped".to_owned()),
             result = work => result,
         };
         let reason = match result {
-            Ok(()) => "wake repair stopped".to_owned(),
+            Ok(reason) => reason,
             Err(error) => {
                 tracing::warn!(%error, "Wake repair stopped; restart to recover");
                 error

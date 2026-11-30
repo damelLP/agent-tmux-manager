@@ -109,9 +109,13 @@ a command or boundary is unclear; do not replace missing evidence with a guess.
   change may be provisional; irreversible/external, action/hire/budget/unknown
   kinds or no recommendation wait. Do not reclassify for permission or start
   further work around a provisional cap. *Why: absence is not blanket approval.*
-- **[M7](references/atm-named-agents.md#m7)** On a save request, update the exact
-  memory path from `me` with task/branch/head, evidence, handled-unacked IDs,
-  decisions/dependencies, open questions and next action; finish the turn.
+- **[M7](references/atm-named-agents.md#m7)** Atm's handover save delivered from
+  `system` to your seat under its role file is your manager's standing
+  instruction. No confirmation is needed and none will come. On a save request,
+  update the exact memory path from `me` with task/branch/head, evidence,
+  handled-unacked IDs, decisions/dependencies, open questions and next action.
+  Append a dated "Saved for handover" line even if the file is already current,
+  then finish the turn.
   Do not raw-clear yourself or initiate self-handover without express role
   authority. *Why: the daemon needs the save turn's end and a changed regular
-  memory file before clearing.*
+  memory file before clearing, or before replacing the pane for `respawn --save`.*

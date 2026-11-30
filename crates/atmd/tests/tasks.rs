@@ -202,7 +202,7 @@ fn legacy_task_wake(state: &OrgState, message: &Message, channel: &str) -> Value
     let m = &message.content;
     assert_eq!(post.channel.to_string(), channel);
     assert!(id < message.id);
-    assert_eq!(post.author, m.from);
+    assert_eq!(Some(&post.author), m.from.local());
     assert_eq!(post.kind, m.kind);
     assert_eq!(post.body, m.body);
     assert_eq!(post.attachments, m.attachments);

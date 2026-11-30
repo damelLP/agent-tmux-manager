@@ -319,6 +319,7 @@ fn reservation_kind_allowlist_excludes_observer_input_and_delivery_destruction()
             "p/a".parse().unwrap(),
             serde_json::Value::Null,
             chrono::Utc::now(),
+            None,
         ),
     ];
     for (kind, allowed) in [

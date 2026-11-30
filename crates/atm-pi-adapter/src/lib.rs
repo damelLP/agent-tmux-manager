@@ -114,8 +114,8 @@
 //!
 //! ## Conversation bodies and busy-row limits
 //!
-//! pi-atm sends empty payloads for `context`, `turn_end` and `agent_settled`.
-//! Context usage/model come from the envelope. Legacy `agent_end` frames,
+//! pi-atm sends empty payloads for `context` and `turn_end`, and before 0.6.1
+//! for `agent_settled` too. Context usage/model come from the envelope. Legacy `agent_end` frames,
 //! with or without conversation bodies, still become `WorkingEnd`.
 //!
 //! Captured: pi 1.5.2, 2026-11-16, sealed SDK session with a scripted local
@@ -139,6 +139,32 @@
 //! thinning cannot fix an event that never fires. This handled-input gap
 //! remains; eligible idle reconnect recovery below is separate, not a
 //! heartbeat. Neither probe verified the reported live cause.
+//!
+//! ## How a run's last reply ended (pi-atm 0.6.1+)
+//!
+//! Captured: pi 1.5.2, 2026-11-25, sealed private-tmux TUI against a loopback
+//! fake OpenAI-compatible provider (chat completions and responses), a trace
+//! extension and a pi-atm socket tap; fixtures
+//! `tests/fixtures/pi_turn_stop_events_1.5.2.jsonl` (what pi handed an
+//! extension, reduced to the fields pi-atm reads) and
+//! `tests/fixtures/pi_atm_settle_frames_1.5.2.jsonl` (the frames sent).
+//!
+//! - pi hands `agent_settled` only `{type, aborted}`. The stop reason is on
+//!   `turn_end`: `outcome` (`completed`, `error`, `aborted`) and the reply's
+//!   `stopReason` and `errorMessage`.
+//! - pi retries a transient error inside one run (three times by default,
+//!   2 s, 4 s and 8 s apart), firing `agent_start`, `turn_end` and
+//!   `agent_end` per try and **one** `agent_settled` at the end. No
+//!   `auto_retry_*` event reaches an extension.
+//! - The reply keeps no provider error code, only the error text. pi-atm
+//!   sorts that text into `content_flag`, `limit`, `transient` or `other`
+//!   and sends `{stopReason, errorClass}` on `agent_settled`; the text stays
+//!   in pi. [`RawPiEvent::turn_stop`] reads the pair.
+//! - pi retries a plain HTTP 429 like a 500, so a usage limit worded that way
+//!   settles only after the retries. Not verified: the `limit` rule against a
+//!   real provider limit message, and the real `openai-codex` transport (the
+//!   stub's status codes and error codes are made up; the content-flag
+//!   wording follows three real session entries).
 //!
 //! ## Final settlement (pi 1.5.2+ forwarder)
 //!

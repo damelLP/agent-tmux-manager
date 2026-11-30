@@ -563,11 +563,13 @@ All tests are pure, with no waits or terminal operations.
   supplied text, not protection in the real capture pipeline. Styled capture
   with `-N` is deferred to U8d; no plain-text fix is claimed here.
 - **F9:** permission recognition still requires the captured Bash auto-mode
-  ask-rule wording. Accept-edits, plan, bypass-permissions, shortcut-only,
-  monitor/mixed task pills and agent selectors remain unsupported. The legacy
-  observer still refuses an unadorned manual-mode editor; the control observer
-  supports its captured manual-mode forms. The verified shell-count footer
-  described below is supported in auto and manual modes.
+  ask-rule wording. Accept-edits, plan, bypass-permissions and shortcut-only
+  modes remain unsupported, and so does a selected row of the background-agent
+  list. The legacy observer still refuses an unadorned manual-mode editor; the
+  control observer supports its captured manual-mode forms. The verified
+  shell-count footer described below is supported in auto and manual modes.
+  Monitor and mixed task pills and the passive background-agent list are read
+  in auto mode since the later captures of the sections below.
   Configuration-specific dialogs need more real captures before generalizing.
 
 The unit adds no RPC method. These capture tables and synthetic refusals are
@@ -592,9 +594,12 @@ an agents hint before or after that pill. The native installation-failure
 notice is exactly `✘ Auto-update failed · Run claude doctor`. It is accepted
 only in its captured immediately-pre-border row with a two-cell right margin,
 not as arbitrary transcript/progress text. Value/layout mutations in
-`screen/lead_tests.rs` are explicitly synthetic. Other task labels, monitor
-mixtures, management hints and selectors below the footer stay unsupported;
-the older full coordinator-selector fixture remains Unknown.
+`screen/lead_tests.rs` are explicitly synthetic. These 2.1.325 frames show
+none of the later footer forms. The `↓ to manage` hint (2.1.327), monitor and
+mixed pills, the generic `N background tasks` pill and the passive
+background-agent list are read from the captures of the sections below. Other
+task labels and a selected list row stay unsupported; the older full
+coordinator-selector fixture remains Unknown.
 
 The shared stand-in replays both sanitized sources at their original 144x80.
 Its shell counts are replayed UI values,
@@ -658,3 +663,248 @@ without terminal focus above the idle `/clear` hint;
 is its provenance; the rig's root path in the header was replaced. The cut hint
 beside the update notice in `screen_suggestions.rs` is Synthetic, rebuilt on
 these frames from a live row that was not committed.
+
+## Monitor and mixed task pills: a draft, a staged reference, a running turn
+
+Captured: Claude Code 2.1.331, 2026-11-24, sealed rig (private user and network
+namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40,
+sanitized. The seat ran one monitor (the `Monitor` tool on a silent command);
+the `shell_monitor` frames add one background shell (`! sleep`, then ctrl+b
+twice). Each file's first line is its provenance; the rig's root path, the
+shell's output path and both task ids were replaced at equal width.
+
+| Fixture (`claude_…_120x40_2.1.331.styled.txt`) | Frame | Footer |
+| --- | --- | --- |
+| `monitor_idle`, `shell_monitor_idle` | idle after a turn, empty composer | `· 1 monitor · ↓ to manage`, `· 1 shell, 1 monitor · ↓ to manage` |
+| `monitor_draft`, `shell_monitor_draft` | a typed draft | the pill alone: `↓ to manage` is gone |
+| `monitor_staged`, `shell_monitor_staged` | the reference a real daemon pasted, before its Enter | the pill alone |
+| `monitor_clear_staged` | the `/clear` a real daemon pasted, its completion menu above the editor | the pill alone |
+| `monitor_running`, `shell_monitor_running` | a model turn running (spinner and tip above the editor) | `· esc to interrupt · ↓ to manage` after the pill |
+| `monitor_running_draft` | a draft typed while that turn runs | the pill alone: both hints are gone |
+| `monitor_shell_foreground` | a user's `! sleep` running in the foreground beside the monitor | the same busy footer; the transcript ends on that command |
+
+The three staged frames come from a daemon that could not read them yet: each
+delivery stayed "waiting for Enter", and the clear ended "typed and not
+submitted" with its agent stuck. `task_pill_drafts.rs` reads the pill without
+its hint only over a composer that holds text; the same row over an empty
+composer is Synthetic there and stays unknown, as do altered counts, hints,
+margins and modes. A busy footer is never turn evidence: over a completed turn
+it contradicts the transcript and the frame is refused.
+
+Captured: Claude Code 2.1.327, 2026-11-24, tmux capture-pane -p -e of a lead
+seat with one background shell and an artifact pill (lead supplied), sanitized.
+`claude_shell_artifact_idle_2.1.327.styled.txt` has an empty composer and the
+footer `· 1 shell · ⧉ sample · ↓ to manage`; in
+`claude_shell_artifact_draft_2.1.327.styled.txt`, taken a moment later with one
+character typed, the footer is `· 1 shell · ⧉ sample`. Both keep the final
+seven rows and their SGR; the custom status text became `Sample status` and the
+artifact title `sample`. The rig cannot draw this pill. `footer_variants.rs`
+reads the hint-less row only over a composer that holds text; its twins over an
+empty composer, with an inverse glyph or label, or with other counts, hints or
+modes are Synthetic and stay unknown.
+
+Not captured: the agents hint beside a monitor or mixed pill; a monitor or
+mixed pill before an artifact pill. Both stay unknown.
+
+## Background-agent list under a task pill (2.1.330)
+
+Captured: Claude Code 2.1.330, 2026-11-23, tmux capture-pane -p -e -N of an idle
+lead pane (bottom 12 rows), sanitized. `claude_background_agent_wait_2.1.330`
+is a 218-column pane whose main turn has ended while one helper runs: the
+`✻ Waiting for 1 background agent to finish` line, the aligned update notice,
+the editor, a custom status row, `⏵⏵ auto mode on · 3 shells · ↓ to manage`, a
+blank row, a bold `● main` and a grey (38;5;246) `◯ general-purpose` row. One
+prose row, the status row's identity and the helper's description were replaced
+at equal width; padding and SGR are the capture's.
+
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network
+namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40,
+sanitized. One seat whose stub answered the first turn with one `Agent` call and
+held the helper's own request, so the list stayed up. Keys went to the rig's
+private pane only:
+
+- `claude_background_agent_main_selected_120x40_2.1.330`: after Down. A `❯`
+  pointer and the main row take the suggestion colour (38;5;153); the mode
+  footer becomes `↑/↓ to select`.
+- `claude_background_agent_child_selected_120x40_2.1.330`: after a second Down.
+  The pointer and the helper's row take that colour; the footer becomes
+  `enter to view · x to stop`.
+- `claude_background_agent_child_view_selected_120x40_2.1.330`: after Enter on
+  the helper. Its transcript and running spinner, a titled editor border, the
+  placeholder `Message @general-purpose…`, a grey `◯ main` and a bold
+  `● general-purpose`.
+- `claude_background_agent_child_view_120x40_2.1.330`: after Escape there. The
+  keys are back in the composer, which now addresses the helper; the footer
+  reads `… · esc to stop · ↓ to manage`.
+
+Later in the same rig session the seat also had one background shell, started
+with `! sleep` and ctrl+b in the rig's pane (a user shell command, not a model
+tool call):
+
+- `claude_background_agent_wait_tasks_120x40_2.1.330` (styled and plain): the
+  pill reads `2 background tasks`, counting the shell and the helper; the
+  helper's tokens carry `↑` because it has used no tool. Idle after three
+  turns, each ended by its own waiting line. The plain twin is the styled text
+  without SGR, for the stand-in catalog.
+- `claude_background_agent_main_running_120x40_2.1.330`: a main turn in flight
+  beside the helper: spinner, tip, and `… · esc to interrupt · ↓ to manage`.
+- `claude_background_agent_finished_120x40_2.1.330`: 0.6 s after the helper's
+  held request was released. The helper's result started a main turn that has
+  already ended with `✻ Cooked for 5m 41s · done 9:32 PM · 1 shell still
+  running`; the footer reads `1 shell · /tasks to see subagents · ↓ to manage`.
+  That hint was gone about 30 s later.
+- `claude_background_agent_no_pill_120x40_2.1.330`: the first frame of the
+  session, before the shell. With a helper and no shell there is no pill: the
+  footer is `⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage`.
+
+A second run of the same rig, with a patched daemon, added what a draft and a
+focused pill look like:
+
+- `claude_background_agent_staged_120x40_2.1.330`: the daemon's own reference
+  pasted into the composer under the list. The footer is now
+  `⏵⏵ auto mode on · 2 background tasks`: with text in the composer Claude Code
+  drops `↓ to manage`.
+- `claude_background_agent_running_draft_120x40_2.1.330`: a draft typed while a
+  main turn runs beside the helper. The footer drops `esc to interrupt` as
+  well; the spinner row is the only running evidence.
+- `claude_background_agent_pill_focused_120x40_2.1.330` (styled and plain):
+  after one Down with a pill present. The pill has the focus: its cells are
+  inverse and the hint reads `enter to view tasks`, while `● main` and the
+  helper row keep their passive render. A second Down moves to the main row.
+  The one hyperlink's OSC 8 wrapper was removed (its text kept) so that the
+  stand-in, which replays SGR only, can draw the frame.
+
+The rig's root path, the session id, and the shell's task id and output path
+were replaced at equal width. Each first line is provenance.
+`background_agent_wait.rs` reads the lead frame and the frames with a pill
+(idle, running, staged, draft while running), and keeps unread the focused
+pill, the selection and helper-view frames, the `/tasks` hint and every
+Synthetic one-change twin.
+
+## Background-agent list with no pill (2.1.330)
+
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network
+namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40,
+sanitized. A later run of that rig: one helper held and no background shell, so
+the footer carries no pill. Keys went to the rig's private pane only:
+
+- `claude_background_agent_no_pill_main_running_120x40_2.1.330`: a main turn in
+  flight beside the helper (a prompt typed by hand, its answer held by the
+  stub): spinner, tip, and `… (shift+tab to cycle) · esc to interrupt · ↓ to
+  manage`.
+- `claude_background_agent_no_pill_running_draft_120x40_2.1.330`: a draft typed
+  during that turn. The footer is the bare
+  `⏵⏵ auto mode on (shift+tab to cycle)`.
+- `claude_background_agent_no_pill_draft_120x40_2.1.330`: a draft typed after
+  the turn had ended. The same bare footer.
+- `claude_background_agent_no_pill_staged_120x40_2.1.330`: a run on the daemon
+  that reads this list. Its own reference, pasted under the list and captured
+  between the paste and the Enter, under the same bare footer. That message
+  and six more were each delivered in one attempt with an exact receipt.
+- `claude_background_agent_clear_staged_120x40_2.1.330`: the same seat shape
+  with a background shell added, on the daemon before the clear veto.
+  `atm agent clear` pasted `/clear` beside the running helper: its completion
+  menu is drawn above the editor and the footer is `⏵⏵ auto mode on · 2
+  background tasks`. The Enter was refused and the agent ended stuck.
+
+`claude_background_agent_no_pill_120x40_2.1.330` and the selection and
+helper-view frames of the section above show this seat shape too: they were
+captured before that seat had a shell. With the daemon of that time a message
+to such a seat was held for the helper's whole life, and the "cannot read … for
+120 s" note went out. `no_pill` and `child_selected` now have plain twins and
+feed the stand-in catalog; the startup link's OSC 8 wrapper was removed from
+both (its text kept), as for `pill_focused`.
+
+`background_agent_list.rs` reads the idle, draft and running frames, and the
+earlier `claude_background_agent_list_version-not-recorded` capture, by the rule
+of the list under a pill. It keeps the selection and helper-view frames unread.
+
+## More than one helper, and other helper types (2.1.330)
+
+Captured: Claude Code 2.1.330, 2026-11-23, sealed rig (private user and network
+namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40,
+sanitized. One seat whose stub answered the first turn with two `Agent` calls,
+a `general-purpose` and an `Explore` helper, and held both requests. No
+background shell at first. Keys went to the rig's private pane only:
+
+- `claude_background_agent_two_helpers_120x40_2.1.330`: both helpers run and
+  the main turn has ended on `✻ Waiting for 2 background agents to finish`.
+  One row per helper; the type labels are padded to one column.
+- `claude_background_agent_two_helpers_selected_120x40_2.1.330`: after three
+  Downs. The pointer and the suggestion colour are on the second helper, whose
+  telemetry is drawn in the default colour; the footer reads `enter to view ·
+  x to stop · ctrl+x ctrl+k to stop all agents`.
+- `claude_background_agent_two_helpers_view_120x40_2.1.330`: Enter there, then
+  Escape. The keys are in that helper's composer (`Message @Explore…`): a grey
+  `◯ main`, the first helper still passive, a bold `● Explore`.
+- `claude_background_agent_explore_tasks_hint_120x40_2.1.330`: 0.6 s after the
+  first helper's request was released. One `Explore` row remains under
+  `… (shift+tab to cycle) · /tasks to see subagents · ↓ to manage`. The hint
+  was gone about 30 s later.
+- `claude_background_agent_explore_120x40_2.1.330`: then. A single `Explore`
+  row under the plain footer.
+- `claude_background_agent_explore_pill_120x40_2.1.330`: after a background
+  shell was added (`! sleep`, ctrl+b). The pill reads `2 background tasks`.
+
+`background_agent_rows.rs` reads the three idle frames, and keeps the selected
+row, the helper's view and the `/tasks` hint unread.
+
+## A task pill with the focus (2.1.331)
+
+Captured: Claude Code 2.1.331, 2026-11-24, sealed rig (private user and network
+namespace, canned Messages API), tmux 3.8 capture-pane -p -e -N at 120x40,
+sanitized. The rig of the monitor section above, in an earlier run: one
+monitor, then one background shell as well, then the monitor stopped. Keys went
+to the rig's private pane only. Each file's first line is its provenance; the
+rig's root path, the shell's output path and both task ids were replaced at
+equal width.
+
+| Fixture (`claude_…_120x40_2.1.331.styled.txt`) | Frame | Footer |
+| --- | --- | --- |
+| `monitor_focused`, `shell_monitor_focused`, `shell_focused` | one Down on an empty composer | the pill inverse, then `· enter to view tasks`; the composer has no cursor cell |
+| `monitor_draft_focused`, `shell_monitor_draft_focused`, `shell_draft_focused` | `draft text` typed, then one Down | the pill inverse and nothing after it; the composer keeps the draft and has no cursor cell |
+| `monitor_task_view` | Enter on the monitor pill focused over that draft | no footer: the monitor's view, `← to go back · x to stop · Enter/Space to close · Esc to close` |
+| `shell_idle` | the shell pill, idle after a turn | `· 1 shell · ↓ to manage` |
+| `shell_draft` | a typed draft on that seat | `· 1 shell`: the hint is gone |
+| `shell_spaces` | three spaces typed on that seat | `· 1 shell`: the hint is gone here too |
+| `shell_spaces_staged` | a real daemon's reference, pasted after those spaces | `· 1 shell` |
+| `background_agent_status_row` | a third run, with a custom status line (`Sample status`): one helper and one shell, idle | the status row, then `· 2 background tasks · ↓ to manage` over the agent list |
+| `background_agent_status_row_draft_pill_focused` | `draft text` typed there, then one Down | the pill inverse and nothing after it; both list rows passive |
+| `shell_status_row_clear_typed` | that seat after the helper ended: `/clear` typed by hand, no Enter | the completion menu above the editor; the status row in its slot; `· 1 shell` |
+
+The frames over a draft, the task view and the two spaces frames are from a
+later run of the same rig, on the daemon that has the rule below. There the
+monitor was stopped after a clear, so the shell frames of that run show the
+new session's short transcript.
+
+Enter on a focused pill opened the task's view (one task) or the list of
+background tasks (two); with one task a second Down opened that view as well.
+Over a draft that Enter did not submit the draft, which was still in the
+composer after Escape closed the view. Escape on a focused pill returned the
+passive frame, with the draft if there was one. A
+bracketed paste into a pill focused over an empty composer put the text in the
+composer and the focus back there (seen, not committed).
+
+`task_pill_focus.rs` keeps every focused frame and the task view unread. The
+frames focused over an empty composer were refused already, by their hint. The
+frames focused over a draft were not: their text is exactly the footer of a
+draft, and they read Draft with the draft confirmed for Enter. The reader now
+refuses any inverse cell on a styled footer row. The twins there are
+Synthetic, keep text the reader accepts and change only which cells are
+inverse, on these frames, on the draft and staged frames of the section above
+and on the footers of earlier captures.
+
+In the third run the daemon delivered under the `background_agent_status_row`
+frame, beside the running helper, and held a message for as long as the pill
+had the focus. The list reader has refused an inverse cell on its footer row
+since it was written, on a Synthetic twin; the frame focused over a draft is
+what it guarded against. With a status line set, 2.1.331 still draws the
+`/clear` menu above the editor and leaves the status row where it was, so no
+capture shows a menu row between the editor and the footer.
+
+The spaces frames pin a known limit. The bare shell row is also the 2.1.325
+idle row, and a composer of spaces reads Empty under every footer, so
+`shell_spaces` reads idle. The daemon pasted its reference after the spaces,
+the staged check did not find exactly that reference, and Enter was not sent.
+The message stayed blocked with a note to the owner, and was delivered once
+the row had been cleared by hand and the delivery retried.

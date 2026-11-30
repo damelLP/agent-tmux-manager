@@ -62,7 +62,7 @@ pub enum MsgAction {
         #[arg(long, value_enum, default_value = "text")]
         format: MessageFormat,
     },
-    /// Explicitly mark delivered messages in your inbox read
+    /// Mark messages in your inbox read
     Ack(AckArgs),
     #[command(flatten)]
     Resolve(WakeAction),
@@ -103,6 +103,8 @@ pub(super) enum WakeNames {
 
 #[derive(Debug, Args)]
 pub struct AckArgs {
+    /// IDs from your own inbox. After reading the messages manually, use these
+    /// to mark them read and cancel any pending automatic delivery.
     #[arg(required = true)]
     ids: Vec<MessageId>,
     #[arg(long, value_enum, default_value = "text")]
@@ -111,6 +113,7 @@ pub struct AckArgs {
 
 #[derive(Debug, Args)]
 pub struct InboxArgs {
+    /// Read this inbox (reporting-line reads may show only metadata).
     #[arg(long = "for", value_parser = super::agent_target::parse_address)]
     recipient: Option<String>,
     #[arg(long)]
@@ -253,7 +256,7 @@ pub(super) async fn cmd_msg_with_lookup_budget(
             to,
             kind,
             body,
-            attachments,
+            mut attachments,
             task,
             project_root,
             format,
@@ -265,6 +268,9 @@ pub(super) async fn cmd_msg_with_lookup_budget(
                 bail!("system is not a message recipient");
             }
             let owner = to == Address::Owner;
+            if owner {
+                super::post_files::rewrite(&mut attachments).await;
+            }
             let (result, raw): (SendResult, _) = request(
                 "msg.send",
                 SendParams {
@@ -455,10 +461,16 @@ fn render_inbox(
         }
         if let Some(reason) = &delivery.reason {
             write!(out, " reason={}", escaped(reason, false))?;
+        } else if delivery.phase == DeliveryPhase::Waiting {
+            write!(out, " (wait reason not shown)")?;
         }
         writeln!(out)?;
         render_post_context(entry, channels, out)?;
-        render_content(c.task.as_ref(), &c.attachments, &c.body, out)?;
+        if c.body.is_empty() && c.attachments.is_empty() && c.task.is_none() {
+            writeln!(out, "(no message content shown)")?;
+        } else {
+            render_content(c.task.as_ref(), &c.attachments, &c.body, out)?;
+        }
     }
     writeln!(out, "{} unread", result.unread_count)?;
     if let Some(id) = result.next_after {

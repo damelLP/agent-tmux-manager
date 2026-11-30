@@ -113,6 +113,52 @@ fn lifecycle(actor: &mut RegistryActor, id: &str, pid: u32, event: LifecycleEven
         .unwrap();
 }
 
+#[test]
+fn live_model_observation_replays_on_only_its_row_and_wakes_once() {
+    let (mut actor, mut events) = clock_actor(TestClock::fixed());
+    let record = serde_json::json!({
+        "kind": "live_model", "session_id": "live", "harness": "pi", "pid": u32::MAX,
+        "model": {"id":"gamma-3", "provider":"fakep", "context_window":333000, "thinking":"high"}
+    });
+    let observe = |actor: &mut RegistryActor, record: &serde_json::Value| {
+        let command = super::replay_commands::decode(record);
+        assert_eq!(super::replay_commands::encode(&command), *record);
+        actor.handle_command(command);
+    };
+    observe(&mut actor, &record);
+    assert!(actor.handle_pane_sessions("%1").is_empty());
+    lifecycle(
+        &mut actor,
+        "live",
+        u32::MAX,
+        LifecycleEvent::SessionStart { source: None },
+    );
+    while events.try_recv().is_ok() {}
+    let mut stale = record.clone();
+    stale["pid"] = serde_json::json!(u32::MAX - 1);
+    observe(&mut actor, &stale);
+    assert!(events.try_recv().is_err());
+    assert!(actor.handle_pane_sessions("%1")[0].live_model.is_none());
+
+    observe(&mut actor, &record);
+    let SessionEvent::Updated { sequence, session } = events.try_recv().unwrap() else {
+        panic!("model observation did not update the existing row");
+    };
+    assert_eq!(session.id.as_str(), "live");
+    let rows = actor.handle_pane_sessions("%1");
+    let write = rows[0].live_model.as_ref().unwrap();
+    assert_eq!(write.sequence, sequence);
+    assert_eq!(write.model.id, "gamma-3");
+    assert_eq!(write.model.provider, "fakep");
+    assert_eq!(write.model.context_window, 333_000);
+    assert_eq!(write.model.thinking, "high");
+    observe(&mut actor, &record);
+    assert!(
+        events.try_recv().is_err(),
+        "identical snapshots do not wake jobs"
+    );
+}
+
 // Catches any hidden real-clock constructor, activity, status or view read.
 #[test]
 fn all_registry_times_use_injected_clock() {
@@ -217,7 +263,7 @@ fn all_registry_times_use_injected_clock() {
     // Every view already has the injected stamps at publication: no observer
     // of Updated can see the discarded legacy constructor/status timestamps.
     while let Ok(event) = events.try_recv() {
-        if let SessionEvent::Updated { session } = event {
+        if let SessionEvent::Updated { session, .. } = event {
             assert_eq!(session.started_at, t0.to_rfc3339());
             assert!(
                 session.last_activity == t0.to_rfc3339()

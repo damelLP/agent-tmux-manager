@@ -21,14 +21,19 @@ $atm-lead
 
 Every numbered rule's linked record is part of this skill: it carries the
 reason, source, checked **model and harness/version**, and what is unverified.
-Read the relevant record/recipe at an unfamiliar boundary. Contract checks are
-not successful model evaluations or permission to activate unattended operation.
+Read the relevant record/recipe at an unfamiliar boundary. When ATM refuses,
+read the applicable named guidance in the [command reference](references/atm-commands.md)
+and the command's help as needed. Do not apply its legacy pane recipes or
+bypass a refusal. Contract checks are not successful model evaluations or
+permission to activate unattended operation.
 
 ## Enter and receive
 
 - **[S1](references/atm-named-agents.md#s1)** Run the shell command `atm me`;
-  read its current role and existing memory. Report missing binding/role/skill
-  rather than self-adopt or install. `me` itself does not load a skill.
+  read its current role and existing memory. If the socket is inaccessible,
+  the binding is wrong, or the role or required skill is missing, stop and
+  report it. Do not guess a pane, widen the sandbox, self-adopt or install.
+  `me` itself does not load a skill.
   *Why: the pane supplies identity; a fresh session has no remembered policy.*
 - **[S2](references/atm-named-agents.md#s2)** Preserve inherited pane identity
   and the configured coordination socket. Keep builds/tests in the project's
@@ -37,7 +42,10 @@ not successful model evaluations or permission to activate unattended operation.
 - **[S3](references/atm-named-agents.md#s3)** Run the pasted `atm inbox --id mN`
   and read the body and attachments. When answering, follow the hint:
   `atm post --reply` with the post ID, or `atm post --to` for a direct target.
-  Already-handled late deliveries are ack-only.
+  Already-handled late deliveries are ack-only. In the shell, single-quote
+  literal `atm post --body` and `atm decisions request --context` text; write
+  an embedded apostrophe as `'\''`. Double quotes expand dollar expressions
+  and backticks.
   *Why: Delivered confirms retrieval-reference acceptance, not completed work.*
 - **[S4](references/atm-named-agents.md#s4)** Only after handling Delivered,
   `atm ack mN` with the pasted wake ID. Remember pre-read queued/failed IDs
@@ -52,23 +60,34 @@ not successful model evaluations or permission to activate unattended operation.
   *Why: task state may commit before its separate notification enqueue.*
 - **[S7](references/atm-named-agents.md#s7)** Respect owner-only resolutions,
   away/back, retry/give-up and intent/judges. Do not manufacture Owner identity,
-  treat suggestions as approval or answer harness feedback surveys.
+  treat suggestions as approval or answer harness feedback surveys. For a
+  builder's dialog, give named advice only on the exact known action within
+  the agreed task and your remit. Otherwise hold it and ask the Owner or
+  authorized manager. Do not press keys in the builder's pane: recognizing
+  a dialog is not authority to approve it.
   *Why: neither a lead title nor an absent owner grants extra authority.*
 
 ## Recover, assign, review
 
 - **[L1](references/atm-named-agents.md#l1)** Reconstruct from `me`, memory,
-  all `atm task list --open` pages, your own inbox and visible decisions.
+  all `atm task list --open` pages and visible decisions. For a delivered wake,
+  fetch its exact ID (S3). If you need an inbox listing at startup, use
+  `atm inbox --unread` and keep that filter on each page (S5).
   Require relevant decision IDs/context/status in members' reports/memory;
   explicitly record missing coverage. Do not claim `atm decisions --all`
   lists everyone's requests or use `inbox --for <member>` as a named lead.
   *Why: both decision and inbox visibility are narrower than lead task authority.*
 - **[L2](references/atm-named-agents.md#l2)** Give each task an approved
   measure and a standalone brief: scope/files, worktree/branch, tests, done
-  condition and report route. Attach brief-kind files before assigning one
-  bound seat. `task assign` already sends a brief; do not also post one. For
-  message-only work, use `atm post --tag <seat> --kind brief` with the unit
-  and attached brief in the project channel.
+  condition and report route. Keep briefs in a readable untracked directory
+  per project, with numbers increasing across handovers. Give every revision
+  a new absolute path; never overwrite a published brief.
+  Check the member's unfinished assignments before assigning. Keep one active
+  unit per builder as coordination policy, not an enforced `task assign` limit.
+  Attach brief-kind files before assigning one bound seat. `task assign`
+  already sends a brief; do not also post one. For message-only work, use
+  `atm post --tag <seat> --kind brief` with the unit and attached brief in the
+  project channel.
   *Why: a clear removes conversational context; a strict tag names the seat to wake.*
 - **[L3](references/atm-named-agents.md#l3)** Check readiness with
   `atm agent list --format json`; after dispatch confirm delivery/work through
@@ -90,9 +109,12 @@ not successful model evaluations or permission to activate unattended operation.
   ignore a newer task state.*
 
 The linked reference supplies one durable-task lifecycle and the message-only
-fallback. Submission already queues a report; questions still need their own
-concrete message when a decision is required. Short visible markers remain a
-recovery aid, not a reason to duplicate every automatic notification.
+fallback. Submission already queues a report. Answer a member's question only
+within the agreed scope; unblock only what is clearly yours. Escalate other
+questions or blockers to the authorized manager or Owner, using L6 for a new
+owner choice. Hold dependent work. A task state or reason is not a question
+or a wake. Short visible markers remain a recovery aid, not a reason to
+duplicate every automatic notification.
 Cancellation, lost ownership, withdrawal and displaced linked live reviews
 queue bounded invalidation Notes; do not duplicate automatic notices. They do
 not interrupt running turns, clear seats, or change review-task state. For urgent
@@ -117,9 +139,16 @@ authorized diagnostics before conditional recovery, not blind resend.
   grants approval.*
 - **[L7](references/atm-named-agents.md#l7)** Clear/handover only authorized
   seats at safe boundaries, after work is committed/parked; dispatch the next
-  unit only after a successful clear. On a save request, update the lead's
-  memory as a member would and end the turn. Its authorized manager runs the
-  lead's lifecycle unless expressly permitted otherwise.
+  unit only after a successful clear. Killing ends the session; it is not
+  handover. Close a member's session only when Owner asks or the work is
+  over, and only with applicable lifecycle authority through the named route.
+  Start a new seat only with prior Owner instruction or consent covering that
+  seat and role. Use the authorized named start method and preserve current
+  role, roster, model and budget limits; eligibility and a pending decision
+  are not consent. Do not use legacy pane controls for either operation.
+  On a save request, update the lead's memory as a member would and end the
+  turn. Its authorized manager runs the lead's lifecycle unless expressly
+  permitted otherwise.
   *Why: a refused clear must not send new work into the old context.*
 - **[L8](references/atm-named-agents.md#l8)** Follow approved role/owner
   context policy and measured cache data. Automatic handover remains off

@@ -133,6 +133,7 @@ fn open_reopened_accepted_and_unknown_are_distinguished() {
         (&unknown, TaskState::Unknown),
     ] {
         w.event(OrgEvent::TaskStateChanged(TaskStateChanged {
+            owes: vec![],
             task_id: task.clone(),
             state,
             reason: None,
@@ -152,6 +153,7 @@ fn ordinary_accepted_task_cannot_be_reopened() {
     let mut w = World::new();
     let t = w.create(None, None, None);
     w.event(OrgEvent::TaskStateChanged(TaskStateChanged {
+        owes: vec![],
         task_id: t.clone(),
         state: TaskState::Accepted,
         reason: None,

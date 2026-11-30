@@ -3072,7 +3072,7 @@ async fn test_e2e_pi_captured_session_cost_is_cumulative() {
     assert_eq!(shown, [("fake-b", 0.01065, "3.8% (1.2K/32K)")]);
     let mut idle_costs = Vec::new();
     while let Ok(event) = updates.try_recv() {
-        if let atmd::registry::SessionEvent::Updated { session } = event {
+        if let atmd::registry::SessionEvent::Updated { session, .. } = event {
             if session.status == atm_core::SessionStatus::Idle && session.cost_usd > 0.0 {
                 assert_eq!(session.model, "fake-b");
                 if idle_costs.last() != Some(&session.cost_usd) {

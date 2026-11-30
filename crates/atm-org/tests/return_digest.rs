@@ -250,6 +250,7 @@ fn ranking_prefers_started_then_unstarted_then_take_seq() {
         w.assign(&t, "beta/lead").unwrap();
         if d == a {
             w.event(OrgEvent::TaskStateChanged(TaskStateChanged {
+                owes: vec![],
                 task_id: t,
                 state: TaskState::Accepted,
                 reason: None,
@@ -279,6 +280,7 @@ fn waiting_section_lists_real_holds_and_recorded_waits_once() {
     let waiting = w.create(None, None, None);
     w.assign(&waiting, "gamma/chief").unwrap();
     w.event(OrgEvent::TaskStateChanged(TaskStateChanged {
+        owes: vec![],
         task_id: waiting.clone(),
         state: TaskState::Waiting,
         reason: Some("review evidence".into()),

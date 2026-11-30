@@ -56,7 +56,10 @@ fn rollback_reader_applies_carry_back_without_new_event_types() {
     assert_eq!(note.status, DeliveryStatus::Queued);
     assert_eq!(note.content.task, Some(originals));
     assert_eq!(note.content.kind, MessageKind::Note);
-    assert_eq!(note.content.from, "p/lead".parse().unwrap());
+    assert_eq!(
+        note.content.from,
+        "p/lead".parse::<atm_org::Address>().unwrap()
+    );
     assert!(note
         .content
         .body

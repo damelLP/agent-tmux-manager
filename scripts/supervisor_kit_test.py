@@ -487,7 +487,10 @@ class SupervisorKit(unittest.TestCase):
             import json, os
             from pathlib import Path
             import subprocess, sys
-            if sys.argv[1:-1] != ['test', '-p', 'atmd', '--lib'] or sys.argv[-1] not in ('replay', 'frame_proof'):
+            expected = ['test', '-p', 'atmd', '--lib']
+            if os.environ.get('GATE_PEER_FIXTURE') == 'yes':
+                expected += ['--features', 'peer-directory']
+            if sys.argv[1:-1] != expected or sys.argv[-1] not in ('replay', 'frame_proof'):
                 sys.exit(22)
             head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
             with open(os.environ['GATE_TRACE'], 'a') as trace:
@@ -698,6 +701,54 @@ class SupervisorKit(unittest.TestCase):
         self.assertTrue(replay['lower_than_stable'])
         self.assertEqual(frame['stable_passed'], 6)
         self.assertFalse(frame['lower_than_stable'])
+
+    def peer_gate_fixture(self):
+        self.gate_setup()
+        old = self.installs / self.candidate_id
+        self.candidate_id += '-peer-directory'
+        install = self.installs / self.candidate_id
+        old.rename(install)
+        path = install / 'install.json'
+        manifest = json.loads(path.read_text())
+        manifest.update(id=self.candidate_id, features=['peer-directory'])
+        path.write_text(json.dumps(manifest))
+        self.env['GATE_PEER_FIXTURE'] = 'yes'
+        return path, manifest
+
+    def test_peer_source_gate_and_retained_slot_accept_matching_feature_identity(self):
+        self.peer_gate_fixture()
+        output, report = self.gate()
+        self.assertEqual(report['install'], self.candidate_id)
+        for step in report['steps'][1:3]:
+            self.assertEqual(step['command'][-3:-1], ['--features', 'peer-directory'])
+        slots = self.slots()
+        # Retain the real gate report in a fixture previous slot without running promotion.
+        record = {key: report[key] for key in ('commit', 'install', 'pair', 'kit', 'kit_sha256',
+                                               'install_manifest_sha256', 'report_kind')}
+        record.update(report='reports/' + Path(output['report']).name, report_sha256=output['sha256'])
+        slots['previous'] = record
+        self.write_slots(slots)
+        read = json.loads(self.call('status').stdout)
+        self.assertEqual(read['stable'], slots['stable'])
+        self.assertEqual(read['previous'], record)
+
+    def test_peer_gate_rejects_feature_identity_or_provenance_mismatch_before_children(self):
+        path, manifest = self.peer_gate_fixture()
+        for change in (dict(features=[]), dict(features=None), dict(features='peer-directory'),
+                       dict(features=['peer-directory', 'unexpected']), dict(profile='debug'),
+                       dict(sha='f' * 40), dict(prebuilt_provenance_unverified=True)):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(manifest, **change)))
+                _, report = self.gate(code=1)
+                self.assertEqual([step['name'] for step in report['steps']], ['manifest'])
+                self.assertFalse(self.trace.exists())
+        ordinary = self.installs / (self.candidate_commit + '-release')
+        path.parent.rename(ordinary)
+        self.candidate_id = ordinary.name
+        (ordinary / 'install.json').write_text(json.dumps(dict(manifest, id=ordinary.name)))
+        _, report = self.gate(code=1)
+        self.assertEqual([step['name'] for step in report['steps']], ['manifest'])
+        self.assertFalse(self.trace.exists())
 
     def test_gate_refuses_prebuilt_provenance_before_any_child(self):
         self.gate_setup()

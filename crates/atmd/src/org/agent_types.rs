@@ -39,6 +39,17 @@ pub const fn default_clear_timeout_ms() -> u64 {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ModelParams {
+    pub agent: AgentId,
+    pub model: String,
+    pub effort: Option<String>,
+    pub reason: Option<String>,
+    #[serde(default = "default_clear_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RespawnParams {
     pub agent: AgentId,
     /// Caller tmux socket path; absence retains legacy server selection.
@@ -95,5 +106,7 @@ pub struct AgentListEntry {
     pub model: Option<String>,
     pub cost_usd: Option<f64>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_twice: bool,
 }
 pub type ListResult = Vec<AgentListEntry>;

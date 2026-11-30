@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "atm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "atm-chat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-comms",
  "atm-tui",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "atm-claude-adapter"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-core",
  "proptest",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "atm-codex-adapter"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-claude-adapter",
  "atm-core",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "atm-comms"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-core",
  "atm-org",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "atm-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -195,8 +195,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atm-external-channels"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atm-org"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-core",
  "chrono",
@@ -209,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "atm-pi-adapter"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-claude-adapter",
  "atm-core",
@@ -220,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "atm-protocol"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-core",
  "chrono",
@@ -232,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "atm-tmux"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "dirs",
@@ -246,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "atm-tui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-claude-adapter",
  "atm-codex-adapter",
@@ -272,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "atmd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "atm-claude-adapter",
  "atm-codex-adapter",
@@ -284,6 +292,7 @@ dependencies = [
  "atm-tmux",
  "chrono",
  "libc",
+ "openssl",
  "procfs",
  "serde",
  "serde_json",
@@ -645,6 +654,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
+name = "foreign-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+dependencies = [
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+
+[[package]]
 name = "futures-core"
 version = "0.3.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,6 +972,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "openssl"
+version = "0.10.81"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77823a27f0babb03091cb9ed9ef80af3b39dbc82f97e8fa530374b7dafd87a45"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "openssl-sys",
+]
+
+[[package]]
+name = "openssl-macros"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.114",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.117"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -987,6 +1048,12 @@ name = "pin-project-lite"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "ppv-lite86"
@@ -1676,6 +1743,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "wait-timeout"

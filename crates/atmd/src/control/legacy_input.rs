@@ -8,7 +8,6 @@ use super::org_mirror::{Mirror, View};
 use super::*;
 use crate::control::reservation::{pane_ops, state::InputGate, CaptureFormat, PaneCapture, PaneId};
 use atm_core::SessionView;
-use atm_org::AgentStatus;
 
 struct Prepared {
     pane: PaneId,
@@ -230,17 +229,13 @@ async fn prepare(
     if !admit_input(client, &pane, jobs.input_gate(&pane), &view).await? {
         return Ok(None);
     }
-    if let View::Ready(state) = view {
+    if let View::Ready(panes) = view {
         sessions.retain(|row| {
-            !row.tmux_pane
+            row.tmux_pane
                 .as_deref()
-                .and_then(|pane| state.agent_for_pane(pane))
-                .is_some_and(|owner| {
-                    owner
-                        .excluded_session_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == row.id.as_str())
-                })
+                .and_then(|pane| panes.get(pane))
+                .and_then(|facts| facts.excluded_session_id.as_ref())
+                != Some(&row.id)
         });
         // Resolve again only after exclusion; never redirect an obsolete prefix.
         if let Request::Send { target, .. } = &pending.request {
@@ -290,14 +285,14 @@ pub(super) async fn admit_input(
                 .into());
             }
         }
-        View::Ready(state) => {
-            if let Some(agent) = state
-                .agent_for_pane(pane.as_str())
-                .filter(|agent| agent.status == AgentStatus::Clearing)
+        View::Ready(panes) => {
+            if let Some(agent) = panes
+                .get(pane.as_str())
+                .and_then(|facts| facts.clearing_agent.as_ref())
             {
                 return Err(ControlError::AgentClearing {
                     pane: pane.to_string(),
-                    agent: agent.id.clone(),
+                    agent: agent.clone(),
                 }
                 .into());
             }

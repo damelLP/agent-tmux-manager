@@ -52,6 +52,7 @@ fn row(session: &str, status: SessionStatus, activity: Option<&str>) -> SessionE
     domain.status = status;
     domain.current_activity = activity.map(ActivityDetail::with_context);
     SessionEvent::Updated {
+        sequence: 1,
         session: Box::new(SessionView::from_domain(&domain)),
     }
 }

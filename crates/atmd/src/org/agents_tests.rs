@@ -14,8 +14,14 @@ mod reconciliation {
         registry::{RegistryActor, RegistryHandle},
     };
     use atm_core::{AgentType, Harness, Model, SessionDomain, SessionId};
-    use atm_org::{delivery::DeliverySettings, OrgCommand};
-    use std::time::Duration;
+    use atm_org::{delivery::DeliverySettings, OrgCommand, OrgState};
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
     use tokio::sync::{broadcast, mpsc, watch};
     use tokio_util::sync::CancellationToken;
 
@@ -32,6 +38,10 @@ mod reconciliation {
     const PI_PADDED: &str = include_str!(
         "../../../atm-pi-adapter/tests/fixtures/screen_styled_p1_A-ready-120x40_1.5.0.txt"
     );
+    // Captured provenance and sanitization are documented in the pi adapter fixture README.
+    const PI_CLIPPED_HISTORY: &str = include_str!(
+        "../../../atm-pi-adapter/tests/fixtures/screen_pi_clipped_history_version-not-recorded.styled.txt"
+    );
     // A typed, unsent draft in pi's editor (s3-stuckseat: the box that holds a seat
     // Starting at the restart check).
     const PI_TYPED: &str = include_str!(
@@ -45,7 +55,7 @@ mod reconciliation {
             "../../../atm-claude-adapter/tests/fixtures/screen_control_p1_B-baseline-conversation-120x40_2.1.325.txt"
         ),
     ];
-    use super::super::agent_screen_tests::body;
+    use super::super::agent_screen_tests::{body, replay_pi_metadata};
     struct Rig {
         org: super::super::OrgHandle,
         registry: RegistryHandle,
@@ -85,20 +95,31 @@ mod reconciliation {
         }
         async fn gated_with_failure(
             gate: Option<(&'static str, mpsc::Sender<tokio::sync::oneshot::Sender<()>>)>,
+            fail_once: Option<&'static str>,
+        ) -> Self {
+            Self::build(gate, fail_once, None, Default::default()).await
+        }
+        async fn with_replayed_state(state: OrgState, last_seq: u64) -> Self {
+            Self::build(None, None, None, (state, last_seq)).await
+        }
+        async fn build(
+            gate: Option<(&'static str, mpsc::Sender<tokio::sync::oneshot::Sender<()>>)>,
             mut fail_once: Option<&'static str>,
+            snapshot_clones: Option<Arc<AtomicUsize>>,
+            (state, last_seq): (OrgState, u64),
         ) -> Self {
             let cancel = CancellationToken::new();
             let (requests, receive) = mpsc::channel(64);
-            let (health, status) = watch::channel(Ok(0));
+            let (health, status) = watch::channel(Ok(last_seq));
             let (committed, _) = broadcast::channel(1024);
-            tokio::spawn(super::super::actor::run(
-                Default::default(),
+            let writer = super::super::actor::run(
+                state,
                 receive,
                 health,
                 committed.clone(),
                 cancel.clone(),
                 {
-                    let mut seq = 0;
+                    let mut seq = last_seq;
                     move |envelope: crate::eventlog::Envelope| {
                         let fail = fail_once == Some(envelope.kind.as_str());
                         if fail {
@@ -122,7 +143,12 @@ mod reconciliation {
                         }
                     }
                 },
-            ));
+            );
+            if let Some(count) = snapshot_clones {
+                tokio::spawn(super::super::actor::SNAPSHOT_CLONES.scope(count, writer));
+            } else {
+                tokio::spawn(writer);
+            }
             let org = super::super::OrgHandle {
                 requests,
                 health: status,
@@ -175,6 +201,18 @@ mod reconciliation {
                 proc_script: Default::default(),
                 spawn_env: Default::default(),
             }
+        }
+        async fn queue_save(&self, agent: &AgentId) -> atm_org::MessageId {
+            let note = crate::org::agent_handover::save_request(
+                agent,
+                std::path::Path::new("/project/.atm/memory/lead.md"),
+            );
+            let sent = self
+                .org
+                .execute(OrgCommand::SendMessage(note), chrono::Utc::now())
+                .await
+                .unwrap();
+            atm_org::MessageId::new(sent[0].seq)
         }
         async fn command(&self, command: OrgCommand) {
             self.org.execute(command, chrono::Utc::now()).await.unwrap();
@@ -294,6 +332,9 @@ mod reconciliation {
             let mut inspection = Self::inspection(pane, tag, false)
                 .with_foreground_process(None, Some(command.into()));
             inspection.pane.height = text.lines().count() as u16;
+            if command == "pi" {
+                replay_pi_metadata(text, &mut inspection);
+            }
             self.client
                 .script_inspect(&PaneId::parse(pane).unwrap(), Some(&inspection))
                 .unwrap();
@@ -674,6 +715,42 @@ mod reconciliation {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_rebind_fails_the_old_save() {
+        let rig = Rig::new().await;
+        rig.agent("lead", Some("%1"), Some("old")).await;
+        let save = crate::org::agent_handover::save_request(
+            &"p/lead".parse().unwrap(),
+            std::path::Path::new("lead.md"),
+        );
+        rig.command(OrgCommand::SendMessage(save)).await;
+        let id = atm_org::MessageId::new(rig.org.status().unwrap());
+        // The only real row predates the observer. Only the restart pass's
+        // follow-up binding look can discover it; no registry wake follows.
+        rig.row("replacement", "%1", false).await;
+        rig.frame("%1", "p/lead", IDLE);
+        rig.inspect_only("%1", "p/lead");
+        let (agents, _) = rig.start();
+        let mut events = agents.observation_events();
+        agents.reconciled().await.unwrap();
+        progress(&mut events, "finished", Some("p/lead")).await;
+        progress(&mut events, "finished", Some("p/lead")).await;
+        assert_eq!(
+            rig.state("lead").await.session_id,
+            Some("replacement".into())
+        );
+        assert_eq!(
+            rig.org
+                .snapshot()
+                .await
+                .unwrap()
+                .message(&id)
+                .unwrap()
+                .status,
+            atm_org::DeliveryStatus::Failed
+        );
+    }
+
     #[tokio::test]
     async fn review_safe_restart_ready_has_zero_writes() {
         let rig = Rig::new().await;
@@ -946,6 +1023,62 @@ mod reconciliation {
         assert_eq!(recipient.excluded, Some(SessionId::new("old")));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn recipient_harness_prefers_role_then_latest_summary_then_live_rows() {
+        let rig = Rig::new().await;
+        rig.agent("configured", Some("%1"), None).await;
+        for (name, pane) in [("remembered", "%2"), ("live", "%3")] {
+            rig.command(OrgCommand::Adopt {
+                agent_id: format!("p/{name}").parse().unwrap(),
+                pane: pane.into(),
+                session_id: None,
+            })
+            .await;
+            rig.command(OrgCommand::EditorReady {
+                agent_id: format!("p/{name}").parse().unwrap(),
+            })
+            .await;
+        }
+        // The saved sessions for "remembered" tie on started time. The
+        // greater session ID, not the most recently written summary, wins.
+        for (name, id, harness) in [
+            ("configured", "configured-old", Harness::ClaudeCode),
+            ("remembered", "last", Harness::Codex),
+            ("remembered", "first", Harness::Pi),
+        ] {
+            rig.command(OrgCommand::RecordSummary(atm_org::SessionSummary {
+                session_id: SessionId::new(id),
+                pane: None,
+                agent_id: Some(format!("p/{name}").parse().unwrap()),
+                harness,
+                model: None,
+                cost: None,
+                first_prompt: None,
+                started: chrono::DateTime::UNIX_EPOCH,
+                ended: None,
+            }))
+            .await;
+        }
+        for (name, pane) in [("configured", "%1"), ("remembered", "%2"), ("live", "%3")] {
+            rig.row_of(name, pane, false, Harness::ClaudeCode).await;
+            rig.inspect_only(pane, &format!("p/{name}"));
+        }
+        let (agents, _) = rig.start();
+        agents.reconciled().await.unwrap();
+        for (name, harness, session) in [
+            ("configured", Harness::Pi, None),
+            ("remembered", Harness::Codex, None),
+            ("live", Harness::ClaudeCode, Some("live")),
+        ] {
+            let recipient = recipient_of(&agents, name).await.unwrap();
+            assert_eq!(recipient.harness, harness, "{name}");
+            assert_eq!(
+                recipient.session.map(|row| row.id),
+                session.map(SessionId::new)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn recipient_without_baseline_refuses_every_read() {
         let rig = Rig::new().await;
@@ -956,11 +1089,10 @@ mod reconciliation {
         agents.reconciled().await.unwrap();
         let id: AgentId = "p/lead".parse().unwrap();
         // A real idle pi editor with pi in the pane's foreground.
-        let capture = PaneCapture::new(
-            IDLE.into(),
-            Rig::inspection("%1", "p/lead", false).with_foreground_process(None, Some("pi".into())),
-            CaptureFormat::Ansi,
-        );
+        let mut inspection =
+            Rig::inspection("%1", "p/lead", false).with_foreground_process(None, Some("pi".into()));
+        replay_pi_metadata(IDLE, &mut inspection);
+        let capture = PaneCapture::new(IDLE.into(), inspection, CaptureFormat::Ansi);
         let idle =
             atm_pi_adapter::screen::observe_screen(atm_core::ScreenInput::Styled(IDLE), None);
         assert_eq!(idle.input, atm_core::InputState::Empty);
@@ -1240,6 +1372,7 @@ mod reconciliation {
         let row = rig.registry.get_session(SessionId::new(id)).await.unwrap();
         rig.events
             .send(crate::registry::SessionEvent::Updated {
+                sequence: 1,
                 session: Box::new(row),
             })
             .unwrap();
@@ -1435,6 +1568,7 @@ mod reconciliation {
         // nothing to bind, and the agent is plainly alive.
         for event in [
             crate::registry::SessionEvent::Updated {
+                sequence: 1,
                 session: Box::new(row.clone()),
             },
             crate::registry::SessionEvent::Registered {
@@ -1457,6 +1591,7 @@ mod reconciliation {
         moved.tmux_pane = Some("%9".into());
         for event in [
             crate::registry::SessionEvent::Updated {
+                sequence: 2,
                 session: Box::new(moved),
             },
             crate::registry::SessionEvent::Removed {
@@ -1788,6 +1923,7 @@ mod reconciliation {
             let event = if moved {
                 row.tmux_pane = Some("%9".into());
                 crate::registry::SessionEvent::Updated {
+                    sequence: 1,
                     session: Box::new(row),
                 }
             } else {
@@ -3033,6 +3169,7 @@ mod reconciliation {
         for _ in 0..80 {
             rig.events
                 .send(crate::registry::SessionEvent::Updated {
+                    sequence: 1,
                     session: Box::new(row.clone()),
                 })
                 .unwrap();
@@ -3044,6 +3181,7 @@ mod reconciliation {
             .unwrap();
         rig.events
             .send(crate::registry::SessionEvent::Updated {
+                sequence: 2,
                 session: Box::new(row),
             })
             .unwrap();
@@ -3201,6 +3339,7 @@ mod reconciliation {
             .unwrap();
         rig.events
             .send(crate::registry::SessionEvent::Updated {
+                sequence: 1,
                 session: Box::new(other),
             })
             .unwrap();
@@ -3636,10 +3775,20 @@ mod reconciliation {
     // unreadable is reported once and then never looked at again until a
     // harness event, so a screen that becomes readable on its own (pi's
     // underlined link scrolled off) leaves the seat Starting for good. Or the
-    // re-look runs at the poll's 5 s pace instead of once a minute.
+    // re-look keeps the poll's 5 s pace instead of slowing to once a minute.
+    // Item 59. Break: the first re-look waits a whole minute, so a seat whose
+    // screen turned readable right after the report (pi's Find in transcript
+    // closed) reads Starting for a minute more.
     #[test]
-    fn dormant_unreadable_revalidating_seat_is_looked_at_once_a_minute() {
-        with_manual_clock(async |mut clock| {
+    fn dormant_unreadable_revalidating_seat_is_looked_at_soon_then_once_a_minute() {
+        // (re-looks that still find the screen unreadable, seconds after the report of each look)
+        for (unreadable, expected) in [(0, vec![9]), (5, vec![9, 19, 39, 79, 139, 199])] {
+            dormant_relooks(unreadable, expected);
+        }
+    }
+
+    fn dormant_relooks(unreadable: usize, expected: Vec<i32>) {
+        with_manual_clock(async move |mut clock| {
             // Synthetic SGR 9 (strikethrough): tmux keeps it, StyledScreen does not
             // read it, so the whole screen is Unknown (as in the restart test above).
             const UNKNOWN: &str = "\x1b[9mprivate viewport sentinel\x1b[0m\n";
@@ -3679,9 +3828,10 @@ mod reconciliation {
                 .await;
             assert_eq!(rig.state("lead").await.status, AgentStatus::Starting);
 
-            // Still unreadable on two re-looks, then readable with no harness event.
-            rig.frame("%1", "p/lead", UNKNOWN);
-            rig.frame("%1", "p/lead", UNKNOWN);
+            // Still unreadable on some re-looks, then readable with no harness event.
+            for _ in 0..unreadable {
+                rig.frame("%1", "p/lead", UNKNOWN);
+            }
             rig.frame("%1", "p/lead", IDLE);
             let mut events = agents.observation_events();
             let mut looks = Vec::new();
@@ -3699,9 +3849,10 @@ mod reconciliation {
                     }
                 }
             }
-            // The report is at t=121. The first look is due at t=181 but
-            // starts at t=185, the next 5 s tick, and recurs once a minute.
-            assert_eq!(looks, [64, 124, 184], "seconds after the report");
+            // The report is at t=121. The first look is due at t=126 and starts
+            // at t=130, the next 5 s tick. Each look moves the next one on by
+            // 10, 20 and 40 s, and then by a minute.
+            assert_eq!(looks, expected, "seconds after the report");
             let lead = rig.state("lead").await;
             assert_eq!((lead.status, lead.reason), (AgentStatus::Ready, None));
             assert_eq!(notes(&rig).await.len(), 1);
@@ -3939,6 +4090,8 @@ mod reconciliation {
                                 process_start: None,
                                 start: None,
                                 harness_version: None,
+                                live_model: None,
+                                context_used: 0,
                             }]);
                         }
                         _ => panic!("unexpected registry operation"),
@@ -4225,6 +4378,90 @@ mod reconciliation {
         assert!((1..=3).contains(&started), "{started} retries in 2 s");
     }
 
+    // Breaks if the committed-event route refresh copies the full fold or is
+    // skipped, leaving the own-session filter looking at a stale Ready route.
+    #[tokio::test]
+    async fn committed_route_refresh_counts_writer_snapshots() {
+        let snapshot_clones = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::build(
+            None,
+            None,
+            Some(snapshot_clones.clone()),
+            Default::default(),
+        )
+        .await;
+        let id = "p/lead".parse().unwrap();
+        let session = SessionId::new("s1");
+        rig.agent("lead", Some("%1"), Some("s1")).await;
+        rig.row("s1", "%1", false).await;
+        rig.frame("%1", "p/lead", IDLE);
+        let (agents, task) = rig.start();
+        agents.pause_revalidation();
+        agents.reconciled().await.unwrap();
+        let mut observations = agents.observation_events();
+        let fence = |session_id| {
+            rig.events
+                .send(crate::registry::SessionEvent::Removed {
+                    session_id: SessionId::new(session_id),
+                    reason: crate::registry::RemovalReason::Explicit,
+                })
+                .unwrap();
+        };
+        fence("unrelated-before");
+        progress(&mut observations, "scheduled", None).await;
+        progress(&mut observations, "idle", None).await;
+        let row = rig.registry.get_session(session).await.unwrap();
+
+        let count = || snapshot_clones.load(Ordering::Relaxed);
+        let before_control = count();
+        let state = rig.org.snapshot().await.unwrap();
+        assert_eq!(state.agent(&id).unwrap().status, AgentStatus::Ready);
+        let before_refresh = count();
+        assert_eq!(before_refresh - before_control, 1, "ordinary snapshot");
+
+        let events = rig
+            .org
+            .execute(
+                OrgCommand::Stuck {
+                    agent_id: id,
+                    reason: "unexpected screen in %1; inspect the pane".into(),
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events.first().unwrap().kind, "agent.stuck");
+        // The commit was published before the ACK. Committed work is handled
+        // before this unrelated registry removal, which schedules no agents.
+        fence("unrelated-after");
+        progress(&mut observations, "scheduled", None).await;
+        let refresh_clones = count() - before_refresh;
+
+        // Route the bound row only after sampling, so scheduling, observation
+        // and recovery copies cannot be mistaken for the refresh copy.
+        rig.frame("%1", "p/lead", IDLE);
+        rig.events
+            .send(crate::registry::SessionEvent::Updated {
+                sequence: 1,
+                session: Box::new(row),
+            })
+            .unwrap();
+        progress(&mut observations, "finished", Some("p/lead")).await;
+        let agent = rig.state("lead").await;
+        assert_eq!(agent.status, AgentStatus::Ready);
+        assert_eq!(agent.reason, None);
+        rig.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refresh_clones, 0,
+            "committed route refresh full-state copies"
+        );
+    }
+
     #[tokio::test]
     async fn own_hook_queued_with_the_commit_that_left_ready_still_wakes() {
         // Review 16 H1: the observer handles committed organisation events
@@ -4267,6 +4504,7 @@ mod reconciliation {
         }
         rig.events
             .send(crate::registry::SessionEvent::Updated {
+                sequence: 1,
                 session: Box::new(row),
             })
             .unwrap();
@@ -4535,6 +4773,341 @@ mod reconciliation {
         assert_eq!(rig.state("lead").await.status, AgentStatus::Starting);
     }
 
+    fn clipped_pi_frame(rig: &Rig, text: &str, root: u32, command: &str, tag: &str, in_mode: bool) {
+        let mut inspection =
+            Rig::inspection("%1", "p/lead", false).with_foreground_process(None, Some("pi".into()));
+        inspection.pane.width = 177;
+        inspection.pane.height = text.lines().count().try_into().unwrap();
+        // Stock empty editor: column zero on the body row, above border and footer.
+        inspection.cursor_column = 0;
+        inspection.cursor_row = u32::from(inspection.pane.height) - 4;
+        rig.client
+            .script_inspect(&PaneId::parse("%1").unwrap(), Some(&inspection))
+            .unwrap();
+        inspection = inspection.with_foreground_process(None, Some(command.into()));
+        inspection.pane.pane_pid = root;
+        inspection.local_agent_tag = Some(tag.into());
+        inspection.in_mode = in_mode;
+        rig.client
+            .script_capture(&PaneCapture::new(
+                text.into(),
+                inspection,
+                CaptureFormat::Ansi,
+            ))
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipped_history_pi_pending_restart_keeps_binding() {
+        let rig = Rig::new().await;
+        rig.agent("lead", Some("%1"), Some("s1")).await;
+        rig.row("pending-150", "%1", false).await;
+        clipped_pi_frame(&rig, PI_CLIPPED_HISTORY, 100, "pi", "p/lead", false);
+        let before = rig.org.status().unwrap();
+        let (agents, _) = rig.start();
+        agents.reconciled().await.unwrap();
+        assert_eq!(unread(&rig), 0);
+        let (status, binding, baseline, _) = told(&agents).await;
+        assert_eq!(status, AgentStatus::Ready);
+        assert_eq!(binding, Some(SessionId::new("s1")));
+        assert_eq!(baseline, pinned_to("pi"));
+        assert_eq!(
+            rig.org.status().unwrap(),
+            before,
+            "no new bind or state event"
+        );
+        assert_eq!(inputs(&rig), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipped_history_pi_idle_snapshot_needs_owned_foreground() {
+        // Synthetic: prepend a second potential top to the same captured
+        // layout, so the clipped-history case cannot settle on the last pair.
+        let mut ambiguous: Vec<_> = PI_CLIPPED_HISTORY.lines().collect();
+        ambiguous[24] = ambiguous[29];
+        let ambiguous = ambiguous.join("\n") + "\n";
+        for (label, text, root, command, tag, in_mode, row, ready) in [
+            (
+                "changed root",
+                PI_CLIPPED_HISTORY,
+                101,
+                "pi",
+                "p/lead",
+                false,
+                true,
+                false,
+            ),
+            (
+                "changed foreground",
+                PI_CLIPPED_HISTORY,
+                100,
+                "node",
+                "p/lead",
+                false,
+                true,
+                false,
+            ),
+            (
+                "foreign tag",
+                PI_CLIPPED_HISTORY,
+                100,
+                "pi",
+                "p/other",
+                false,
+                true,
+                false,
+            ),
+            (
+                "copy mode",
+                PI_CLIPPED_HISTORY,
+                100,
+                "pi",
+                "p/lead",
+                true,
+                true,
+                false,
+            ),
+            (
+                "missing row",
+                PI_CLIPPED_HISTORY,
+                100,
+                "pi",
+                "p/lead",
+                false,
+                false,
+                false,
+            ),
+            (
+                "ambiguous",
+                &ambiguous,
+                100,
+                "pi",
+                "p/lead",
+                false,
+                true,
+                false,
+            ),
+            (
+                "owner's idle editor",
+                PI_CLIPPED_HISTORY,
+                100,
+                "pi",
+                "p/lead",
+                false,
+                true,
+                true,
+            ),
+        ] {
+            let rig = Rig::new().await;
+            rig.agent("lead", Some("%1"), Some("s1")).await;
+            rig.command(OrgCommand::Revalidate {
+                agent_id: "p/lead".parse().unwrap(),
+            })
+            .await;
+            let session = SessionId::new("s1");
+            let mut commits = rig.org.committed.subscribe();
+            if row {
+                rig.registry
+                    .apply_lifecycle_event(
+                        session.clone(),
+                        atm_core::LifecycleEvent::Idle,
+                        Harness::Pi,
+                        Some(150),
+                        Some("%1".into()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(rig.state("lead").await.status, AgentStatus::Starting);
+            assert!(matches!(
+                commits.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            clipped_pi_frame(&rig, text, root, command, tag, in_mode);
+            let (agents, _) = rig.start();
+            agents.reconciled().await.unwrap();
+            assert_eq!(unread(&rig), 0, "{label}");
+            let (status, binding, baseline, _) = told(&agents).await;
+            assert_eq!(binding, Some(session), "{label}");
+            assert_eq!(
+                status,
+                if ready {
+                    AgentStatus::Ready
+                } else {
+                    AgentStatus::Starting
+                },
+                "{label}"
+            );
+            if ready {
+                assert_eq!(baseline, pinned_to("pi"));
+            }
+            // The real row can independently record its process. The editor
+            // check must not write another binding or a premature agent event.
+            let events: Vec<_> = std::iter::from_fn(|| commits.try_recv().ok())
+                .filter(|event| event.kind.starts_with("agent."))
+                .collect();
+            assert_eq!(events.len(), usize::from(ready), "{label}: {events:?}");
+            assert!(events
+                .iter()
+                .all(|event| event.kind == "agent.editor_ready"
+                    && event.body["agent_id"] == "p/lead"));
+            assert_eq!(inputs(&rig), 0, "{label}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn artifact_footer_cold_restart_requires_matching_foreground_looks() {
+        // Synthetic: passive label and empty composer on sanitized 2.1.330 chrome.
+        let frame = include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_artifact_footer_2.1.330.synthetic-idle.styled.txt"
+        );
+        for (root, foreground, matching) in [
+            (100, "node", false),
+            (101, "claude", false),
+            (100, "claude", true),
+        ] {
+            let rig = Rig::new().await;
+            rig.agent_of("lead", "claude", Some("%1"), Some("s1")).await;
+            rig.command(OrgCommand::Revalidate {
+                agent_id: "p/lead".parse().unwrap(),
+            })
+            .await;
+            let session = SessionId::new("s1");
+            rig.registry
+                .apply_lifecycle_event(
+                    session.clone(),
+                    atm_core::LifecycleEvent::SessionStart { source: None },
+                    Harness::ClaudeCode,
+                    Some(150),
+                    Some("%1".into()),
+                )
+                .await
+                .unwrap();
+            let initial = rig.state("lead").await;
+            assert_eq!(initial.status, AgentStatus::Starting);
+            assert_eq!(initial.session_id, Some(session.clone()));
+
+            inspect_with(&rig, "claude");
+            let mut inspection = Rig::inspection("%1", "p/lead", false)
+                .with_foreground_process(None, Some(foreground.into()));
+            inspection.pane.pane_pid = root;
+            inspection.pane.width = 189;
+            inspection.pane.height = 39;
+            rig.client
+                .script_capture(&PaneCapture::new(
+                    body(frame).into(),
+                    inspection,
+                    CaptureFormat::Ansi,
+                ))
+                .unwrap();
+            let mut commits = rig.org.committed.subscribe();
+            let (agents, _) = rig.start();
+            agents.reconciled().await.unwrap();
+            assert_eq!(unread(&rig), 0);
+            let (status, binding, baseline, row) = told(&agents).await;
+            assert_eq!(binding, Some(session.clone()));
+            if matching {
+                assert_eq!(
+                    baseline,
+                    pinned_to("claude"),
+                    "a readable editor with matching process proof must repin"
+                );
+                assert_eq!(status, AgentStatus::Ready);
+                assert_eq!(row, Some(session));
+            } else {
+                assert_eq!(baseline, PaneBaseline::unproven(), "{root}, {foreground}");
+                assert_eq!(status, AgentStatus::Starting);
+            }
+            let ready: Vec<_> = std::iter::from_fn(|| commits.try_recv().ok())
+                .filter(|event| event.kind == "agent.editor_ready")
+                .collect();
+            assert_eq!(ready.len(), usize::from(matching), "{ready:?}");
+            assert!(ready.iter().all(|event| event.body["agent_id"] == "p/lead"));
+            assert_eq!(inputs(&rig), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pi_viewport_search_stays_starting_with_same_session_idle() {
+        use super::super::agent_screen_tests::{synthetic_body, PI_SEARCH_EMPTY};
+        assert_pi_restart_holds(synthetic_body(PI_SEARCH_EMPTY), 80, 24, (49, 2)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipped_history_pi_search_and_width_resize_stay_starting() {
+        // Synthetic: stock renderer with search focused over a clipped history rule.
+        let empty = include_str!(
+            "../../../atm-pi-adapter/tests/fixtures/screen_clipped_search_empty_1.5.2.styled.txt"
+        );
+        let draft = include_str!(
+            "../../../atm-pi-adapter/tests/fixtures/screen_clipped_search_draft_1.5.2.styled.txt"
+        );
+        // The 100-column capture was byte-identical to the 80-column capture before repaint.
+        for (text, width) in [(empty, 80), (draft, 80), (empty, 100)] {
+            assert_pi_restart_holds(text, width, 24, (49, 2)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipped_history_pi_height_shrink_with_unsent_draft_stays_starting() {
+        // Synthetic: an 80x40 stock editor with an 80-character separator in a
+        // multiline draft. Only the private terminal's height changed; no repaint.
+        let text = include_str!(
+            "../../../atm-pi-adapter/tests/fixtures/screen_draft_height_shrink_1.5.2.styled.txt"
+        );
+        assert_pi_restart_holds(text, 80, 24, (0, 23)).await;
+        // Main-screen rendering retained the editor top on row zero, cursor
+        // in the last blank body row, lower border and footer after the shrink.
+        let main = include_str!("../../../atm-pi-adapter/tests/fixtures/screen_draft_height_shrink_main_1.5.2.styled.txt");
+        assert_pi_restart_holds(main, 80, 24, (0, 8)).await;
+    }
+
+    async fn assert_pi_restart_holds(text: &str, width: u16, height: u16, cursor: (u32, u32)) {
+        assert_eq!(text.lines().count(), usize::from(height));
+        let rig = Rig::new().await;
+        rig.agent("lead", Some("%1"), Some("s1")).await;
+        rig.command(OrgCommand::Revalidate {
+            agent_id: "p/lead".parse().unwrap(),
+        })
+        .await;
+        let session = SessionId::new("s1");
+        rig.registry
+            .apply_lifecycle_event(
+                session.clone(),
+                atm_core::LifecycleEvent::Idle,
+                Harness::Pi,
+                Some(150),
+                Some("%1".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rig.state("lead").await.status, AgentStatus::Starting);
+        let pane = PaneId::parse("%1").unwrap();
+        let mut inspection =
+            Rig::inspection("%1", "p/lead", false).with_foreground_process(None, Some("pi".into()));
+        inspection.pane.width = width;
+        inspection.pane.height = height;
+        (inspection.cursor_column, inspection.cursor_row) = cursor;
+        rig.client.script_inspect(&pane, Some(&inspection)).unwrap();
+        rig.client
+            .script_capture(&PaneCapture::new(
+                text.into(),
+                inspection,
+                CaptureFormat::Ansi,
+            ))
+            .unwrap();
+        let mut commits = rig.org.committed.subscribe();
+        let (agents, _) = rig.start();
+        agents.reconciled().await.unwrap();
+        let (status, binding, _, _) = told(&agents).await;
+        assert_eq!(unread(&rig), 0);
+        assert_eq!(inputs(&rig), 0);
+        assert_eq!(binding, Some(session));
+        assert_eq!(status, AgentStatus::Starting);
+        assert!(std::iter::from_fn(|| commits.try_recv().ok())
+            .all(|event| event.kind != "agent.editor_ready"));
+    }
+
     #[tokio::test]
     async fn restart_capture_tagged_for_another_pins_nothing() {
         // The pane changes owner after the first look, before the capture.
@@ -4684,6 +5257,38 @@ mod reconciliation {
     }
 
     #[tokio::test]
+    async fn an_observer_down_fails_the_queued_save() {
+        for dead in [false, true] {
+            let (rig, agents) = pinned_ready().await;
+            let save = rig.queue_save(&"p/lead".parse().unwrap()).await;
+            let mut events = agents.observation_events();
+            if dead {
+                let pane = Rig::inspection("%1", "p/lead", true);
+                rig.client
+                    .script_inspect(&PaneId::parse("%1").unwrap(), Some(&pane))
+                    .unwrap();
+            } else {
+                inspect_with(&rig, "zsh");
+                *rig.proc.lock().unwrap() = Some(idle_shell("zsh"));
+            }
+            rig.row("pending-300", "%1", false).await;
+            progress(&mut events, "finished", Some("p/lead")).await;
+            assert_eq!(rig.state("lead").await.status, AgentStatus::Down);
+            assert_eq!(
+                rig.org
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .message(&save)
+                    .unwrap()
+                    .status,
+                atm_org::DeliveryStatus::Failed,
+                "dead pane: {dead}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn gone_pane_forgets_its_baseline() {
         for inspection in [
             None,
@@ -4821,19 +5426,14 @@ mod reconciliation {
         assert_eq!(rig.state("lead").await.status, AgentStatus::Ready);
         let recipient = agents.recipient(&"p/lead".parse().unwrap()).await.unwrap();
         assert_eq!(recipient.baseline, pinned_to("pi"));
-        let shows = |command: &str| {
-            recipient.screen.facts(
-                &PaneCapture::new(
-                    IDLE.into(),
-                    Rig::inspection("%1", "p/lead", false)
-                        .with_foreground_process(None, Some(command.into())),
-                    CaptureFormat::Ansi,
-                ),
-                &recipient.baseline,
-            )
-        };
-        assert_eq!(shows("zsh"), atm_core::ScreenFacts::default());
-        assert_eq!(shows("pi").input, atm_core::InputState::Empty);
+        let mut inspection = Rig::inspection("%1", "p/lead", false)
+            .with_foreground_process(None, Some("zsh".into()));
+        replay_pi_metadata(IDLE, &mut inspection);
+        let mut frame = PaneCapture::new(IDLE.into(), inspection, CaptureFormat::Ansi);
+        let shows = |frame: &PaneCapture| recipient.screen.facts(frame, &recipient.baseline);
+        assert_eq!(shows(&frame), atm_core::ScreenFacts::default());
+        frame.inspection.foreground_command = Some("pi".into());
+        assert_eq!(shows(&frame).input, atm_core::InputState::Empty);
         // Resumed: the next pass finds pi in front again and changes nothing.
         inspect_with(&rig, "pi");
         update(&rig, "pending-300").await;
@@ -6044,6 +6644,7 @@ mod reconciliation {
         include!("agent_lifecycle_tests.rs");
         include!("agent_lead_screen_tests.rs");
         include!("agent_clear_tests.rs");
+        include!("agent_model_job_tests.rs");
         include!("agent_up_tests.rs");
         include!("agent_start_dialog_tests.rs");
         include!("agent_respawn_tests.rs");

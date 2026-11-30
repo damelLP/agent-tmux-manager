@@ -32,7 +32,7 @@ pub(super) fn claude_resize_frame(height: u16) -> PaneCapture {
         40 => include_str!("../../tests/fixtures/message_notice/claude_217x40_2.1.328.styled.txt"),
         _ => panic!("no Claude resize capture at {height} rows"),
     };
-    with(pi(IDLE), |capture| {
+    with(pane_frame(IDLE), |capture| {
         capture.text = text.into();
         // The archived file omits trailing blank rows; tmux supplies them.
         capture
@@ -52,8 +52,7 @@ fn pi_resize_frame(height: u16) -> PaneCapture {
         6 => include_str!("../../tests/fixtures/message_notice/pi_217x6_1.5.2.styled.txt"),
         _ => panic!("no pi resize capture at {height} rows"),
     };
-    with(pi(IDLE), |capture| {
-        capture.text = text.into();
+    with(pi(text), |capture| {
         capture.inspection.pane.width = 217;
         capture.inspection.pane.height = height;
     })
@@ -453,6 +452,55 @@ async fn each_call_reads_one_new_capture_and_keeps_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn waiting_recipient_polls_count_writer_snapshots() {
+    let rig = Rig::attempt().await;
+    let seq = rig.commit(Rig::message(worker())).await;
+    rig.folded(seq).await;
+    let id = MessageId::new(seq);
+
+    let before = rig.snapshot_clones();
+    let state = guarded(rig.org.snapshot()).await.unwrap();
+    let agent = state.agent(&worker()).cloned().unwrap();
+    drop(state);
+    let after_control = rig.snapshot_clones();
+    assert_eq!(after_control - before, 1, "ordinary snapshot control");
+
+    let effects = Effects::production(&rig.rt);
+    rig.script(&[pi(RUNNING), pi(RUNNING)]);
+    let mut clones = Vec::new();
+    for left in [3, 0] {
+        let before_poll = rig.snapshot_clones();
+        let (seen, ..) = guarded((effects.observe)(agent.clone(), None))
+            .await
+            .unwrap();
+        assert_eq!(seen.pane, Some(pane()));
+        assert_eq!(seen.session.as_ref().unwrap().id.as_str(), "s1");
+        assert_eq!(turn(&seen), TurnState::Running);
+        assert_eq!(rig.reads(), left);
+        rig.rt
+            .history
+            .record(
+                HistoryUpdate::Observed {
+                    recipient: worker(),
+                    observation: seen,
+                },
+                rig.now(),
+            )
+            .unwrap();
+        assert!(matches!(
+            rig.step(id),
+            DeliveryStep::Wait {
+                reason: WaitReason::SessionBusy,
+                ..
+            }
+        ));
+        assert_eq!(rig.org.status().unwrap(), seq);
+        clones.push(rig.snapshot_clones() - before_poll);
+    }
+    assert_eq!(clones, [0, 0], "writer clones per waiting recipient poll");
+}
+
+#[tokio::test(start_paused = true)]
 async fn unreadable_screen_delivery_rearms_after_a_readable_busy_screen() {
     let mut rig = Rig::attempt().await;
     let diag = "atm cannot read demo/worker's screen (%1) for 120 s; pi may have changed its screen (version unknown). Delivery, readiness checks, clear, and handover need a readable screen.";
@@ -729,7 +777,7 @@ async fn readiness_first_sends_two_informational_notes_to_manager() {
                 let seen = seen.clone();
                 Box::pin(async move {
                     let result = read.await;
-                    let _ = seen.send(result.as_ref().ok().map(|(_, episode, _, _)| *episode));
+                    let _ = seen.send(result.as_ref().ok().map(|(_, episode, ..)| *episode));
                     result
                 })
             }
@@ -836,8 +884,18 @@ async fn background_agent_list_ends_unreadable_episode_without_admitting_input()
     let fixture = include_str!(
         "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_list_version-not-recorded.styled.txt"
     );
+    // Synthetic: a later reply row in place of the capture's waiting line, so
+    // that its transcript proves no finished turn. The capture itself is read
+    // as ready (witnessed_agent_list_admits_delivery_only_with_the_keys_in_main).
+    const WAITING: &str = "\x1b[38;5;246m✻\x1b[39m \x1b[38;5;246mWaiting for \x1b[1m1\x1b[0m\x1b[38;5;246m background agent to finish\x1b[39m";
+    assert_eq!(fixture.matches(WAITING).count(), 1);
     let frame = with(claude_resize_frame(40), |capture| {
-        capture.text = fixture.split_once('\n').unwrap().1.into();
+        capture.text =
+            fixture
+                .split_once('\n')
+                .unwrap()
+                .1
+                .replacen(WAITING, "● A later reply row", 1);
         capture.inspection.pane.width = 189;
     });
     // Synthetic: keep the viewport geometry but alter the footer anchor.
@@ -882,6 +940,242 @@ async fn background_agent_list_ends_unreadable_episode_without_admitting_input()
             &inbox_reference(MessageId::new(1)),
         )));
     }
+    assert!(screen_notes(&rig).await.is_empty());
+    assert_eq!((rig.pastes(), rig.keys()), (0, 0));
+}
+
+// Claude Code with a helper running, under a task pill and with none; each
+// frame's `Captured:` line is in the adapter's fixture README. The guards are
+// the unchanged ones: what the adapter reads is what admits or refuses.
+#[tokio::test(start_paused = true)]
+async fn witnessed_agent_list_admits_delivery_only_with_the_keys_in_main() {
+    let frame = |fixture: &str, width: u16, height: u16| {
+        with(claude_resize_frame(40), |capture| {
+            capture.text = body(fixture).into();
+            capture.inspection.pane.width = width;
+            capture.inspection.pane.height = height;
+        })
+    };
+    macro_rules! rig_frame {
+        ($name:literal) => {
+            frame(
+                include_str!(concat!(
+                    "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_",
+                    $name,
+                    "_120x40_2.1.330.styled.txt"
+                )),
+                120,
+                40,
+            )
+        };
+    }
+    let lead = frame(
+        include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_wait_2.1.330.styled.txt"
+        ),
+        218,
+        12,
+    );
+    let idle = rig_frame!("wait_tasks");
+    // No background shell, so no pill: that rig seat before its shell, and
+    // an earlier capture (version not recorded) of a 189-column pane.
+    let no_pill = rig_frame!("no_pill");
+    let earlier = frame(
+        include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_background_agent_list_version-not-recorded.styled.txt"
+        ),
+        189,
+        40,
+    );
+    // Two helpers of two types, and an Explore helper alone and under a pill.
+    let more = [
+        rig_frame!("two_helpers"),
+        rig_frame!("explore"),
+        rig_frame!("explore_pill"),
+    ];
+    let staged = rig_frame!("staged");
+    // The daemon's own paste under the list with no pill: it holds m12's line.
+    let staged_no_pill = rig_frame!("no_pill_staged");
+    let running = [
+        rig_frame!("main_running"),
+        rig_frame!("running_draft"),
+        rig_frame!("no_pill_main_running"),
+        rig_frame!("no_pill_running_draft"),
+    ];
+    let keys_elsewhere = [
+        rig_frame!("pill_focused"),
+        rig_frame!("main_selected"),
+        rig_frame!("child_selected"),
+        rig_frame!("child_view_selected"),
+        rig_frame!("child_view"),
+        rig_frame!("two_helpers_selected"),
+        rig_frame!("two_helpers_view"),
+    ];
+    // An owner's draft under the list with no pill: never typed over.
+    let draft = rig_frame!("no_pill_draft");
+    // Real frames the adapter does not cover yet stay refused.
+    let not_covered = [rig_frame!("finished"), rig_frame!("explore_tasks_hint")];
+
+    let rig = Rig::start_with_harness(
+        0,
+        Fold::Service,
+        true,
+        DeliveryPolicy::default(),
+        None,
+        Harness::ClaudeCode,
+        UnreadableFixture::Plain,
+    )
+    .await;
+    let bound = recipient(&rig).await;
+    assert_eq!(bound.status, AgentStatus::Ready);
+    assert_eq!(bound.session.as_ref().unwrap().status, SessionStatus::Idle);
+    let org = guarded(rig.org.snapshot()).await.unwrap();
+    let agent = org.agent(&worker()).unwrap();
+    let tracker = rig.rt.agents.screens().unwrap();
+    // The staged capture holds exactly this line.
+    let reference = inbox_reference(MessageId::new(11));
+    let admits = |input, capture: &PaneCapture, reference: &str| {
+        guard_allows_input(&guard_facts(
+            input,
+            capture,
+            bound.screen,
+            &bound.baseline,
+            reference,
+        ))
+    };
+
+    // The main turn has ended and its composer is empty: the paste may go.
+    for shot in [&lead, &idle, &no_pill, &earlier].into_iter().chain(&more) {
+        rig.script(std::slice::from_ref(shot));
+        let observed = observe(&rig).await.unwrap();
+        assert_eq!(observed.facts.input, InputState::Empty);
+        assert_eq!(turn(&observed), TurnState::NotRunning);
+        assert!(!tracker.active(agent), "a readable frame opens no episode");
+        assert!(admits(GuardedInput::InboxPaste, shot, &reference));
+        assert!(
+            !admits(GuardedInput::Enter, shot, &reference),
+            "nothing staged"
+        );
+    }
+    // The daemon's own paste as real Claude drew it: Enter for that line only.
+    assert!(admits(GuardedInput::Enter, &staged, &reference));
+    assert!(!admits(GuardedInput::InboxPaste, &staged, &reference));
+    let other = inbox_reference(MessageId::new(12));
+    assert!(!admits(GuardedInput::Enter, &staged, &other));
+    assert!(admits(GuardedInput::Enter, &staged_no_pill, &other));
+    assert!(!admits(GuardedInput::InboxPaste, &staged_no_pill, &other));
+    assert!(!admits(GuardedInput::Enter, &staged_no_pill, &reference));
+    for input in [GuardedInput::InboxPaste, GuardedInput::Enter] {
+        assert!(!admits(input, &draft, &reference));
+    }
+    // A running main turn admits nothing, with or without a draft.
+    for shot in &running {
+        rig.script(std::slice::from_ref(shot));
+        assert_eq!(turn(&observe(&rig).await.unwrap()), TurnState::Running);
+        assert!(!tracker.active(agent));
+        for input in [GuardedInput::InboxPaste, GuardedInput::Enter] {
+            assert!(!admits(input, shot, &reference));
+        }
+    }
+    // The pill has the focus, a row is selected, or the helper's view is open.
+    for shot in keys_elsewhere.iter().chain(&not_covered) {
+        for input in [GuardedInput::InboxPaste, GuardedInput::Enter] {
+            assert!(!admits(input, shot, &reference));
+        }
+    }
+    assert!(screen_notes(&rig).await.is_empty());
+    assert_eq!((rig.pastes(), rig.keys()), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn artifact_footer_ends_unreadable_episode_without_admitting_a_draft() {
+    // Synthetic: dim only the label and start with an empty composer on the
+    // sanitized 2.1.330 layout. Then stage exactly the reference or a draft.
+    let idle = with(claude_resize_frame(40), |capture| {
+        capture.text = body(include_str!(
+            "../../../atm-claude-adapter/tests/fixtures/claude_artifact_footer_2.1.330.synthetic-idle.styled.txt"
+        ))
+        .into();
+        capture.inspection.pane.width = 189;
+        capture.inspection.pane.height = 39;
+    });
+    let reference = inbox_reference(MessageId::new(1));
+    let draft = |text: &str| {
+        with(idle.clone(), |capture| {
+            capture.text = capture.text.replace("❯\u{a0}", &format!("❯\u{a0}{text}"));
+        })
+    };
+    let ordinary_draft = draft("unsent draft");
+    let unreadable = with(ordinary_draft.clone(), |capture| {
+        capture.text = capture.text.replace("⧉", "?");
+    });
+    let rig = Rig::start_with_harness(
+        0,
+        Fold::Service,
+        true,
+        DeliveryPolicy::default(),
+        None,
+        Harness::ClaudeCode,
+        UnreadableFixture::Plain,
+    )
+    .await;
+    let bound = recipient(&rig).await;
+    assert_eq!(bound.status, AgentStatus::Ready);
+    assert_eq!(bound.baseline.harness_command(), Some("claude"));
+    let session = bound.session.as_ref().unwrap();
+    assert_eq!(session.id, SessionId::new("s1"));
+    assert_eq!(session.status, SessionStatus::Idle);
+    let org = guarded(rig.org.snapshot()).await.unwrap();
+    let agent = org.agent(&worker()).unwrap();
+    let tracker = rig.rt.agents.screens().unwrap();
+
+    rig.script(&[unreadable]);
+    assert_eq!(observe(&rig).await.unwrap().facts, ScreenFacts::default());
+    assert!(tracker.active(agent));
+    rig.script(std::slice::from_ref(&ordinary_draft));
+    let read = observe(&rig).await.unwrap();
+    assert_eq!(read.facts.input, InputState::Draft);
+    assert_eq!(turn(&read), TurnState::NotRunning);
+    assert!(!read.inbox_paste);
+    assert!(
+        !tracker.active(agent),
+        "the readable draft ends the episode"
+    );
+
+    let guard = |input, capture: &PaneCapture| {
+        guard_facts(input, capture, bound.screen, &bound.baseline, &reference)
+    };
+    assert!(!guard_allows_input(&guard(
+        GuardedInput::InboxPaste,
+        &ordinary_draft
+    )));
+    assert!(!guard_allows_input(&guard(
+        GuardedInput::Enter,
+        &ordinary_draft
+    )));
+    let staged = draft(&reference);
+    for (input, accepted) in [
+        (GuardedInput::InboxPaste, &idle),
+        (GuardedInput::Enter, &staged),
+    ] {
+        let facts = guard(input, accepted);
+        assert!(guard_allows_input(&facts), "{facts:?}");
+        let selected = with(accepted.clone(), |capture| {
+            capture.text = capture.text.replace("samplex", "\x1b[7msamplex\x1b[27m");
+        });
+        let wrong_foreground = with(accepted.clone(), |capture| {
+            capture.inspection.foreground_command = Some("sh".into());
+        });
+        assert!(!guard_allows_input(&guard(input, &selected)));
+        assert!(!guard_allows_input(&guard(input, &wrong_foreground)));
+    }
+    rig.script(&[with(idle, |capture| {
+        capture.inspection.local_agent_tag = Some("demo/other".into());
+    })]);
+    assert!(matches!(
+        observe(&rig).await,
+        Err(MessageError::Conflict(_))
+    ));
     assert!(screen_notes(&rig).await.is_empty());
     assert_eq!((rig.pastes(), rig.keys()), (0, 0));
 }
@@ -937,7 +1231,7 @@ async fn short_viewport_requires_an_attributable_incomplete_read() {
     let state = ready.org.snapshot().await.unwrap();
     let agent = state.agent(&worker()).unwrap().clone();
     ready.script(&[pi_resize_frame(6)]);
-    let (seen, _, hint, _) = guarded((Effects::production(&ready.rt).observe)(agent, None))
+    let (seen, _, hint, ..) = guarded((Effects::production(&ready.rt).observe)(agent, None))
         .await
         .unwrap();
     assert_eq!(
@@ -1127,7 +1421,7 @@ async fn unreadable_screen_confirmation_stops_after_twelve_errors() {
     let state = guarded(rig.org.snapshot()).await.unwrap();
     let agent = state.agent(&worker).cloned().unwrap();
     rig.script(&[pi(UNREADABLE)]);
-    let (seen, since, _, _) = guarded((Effects::production(&rig.rt).observe)(agent, None))
+    let (seen, since, ..) = guarded((Effects::production(&rig.rt).observe)(agent, None))
         .await
         .unwrap();
     assert_eq!(turn(&seen), TurnState::Unknown);
@@ -1332,8 +1626,8 @@ async fn unreadable_screen_rebind_at_the_writer_does_not_change_delivery() {
     // is one ordinary, replayable informational Note. No other side effect.
     if let Some(note) = late.next() {
         assert_eq!(
-            (note.content.from.clone(), note.content.kind),
-            (Address::System, MessageKind::Note)
+            (note.content.from.local(), note.content.kind),
+            (Some(&Address::System), MessageKind::Note)
         );
         assert!(note.content.delivery_notice.is_none());
         assert!(note
@@ -1445,6 +1739,7 @@ async fn restarted_seat_matched_by_process_is_observed_as_its_session() {
     .unwrap();
     let frame = pi(IDLE);
     let unmatched = recipient(&rig).await;
+    assert_eq!(unmatched.cursor, rig.org.status().unwrap());
     assert!(unmatched.unconfirmed && unmatched.session.is_none());
     let facts = unmatched.screen.facts(&frame, &unmatched.baseline);
     let error = observed(&worker(), &unmatched, &frame, facts).unwrap_err();
@@ -1459,6 +1754,8 @@ async fn restarted_seat_matched_by_process_is_observed_as_its_session() {
         .await;
     rig.folded(seq).await;
     let matched = recipient(&rig).await;
+    assert!(seq > unmatched.cursor);
+    assert_eq!(matched.cursor, seq);
     assert!(!matched.unconfirmed);
     let row = matched.session.as_ref().unwrap();
     assert_eq!((row.id.as_str(), row.status), ("s1", SessionStatus::Idle));

@@ -23,9 +23,13 @@ fn claude(fixture: &str, id: MessageId) -> PaneCapture {
 }
 
 async fn rig(harness: Harness) -> Rig {
+    retract_rig(harness, Fold::Service).await
+}
+
+async fn retract_rig(harness: Harness, fold: Fold) -> Rig {
     Rig::start_with_harness(
         0,
-        Fold::Service,
+        fold,
         true,
         DeliveryPolicy::default(),
         None,
@@ -45,16 +49,54 @@ async fn attempted(rig: &mut Rig, final_failure: Option<bool>) -> MessageId {
             pane: "%1".into(),
         })
         .await;
+    if rig.messages.is_none() {
+        rig.fold();
+    }
+    rig.folded(seq).await;
+    // A real paste has already armed its receipt scope. Keep that evidence
+    // alive over final failure, including when this fixture folds by hand.
+    let harness = rig
+        .rt
+        .agents
+        .recipient(&worker())
+        .await
+        .unwrap()
+        .screen
+        .harness();
+    rig.rt.evidence.register(id, inbox_reference(id)).unwrap();
+    rig.rt
+        .evidence
+        .arm(AttemptScope {
+            harness,
+            ..scope(id, seq)
+        })
+        .unwrap();
+    rig.rt
+        .history
+        .record(
+            HistoryUpdate::AttemptExited {
+                id,
+                attempt_seq: seq,
+                paste: EffectCertainty::Applied,
+                enter: EffectCertainty::NotStarted,
+                cancelled: false,
+            },
+            rig.now(),
+        )
+        .unwrap();
     if let Some(final_failure) = final_failure {
         seq = rig
             .commit(OrgCommand::DeliveryFailed {
                 message_id: id,
-                reason: "recipient acknowledged; automatic delivery cancelled".into(),
+                reason: "owner gave up delivery".into(),
                 final_failure,
             })
             .await;
+        if rig.messages.is_none() {
+            rig.fold();
+        }
+        rig.folded(seq).await;
     }
-    rig.folded(seq).await;
     id
 }
 
@@ -107,6 +149,101 @@ async fn retract_sends_one_ctrl_u_and_reads_the_editor_empty() {
     assert_eq!(audit.body["action"]["message"], id.to_string());
     assert_eq!(audit.body["action"]["key"], "CtrlU");
     assert_eq!(audit.body["action"]["outcome"], "ok");
+}
+
+// One ack commits a cancellation and a read, but history folds them separately.
+#[tokio::test(start_paused = true)]
+async fn closed_reference_ack_cancellation_before_read_vetoes_retract() {
+    let mut rig = retract_rig(Harness::ClaudeCode, Fold::Hand).await;
+    let id = attempted(&mut rig, None).await;
+    let batch = guarded(rig.org.execute(
+        OrgCommand::ReadMessages {
+            who: Address::Agent(worker()),
+            message_ids: vec![id],
+        },
+        utc(),
+    ))
+    .await
+    .unwrap();
+    let [cancel, read] = batch.as_slice() else {
+        panic!("expected an ack batch")
+    };
+    assert_eq!(
+        (cancel.kind.as_str(), read.kind.as_str()),
+        ("msg.delivery_failed", "msg.read")
+    );
+    rig.apply(cancel);
+    assert!(rig.snapshot(id).message.read_at.is_none());
+    rig.script(&[claude(STAGED_330, id), claude(AFTER_330, id)]);
+    let result = run(&rig, id).await.unwrap();
+    assert_eq!(rig.keys(), 0, "ack already cancelled delivery: {result:?}");
+    assert_eq!(result, Retracted::Refused);
+}
+
+// Even a proven give-up may be read while its retract is waiting for the actor capture.
+#[tokio::test(start_paused = true)]
+async fn closed_reference_ack_during_final_capture_vetoes_retract() {
+    let mut rig = rig(Harness::ClaudeCode).await;
+    let id = attempted(&mut rig, Some(true)).await;
+    rig.script(&[claude(STAGED_330, id), claude(AFTER_330, id)]);
+    let mut held = rig.capture_barrier.arm(0);
+    let mut task = spawn_polled(retract(
+        rig.rt.clone(),
+        id,
+        Instant::now() + ATTEMPT_WORK_BUDGET,
+    ));
+    tokio::select! {
+        () = guarded(held.entered()) => {},
+        result = guarded(&mut task) => panic!("retract returned before capture: {result:?}"),
+    }
+    acknowledge(&rig, id).await;
+    drop(held);
+    let result = guarded(task).await.unwrap();
+    assert_eq!(
+        rig.keys(),
+        0,
+        "the captured line is no longer ours to retract"
+    );
+    assert_eq!(result.unwrap(), Retracted::Refused);
+}
+
+// A receipt can arrive before the next scheduler round folds Delivered.
+#[tokio::test(start_paused = true)]
+async fn closed_reference_exact_receipt_during_final_capture_vetoes_retract() {
+    let mut rig = rig(Harness::ClaudeCode).await;
+    let id = attempted(&mut rig, Some(true)).await;
+    rig.script(&[claude(STAGED_330, id), claude(AFTER_330, id)]);
+    let mut held = rig.capture_barrier.arm(0);
+    let mut task = spawn_polled(retract(
+        rig.rt.clone(),
+        id,
+        Instant::now() + ATTEMPT_WORK_BUDGET,
+    ));
+    tokio::select! {
+        () = guarded(held.entered()) => {},
+        result = guarded(&mut task) => panic!("retract returned before capture: {result:?}"),
+    }
+    rig.rt
+        .evidence
+        .observe(
+            &SessionId::new("s1"),
+            Some("%1"),
+            Harness::ClaudeCode,
+            &LifecycleEvent::PromptSubmit {
+                prompt: Some(inbox_reference(id)),
+            },
+        )
+        .unwrap();
+    assert!(rig.rt.evidence.receipt(id).unwrap().is_some());
+    assert_eq!(rig.snapshot(id).message.status, DeliveryStatus::Failed);
+    drop(held);
+    let result = guarded(task).await.unwrap().unwrap();
+    assert_eq!(
+        rig.keys(),
+        0,
+        "exact receipt preceded final capture: {result:?}"
+    );
+    assert_eq!(result, Retracted::Refused);
 }
 
 // Break: a capture that is not exactly atm's reference on one row in an idle

@@ -267,6 +267,42 @@ fn replay_counter_overflow_precedes_mutation() {
     assert_eq!(stats.skipped_unknown, u64::MAX);
 }
 
+const EVENT_SLOTS: usize = 58;
+const COMMAND_SLOTS: usize = 36;
+
+fn incarnation(n: u64) -> Incarnation {
+    format!("{n:032x}").parse().unwrap()
+}
+
+fn peer_binding(n: u64) -> PeerBound {
+    PeerBound {
+        host: "beta".parse().unwrap(),
+        incarnation: incarnation(n),
+    }
+}
+
+fn peer_list(n: u64, flag: bool) -> PeerSeats {
+    let version = if flag { n % 1024 + 1 } else { 0 };
+    PeerSeats {
+        incarnation: incarnation(n),
+        version,
+        entries: flag
+            .then(|| SeatEntry {
+                name: id(),
+                number: version,
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn release_server(n: u64) -> ReleaseServer {
+    ReleaseServer {
+        pid: ((n as u32) | 1).try_into().unwrap(),
+        started: (n | 1).try_into().unwrap(),
+    }
+}
+
 // Exhaustive matches deliberately fail compilation if a variant is added but
 // these generators/coverage expectations have not been considered.
 fn event_slot(event: &OrgEvent) -> usize {
@@ -321,6 +357,14 @@ fn event_slot(event: &OrgEvent) -> usize {
         OrgEvent::ChannelPostEdited(_) => 47,
         OrgEvent::ChannelPostRemoved(_) => 48,
         OrgEvent::ChannelReacted(_) => 49,
+        OrgEvent::PeerMessageReceived(_) => 50,
+        OrgEvent::PaneReleased { .. } => 51,
+        OrgEvent::PaneServerRetired(_) => 52,
+        OrgEvent::PaneRebindVerified(_) => 53,
+        OrgEvent::JournalIncarnationSet { .. } => 54,
+        OrgEvent::PeerBound(_) => 55,
+        OrgEvent::PeerSeatsInstalled(_) => 56,
+        OrgEvent::AgentModelChanged(_) => 57,
     }
 }
 
@@ -440,6 +484,7 @@ fn event_case(slot: usize, text: String, n: u64, cost: i64, flag: bool) -> OrgEv
             context_percent: Some((n % 101) as u8),
         }),
         43 => OrgEvent::ChannelPosted(PostContent {
+            notice: None,
             channel: ChannelId::from(text.clone()),
             author: owner_or(flag, agent_id.clone()),
             session_id: flag.then(|| atm_core::SessionId::new(text.clone())),
@@ -502,6 +547,46 @@ fn event_case(slot: usize, text: String, n: u64, cost: i64, flag: bool) -> OrgEv
             actor: owner_or(flag, agent_id),
             emoji: ReactionEmoji::Eyes,
             active: flag,
+        }),
+        50 => OrgEvent::PeerMessageReceived(PeerMessage {
+            origin: PeerOrigin {
+                host: "other".parse().unwrap(),
+                from: agent_id.clone(),
+                id: n,
+            },
+            to: agent_id,
+            body: text,
+        }),
+        51 => OrgEvent::PaneReleased {
+            agent_id,
+            pane: text,
+            server: flag.then(|| release_server(n)),
+        },
+        52 => OrgEvent::PaneServerRetired(release_server(n)),
+        53 => OrgEvent::PaneRebindVerified(PaneRebind {
+            agent_id,
+            pane: text,
+            server: release_server(n),
+        }),
+        54 => OrgEvent::JournalIncarnationSet {
+            incarnation: incarnation(n),
+        },
+        55 => OrgEvent::PeerBound(peer_binding(n)),
+        56 => OrgEvent::PeerSeatsInstalled(peer_list(n, flag)),
+        57 => OrgEvent::AgentModelChanged(ModelChanged {
+            agent_id: agent_id.clone(),
+            session_id: "session".into(),
+            from: ModelSelection {
+                id: "fake/one".into(),
+                effort: "medium".into(),
+            },
+            to: ModelSelection {
+                id: "fake/two".into(),
+                effort: "high".into(),
+            },
+            by: owner_or(flag, agent_id),
+            reason: flag.then_some(text),
+            outside_list: flag,
         }),
         _ => OrgEvent::OwnerBack(OwnerBack {
             by: owner_or(flag, agent_id),
@@ -584,17 +669,20 @@ fn task_event_case(slot: usize, text: String, n: u64, cost: i64, flag: bool) -> 
             rests_on: flag.then_some(DecisionId::new(n)),
         }),
         27 => OrgEvent::TaskAssigned(TaskAssigned {
+            owes: vec![],
             task_id,
             agent_id: id(),
             by,
         }),
         28 => OrgEvent::TaskStateChanged(TaskStateChanged {
+            owes: vec![],
             task_id,
             state: TASK_STATES[pick % 10],
             reason: flag.then_some(text),
             by,
         }),
         29 => OrgEvent::TaskSubmitted(TaskSubmitted {
+            owes: vec![],
             task_id,
             what: if flag {
                 TaskSubmission::Plan
@@ -610,6 +698,7 @@ fn task_event_case(slot: usize, text: String, n: u64, cost: i64, flag: bool) -> 
             by,
         }),
         31 => OrgEvent::TaskVerdict(TaskVerdictGiven {
+            owes: vec![],
             task_id: task_id.clone(),
             verdict: if flag {
                 TaskVerdict::Accepted
@@ -671,6 +760,13 @@ fn command_slot(command: &OrgCommand) -> usize {
         OrgCommand::ObserveTaskUsage(_) => 26,
         OrgCommand::Channel(_) => 27,
         OrgCommand::RecordProcess(_) => 28,
+        OrgCommand::ReleasePane { .. } => 29,
+        OrgCommand::RetirePaneServer(_) => 30,
+        OrgCommand::VerifyPaneRebind(_) => 31,
+        OrgCommand::SetJournalIncarnation(_) => 32,
+        OrgCommand::BindPeer(_) => 33,
+        OrgCommand::InstallPeerSeats(_) => 34,
+        OrgCommand::ModelChanged(_) => 35,
     }
 }
 
@@ -785,6 +881,35 @@ fn command_case(slot: usize, n: u64, flag: bool) -> OrgCommand {
             pid: (n % 3) as u32 + 1,
             process_start: n % 2,
         }),
+        29 => OrgCommand::ReleasePane {
+            agent_id,
+            pane,
+            server: flag.then(|| release_server(n)),
+        },
+        30 => OrgCommand::RetirePaneServer(release_server(n)),
+        31 => OrgCommand::VerifyPaneRebind(PaneRebind {
+            agent_id,
+            pane,
+            server: release_server(n),
+        }),
+        32 => OrgCommand::SetJournalIncarnation(incarnation(n)),
+        33 => OrgCommand::BindPeer(peer_binding(n)),
+        34 => OrgCommand::InstallPeerSeats(peer_list(n, flag)),
+        35 => OrgCommand::ModelChanged(ModelChanged {
+            agent_id: agent_id.clone(),
+            session_id,
+            from: ModelSelection {
+                id: "fake/one".into(),
+                effort: "medium".into(),
+            },
+            to: ModelSelection {
+                id: "fake/two".into(),
+                effort: "high".into(),
+            },
+            by: owner_or(flag, agent_id),
+            reason: flag.then(|| "test switch".into()),
+            outside_list: !flag,
+        }),
         // Slot 25: the switch by the owner or an agent, caps from zero up, and
         // the away table applied to the decision ids a history reaches.
         _ => OrgCommand::Owner(match n % 4 {
@@ -833,6 +958,7 @@ fn channel_command_case(n: u64, flag: bool, agent_id: AgentId) -> ChannelCommand
         _ => PostTarget::Reply(MessageId::new(n)),
     };
     ChannelCommand::Post(Box::new(PostRequest {
+        notice: None,
         target,
         author: owner_or(flag, agent_id),
         kind: MessageKind::Note,
@@ -933,14 +1059,14 @@ fn task_command_case(n: u64, flag: bool) -> TaskCommand {
 
 #[test]
 fn case_generators_cover_every_event_and_command_variant() {
-    let events: Vec<_> = (0..50)
+    let events: Vec<_> = (0..EVENT_SLOTS)
         .map(|slot| event_slot(&event_case(slot, "text".into(), 1, 1, true)))
         .collect();
-    assert_eq!(events, (0..50).collect::<Vec<_>>());
-    let commands: Vec<_> = (0..29)
+    assert_eq!(events, (0..EVENT_SLOTS).collect::<Vec<_>>());
+    let commands: Vec<_> = (0..COMMAND_SLOTS)
         .map(|slot| command_slot(&command_case(slot, 1, true)))
         .collect();
-    assert_eq!(commands, (0..29).collect::<Vec<_>>());
+    assert_eq!(commands, (0..COMMAND_SLOTS).collect::<Vec<_>>());
     let picks: Vec<_> = (0..6)
         .map(|pick| match command_case(21, pick, true) {
             OrgCommand::Decision(command) => decision_support::decision_command_pick(&command),
@@ -1118,7 +1244,7 @@ impl ExcludedReach {
 
 proptest! {
     #[test]
-    fn event_parts_roundtrip(slot in 0usize..50, text in any::<String>(), n in any::<u64>(), cost in any::<i64>(), flag in any::<bool>()) {
+    fn event_parts_roundtrip(slot in 0..EVENT_SLOTS, text in any::<String>(), n in any::<u64>(), cost in any::<i64>(), flag in any::<bool>()) {
         let event = event_case(slot, text, n, cost, flag);
         prop_assert!(event.to_body().is_object());
         prop_assert_eq!(OrgEvent::from_parts(event.kind(), &event.to_body()).unwrap(), Some(event));
@@ -1136,7 +1262,7 @@ fn applying_a_log_is_deterministic_and_prefix_composes() {
         ..Config::default()
     });
     let inputs = (
-        prop::collection::vec((0usize..29, 0u64..50, any::<bool>()), 0..80),
+        prop::collection::vec((0..COMMAND_SLOTS, 0u64..50, any::<bool>()), 0..80),
         any::<usize>(),
     );
     runner
@@ -1166,7 +1292,7 @@ fn applying_a_log_is_deterministic_and_prefix_composes() {
                 }
                 // Every command is tried at every generated reachable state, not
                 // only the randomly selected command that advanced the history.
-                for candidate in 0..29 {
+                for candidate in 0..COMMAND_SLOTS {
                     let mut probe = reachable.clone();
                     let command = command_case(candidate, n, flag);
                     let result = probe.decide(&command, time());
@@ -1355,7 +1481,7 @@ fn notice_survives_replay_and_lost_reply() {
     assert_eq!(note.read_at, None);
     let changed = MessageContent {
         body: "Changed after the lost reply".into(),
-        ..note.content.clone()
+        ..note.content.to_local().unwrap()
     };
     let before = recovered.clone();
     assert!(recovered
@@ -1430,7 +1556,8 @@ fn notice_key_survives_source_and_note_changes() {
                 .message(&MessageId::new(4))
                 .unwrap()
                 .content
-                .clone();
+                .to_local()
+                .unwrap();
             repeated_counts.push((
                 seq,
                 recovered
@@ -1607,7 +1734,7 @@ fn manager_delivery_notice_replays_and_keeps_lifetime_key() {
             let repeated = MessageContent {
                 to,
                 body: "Changed copy or audience after lost reply".into(),
-                ..note.content.clone()
+                ..note.content.to_local().unwrap()
             };
             assert!(state
                 .decide(&OrgCommand::SendMessage(repeated), time())

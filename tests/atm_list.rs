@@ -9,6 +9,8 @@ use std::process::Command;
 
 #[path = "support/daemon.rs"]
 mod daemon;
+#[path = "support/executable.rs"]
+mod executable;
 
 async fn list_fixture(
     sessions: Vec<atm_core::SessionView>,
@@ -16,18 +18,15 @@ async fn list_fixture(
     format: &str,
     filters: &[&str],
 ) -> std::process::Output {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     // A client-side tmux invocation is always a bug, including JSON lookups.
-    let tmux = bin.join("tmux");
-    std::fs::write(
-        &tmux,
+    executable::write(
+        &bin.join("tmux"),
         "#!/bin/sh\necho called >> \"$HOME/tmux.log\"\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let socket = dir.path().join("atmd.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

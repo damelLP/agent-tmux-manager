@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { beforeId, bodyError, connectFrame, daemonDown, decodeResult, parseFrame, pingFrame, refusal, requestFrame, watchFrame, wsUrl } from '../src/wire.ts';
 import { captured } from './fixtures/atmd-aefd6014.ts';
@@ -7,7 +8,43 @@ const post = {id:'m10', channel:'demo', thread:null, author:'demo/lead', kind:'r
   posted_at:'2026-01-01T12:00:00Z', attachments:['/private/notes.txt', 'C:\\private\\review.md'], replies:0,
   mentions:[{seat:'demo/lead'}], decision:null, legacy:true, routing:'router', woke:['owner']};
 
+describe('optional org.tree projection',()=>{
+  const seat=(agent_id:string,context_percentage:unknown,state='ready')=>({agent_id,context_percentage,state});
+  const project=(id:string,seats:unknown[])=>({id,seats,root:'/fixture/project',tasks:[{id:'not retained'}]});
+  it('projects the daemon CLI golden by full address and retains no other tree fields',()=>{
+    const golden=JSON.parse(readFileSync(new URL('../../../tests/fixtures/atm_org/tree.json',import.meta.url),'utf8'));
+    expect(decodeResult('org.tree',golden)).toEqual(new Map([['alpha/lead',42.5],['alpha/worker',74],['beta/broken',10],['gamma/chief',0]]));
+  });
+  it('does not alias short names, guess missing values or keep a duplicate seat',()=>{
+    const result=decodeResult('org.tree',{seq:7,projects:[project('alpha',[
+      seat('alpha/lead',49.9),seat('alpha/a',50),seat('alpha/b',79.9),seat('alpha/c',80),seat('alpha/d',100),seat('alpha/e',0),
+      {agent_id:'alpha/missing',state:'ready'},seat('alpha/null',null),seat('alpha/string','30'),seat('alpha/nan',NaN),
+      seat('alpha/inf',Infinity),seat('alpha/neg',-0.01),seat('alpha/over',100.01),seat('alpha/clearing',22,'clearing'),
+      seat('alpha/down',45,'down'),seat('alpha/starting',90,'starting'),seat('alpha/stuck',46,'stuck'),seat('alpha/owner',0),
+      seat('alpha/system',100),seat('alpha/dup',29),seat('alpha/dup',31,'clearing'),seat('alpha/foreign',32),seat('lead',90),
+    ]),project('beta',[seat('beta/lead',5),seat('alpha/foreign',89),seat('other/mismatch',52)])]});
+    expect(result).toEqual(new Map([['alpha/lead',49.9],['alpha/a',50],['alpha/b',79.9],['alpha/c',80],['alpha/d',100],['alpha/e',0],['beta/lead',5]]));
+  });
+  it('treats a malformed envelope as failure, and a valid empty tree as success',()=>{
+    for(const envelope of [[],null,{}, {projects:[null]}, {projects:[{id:'demo',seats:null}]}])
+      expect(decodeResult('org.tree',envelope)).toBeNull();
+    expect(decodeResult('org.tree',{projects:[]})).toEqual(new Map());
+  });
+});
+
 describe('ATM browser frames', () => {
+  it('retains a posted DM proof but does not invent one for empty or old cached rows',()=>{
+    const row={id:'demo/lead+owner',kind:'direct',section:'lead',members:[{address:'demo/lead'},{address:'owner'}],former:[],writable:true,unread:0,activity_seq:8};
+    const list=(extra:object)=>decodeResult('channel.list',{seq:8,channels:[{...row,...extra}]})?.channels.at(0);
+    expect(list({last_post:'m8'})?.last_post).toBe('m8');
+    expect(list({last_post:null})?.last_post).toBeUndefined();
+    expect(list({})).toEqual(row);
+    expect(list({last_post:'wrong'})?.last_post).toBeUndefined();
+  });
+  it.each(['../lead','demo/owner','demo/system','demo/-worker','demo/worker\n','demo/too/long','a'.repeat(33)+'/a'])(
+    'rejects malformed directory addresses (%j)',agent_id=>{
+      expect(decodeResult('agent.list',[{agent_id,state:'ready',activity:null}])).toBeNull();
+    });
   it('writes literal request envelopes without caller attribution', () => {
     expect(JSON.parse(requestFrame('r4','channel.seen',{channel:'demo',through:'m9'})))
       .toEqual({type:'request',protocol_version:version,id:'r4',method:'channel.seen',params:{channel:'demo',through:'m9'}});
@@ -38,6 +75,13 @@ describe('ATM browser frames', () => {
       .toEqual({type:'event',kind:'channel.post_edited',seq:25,post:'m10'});
     expect(frame('channel.post_removed',{post:'m01'})).toEqual({type:'event',kind:'channel.post_removed',seq:25});
     expect(frame('channel.posted',{post:'m10'})).toEqual({type:'event',kind:'channel.posted',seq:25});
+  });
+  it('projects attachment presence on a keyed Watch post without retaining its paths',()=>{
+    for(const [attachments,hasAttachments] of [[['fixture/path'],true],[[],false],[undefined,false],[[null],false]] as const) {
+      const body={author:'owner',channel:'demo',thread:null,client_key:'test-key',attachments};
+      expect(parseFrame(JSON.stringify({type:'event',kind:'channel.posted',seq:25,body})))
+        .toEqual({type:'event',kind:'channel.posted',seq:25,posted:{id:'m25',key:'test-key',channel:'demo',hasAttachments}});
+    }
   });
   it('decodes additive edit/remove history flags and canonical receipts',()=>{
     const history=(extra:object)=>decodeResult('channel.history',{seq:25,channel:'demo',posts:[{...post,legacy:false,...extra}],more:false});
@@ -79,6 +123,21 @@ describe('ATM browser frames', () => {
     expect(list?.channels[0]).toMatchObject({members:[{address:'owner'},{address:'demo/lead'},{address:'demo/worker'}],
       former:['demo/chief'],seen_through:'m194',unread:1,activity_seq:204});
   });
+  it('decodes down and starting from real channel members', () => {
+    const list=decodeResult('channel.list',captured.list.result);
+    expect(list?.channels.find(c=>c.id==='demo/chief+owner')?.members).toStrictEqual([
+      {address:'demo/chief',state:'down'},{address:'owner'},
+    ]);
+    expect(list?.channels.find(c=>c.id==='demo/lead+owner')?.members).toStrictEqual([
+      {address:'demo/lead',state:'starting'},{address:'owner'},
+    ]);
+  });
+  it.each([{}, {state:null}, {state:'ready'}, {state:'clearing'}, {state:'stuck'}, {state:'retired'}, {state:0}])(
+    'keeps the member address with no advisory state for %j', extra=>{
+      const row=captured.list.result.channels.find(c=>c.id==='demo/chief+owner');
+      const list=decodeResult('channel.list',{seq:1,channels:[{...row,members:[{address:'demo/chief',...extra},{address:'owner'}]}]});
+      expect(list?.channels.at(0)?.members).toStrictEqual([{address:'demo/chief'},{address:'owner'}]);
+    });
   it('projects a bare agent.list array without retaining per-seat metadata', () => {
     const extra = {pane:'%10',session_id:'fixture-session',harness:'pi',model:'fixture',cost_usd:0,reason:null};
     expect(decodeResult('agent.list',[

@@ -10,6 +10,7 @@ struct Style {
     bold: bool,
     faint: bool,
     inverse: bool,
+    fg: Option<u8>,
 }
 
 /// Decoded viewport text and attributes at UTF-8 character-start byte offsets.
@@ -102,6 +103,14 @@ impl StyledScreen {
         self.style_at(byte_offset).map(|s| s.inverse)
     }
 
+    /// Read the indexed (`38;5;N`) foreground at a decoded UTF-8 character start; LF,
+    /// non-boundary and invalid offsets give None. The inner None covers both the default
+    /// foreground and a non-indexed (basic or direct RGB) colour.
+    #[must_use]
+    pub fn foreground_index_at(&self, byte_offset: usize) -> Option<Option<u8>> {
+        self.style_at(byte_offset).map(|s| s.fg)
+    }
+
     fn style_at(&self, offset: usize) -> Option<Style> {
         self.styles
             .binary_search_by_key(&offset, |(i, _)| *i)
@@ -133,16 +142,22 @@ impl Style {
                     self.faint = false;
                 }
                 27 => self.inverse = false,
-                // Italic, underline and colors do not affect the retained attributes.
-                3 | 4 | 23 | 24 | 30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107 => {}
+                // Italic, underline and backgrounds do not affect the retained attributes.
+                3 | 4 | 23 | 24 | 40..=47 | 49 | 100..=107 => {}
+                // A basic or default foreground replaces an indexed one.
+                30..=37 | 39 | 90..=97 => self.fg = None,
                 38 | 48 => {
                     let count = match values.next() {
                         Some(5) => 1,
                         Some(2) => 3,
                         _ => return Err(InvalidStyledScreen),
                     };
+                    let mut last = None;
                     for _ in 0..count {
-                        values.next().ok_or(InvalidStyledScreen)?;
+                        last = Some(values.next().ok_or(InvalidStyledScreen)?);
+                    }
+                    if value == 38 {
+                        self.fg = last.filter(|_| count == 1);
                     }
                 }
                 _ => return Err(InvalidStyledScreen),
@@ -330,6 +345,126 @@ mod tests {
         }
     }
 
+    #[test]
+    fn indexed_foreground_lasts_until_replaced_or_reset() {
+        let s = StyledScreen::parse(
+            "A\x1b[38;5;246mB\x1b[39mC\x1b[38;5;153mD\x1b[0mE\x1b[38;5;0mF\x1b[mG\x1b[38;5;255mH\x1b[31mI\
+             \x1b[38;5;7mJ\x1b[97mK\x1b[38;5;9mL\x1b[38;2;1;2;3mM\x1b[38;5;44mN\x1b[38;5;45mO",
+        )
+        .unwrap();
+        assert_eq!(s.text(), "ABCDEFGHIJKLMNO");
+        for (offset, index) in [
+            None,
+            Some(246),
+            None,
+            Some(153),
+            None,
+            Some(0),
+            None,
+            Some(255),
+            None,
+            Some(7),
+            None,
+            Some(9),
+            None,
+            Some(44),
+            Some(45),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(s.foreground_index_at(offset), Some(index), "{offset}");
+        }
+    }
+
+    #[test]
+    fn indexed_foreground_ignores_backgrounds_and_other_attributes() {
+        let s = StyledScreen::parse(
+            "\x1b[38;5;246mA\x1b[48;5;7mB\x1b[48;2;38;5;9mC\x1b[49mD\x1b[1;2;3;4;7mE\x1b[22;23;24;27mF\
+             \x1b[41;107mG\x1b[38;5;44;48;5;1mH\x1b[48;5;2;38;5;3mI\x1b[38;2;38;5;246mJ",
+        )
+        .unwrap();
+        assert_eq!(s.text(), "ABCDEFGHIJ");
+        for offset in 0..7 {
+            assert_eq!(s.foreground_index_at(offset), Some(Some(246)), "{offset}");
+        }
+        // A direct colour whose components spell an indexed group is not indexed.
+        for (offset, index) in [(7, Some(44)), (8, Some(3)), (9, None)] {
+            assert_eq!(s.foreground_index_at(offset), Some(index), "{offset}");
+        }
+        assert_eq!(s.bold_at(4), Some(true));
+        assert_eq!(s.inverse_at(5), Some(false));
+    }
+
+    #[test]
+    fn indexed_foreground_uses_character_starts_and_survives_line_breaks() {
+        let s = StyledScreen::parse("\x1b[38;5;246m界é \nZ\x1b[39m!").unwrap();
+        assert_eq!(s.text(), "界é \nZ!");
+        for offset in [0, 3, 5, 7] {
+            assert_eq!(s.foreground_index_at(offset), Some(Some(246)));
+        }
+        assert_eq!(s.foreground_index_at(8), Some(None));
+        for offset in [1, 2, 4, 6, 9, usize::MAX] {
+            assert_eq!(s.foreground_index_at(offset), None);
+        }
+    }
+
+    // Independent reference for accepted streams: the indexed foreground only.
+    fn foreground_reference(text: &str) -> Option<Vec<(usize, Option<u8>)>> {
+        let mut chars = text.chars();
+        let mut index = None;
+        let mut visible = 0;
+        let mut cells = Vec::new();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                if c != '\n' {
+                    cells.push((visible, index));
+                }
+                visible += c.len_utf8();
+                continue;
+            }
+            match chars.next()? {
+                '[' => {
+                    let parameters: String = chars.by_ref().take_while(|c| *c != 'm').collect();
+                    let values: Vec<u8> = parameters
+                        .split(';')
+                        .filter(|value| !value.is_empty())
+                        .map(|value| value.parse().ok())
+                        .collect::<Option<_>>()?;
+                    let mut at = 0;
+                    if values.is_empty() {
+                        index = None;
+                    }
+                    while let Some(value) = values.get(at) {
+                        let extended = match values.get(at + 1) {
+                            Some(5) => 3,
+                            _ => 5,
+                        };
+                        match value {
+                            38 if extended == 3 => index = Some(*values.get(at + 2)?),
+                            0 | 30..=39 | 90..=97 => index = None,
+                            _ => {}
+                        }
+                        at += if matches!(value, 38 | 48) {
+                            extended
+                        } else {
+                            1
+                        };
+                    }
+                }
+                ']' => loop {
+                    match chars.next()? {
+                        '\x07' => break,
+                        '\x1b' if chars.next()? == '\\' => break,
+                        _ => {}
+                    }
+                },
+                _ => return None,
+            }
+        }
+        Some(cells)
+    }
+
     // Independent reference for accepted streams: walk characters, skip link metadata,
     // consume complete color groups and track only the two observable attributes.
     type Reference = (String, Vec<(usize, bool, bool)>);
@@ -444,6 +579,25 @@ mod tests {
             for (offset, faint, inverse) in attributes {
                 prop_assert_eq!(screen.faint_at(offset), Some(faint));
                 prop_assert_eq!(screen.inverse_at(offset), Some(inverse));
+            }
+        }
+
+        #[test]
+        fn indexed_foreground_matches_reference(
+            fragments in proptest::collection::vec(prop_oneof![
+                proptest::sample::select(VALID_FRAGMENTS),
+                proptest::sample::select(&[
+                    "\x1b[39m", "\x1b[38;5;246m", "\x1b[38;5;153;1m", "\x1b[31m", "\x1b[97;2m",
+                    "\x1b[48;5;246m", "\x1b[38;2;38;5;246m", "\x1b[49;38;5;0m", "\x1b[0;38;5;255m",
+                ][..]),
+            ], 0..128)
+        ) {
+            let text = fragments.concat();
+            let screen = StyledScreen::parse(&text).unwrap();
+            let cells = foreground_reference(&text).unwrap();
+            prop_assert_eq!(cells.len(), screen.text().chars().filter(|c| *c != '\n').count());
+            for (offset, index) in cells {
+                prop_assert_eq!(screen.foreground_index_at(offset), Some(index));
             }
         }
 

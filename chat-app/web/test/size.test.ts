@@ -18,14 +18,14 @@ function withDist(check:(write:(name:string,value:string|Buffer)=>void,audit:()=
 }
 
 it('counts the worker and chunks and rejects the first raw byte over budget',()=>withDist((write,audit)=>{
-  write('assets/index-a.js','a'.repeat(98*1024)); write('assets/index-b.css','c'.repeat(1024)); write('sw.js','b'.repeat(1024));
-  expect(audit()).toMatchObject({status:0,stdout:expect.stringContaining('102400 raw bytes')});
+  write('assets/index-a.js','a'.repeat(161*1024)); write('assets/index-b.css','c'.repeat(1024)); write('sw.js','b'.repeat(1024));
+  expect.soft(audit()).toMatchObject({status:0,stdout:expect.stringContaining('166912 raw bytes')});
   write('sw.js','b'.repeat(1025));
-  expect(audit()).toMatchObject({status:1,stdout:expect.stringContaining('102401 raw bytes'),stderr:expect.stringContaining('100 KiB raw')});
+  expect.soft(audit()).toMatchObject({status:1,stdout:expect.stringContaining('166913 raw bytes'),stderr:expect.stringContaining('163 KiB raw')});
 }));
 
 it('counts gzip per file and rejects the first gzip byte over budget',()=>withDist((write,audit)=>{
-  const entropy=Buffer.concat(Array.from({length:1216},(_,i)=>createHash('sha256').update(String(i)).digest()));
+  const entropy=Buffer.concat(Array.from({length:1800},(_,i)=>createHash('sha256').update(String(i)).digest()));
   const worker='x', workerBytes=gzipSync(worker).length;
   // Pick exact-size inputs without assuming a fixed deflate block overhead.
   const fixture=(bytes:number)=>{
@@ -35,19 +35,19 @@ it('counts gzip per file and rejects the first gzip byte over budget',()=>withDi
     }
     throw new Error(`Could not construct ${bytes} gzip bytes`);
   };
-  write('sw.js',worker); write('assets/index-a.js',fixture(38_912));
-  expect(audit()).toMatchObject({status:0,stdout:expect.stringContaining('38912 gzip bytes')});
-  write('assets/index-a.js',fixture(38_913));
-  expect(audit()).toMatchObject({status:1,stdout:expect.stringContaining('38913 gzip bytes'),stderr:expect.stringContaining('38 KiB gzip')});
+  write('sw.js',worker); write('assets/index-a.js',fixture(57_344));
+  expect.soft(audit()).toMatchObject({status:0,stdout:expect.stringContaining('57344 gzip bytes')});
+  write('assets/index-a.js',fixture(57_345));
+  expect.soft(audit()).toMatchObject({status:1,stdout:expect.stringContaining('57345 gzip bytes'),stderr:expect.stringContaining('56 KiB gzip')});
 }));
 
-it('caps full dist at 148 KiB and rejects stray static files',()=>withDist((write,audit)=>{
+it('caps full dist at 214 KiB and rejects stray static files',()=>withDist((write,audit)=>{
   write('assets/index-a.js','x'); write('sw.js','x');
-  const index='x'.repeat(151_552-4*'fixture'.length-2);
+  const index='x'.repeat(219_136-4*'fixture'.length-2);
   write('index.html',index);
-  expect(audit()).toMatchObject({status:0,stdout:expect.stringContaining('dist: 151552 raw bytes')});
+  expect.soft(audit()).toMatchObject({status:0,stdout:expect.stringContaining('dist: 219136 raw bytes')});
   write('index.html',index+'x');
-  expect(audit()).toMatchObject({status:1,stdout:expect.stringContaining('dist: 151553 raw bytes'),stderr:expect.stringContaining('148 KiB raw dist')});
+  expect.soft(audit()).toMatchObject({status:1,stdout:expect.stringContaining('dist: 219137 raw bytes'),stderr:expect.stringContaining('214 KiB raw dist')});
   write('assets/dev-fixture.json','x');
   expect(audit().stderr).toMatch(/Unexpected asset/);
 }));

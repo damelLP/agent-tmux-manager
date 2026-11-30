@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -64,6 +65,58 @@ def ancestors():
     return result
 
 
+def single_thread_stat(process):
+    try:
+        raw = (process / 'stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None  # Only this lookup proves that the numeric PID is gone.
+    head, closing, tail = raw.rpartition(')')
+    fields = tail.split()  # starts at Linux stat field 3 (state), after the comm
+    if (head.startswith(process.name + ' (') and closing and len(fields) >= 18
+            and fields[17] == '1' and all(re.fullmatch(r'-?[0-9]+', v) for v in fields[1:18])):
+        return fields
+    return []
+
+
+def pidfd_matches(fd, process):
+    # In this procfs view Pid becomes -1 after reap, even if the number is reused.
+    return f'Pid:\t{process.name}' in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+
+
+def proven_exited(process):
+    # Pin before reading stat, then verify the fd still names the sampled PID.
+    try:
+        fd = os.pidfd_open(int(process.name))
+    except (AttributeError, OSError):
+        fd = None  # Existing absent-PID / zombie proofs don't need a pidfd.
+    try:
+        fields = single_thread_stat(process)
+        if fields is None or (fields and fields[0] == 'Z'):
+            return True
+        # Linux PF_EXITING (0x4) can be set while mm teardown still reports R/1.
+        # This only qualifies the task for one wait; it is NOT evidence of death.
+        if (fd is None or len(fields) < 20 or fields[0] != 'R'
+                or not re.fullmatch(r'[0-9]{1,10}', fields[6]) or int(fields[6]) > 0xffffffff
+                or not int(fields[6]) & 4 or not re.fullmatch(r'-?[0-9]+', fields[18])
+                or not re.fullmatch(r'[0-9]{1,20}', fields[19]) or int(fields[19]) >= 1 << 64):
+            return False
+        if not pidfd_matches(fd, process):
+            return single_thread_stat(process) is None  # Actual absence, not this fd's exit.
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        if poll.poll(1000) not in ([(fd, select.POLLIN)], [(fd, select.POLLIN | select.POLLHUP)]):
+            return False
+        after = single_thread_stat(process)
+        return after is None or (len(after) >= 20 and after[0] == 'Z'
+                                 and re.fullmatch(r'-?[0-9]+', after[18]) is not None
+                                 and after[19] == fields[19] and pidfd_matches(fd, process))
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def quiescent(bin_dir, socket_path, pairs):
     require(not os.path.lexists(socket_path),
             f'socket path exists; stop the daemon and investigate stale paths: {socket_path}')
@@ -106,19 +159,7 @@ def quiescent(bin_dir, socket_path, pairs):
             if name in NAMES or not any(command) or any(
                     Path(os.fsdecode(arg)) in targets or Path(os.fsdecode(arg)).name in NAMES
                     for arg in command if arg):
-                try:
-                    raw = (process / 'stat').read_text()
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                except PermissionError:
-                    raw = ''  # Unreadable state is not evidence of exit.
-                head, closing, tail = raw.rpartition(')')
-                fields = tail.split()
-                # A zombie leader can still have live threads. A reused live PID
-                # must also refuse. Length validation makes the field indexes safe.
-                if (head.startswith(process.name + ' (') and closing and len(fields) >= 18
-                        and fields[0] == 'Z' and fields[17] == '1'
-                        and all(re.fullmatch(r'-?[0-9]+', value) for value in fields[1:18])):
+                if proven_exited(process):
                     continue
                 raise Refused(f'cannot inspect possible ATM process {process.name}; refusing promotion') from error
 

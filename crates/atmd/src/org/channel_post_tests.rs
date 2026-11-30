@@ -68,6 +68,7 @@ fn kinds(records: &[Arc<Envelope>]) -> Vec<&str> {
 /// died after its first append leaves.
 fn raw_post(body: &str, tags: &[&str], key: Option<&str>) -> OrgCommand {
     OrgCommand::Channel(ChannelCommand::Post(Box::new(PostRequest {
+        notice: None,
         target: PostTarget::Channel(ChannelId::Project("demo".parse().unwrap())),
         author: Address::Owner,
         kind: MessageKind::Note,
@@ -1248,6 +1249,210 @@ async fn repair_pass_is_idempotent() {
     assert_eq!(repair(&rig.org, utc(), false).await.unwrap(), 2);
     assert_eq!(repair(&rig.org, utc(), false).await.unwrap(), 0);
     assert_eq!(rows_for(&rig.org.snapshot().await.unwrap(), p).len(), 2);
+}
+
+#[tokio::test]
+async fn journal_message_repair_watches_an_empty_high_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("log/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("1000000000.jsonl"), []).unwrap();
+    let stop = CancellationToken::new();
+    let org = OrgHandle::open(dir.path().into(), stop.clone()).await;
+    let cancel = stop.child_token();
+    let (mut status, task) = spawn_wake_repair(org.clone(), clock(), cancel.clone());
+    assert_eq!(org.status().unwrap(), 0);
+    for command in setup() {
+        org.execute(command, utc()).await.unwrap();
+    }
+    // The ordinary committed channel fact contains no inline wake writes.
+    let first = org
+        .execute(raw_post("repair me", &["worker", "other"], None), utc())
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    let post = first[0].seq;
+    assert!(post >= 1_000_000_004);
+    guarded(status.wait_for(|s| !matches!(s, Ok(c) if *c < post)))
+        .await
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    let state = org.snapshot().await.unwrap();
+    let mut recipients: Vec<_> = rows_for(&state, post)
+        .into_iter()
+        .map(|(to, _)| to)
+        .collect();
+    recipients.sort();
+    assert_eq!(recipients, ["demo/other", "demo/worker"]);
+    assert!(wake_rows(&state, None).is_empty());
+    cancel.cancel();
+    guarded(task).await.unwrap();
+    stop.cancel();
+}
+
+/// Observe the workers' actual warnings on the test's current-thread runtime.
+struct RepairWarnings(mpsc::UnboundedSender<String>);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RepairWarnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Message<'a>(&'a mpsc::UnboundedSender<String>);
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    let _ = self.0.send(format!("{value:?}"));
+                }
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            event.record(&mut Message(&self.0));
+        }
+    }
+}
+
+// Break: a healthy-but-exhausted journal is mistaken for a retryable backlog
+// or an unhealthy bridge. Commit the real post alone, then exercise the same
+// workers at the live head and again after replay of the exact disk prefix.
+#[tokio::test]
+async fn terminal_prefix_workers_stop_without_retry_or_restart_advice() {
+    use super::decisions::spawn_decisions;
+    use super::watch::TailParams;
+    use tracing_subscriber::prelude::*;
+
+    if crate::eventlog::test_support::isolated(
+        "org::channel_post_tests::terminal_prefix_workers_stop_without_retry_or_restart_advice",
+    ) {
+        return;
+    }
+    const MAX: u64 = 9_007_199_254_740_991;
+    let path = format!("log/events/{}.jsonl", MAX - 4);
+    let first = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(first.path().join("log/events")).unwrap();
+    std::fs::write(first.path().join(&path), []).unwrap();
+    let stop = CancellationToken::new();
+    let org = OrgHandle::open(first.path().into(), stop.clone()).await;
+    for command in setup() {
+        org.execute(command, utc()).await.unwrap();
+    }
+    let post = org
+        .execute(raw_post("last post", &["worker"], None), utc())
+        .await
+        .unwrap();
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0].seq, MAX);
+    assert_eq!(post[0].kind, "channel.posted");
+    let bytes = std::fs::read(first.path().join(&path)).unwrap();
+    let mut diagnostics = Vec::new();
+    let restarted = tempfile::tempdir().unwrap();
+    let mut running = Some((org, stop));
+    for (phase, dir) in [("live", &first), ("replayed", &restarted)] {
+        let (org, stop) = running.take().unwrap_or_else(|| unreachable!());
+        let cancel = stop.child_token();
+        let (warnings, mut reports) = mpsc::unbounded_channel();
+        let logs = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(RepairWarnings(warnings)),
+        );
+        let (status, mut repair) = spawn_wake_repair(org.clone(), clock(), cancel.clone());
+        let (decisions, bridge) = spawn_decisions(org.clone(), clock(), cancel.clone());
+        let retry = guarded(async {
+            loop {
+                tokio::select! {
+                    biased;
+                    message = reports.recv() => {
+                        let message = message.unwrap();
+                        if message.contains("Wake repair pass incomplete; retrying") {
+                            return Some(message);
+                        }
+                        diagnostics.push((phase, message));
+                    }
+                    result = &mut repair => {
+                        result.unwrap();
+                        return None;
+                    }
+                }
+            }
+        })
+        .await;
+        guarded(bridge).await.unwrap();
+        diagnostics.extend(std::iter::from_fn(|| reports.try_recv().ok()).map(|msg| (phase, msg)));
+        drop(logs);
+        if let Some(retry) = retry {
+            diagnostics.push((phase, retry));
+            cancel.cancel();
+            guarded(repair).await.unwrap();
+        } else {
+            assert!(status
+                .borrow()
+                .as_ref()
+                .unwrap_err()
+                .contains("sequence numbers exhausted"));
+        }
+        let decision_error: MethodError = decisions.initialized().await.unwrap_err().into();
+        assert_eq!(decision_error.0.code, atm_protocol::error_code::UNAVAILABLE);
+        assert_eq!(decision_error.0.message, "decision service unavailable: organisation service unavailable: event log sequence numbers exhausted");
+        let error: MethodError = super::agents::AgentError::from(
+            org.execute(raw_post("one too many", &["worker"], None), utc())
+                .await
+                .unwrap_err(),
+        )
+        .into();
+        assert_eq!(error.0.code, atm_protocol::error_code::UNAVAILABLE);
+        assert_eq!(
+            error.0.message,
+            "organisation service unavailable: event log sequence numbers exhausted"
+        );
+        let history = super::channels::history(
+            &org,
+            &owner(),
+            serde_json::from_value(json!({"channel":"demo"})).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.seq, MAX);
+        assert_eq!(history.posts.len(), 1);
+        assert_eq!(history.posts[0].id, MessageId::new(MAX));
+        assert_eq!(history.posts[0].body, "last post");
+        let tail = org
+            .tail(TailParams {
+                after_seq: MAX - 1,
+                ..TailParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq, MAX);
+        assert_eq!(tail[0].kind, "channel.posted");
+        assert_eq!(tail[0].body["body"], "last post");
+        let state = org.snapshot().await.unwrap();
+        assert!(rows_for(&state, MAX).is_empty());
+        assert_eq!(wake_rows(&state, Some(MessageId::new(MAX))).len(), 1);
+        assert_eq!(std::fs::read(dir.path().join(&path)).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("log/events"))
+                .unwrap()
+                .count(),
+            2
+        );
+        stop.cancel();
+        guarded(org.requests.closed()).await;
+        if phase == "live" {
+            // Copy only the unchanged committed segment. This avoids racing
+            // the old writer's asynchronous flock release inside one process.
+            std::fs::create_dir_all(restarted.path().join("log/events")).unwrap();
+            std::fs::copy(first.path().join(&path), restarted.path().join(&path)).unwrap();
+            let stop = CancellationToken::new();
+            running = Some((
+                OrgHandle::open(restarted.path().into(), stop.clone()).await,
+                stop,
+            ));
+        }
+    }
+    assert!(
+        diagnostics
+            .iter()
+            .all(|(_, message)| !message.contains("retrying")
+                && !message.contains("restart to recover")),
+        "terminal workers emitted retry or restart advice: {diagnostics:?}"
+    );
 }
 
 // Break: no pass at startup, no pass after a new post, or a task that does

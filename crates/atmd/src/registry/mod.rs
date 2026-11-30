@@ -44,6 +44,7 @@ pub use actor::{RegistryActor, MAX_SESSIONS};
 pub use commands::{
     AcceptedStart, PaneSession, RegistryCommand, RegistryError, RemovalReason, SessionEvent,
 };
+pub(crate) use commands::{LiveModel, ObservedModel};
 pub use handle::RegistryHandle;
 
 /// Channel buffer sizes

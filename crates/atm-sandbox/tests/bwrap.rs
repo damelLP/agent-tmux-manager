@@ -927,7 +927,7 @@ fn real_bwrap_mounts_the_checked_folder_not_a_link_swapped_in_after_prepare() {
     let script = format!(
         r#"[ -e '{shared}/mine' ] && echo w > '{shared}/w' || exit 10
 ls /proc/$$/fd > "$TMPDIR/fds"
-[ "$(tr '\n' ' ' < "$TMPDIR/fds")" = '0 1 2 ' ] || {{ ls -l /proc/$$/fd; exit 11; }}"#,
+[ "$(tr '\n' ' ' < "$TMPDIR/fds")" = '0 1 2 ' ] || {{ echo "first listing: $(tr '\n' ' ' < "$TMPDIR/fds")"; readlink /proc/$$/exe; ls -l /proc/$$/fd; exit 11; }}"#,
         shared = shared.display(),
     );
     let prepared = prepare(&host.spec(&dir, &script, config)).unwrap();

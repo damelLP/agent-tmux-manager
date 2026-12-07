@@ -16,7 +16,6 @@ mod wa;
 static PROCESS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use std::{
-    fmt::Write,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -106,7 +105,7 @@ fn shell_quote(path: &Path) -> String {
     // Use Bash's ANSI-C quoting to stay on one log line and preserve non-UTF-8 paths.
     let mut quoted = String::from("$'");
     for byte in path.as_os_str().as_encoded_bytes() {
-        write!(quoted, "\\x{byte:02x}").expect("format into String");
+        quoted.push_str(&format!("\\x{byte:02x}"));
     }
     quoted.push('\'');
     quoted

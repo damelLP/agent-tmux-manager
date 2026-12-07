@@ -2253,7 +2253,7 @@ mod tests {
             (true, false, "ok\x1b[2J\n\tnext\x07\n"),
         ] {
             let mut out = Vec::new();
-            answered(&mut out, &sent, Some(evil(notice)), tty).unwrap();
+            let _ = answered(&mut out, &sent, Some(evil(notice)), tty).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), printed, "{notice} {tty}");
         }
     }

@@ -30,3 +30,13 @@ bytes = "1"
 rtc-dtls = { version = "=0.21.1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "1df7c833812034ff88df7f0b2571a3960c9b0df4", features = ["test-support"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"

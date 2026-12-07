@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)] // Integration test fixtures must fail loudly.
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,

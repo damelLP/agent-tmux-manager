@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)] // Integration test fixtures must fail loudly.
+
 use std::{fs, path::Path, process::Command};
 
 const BRIDGE: &str = r#"

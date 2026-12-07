@@ -2,6 +2,7 @@
 
 use atm_cli::client::{self, CallError};
 use atm_core::paths::Paths;
+use atm_core::seat::SeatView;
 use atm_protocol::{
     code, Answer, Ended, Interrupted, MeResult, Sent, StatusLine, StopResult, TraceLine, TurnEnd,
     Work,
@@ -61,6 +62,27 @@ fn refuses_to_run_without_a_private_home() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("ATM_CORE_HOME"));
+}
+
+#[test]
+fn demo_profiles_have_skills_an_offline_seat_and_an_agent_without_a_seat() {
+    let s = start();
+    let read = |name: &str| client::call(&s.socket, "seat.show", json!({ "name": name }), WAIT);
+    let reviewer: SeatView = serde_json::from_value(read("reviewer").unwrap()).unwrap();
+    assert_eq!(reviewer.skills[0].name, "code-review");
+    assert_eq!(reviewer.mcps[0].name, "pull-requests");
+    assert!(reviewer.running && !reviewer.sandbox.offline);
+    let builder: SeatView = serde_json::from_value(read("builder-i12").unwrap()).unwrap();
+    assert!(builder.sandbox.offline);
+    for agent in status(&s).agents {
+        let manages = matches!(agent.id.as_str(), "chief" | "core" | "ux");
+        assert_eq!(agent.manage, manages, "{}", agent.id);
+        if agent.id != "pi-1" {
+            let seat: SeatView = serde_json::from_value(read(&agent.id).unwrap()).unwrap();
+            assert_eq!(agent.manage, seat.manage, "{}", agent.id);
+        }
+    }
+    assert!(matches!(read("pi-1"), Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND));
 }
 
 #[test]
@@ -134,6 +156,74 @@ fn speaks_the_protocol() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn section_names_can_be_changed_and_clear_on_the_status_stream() {
+    let s = start();
+    let mut statuses = client::open(&s.socket, "status", json!({"follow": true}), WAIT).unwrap();
+    let mut next = || {
+        serde_json::from_value::<StatusLine>(statuses.next(Some(WAIT)).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().section_names["ux"], "design");
+    let show = || {
+        serde_json::from_value::<SeatView>(
+            client::call(&s.socket, "seat.show", json!({"name": "ux"}), WAIT).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(show().section.as_deref(), Some("design"));
+    let update = |name, section| {
+        client::call(
+            &s.socket,
+            "seat.update",
+            json!({"name": name, "section": section}),
+            WAIT,
+        )
+    };
+    let view: SeatView =
+        serde_json::from_value(update("ux", json!(" Studio Work ")).unwrap()).unwrap();
+    assert_eq!(view.section.as_deref(), Some("Studio Work"));
+    assert_eq!(show().section, view.section);
+    let end = Instant::now() + WAIT;
+    while next()
+        .section_names
+        .get("ux")
+        .is_none_or(|name| name != "Studio Work")
+    {
+        assert!(Instant::now() < end);
+    }
+
+    assert!(
+        matches!(update("ux", json!("x".repeat(41))), Err(CallError::Daemon(e)) if e.message.contains("at most 40 characters"))
+    );
+    assert!(
+        matches!(update("pi-1", json!("not a seat")), Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND)
+    );
+    assert!(
+        matches!(update("ux", json!("two\nlines")), Err(CallError::Daemon(e)) if e.message.contains("must be one line"))
+    );
+    assert_eq!(status(&s).section_names["ux"], "Studio Work");
+    client::call(&s.socket, "stop", json!({"id": "ux"}), WAIT).unwrap();
+    assert_eq!(
+        status(&s).section_names["ux"],
+        "Studio Work",
+        "a stopped seat keeps its name"
+    );
+    let stopped = show();
+    assert!(!stopped.running && stopped.manage);
+    assert_eq!(stopped.section.as_deref(), Some("Studio Work"));
+    let clear: SeatView = serde_json::from_value(update("ux", json!("")).unwrap()).unwrap();
+    assert!(clear.section.is_none() && !clear.running);
+    assert!(show().section.is_none());
+    let end = Instant::now() + WAIT;
+    while next().section_names.contains_key("ux") {
+        assert!(Instant::now() < end);
+    }
+    update("ux", json!("another name")).unwrap();
+    assert_eq!(status(&s).section_names["ux"], "another name");
+    update("ux", json!(null)).unwrap();
+    assert!(!status(&s).section_names.contains_key("ux"));
 }
 
 #[test]

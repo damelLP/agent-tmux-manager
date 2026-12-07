@@ -2342,9 +2342,9 @@ mod tests {
         assert_eq!(talk(&a).scroll, 0);
         // A turn of the wheel counts as the next key: a `d` that waited for its second key waits no longer.
         assert_eq!(a.key(key(KeyCode::Char('d'))), []);
-        assert!(a.pending_d);
+        assert_eq!(a.prefix, Some('d'));
         mouse(&mut a, MouseEventKind::ScrollUp, (5, 5));
-        assert!(!a.pending_d);
+        assert_eq!(a.prefix, None);
         // The other parts leave the mouse to tmux.
         let mut list = app(Kind::Agents);
         assert_eq!(mouse(&mut list, MouseEventKind::ScrollUp, (5, 5)), []);

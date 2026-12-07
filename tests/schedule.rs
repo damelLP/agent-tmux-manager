@@ -9,6 +9,7 @@ use atm_core::message::{CheckExit, Message};
 use atmd::registry::Registry;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
@@ -190,8 +191,8 @@ impl Desk {
     }
 }
 
-fn atm_exe() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_atmd")).with_file_name("atm")
+fn atm_exe() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_atm"))
 }
 
 fn person() -> String {
@@ -294,6 +295,70 @@ fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
     assert!(d.sb.dir.path().join("checked").is_file());
     assert!(!d.running("checker"));
     assert!(d.firings("s1").is_empty());
+}
+
+#[test]
+fn a_scheduled_check_inherits_only_stdio() {
+    // Isolate the intentionally inheritable descriptor from other tests in this binary.
+    const CHILD: &str = "ATM_TEST_SCHEDULE_WITH_INHERITED_FD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_scheduled_check_inherits_only_stdio",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let path = Path::new("/dev/null");
+    let file = fs::File::open(path).unwrap();
+    // SAFETY: F_DUPFD copies a live descriptor and leaves the new descriptor inheritable.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 3) };
+    assert!(fd >= 3, "{}", std::io::Error::last_os_error());
+    // SAFETY: the successful fcntl returned a new descriptor now owned by this test.
+    let _inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+    let d = Desk::with(REAL_CHECKS);
+    let atmd_pid = d.daemon.as_ref().unwrap().child.id();
+    assert_eq!(
+        fs::read_link(format!("/proc/{atmd_pid}/fd/{fd}")).unwrap(),
+        path
+    );
+    d.seat("checker");
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--check",
+        r#"set -e
+python3 - <<'PY' >check.tmp
+import os
+# listdir's own descriptor will no longer exist when it returns.
+for fd in os.listdir('/proc/self/fd'):
+    path = '/proc/self/fd/' + fd
+    if int(fd) > 2 and os.path.lexists(path):
+        print(fd, '->', os.readlink(path))
+PY
+mv check.tmp check.fds"#,
+        "checker",
+        "must not wake",
+    ]);
+    let listing = d.sb.dir.path().join("check.fds");
+    until("descriptor listing from check", || listing.is_file());
+    let fds = fs::read_to_string(listing).unwrap();
+    assert!(
+        fds.is_empty(),
+        "check inherited unexpected descriptors:\n{fds}"
+    );
 }
 
 #[test]
@@ -1958,8 +2023,20 @@ fn saved_unsent_at_a_restart(verb: &str) -> Desk {
     d.atm(&["schedule", verb, "s1"]);
     d.release("busy");
     d.atm(&["send", "assistant", "--wait", "say barrier"]);
-    d.daemon = None;
     let delivery = d.sb.paths.delivery(&agent_id("assistant"));
+    // The barrier's answer is stored before the worker checkpoints the turn's end (a crash between the two is
+    // covered elsewhere), so `--wait` can return first: wait for the checkpoint before stopping atmd.
+    until("the barrier's turn checkpointed", || {
+        fs::read(&delivery)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|saved| {
+                saved["tracker"]["turn"].is_null()
+                    && saved["tracker"]["written"] == json!([])
+                    && saved["pending"] == json!([])
+            })
+    });
+    d.daemon = None;
     let mut saved: Value = serde_json::from_slice(&fs::read(&delivery).unwrap()).unwrap();
     assert!(saved["tracker"]["turn"].is_null());
     assert_eq!(saved["tracker"]["written"], json!([]));
@@ -2227,17 +2304,21 @@ fn round_2_a_firing_whose_delivery_stops_after_it_was_taken_uses_its_tries() {
     ]);
     d.entered("firing");
     until("taken", || status(&d, 0) == "in_hand");
+    let firing = d.firings("s1").remove(0);
+    let delivery = d.sb.paths.delivery(&agent_id("assistant"));
+    // The diary marks the firing in hand before delivery saves the turn. Wait for the rename
+    // so the test does not race that checkpoint for its temporary path.
+    until("the firing's turn checkpointed", || {
+        let saved: Value = serde_json::from_slice(&fs::read(&delivery).unwrap()).unwrap();
+        saved["tracker"]["turn"]["starter"] == json!(firing.id)
+    });
     // The next checkpoint cannot be written: the delivery thread stops, the agent runs on.
-    let blocker =
-        d.sb.paths
-            .delivery(&agent_id("assistant"))
-            .with_extension("json.tmp");
+    let blocker = delivery.with_extension("json.tmp");
     fs::create_dir(&blocker).unwrap();
     d.atm(&["send", "assistant", "say later"]);
+    // The harness is still at the gate, so idle here means the worker closed the turn.
     until("delivery stopped", || {
         d.atm(&["status", "--json"]).contains("\"state\":\"idle\"")
-            || fs::read_to_string(d.sb.paths.root.join("atmd.err"))
-                .is_ok_and(|e| e.contains("delivery stopped"))
     });
     fs::remove_dir(&blocker).unwrap();
     d.release("firing");

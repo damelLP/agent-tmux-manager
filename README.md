@@ -1,11 +1,14 @@
 # atm
 
 atm starts and stops coding agents through its daemon, `atmd`, and lets you message them. `atm chat` is the
-terminal client: in tmux, one window with the running agents, your conversation with one of them, and its trace.
-The agents list groups seats by lead, and a managing seat that reports to another agent heads its own section
-even when nobody reports to it.
+terminal client: in tmux, one window with the running agents, the selected agent's profile, your conversation,
+and its trace. The agents list groups seats by lead, and a managing seat that reports to another agent heads
+its own section even when nobody reports to it.
 A managing agent can start only seats below it unless it sits in a seat with no lead, and throwaways it starts
 are listed under it.
+
+Press `cs` in the list to name the selected agent's section. Submit an empty name to restore the head's seat
+name. `atm seat update NAME --section TEXT` does the same.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
@@ -21,8 +24,16 @@ curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scr
 With Rust 1.99 or newer, use `cargo install atm --locked`, or run `cargo install --path . --locked` from
 this checkout to build from source. All three methods install `atm`, `atmd`, and `atm-launcher`.
 
-Install `bubblewrap` and `tmux` using your system package manager; `nvim` is optional. Make sure the install
+Install `bubblewrap` and `tmux` using your system package manager. `nvim` 0.10 or newer is optional and gives
+the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the plain box. Make sure the install
 folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
+
+## Agent profiles in chat
+
+The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It
+shows its model, skills, MCP servers, working folder and configured access. Press `p` in chat's normal mode
+to hide or show it. In the profile, `j` and `k` scroll; the mouse wheel works with tmux's `mouse on`. Try it
+with `scripts/chat-demo.sh`.
 
 ## Restarting a seat
 

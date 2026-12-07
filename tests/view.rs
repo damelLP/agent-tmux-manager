@@ -61,6 +61,30 @@ impl Desk {
         serde_json::from_value(answer["reply"].clone()).unwrap()
     }
 
+    fn entered(&self, gate: &str) {
+        until(gate, || {
+            self.sb.dir.path().join(format!("{gate}.entered")).is_file()
+        });
+    }
+
+    fn release(&self, gate: &str) {
+        fs::write(self.sb.dir.path().join(format!("{gate}.release")), "").unwrap();
+    }
+
+    /// Call once the fake is at a gate. Its output stays fixed until we release it, but the
+    /// worker may still be saving the output it has already made visible in status and trace.
+    fn wait_for_checkpoint(&self, id: &str) {
+        let id = support::agent_id(id);
+        let registry = atmd::registry::Registry::new(self.sb.paths.clone());
+        let record = registry.get(&id).unwrap().unwrap();
+        let output_len = fs::metadata(&record.output).unwrap().len();
+        let delivery = self.sb.paths.delivery(&id);
+        until("delivery to checkpoint the held turn's output", || {
+            let saved: Value = serde_json::from_slice(&fs::read(&delivery).unwrap()).unwrap();
+            saved["offset"].as_u64() == Some(output_len)
+        });
+    }
+
     fn status(&self) -> StatusLine {
         serde_json::from_value(self.sb.call("status", json!({})).unwrap()).unwrap()
     }
@@ -285,15 +309,21 @@ fn a_turn_keeps_its_start_across_a_daemon_restart_and_the_trace_has_it_once() {
     let mut desk = Desk::new(&[]);
     desk.start("a", &["--harness", "claude"]);
     let first = desk.ask("a", "say one");
-    let id = desk.post("a", "work 2500 ; say two");
-    until("the second turn", || desk.agent("a").work != Work::Idle);
+    let id = desk.post("a", "gate second ; say two");
+    desk.entered("second");
+    desk.wait_for_checkpoint("a");
     let working = desk.agent("a").work;
+    assert!(matches!(&working, Work::Working { message: Some(m), .. } if m == &id));
     desk.restart();
+    until("the restarted worker to show the turn", || {
+        desk.agent("a").work != Work::Idle
+    });
     assert_eq!(
         desk.agent("a").work,
         working,
         "the same since, message and sender"
     );
+    desk.release("second");
     until("the second turn to end", || {
         desk.agent("a").work == Work::Idle
     });
@@ -763,12 +793,15 @@ fn steps_show_in_the_trace_and_status_and_survive_a_restart() {
     for (harness, tool) in [("claude", "Read"), ("pi", "read")] {
         let mut desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
-        desk.post("a", &format!("tool {tool} src/a.rs ; work 3000 ; say done"));
-        let label = format!("{tool} src/a.rs");
-        until(
-            "the tool call in status",
-            || matches!(&desk.agent("a").work, Work::Working { step: Some(s), .. } if *s == label),
+        desk.post(
+            "a",
+            &format!("tool {tool} src/a.rs ; gate steps ; say done"),
         );
+        desk.entered("steps");
+        desk.wait_for_checkpoint("a");
+        let label = format!("{tool} src/a.rs");
+        let tool_in_status = |desk: &Desk| matches!(&desk.agent("a").work, Work::Working { step: Some(s), .. } if *s == label);
+        assert!(tool_in_status(&desk), "{harness}: the tool call in status");
         let lines = desk.trace(json!({"id": "a"}));
         assert_eq!(
             step_shape(&lines),
@@ -793,7 +826,11 @@ fn steps_show_in_the_trace_and_status_and_survive_a_restart() {
         assert_eq!(none.0, code::NOT_FOUND, "a call has no body");
 
         desk.restart();
+        until("the rebuilt trace to show the tool", || {
+            tool_in_status(&desk)
+        });
         assert_eq!(desk.trace(json!({"id": "a"})), lines, "{harness}: rebuilt");
+        desk.release("steps");
         until("the turn to end", || desk.agent("a").work == Work::Idle);
         assert_eq!(desk.agent("a").work, Work::Idle);
     }
@@ -999,18 +1036,26 @@ fn a_hold_is_not_shown_while_a_turn_runs() {
     let desk = Desk::new(&[]);
     let me = person();
     desk.start("a", &["--harness", "claude"]);
-    // A turn claude begins itself starts a second after this one, whatever happens to it.
-    desk.post("a", "later 1000 ; slow 8000 Bash sleep 8 ; say never");
-    until("a's tool", || {
-        matches!(desk.agent("a").work, Work::Working { step: Some(_), .. })
-    });
+    // Let the interrupt establish the hold before the fake starts its own turn.
+    let id = desk.post("a", "later background ; gate first ; say never");
+    desk.entered("first");
+    until(
+        "the first turn",
+        || matches!(desk.agent("a").work, Work::Working { message: Some(m), .. } if m == id),
+    );
     desk.sb.call("interrupt", json!({"id": "a"})).unwrap();
     until("the hold", || desk.agent("a").hold.is_some());
-    until("claude's own turn", || {
-        matches!(desk.agent("a").work, Work::Working { step: Some(_), .. })
+    desk.release("background");
+    desk.entered("background-turn");
+    desk.wait_for_checkpoint("a");
+    let working = desk.agent("a");
+    assert!(matches!(working.work, Work::Working { message: None, .. }));
+    assert_eq!(working.hold, None, "a hold is hidden while it works");
+    desk.release("background-turn");
+    until("the hold after the background turn", || {
+        let a = desk.agent("a");
+        a.work == Work::Idle && a.hold.is_some()
     });
-    assert_eq!(desk.agent("a").hold, None, "held while it works");
-    until("the end of it", || desk.agent("a").work == Work::Idle);
     assert_eq!(
         desk.agent("a").hold.map(|h| h.by),
         Some(me),
@@ -1281,17 +1326,14 @@ fn what_the_harness_would_not_drop_at_an_interrupt_is_not_promised_to_the_hold()
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         let socket = desk.sb.paths.socket();
-        let params = json!({"to": "a", "body": "keep ; work 5000 ; say never", "wait": true});
+        let params = json!({"to": "a", "body": "keep ; gate first ; say never", "wait": true});
         let mut waiting = client::open(&socket, "send", params, WAIT).unwrap();
         waiting.next(Some(WAIT)).unwrap();
-        until("a's turn", || {
-            matches!(desk.agent("a").work, Work::Working { .. })
-        });
-        desk.sb
-            .call(
-                "send",
-                json!({"to": "a", "body": "say slip", "blocker": true}),
-            )
+        desk.entered("first");
+        let slip = "gate slip ; say slip";
+        let sent = desk
+            .sb
+            .call("send", json!({"to": "a", "body": slip, "blocker": true}))
             .unwrap();
         let queued = |log: &str| {
             log.matches("in: user busy").count() + log.matches("in: prompt busy").count()
@@ -1301,19 +1343,25 @@ fn what_the_harness_would_not_drop_at_an_interrupt_is_not_promised_to_the_hold()
         let interrupted = desk.sb.call("interrupt", json!({"id": "a"})).unwrap();
         assert_eq!(interrupted["kept"], 1, "{harness}: {interrupted}");
         waiting.next(Some(WAIT)).unwrap().unwrap();
-        // It runs the slip at once (status shows no hold while a turn runs); once that has run, the hold stays
-        // and counts nothing kept.
-        until("the kept slip run", || {
-            desk.sb.logged("script").iter().any(|s| s == "say slip")
-                && desk.agent("a").work == Work::Idle
+        // See the slip running before waiting for idle, which could also mean the gap before it starts.
+        desk.entered("slip");
+        desk.wait_for_checkpoint("a");
+        assert!(
+            matches!(desk.agent("a").work, Work::Working { message: Some(m), .. }
+            if Some(m.as_str()) == sent["id"].as_str())
+        );
+        desk.release("slip");
+        until("the hold after the kept slip", || {
+            let a = desk.agent("a");
+            a.work == Work::Idle && a.hold.is_some()
         });
         let hold = desk.agent("a").hold.expect("a person's hold");
         assert_eq!(hold.kept, 0, "{harness}");
         // The slip it kept ran before my next message, as the answer said.
         assert_eq!(desk.ask("a", "say mine").body, "mine", "{harness}");
         let order = desk.sb.logged("script");
-        let slip = order.iter().position(|s| s == "say slip");
-        let mine = order.iter().position(|s| s == "say mine");
+        let slip = order.iter().position(|s| s == slip).unwrap();
+        let mine = order.iter().position(|s| s == "say mine").unwrap();
         assert!(slip < mine, "{harness}: {order:?}");
     }
 }

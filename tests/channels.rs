@@ -135,8 +135,15 @@ impl Desk {
         self.dir().join(format!("{name}.pid.json"))
     }
 
+    /// The channel's process, once atmd has written its record: atmd starts channels in the background,
+    /// so the record can trail the daemon's start or a `channel start` answer.
     fn pid(&self, name: &str) -> ProcId {
-        self.load(&self.record(name)).unwrap().process
+        let mut found = None;
+        until(&format!("{name} record"), Duration::from_secs(5), || {
+            found = self.load(&self.record(name)).map(|r| r.process);
+            found.is_some()
+        });
+        found.unwrap()
     }
 
     fn load(&self, path: &Path) -> Option<Record> {
@@ -471,6 +478,10 @@ fn bridge_exit_drains_its_children_before_restart() {
     });
     assert!(!alive(old_keeper));
     assert!(tree.into_iter().all(|id| !alive(id)));
+    // Let the replacement finish starting its children: a TERM mid-start can leave one atmd never saw.
+    until("replacement ready", Duration::from_secs(5), || {
+        d.log("relay").matches("ready restart\n").count() >= 2
+    });
     shutdown(&mut daemon, Duration::from_secs(3));
 }
 

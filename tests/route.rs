@@ -597,6 +597,10 @@ fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
         log.contains(&format!("-> 0: {} sent to b\nb: one\n", asked.id)),
         "{log}"
     );
+    // a can finish its turn after the first answer, while b is still sending the second.
+    until("both answers in history", || {
+        desk.replies_to(&asked.id).len() >= 2
+    });
     // The second answer reaches a's input as a message.
     let answers = desk.replies_to(&asked.id);
     assert_eq!(

@@ -7,10 +7,13 @@ use atm_core::message::{Draft, Message};
 use atm_core::registry::Record;
 use atmd::daemon::agent::{self, Ctx, Handle};
 use atmd::harness::dialect;
+use atmd::launcher::{pipe_size, pipe_unread};
 use atmd::procid::Held;
 use atmd::store::Store;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -448,34 +451,34 @@ fn a_full_pipe_does_not_stall_another_agent() {
     let other = b.launch("b");
     let deaf = b.spawn(&a, true);
     let awake = b.spawn(&other, true);
-    let first = b.offer(&deaf, "a", "deaf 3000", false);
+    let first = b.offer(&deaf, "a", "deaf held", false);
     b.wait_for_turn("a", &first);
-    // More than the pipe holds once atmd has enlarged it.
-    let capacity: usize = fs::read_to_string("/proc/sys/fs/pipe-max-size")
-        .unwrap()
-        .trim()
-        .parse()
+    wait_for(|| b.sb.dir.path().join("held.entered").is_file());
+    // Fill the real FIFO after its reader has stopped, regardless of the pipe size the kernel allowed.
+    let mut pipe = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&a.input)
         .unwrap();
-    let body = "x".repeat(65_536);
-    for _ in 0..capacity / body.len() + 2 {
-        b.offer(&deaf, "a", &body, true);
-    }
-    wait_for(|| {
+    let capacity = pipe_size(&pipe).unwrap();
+    assert_eq!(pipe_unread(&pipe).unwrap(), 0);
+    pipe.write_all(&vec![b' '; capacity]).unwrap();
+    let pending = b.offer(&deaf, "a", "say pending", true);
+    let saved_as_pending = || {
         b.saved("a").is_some_and(|state| {
-            state["tracker"]["mark"] == b.ctx.store.last_number()
+            state["tracker"]["mark"] == pending.number()
                 && state["pending"].as_array().is_some_and(|p| !p.is_empty())
         })
-    });
+    };
+    wait_for(saved_as_pending);
     let fast = b.offer(&awake, "b", "say awake", false);
-    let bound = Duration::from_millis(500);
-    b.reply_within(&fast, "awake", false, bound);
-    let start = Instant::now();
-    deaf.halt();
-    assert!(start.elapsed() < bound);
-    assert!(!b.saved("a").unwrap()["pending"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    b.reply(&fast, "awake");
+    let halt = thread::spawn(move || deaf.halt());
+    wait_for(|| halt.is_finished());
+    halt.join().unwrap();
+    assert!(saved_as_pending());
+    // Neither success depended on the other harness draining any bytes.
+    assert_eq!(pipe_unread(&pipe).unwrap(), capacity);
     awake.halt();
 }
 

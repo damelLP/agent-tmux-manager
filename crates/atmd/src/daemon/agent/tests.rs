@@ -751,28 +751,39 @@ fn a_small_line_waits_intact_for_space() {
 }
 
 #[test]
-fn the_pipe_is_enlarged_when_opened() {
+fn the_worker_uses_the_capacity_the_kernel_granted() {
     let fifo = Fifo::new();
+    let original = launcher::pipe_size(&fifo.reader).unwrap();
     let w = fifo.worker(true);
     let max: usize = fs::read_to_string("/proc/sys/fs/pipe-max-size")
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(launcher::pipe_size(&fifo.reader).unwrap(), max);
-    assert_eq!(w.state.pipe.capacity, max);
+    let actual = launcher::pipe_size(&fifo.reader).unwrap();
+    assert_eq!(w.state.pipe.capacity, actual);
+    assert!(actual >= original);
+    if actual < max {
+        eprintln!("kernel left test FIFO at {actual} bytes instead of granting {max}");
+    }
 }
 
 #[test]
 fn a_line_waits_until_the_pipe_has_room_for_all_of_it() {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker(true);
-    let filler = [b'x'; PIPE_BUF];
+    let page = launcher::page_size();
+    // The writer reserves two pages when deciding if an entire frame can fit. This case needs
+    // a two-page frame, so freeing just one page would permit a partial kernel write.
+    if w.state.pipe.capacity < 4 * page {
+        eprintln!("test FIFO too small to exercise a frame that fits with the page margin");
+        return;
+    }
+    let filler = vec![b'x'; page];
     while w.state.pipe.fd.as_mut().unwrap().write(&filler).is_ok() {}
-    // Room for part of the line, not all of it.
-    let mut freed = vec![0; 4 * PIPE_BUF];
+    let mut freed = vec![0; page];
     fifo.reader.read_exact(&mut freed).unwrap();
-    let line = "a".repeat(8 * PIPE_BUF - 1) + "\n";
+    let line = "a".repeat(2 * page - 1) + "\n";
     w.state
         .pipe
         .pending
@@ -792,11 +803,10 @@ fn a_line_waits_until_the_pipe_has_room_for_all_of_it() {
 }
 
 #[test]
-fn a_fitting_uncertain_line_is_replayed_without_a_newline() {
+fn a_short_legacy_uncertain_line_is_replayed_with_a_separator() {
     let mut fifo = Fifo::new();
-    let line = "x".repeat(2 * PIPE_BUF) + "\n";
+    let line = "x".repeat(PIPE_BUF - 1) + "\n";
     let mut w = fifo.worker(true);
-    assert!(line.len() <= w.state.pipe.capacity);
     let mut pending = Pending::new("marker".into(), line.clone());
     pending.uncertain = true;
     w.state.pipe.pending.push_back(pending);
@@ -818,7 +828,7 @@ fn a_fitting_uncertain_line_is_replayed_without_a_newline() {
         w.write_pending().unwrap();
         fifo.drain(&mut out);
     }
-    assert_eq!(out, format!("{line}{line}").as_bytes());
+    assert_eq!(out, format!("{line}\n{line}").as_bytes());
 }
 
 #[test]
@@ -1448,13 +1458,26 @@ fn a_known_partial_write_resumes_at_its_saved_cursor() {
 }
 
 #[test]
-fn an_uncertain_partial_write_ends_the_fragment_and_replays_the_line() {
+fn an_uncertain_partial_write_replays_cleanly_even_when_the_reopened_pipe_is_larger() {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker(true);
+    let page = launcher::page_size();
+    // Shrinking an empty private FIFO does not need any of the user's pipe budget.
+    launcher::set_pipe_size(&fifo.reader, page).unwrap();
+    w.state.pipe.capacity = launcher::pipe_size(&fifo.reader).unwrap();
     let line = "x".repeat(w.state.pipe.capacity) + "\n";
-    let mut pending = Pending::new("marker".into(), line.clone());
-    pending.uncertain = true;
-    w.state.pipe.pending.push_back(pending);
+    w.state
+        .pipe
+        .pending
+        .push_back(Pending::new("marker".into(), line.clone()));
+    assert!(
+        w.state
+            .pipe
+            .prepare_write(WritePolicy::Replay)
+            .unwrap()
+            .unwrap()
+            .checkpoint
+    );
     w.checkpoint().unwrap();
     let bytes = w
         .state
@@ -1467,14 +1490,27 @@ fn an_uncertain_partial_write_ends_the_fragment_and_replays_the_line() {
     assert!(bytes > 0 && bytes < line.len());
     drop(w); // A kill here leaves the saved cursor behind the bytes in the FIFO.
     let mut w = fifo.worker(false);
+    let actual = w.state.pipe.capacity;
+    // Simulate a successful enlargement for recovery's decision, even on a budget-bound kernel.
+    // Restore the true capacity before doing any further I/O.
+    w.state.pipe.capacity = line.len() + 2 * page;
     w.repair_pending().unwrap();
+    w.state.pipe.capacity = actual;
     let mut out = Vec::new();
     fifo.drain(&mut out);
     while !w.state.pipe.pending.is_empty() {
         w.write_pending().unwrap();
         fifo.drain(&mut out);
     }
-    assert_eq!(out, format!("{}\n{line}", &line[..bytes]).as_bytes());
+    assert_eq!(
+        out.get(bytes),
+        Some(&b'\n'),
+        "replay was joined to the stale fragment"
+    );
+    assert_eq!(
+        out,
+        format!("{}\n{line}", line.get(..bytes).unwrap()).as_bytes()
+    );
 }
 
 /// The content of the one line waiting for the agent's pipe, as claude is given it.

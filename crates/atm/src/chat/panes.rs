@@ -14,7 +14,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Names `atm chat` keeps for itself: a program named `atm-chat-talk` does not replace the talk part.
-pub const BUILT_IN: [&str; 4] = ["agents", "talk", "trace", "focus"];
+pub const BUILT_IN: [&str; 5] = ["agents", "talk", "trace", "profile", "focus"];
 const PREFIX: &str = "atm-chat-";
 /// How often `atm chat focus --follow` asks tmux for the selection.
 const POLL: Duration = Duration::from_millis(300);
@@ -59,7 +59,7 @@ pub fn run_named(args: &[OsString]) -> Result<(), String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let Some((_, exe)) = programs(&path).into_iter().find(|(n, _)| *n == name) else {
         return Err(format!(
-            "atm chat {name}: no program {PREFIX}{name} on PATH (built-in parts: agents, talk, trace)"
+            "atm chat {name}: no program {PREFIX}{name} on PATH (built-in parts: agents, talk, trace, profile)"
         ));
     };
     let err = Command::new(&exe).args(rest).exec();
@@ -146,6 +146,7 @@ mod tests {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         program(a.path(), "atm-chat-diff", 0o755);
         program(a.path(), "atm-chat-talk", 0o755);
+        program(a.path(), "atm-chat-profile", 0o755);
         program(a.path(), "atm-chat-notes", 0o644);
         program(a.path(), "atm-chat-", 0o755);
         program(a.path(), "other", 0o755);

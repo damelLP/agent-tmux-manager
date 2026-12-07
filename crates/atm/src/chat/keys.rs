@@ -31,11 +31,16 @@ impl App {
             self.clear_stop_notice();
             self.clear_dictation_notice();
         }
-        if std::mem::take(&mut self.pending_d) && self.common.mode == Mode::Normal {
+        if let Some(prefix) = self
+            .prefix
+            .take()
+            .filter(|_| self.common.mode == Mode::Normal)
+        {
             self.count = None;
-            return match (ctrl || alt, key.code) {
-                (false, KeyCode::Char('d')) => self.agent_stop(),
-                (false, KeyCode::Char('s')) => self.section_stop(),
+            return match (prefix, ctrl || alt, key.code) {
+                ('d', false, KeyCode::Char('d')) => self.agent_stop(),
+                ('d', false, KeyCode::Char('s')) => self.section_stop(),
+                ('c', false, KeyCode::Char('s')) => self.section_rename(),
                 _ => Vec::new(),
             };
         }
@@ -71,9 +76,18 @@ impl App {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Enter => self.agent_jump(Some(&text)),
                 _ => {
-                    self.type_jump(key);
+                    self.type_prompt(key);
                     Vec::new()
                 }
+            },
+            Mode::RenameSection { .. } => match key.code {
+                KeyCode::Esc => self.leave(),
+                KeyCode::Enter if !ctrl && !alt => self.confirm_section_name(),
+                _ if !ctrl && !alt => {
+                    self.type_prompt(key);
+                    Vec::new()
+                }
+                _ => Vec::new(),
             },
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
@@ -138,12 +152,13 @@ impl App {
                 KeyCode::Char('#') => self.section_next(),
                 KeyCode::Char('/') => self.agent_jump(None),
                 KeyCode::Char(':') => self.command_line(None),
-                KeyCode::Char('d') if !alt => {
-                    self.pending_d = true;
+                KeyCode::Char(prefix @ ('c' | 'd')) if !alt => {
+                    self.prefix = Some(prefix);
                     Vec::new()
                 }
                 KeyCode::Char('s') => self.interrupt(),
                 KeyCode::Char('t') => self.trace_toggle(),
+                KeyCode::Char('p') if !alt => self.profile_toggle(),
                 KeyCode::Char('=') => self.layout_default(),
                 KeyCode::Char('o') => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
@@ -158,6 +173,7 @@ impl App {
                     Kind::Agents => self.go_talk(),
                     Kind::Talk => self.write(),
                     Kind::Trace => self.open(),
+                    Kind::Profile => Vec::new(),
                 },
                 KeyCode::Char('j') => self.step_message(1),
                 KeyCode::Char('k') => self.step_message(-1),

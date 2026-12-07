@@ -238,13 +238,21 @@ fn start(spec: &Spec) -> Result<(ProcId, File), String> {
     ))
 }
 
-/// Lets the program `command` runs, and no other, inherit `fds` (close-on-exec in this process): `atmd` starts
+/// Lets `command` inherit only stdio and `fds`. Leave the flags unchanged in `atmd`, which may start
 /// other processes from other threads meanwhile.
 pub fn inherit(command: &mut Command, fds: Vec<RawFd>) {
-    // SAFETY: the closure runs in the forked child before exec and makes only fcntl calls, which are
-    // async-signal-safe; `fds` was allocated before the fork.
+    // SAFETY: the closure runs in the forked child before exec. The calls only set descriptor flags,
+    // and `fds` was allocated before the fork. CLOEXEC keeps Rust's exec-error pipe open until exec.
     unsafe {
         command.pre_exec(move || {
+            if libc::close_range(
+                3,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             for &fd in &fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {

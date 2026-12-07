@@ -17,6 +17,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("click", "select that agent and write to it"),
     ("dd", "stop the selected agent after asking"),
     ("ds", "stop this section after asking"),
+    ("cs", "name this section; empty clears the name"),
 ];
 
 #[derive(Debug, Default)]
@@ -138,6 +139,15 @@ pub fn arrange(agents: Vec<AgentStatus>) -> Vec<AgentStatus> {
     placed.into_iter().map(|(_, a)| a).collect()
 }
 
+/// The head of the selected agent's section, including a head that is not running.
+pub fn section_head(c: &Common) -> Option<&str> {
+    section(c.status()?, &c.agents)
+}
+
+pub fn section_title<'a>(c: &'a Common, head: &'a str) -> &'a str {
+    c.section_names.get(head).map_or(head, String::as_str)
+}
+
 /// The members of `id`'s displayed section, in display order (lead first, when present).
 pub fn section_members(c: &Common, id: &str) -> Option<Vec<String>> {
     let all = &c.agents;
@@ -181,7 +191,7 @@ pub(crate) fn short(model: &str) -> &str {
     words.nth(1).unwrap_or(name)
 }
 
-/// A section's heading: the lead's name and a rule to the edge.
+/// A section's title with a rule to the edge.
 fn heading(name: &str, width_: usize) -> Line<'static> {
     let name = fit(name, width_.saturating_sub(2));
     let rule = "─".repeat(width_.saturating_sub(width(&name) + 1));
@@ -215,11 +225,11 @@ fn body(c: &Common, width_: usize, now: u64) -> (Vec<Row<'_>>, Option<usize>) {
     let mut within = None;
     for a in &c.agents {
         let section = section(a, &c.agents);
-        if let Some(name) = section.filter(|_| section != within) {
+        if let Some(head) = section.filter(|_| section != within) {
             if !rows.is_empty() {
                 rows.push(Row::unowned(Line::raw("")));
             }
-            rows.push(Row::unowned(heading(name, width_)));
+            rows.push(Row::unowned(heading(section_title(c, head), width_)));
         }
         within = section;
         let on = c.focus.as_deref() == Some(a.id.as_str());
@@ -242,6 +252,24 @@ fn body(c: &Common, width_: usize, now: u64) -> (Vec<Row<'_>>, Option<usize>) {
     // Room below the agents is left for groups, which are parked.
     rows.push(Row::unowned(Line::raw("")));
     (rows, selected)
+}
+
+/// Pane height needed for the full list (in display order), including the title and footer.
+pub(super) fn rows_needed(agents: &[AgentStatus]) -> usize {
+    let mut rows = 0;
+    let mut within = None;
+    for agent in agents {
+        let section = section(agent, agents);
+        if section.is_some() && section != within {
+            rows += if rows == 0 { 1 } else { 2 };
+        }
+        within = section;
+        rows += 1 + usize::from(
+            blocked(agent) || agent.hold.is_some() || matches!(agent.work, Work::Working { .. }),
+        );
+    }
+    // The list ends with a blank row, or shows "no agents running" instead.
+    rows + 3
 }
 
 pub(crate) fn blocked(a: &AgentStatus) -> bool {
@@ -347,6 +375,21 @@ mod tests {
     use crate::chat::fixtures::{app, key, status, text, working};
     use atm_protocol::{Hold, StatusLine, StopResult, StopSchedules};
     use ratatui::crossterm::event::KeyCode;
+
+    #[test]
+    fn pane_height_accounts_for_section_headings_and_activity_rows() {
+        let mut list = app(Kind::Agents);
+        assert_eq!(rows_needed(&[]), 3);
+        list.common.agents[1].lead = Some("chief".into());
+        list.common.agents[2].lead = Some("chief".into());
+        let a = status("other", Work::Idle);
+        list.common.agents.insert(0, a);
+        assert_eq!(rows_needed(&list.common.agents), 10);
+        assert_eq!(
+            rows_needed(&list.common.agents),
+            body(&list.common, 30, 0).0.len() + 2
+        );
+    }
 
     #[test]
     fn the_agents_part_selects_the_first_agent_when_nothing_is() {
@@ -493,6 +536,127 @@ mod tests {
         assert_eq!(a.common.mode, Mode::Normal);
         assert_eq!(text(&a.footer(30).0), "NORMAL  not in a section");
         assert_eq!(press(&mut a, "s"), [Effect::Interrupt("chief".into())]);
+    }
+
+    #[test]
+    fn custom_headings_are_cut_to_width_without_merging_or_reordering_sections() {
+        let mut a = listing(vec![under("reviewer", "ci"), under("designer", "ux")]);
+        a.common.focus = Some("reviewer".into());
+        assert!(text(&body(&a.common, 30, 0).0[0].line).starts_with("ci ─"));
+        let name = "A section name much wider than this pane";
+        a.update(Update::Status(StatusLine {
+            agents: a.common.agents.clone(),
+            section_names: [("ci".into(), name.into()), ("ux".into(), name.into())].into(),
+        }));
+        let (rows, _) = body(&a.common, 18, 0);
+        let titles: Vec<_> = rows
+            .iter()
+            .map(|row| text(&row.line))
+            .filter(|line| line.starts_with("A section name"))
+            .collect();
+        assert_eq!(
+            titles.len(),
+            2,
+            "both section heads may have the same title"
+        );
+        assert!(titles
+            .iter()
+            .all(|line| width(line) <= 18 && line.contains('…')));
+        assert_eq!(ids(&a), ["reviewer", "designer"]);
+        assert_eq!(press(&mut a, "#"), [Effect::Focus("designer".into())]);
+        press(&mut a, "ds");
+        assert_eq!(a.common.mode, Mode::ConfirmStop(vec!["reviewer".into()]));
+    }
+
+    #[test]
+    fn cs_starts_empty_and_targets_the_head_even_if_selection_changes() {
+        let mut a = listing(vec![under("designer", "ux"), under("reviewer", "core")]);
+        a.common.focus = Some("designer".into());
+        a.common.section_names.insert("ux".into(), "design".into());
+        assert!(press(&mut a, "c").is_empty());
+        assert_eq!(text(&a.footer(30).0), "NORMAL  c");
+        assert!(press(&mut a, "s").is_empty());
+        assert_eq!(
+            a.common.mode,
+            Mode::RenameSection {
+                head: "ux".into(),
+                text: String::new()
+            }
+        );
+        let (line, cursor) = a.footer(30);
+        assert_eq!(text(&line), "name design: ");
+        assert_eq!(cursor, Some(13));
+        a.paste("  Studio Work ");
+        a.common.focus = Some("reviewer".into());
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [Effect::RenameSection {
+                head: "ux".into(),
+                text: "  Studio Work ".into()
+            }]
+        );
+        assert_eq!(a.common.mode, Mode::Normal);
+        a.update(Update::Said(Ok("section named".into())));
+        assert_eq!(
+            section_title(&a.common, "ux"),
+            "design",
+            "wait for the status stream"
+        );
+        a.common.focus = Some("designer".into());
+        press(&mut a, "cs");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [Effect::RenameSection {
+                head: "ux".into(),
+                text: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn cs_takes_at_most_forty_characters_from_keys_or_paste() {
+        let mut a = listing(vec![under("designer", "ux")]);
+        press(&mut a, "cs");
+        press(&mut a, &"x".repeat(39));
+        press(&mut a, "界z");
+        assert_eq!(
+            a.common.mode,
+            Mode::RenameSection {
+                head: "ux".into(),
+                text: format!("{}界", "x".repeat(39))
+            }
+        );
+        a.key(key(KeyCode::Backspace));
+        a.key(key(KeyCode::Backspace));
+        a.paste("\r語more");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [Effect::RenameSection {
+                head: "ux".into(),
+                text: format!("{} 語", "x".repeat(38))
+            }]
+        );
+    }
+
+    #[test]
+    fn cs_cancels_without_effect_and_is_only_for_a_section_in_the_agents_list() {
+        let mut a = listing(vec![under("designer", "ux")]);
+        assert!(press(&mut a, "cj").is_empty(), "unmatched c drops j");
+        press(&mut a, "cs");
+        press(&mut a, "never-sent");
+        assert!(a.key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert!(a
+            .key(key(KeyCode::Enter))
+            .iter()
+            .all(|e| !matches!(e, Effect::RenameSection { .. })));
+        let mut a = app(Kind::Agents);
+        assert!(press(&mut a, "cs").is_empty());
+        assert_eq!(text(&a.footer(30).0), "NORMAL  not in a section");
+        assert_eq!(press(&mut a, "s"), [Effect::Interrupt("chief".into())]);
+        let mut talk = app(Kind::Talk);
+        assert!(press(&mut talk, "cs").is_empty());
+        assert_eq!(talk.common.mode, Mode::Normal);
     }
 
     #[test]

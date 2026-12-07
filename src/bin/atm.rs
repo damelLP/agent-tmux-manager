@@ -116,7 +116,7 @@ enum Command {
     },
     /// Print who you are: your login, your agent id, or your seat
     Me,
-    /// The chat client: talk in the current tmux pane, with agents and trace beside it; or run one part alone
+    /// The chat client: agents, profile, conversation and trace in tmux; or run one part alone
     #[command(
         after_help = "atm chat NAME [ARGS] runs the program atm-chat-NAME from PATH: a pane of your own."
     )]
@@ -300,6 +300,8 @@ enum ChatPart {
         /// Pin the part to this agent [default: follow the window's focus]
         id: Option<String>,
     },
+    /// The selected agent's skills and access
+    Profile,
     /// Print the agent selected in this tmux window, for a pane of your own to follow; with ID, select it
     Focus {
         /// Select this agent in the window
@@ -893,6 +895,7 @@ fn run(
                 Some(ChatPart::Agents) => chat::part(paths, chat::Kind::Agents, None, commands)?,
                 Some(ChatPart::Talk { id }) => chat::part(paths, chat::Kind::Talk, id, commands)?,
                 Some(ChatPart::Trace { id }) => chat::part(paths, chat::Kind::Trace, id, commands)?,
+                Some(ChatPart::Profile) => chat::part(paths, chat::Kind::Profile, None, commands)?,
                 Some(ChatPart::Focus { id, follow, json }) => {
                     chat::focus(paths, id, follow, json, out)?
                 }
@@ -2310,6 +2313,10 @@ mod tests {
         assert!(matches!(
             part(&["atm", "chat", "talk"]),
             Some(ChatPart::Talk { id: None })
+        ));
+        assert!(matches!(
+            part(&["atm", "chat", "profile"]),
+            Some(ChatPart::Profile)
         ));
         assert!(matches!(
             part(&["atm", "chat", "focus", "--follow", "--json"]),

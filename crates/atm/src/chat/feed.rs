@@ -2,10 +2,12 @@
 //! breaks is opened again after a pause; the part is told to start over first, because the daemon sends the
 //! backlog again on every connection. One-shot requests also run off the drawing thread.
 
+use super::profile::Seat;
 use crate::client::{self, CallError};
 use atm_core::message::Message;
+use atm_core::seat::SeatView;
 use atm_protocol::{
-    HistoryLine, HistoryParams, StatusLine, StatusParams, StopParams, StopResult, TraceLine,
+    code, HistoryLine, HistoryParams, StatusLine, StatusParams, StopParams, StopResult, TraceLine,
     TraceParams,
 };
 use serde::de::DeserializeOwned;
@@ -40,6 +42,8 @@ pub enum Update {
     Earlier(String, u64, Vec<TraceLine>),
     /// One tool result's body: agent, step, the trace's generation it was asked for, the body.
     Body(String, u64, u64, String),
+    /// The seat lookup for this profile selection's generation.
+    Profile(u64, Seat),
     /// The outcome of an action, for the part's last line.
     Said(Result<String, String>),
     /// One answer from a confirmed stop batch.
@@ -221,6 +225,65 @@ pub fn try_call<T: DeserializeOwned>(
         .map(drop)
 }
 
+/// Set the section name on its head's seat. The new heading arrives separately through status.
+pub fn rename_section(
+    socket: PathBuf,
+    head: String,
+    text: String,
+    tx: Sender<Update>,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("name section".into())
+        .spawn(move || {
+            let params = serde_json::json!({ "name": head, "section": text });
+            let reply = client::call(&socket, "seat.update", params, CALL_WAIT);
+            let _ = tx.send(Update::Said(section_result(&head, reply)));
+        })
+        .map(drop)
+}
+
+fn section_result(
+    head: &str,
+    reply: Result<serde_json::Value, CallError>,
+) -> Result<String, String> {
+    match reply {
+        Ok(value) => parse::<SeatView>(value).map(|seat| {
+            if seat.section.is_some() {
+                "section named".into()
+            } else {
+                "section name cleared".into()
+            }
+        }),
+        Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND => {
+            Err(format!("no seat for {head}"))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Read the seat off the drawing thread. A missing seat is ordinary, not a failed lookup.
+pub fn seat(socket: PathBuf, id: String, generation: u64, tx: Sender<Update>) {
+    let send = tx.clone();
+    let started = thread::Builder::new()
+        .name("seat profile".into())
+        .spawn(move || {
+            let result = match client::call(
+                &socket,
+                "seat.show",
+                serde_json::json!({ "name": id }),
+                Duration::from_secs(2),
+            ) {
+                Ok(value) => parse(value).map_or(Seat::Unavailable, Seat::Known),
+                Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND => Seat::Missing,
+                Err(_) => Seat::Unavailable,
+            };
+            let _ = send.send(Update::Profile(generation, result));
+        });
+    if started.is_err() {
+        let _ = tx.send(Update::Profile(generation, Seat::Unavailable));
+    }
+}
+
 /// Carry out the individual stops in confirmation order. Finish the lead's stop before asking
 /// for the next one, so the lead does not start a turn about a member going away.
 pub fn stop_agents(socket: PathBuf, ids: Vec<String>, tx: Sender<Update>) -> std::io::Result<()> {
@@ -270,4 +333,29 @@ pub fn earlier(socket: PathBuf, id: String, before: u64, shown: Shown, tx: Sende
             };
             let _ = tx.send(update);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::app::Kind;
+    use crate::chat::fixtures::{app, text};
+    use atm_protocol::WireError;
+
+    #[test]
+    fn section_refusals_use_the_normal_fault_line() {
+        let daemon = |code, why| Err(CallError::Daemon(WireError::new(code, why)));
+        let why = "invalid seat config: a section name must be at most 40 characters";
+        let result = section_result("ux", daemon(code::INVALID_PARAMS, why));
+        assert_eq!(result.as_ref().unwrap_err(), why);
+        let mut a = app(Kind::Agents);
+        a.update(Update::Said(result));
+        assert_eq!(text(&a.footer(30).0), "NORMAL  invalid seat config: …");
+
+        a.update(Update::Said(section_result(
+            "pi-1",
+            daemon(code::NOT_FOUND, "seat 'pi-1' not found"),
+        )));
+        assert_eq!(text(&a.footer(30).0), "NORMAL  no seat for pi-1");
+    }
 }

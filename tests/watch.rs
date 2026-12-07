@@ -443,12 +443,17 @@ fn killed_launcher_leftovers_are_left_alone() {
     });
     let child = ProcId::of(sb.logged("child")[0].parse().unwrap()).unwrap();
     let child_handle = held(child);
+    let agent = held(record.agent);
+    // The launcher's death sends SIGKILL to the agent, but the agent can still be alive when
+    // a watcher wakes up and uses it to verify the session. Start atmd after both have exited
+    // so cleanup sees a leftover it cannot verify.
+    kill_launcher(&record);
+    assert!(agent.exited(WAIT).unwrap());
+    assert!(alive(child));
     let mut atmd = sb.atmd(&[]);
-    held(record.launcher).signal(libc::SIGKILL).unwrap();
     until("dead record removal", Duration::from_secs(3), || {
         !sb.paths.record(&agent_id("x")).exists()
     });
-    assert!(!alive(record.agent));
     assert!(alive(child));
     kill_daemon(&mut atmd);
     let stderr = atmd.stderr();

@@ -54,6 +54,17 @@ def run_command(command, text):
     log("ran", f"{command} -> {done.returncode}: {stdout}")
 
 
+def wait_gate(name, stop):
+    """Tell the test we are here, then wait for it to release us, or an interrupt."""
+    with open(f"{name}.entered", "w", encoding="utf-8"):
+        pass
+    deadline = time.monotonic() + 30
+    while not os.path.exists(f"{name}.release"):
+        if stop.wait(0.01) or time.monotonic() >= deadline:
+            return False
+    return True
+
+
 class FailedTurn(Exception):
     pass
 
@@ -262,7 +273,7 @@ class Fake:
         end = next((i for i, line in enumerate(lines) if line.startswith("[check ")), len(lines))
         script = lines[end - 1].removeprefix("> ")
         log("script", script)
-        if script.partition(" ")[0] not in ("work", "run", "deaf", "think", "say", "fail", "die", "tool", "slow", "later", "settle", "lagging", "refuse", "mute", "keep", "drop"):
+        if script.partition(" ")[0] not in ("work", "gate", "run", "deaf", "think", "say", "fail", "die", "tool", "slow", "later", "settle", "lagging", "refuse", "mute", "keep", "drop"):
             script = "say echo: " + script
         while script:
             step, separator, rest = script.partition(" ; ")
@@ -281,9 +292,12 @@ class Fake:
                 script = rest
                 continue
             if verb == "later":
-                # later MS: MS after this, a turn with no prompt starts, as claude starts one when a background
-                # task it ran ends (capture-interaction.md): a 3 s Bash call, then an answer.
-                threading.Timer(int(arg) / 1000, self.unprompted).start()
+                # Start a turn with no prompt, as claude does when a background task finishes. With a gate
+                # name instead of milliseconds, let the test control when it starts and ends.
+                if arg.isdecimal():
+                    threading.Timer(int(arg) / 1000, self.unprompted).start()
+                else:
+                    threading.Thread(target=self.unprompted_after, args=(arg,), daemon=True).start()
                 script = rest
                 continue
             if verb == "die":
@@ -306,7 +320,7 @@ class Fake:
                 tool_result(self.pi, self.tools, name, f"{name} {label}: result {self.tools}", False)
                 script = rest
                 continue
-            if verb in ("run", "work", "think", "deaf"):
+            if verb in ("run", "work", "gate", "think", "deaf"):
                 self.deaf = verb == "deaf"
                 self.changed.release()
                 try:
@@ -314,6 +328,9 @@ class Fake:
                         run_command(arg, text)
                     elif verb == "work":
                         self.stop.wait(int(arg) / 1000)
+                    elif verb == "gate" or (verb == "deaf" and not arg.isdecimal()):
+                        if not wait_gate(arg, self.stop) and not self.stop.is_set():
+                            raise FailedTurn(f"gate {arg} was not released")
                     else:
                         time.sleep(int(arg) / 1000)
                 finally:
@@ -329,10 +346,14 @@ class Fake:
                         self.play(*self.pending.popleft(), taken)
             script = rest
 
-    def unprompted(self):
+    def unprompted_after(self, gate):
+        if wait_gate(gate, threading.Event()):
+            self.unprompted(f"tool Bash background-task ; gate {gate}-turn ; say background done")
+
+    def unprompted(self, script="slow 3000 Bash background-task ; work 10 ; say background done"):
         with self.changed:
             # It takes in, after its tool, what was queued meanwhile, as claude does at a tool's end.
-            self.pending.append((None, "slow 3000 Bash background-task ; work 10 ; say background done"))
+            self.pending.append((None, script))
             self.busy = True
             self.changed.notify_all()
 

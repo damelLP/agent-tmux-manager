@@ -47,6 +47,13 @@ printf 'Installed atm, atmd and atm-launcher in %s\n' "$install_dir"
 
 command -v bwrap >/dev/null || warn 'Install bubblewrap (bwrap) to run sandboxed agents.'
 command -v tmux >/dev/null || warn 'Install tmux for agent sessions and atm chat.'
+if command -v nvim >/dev/null; then
+    nvim_version=$(nvim --version 2>/dev/null | sed -n '1s/^NVIM v\([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+    read -r nvim_major nvim_minor <<<"${nvim_version:-0 0}"
+    if (( nvim_major == 0 && nvim_minor < 10 )); then
+        warn "nvim $nvim_major.$nvim_minor is too old for Vim keys in atm chat; it needs 0.10 or newer."
+    fi
+fi
 case ":$PATH:" in
     *":$install_dir:"*) ;;
     *)

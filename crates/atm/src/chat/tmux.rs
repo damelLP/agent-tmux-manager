@@ -2,7 +2,7 @@
 //! the owner's tmux configuration; everything here is a command to the tmux server the part runs under.
 //!
 //! What a part keeps in tmux: the window option `@atm-focus` (the selected agent, shared by the parts that follow
-//! it), and on its own pane `@atm-part` (agents, talk or trace), `@atm-pin` (the agent it is pinned to) and
+//! it), and on its own pane `@atm-part` (agents, talk, trace or profile), `@atm-pin` (the agent it is pinned to) and
 //! `@atm-insert` (set by the agents part to send the talk part into insert mode). A pane atm made itself carries
 //! `@atm-made`, the process atm started in it: only such a pane, still running that process, is ever killed. A part
 //! started by hand, or in a pane respawned since, is asked to end with `@atm-quit` instead, so its pane, and the
@@ -33,7 +33,7 @@ pub struct Poll {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pane {
     pub id: String,
-    /// `agents`, `talk`, `trace`, or empty for a pane that is not a part.
+    /// A built-in part's name, or empty for a pane that is not a part.
     pub part: String,
     /// The agent a pinned part shows; empty when it follows.
     pub pin: String,
@@ -44,7 +44,7 @@ pub struct Rect {
     left: u16,
     top: u16,
     pub width: u16,
-    height: u16,
+    pub height: u16,
 }
 
 impl Rect {
@@ -54,6 +54,17 @@ impl Rect {
             && self.height == right.height
             && self.left + self.width + 1 == right.left
     }
+
+    /// The full column, if `below` is directly below this pane at the same width.
+    pub fn with_below(&self, below: &Self) -> Option<Self> {
+        (self.left == below.left
+            && self.width == below.width
+            && self.top + self.height + 1 == below.top)
+            .then(|| Self {
+                height: self.height + below.height + 1,
+                ..*self
+            })
+    }
 }
 
 /// The panes of the default layout that exist, and the parts beyond it.
@@ -62,7 +73,8 @@ pub struct Layout {
     pub agents: Option<String>,
     pub talk: Option<String>,
     pub trace: Option<String>,
-    /// Parts that are not one of the three above (a second talk pane, a pinned trace). Panes that are not parts
+    pub profile: Option<String>,
+    /// Parts beyond the default layout (a second talk pane, a pinned trace). Panes that are not parts
     /// are never listed: atm leaves them alone.
     pub extra: Vec<String>,
 }
@@ -109,7 +121,7 @@ pub fn parse_panes(text: &str, alive: impl Fn(u32) -> bool) -> Vec<Pane> {
         .collect()
 }
 
-/// Sorts a window's panes into the default layout's three and the rest. `keep` (the pane asking) is preferred for
+/// Sorts a window's panes into the default layout and the rest. `keep` (the pane asking) is preferred for
 /// its own role.
 pub fn classify(panes: &[Pane], keep: &str) -> Layout {
     let mut layout = Layout::default();
@@ -120,6 +132,7 @@ pub fn classify(panes: &[Pane], keep: &str) -> Layout {
             ("agents", _) => &mut layout.agents,
             ("talk", true) => &mut layout.talk,
             ("trace", true) => &mut layout.trace,
+            ("profile", _) => &mut layout.profile,
             ("", _) => continue,
             _ => {
                 layout.extra.push(p.id.clone());
@@ -139,7 +152,9 @@ pub fn classify(panes: &[Pane], keep: &str) -> Layout {
 fn chat_peers<'a>(panes: &'a [Pane], current: &'a str) -> impl Iterator<Item = &'a str> {
     panes
         .iter()
-        .filter(move |p| p.id != current && matches!(p.part.as_str(), "agents" | "talk" | "trace"))
+        .filter(move |p| {
+            p.id != current && matches!(p.part.as_str(), "agents" | "talk" | "trace" | "profile")
+        })
         .map(|p| p.id.as_str())
 }
 
@@ -368,7 +383,15 @@ impl Tmux {
     /// Splits `target` top and bottom; the new pane, below and `percent` of the height, runs `command`. Returns
     /// its id.
     pub fn split_below(&self, target: &str, percent: u8, command: &str) -> Result<String, String> {
-        let size = format!("{percent}%");
+        self.split_below_sized(target, &format!("{percent}%"), command)
+    }
+
+    /// Like `split_below`, with an exact height in rows.
+    pub fn split_rows(&self, target: &str, rows: u16, command: &str) -> Result<String, String> {
+        self.split_below_sized(target, &rows.to_string(), command)
+    }
+
+    fn split_below_sized(&self, target: &str, size: &str, command: &str) -> Result<String, String> {
         run(&[
             "split-window",
             "-v",
@@ -379,7 +402,7 @@ impl Tmux {
             "-t",
             target,
             "-l",
-            &size,
+            size,
             command,
         ])
         .and_then(made)
@@ -463,6 +486,10 @@ impl Tmux {
     pub fn resize_width(&self, pane: &str, columns: u16) -> Result<(), String> {
         run(&["resize-pane", "-t", pane, "-x", &columns.to_string()]).map(drop)
     }
+
+    pub fn resize_height(&self, pane: &str, rows: u16) -> Result<(), String> {
+        run(&["resize-pane", "-t", pane, "-y", &rows.to_string()]).map(drop)
+    }
 }
 
 #[cfg(test)]
@@ -523,17 +550,17 @@ mod tests {
     #[test]
     fn quit_chat_targets_only_other_running_builtin_parts() {
         let panes = parse_panes(
-            "%1\tagents\t\t101\n%2\ttalk\t\t102\n%3\ttrace\t\t103\n%4\ttalk\tpinned\t104\n%5\t\t\t\n%6\ttrace\t\t106\n%7\tcustom\t\t107\n",
+            "%1\tagents\t\t101\n%2\ttalk\t\t102\n%3\ttrace\t\t103\n%4\ttalk\tpinned\t104\n%5\t\t\t\n%6\ttrace\t\t106\n%7\tcustom\t\t107\n%8\tprofile\t\t108\n",
             |pid| pid != 106,
         );
         assert_eq!(
             chat_peers(&panes, "%2").collect::<Vec<_>>(),
-            ["%1", "%3", "%4"]
+            ["%1", "%3", "%4", "%8"]
         );
     }
 
     #[test]
-    fn classify_finds_the_three_and_the_rest() {
+    fn classify_finds_the_default_parts_and_the_rest() {
         let panes = [
             pane("%1", "agents", ""),
             pane("%2", "talk", ""),
@@ -541,6 +568,7 @@ mod tests {
             pane("%4", "", ""),
             pane("%5", "trace", ""),
             pane("%6", "talk", ""),
+            pane("%7", "profile", ""),
         ];
         assert_eq!(
             classify(&panes, "%1"),
@@ -548,6 +576,7 @@ mod tests {
                 agents: Some("%1".into()),
                 talk: Some("%2".into()),
                 trace: Some("%5".into()),
+                profile: Some("%7".into()),
                 extra: vec!["%3".into(), "%6".into()],
             }
         );

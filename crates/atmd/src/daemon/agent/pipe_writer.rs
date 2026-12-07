@@ -27,11 +27,20 @@ pub(super) struct Pending {
     pub(super) line: String,
     pub(super) written: usize,
     pub(super) uncertain: bool,
+    /// Evidence saved before an uncertain attempt. A reopened FIFO may get a different capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write_window: Option<WriteWindow>,
     /// A line of atmd's own (an interrupt, a question) rather than a message. Its answer is not a receipt, so a
     /// restart cannot tell from the output whether it went out: it is marked uncertain while it is written, and an
     /// uncertain one is dropped, never sent twice.
     #[serde(default)]
     pub(super) control: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WriteWindow {
+    capacity: usize,
+    observed_empty: bool,
 }
 
 impl Pending {
@@ -41,6 +50,7 @@ impl Pending {
             line,
             written: 0,
             uncertain: false,
+            write_window: None,
             control: false,
         }
     }
@@ -203,7 +213,6 @@ impl PipeWriter {
         for marker in lost {
             tracker.lost(&marker);
         }
-        let capacity = self.capacity;
         if let Some(front) = self.pending.front_mut().filter(|p| p.uncertain) {
             if policy == WritePolicy::HoldUncertain {
                 // Captured: agy 1.5.22, 2026-12-02. A byte-identical replay started a
@@ -215,8 +224,12 @@ impl PipeWriter {
                 return Some(Event::Received { marker });
             }
             front.uncertain = false;
-            if front.written == 0 && fits(front.line.len(), capacity) {
-                // Written whole or not at all: replay it as it is (rule 13's rare duplicate).
+            let len = front.line.len();
+            let known_whole = front.write_window.take().is_some_and(|at| {
+                len <= libc::PIPE_BUF || at.observed_empty && fits(len, at.capacity)
+            });
+            if front.written == 0 && known_whole {
+                // No partial write from lack of room: replay it as it is (rule 13's rare duplicate).
                 eprintln!(
                     "{}: replaying {} after an uncertain whole write",
                     id, front.marker
@@ -231,11 +244,9 @@ impl PipeWriter {
             // a longer line, a newline, then the whole line. claude printed "Error parsing streaming input
             // line (type=user, 4096 chars): SyntaxError" and exited with code 1 before the replay. pi answered
             // {"type":"response","command":"parse","success":false,"error":"Failed to parse command: ..."}
-            // with no id, carried on, and took the replayed line as usual. Only a line too long for the
-            // pipe, or one whose write came back short, gets here. No ordinary message is that long: within
-            // MAX_BODY it takes a body that is mostly control characters (six bytes each as JSON), or nearly
-            // all line ends (four each, with the "> " mark), to pass a 1 MiB pipe. End that fragment before
-            // replaying the full line; never append a new JSON object to stale bytes.
+            // with no id, carried on, and took the replayed line as usual. When the old checkpoint cannot
+            // rule out a partial line, end the possible fragment before replaying the full line; never
+            // append a new JSON object to stale bytes.
             if !front.line.starts_with('\n') {
                 front.line.insert(0, '\n');
             }
@@ -253,16 +264,24 @@ impl PipeWriter {
         if !replay && front.uncertain {
             return Ok(None);
         }
+        let mut observed_empty = false;
         if front.written == 0 && (!replay || fits(front.line.len(), self.capacity)) {
             let unread = launcher::pipe_unread(pipe)?;
+            observed_empty = unread == 0;
             if !(fits(front.line.len(), self.capacity.saturating_sub(unread))
-                || !replay && unread == 0)
+                || !replay && observed_empty)
             {
                 return Ok(None);
             }
         }
         let checkpoint = !replay || front.control || front.line.len() > libc::PIPE_BUF;
         front.uncertain = checkpoint;
+        // atmd is the only writer: after an empty observation, the reader cannot use up space.
+        // For a part-full pipe, bytes unread do not prove how many page slots are free.
+        front.write_window = checkpoint.then_some(WriteWindow {
+            capacity: self.capacity,
+            observed_empty,
+        });
         Ok(Some(Attempt { checkpoint }))
     }
 
@@ -278,6 +297,7 @@ impl PipeWriter {
             .ok_or_else(|| io::Error::other("invalid pending cursor"))?;
         let result = pipe.write(bytes);
         front.uncertain = false;
+        front.write_window = None;
         match result {
             Ok(n) if n == bytes.len() => {
                 let marker = front.marker.clone();
@@ -299,8 +319,92 @@ impl PipeWriter {
         }
     }
 }
-/// A line of `len` bytes goes whole into a pipe with `room` bytes free. The margin is because a pipe
-/// keeps data in page-sized slots, and the unread bytes may leave the first and last ones part empty.
+/// Leave a cushion for partially used page slots. This is a room estimate, not an atomic-write guarantee.
 fn fits(len: usize, room: usize) -> bool {
     len.saturating_add(2 * launcher::page_size()) <= room
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{io::Read, os::fd::OwnedFd};
+
+    fn long_line() -> String {
+        "x".repeat(libc::PIPE_BUF) + "\n"
+    }
+
+    fn pipe_with_line(occupied: bool, spare: usize) -> (io::PipeReader, PipeWriter) {
+        let (reader, writer) = io::pipe().unwrap();
+        let mut writer = File::from(OwnedFd::from(writer));
+        if occupied {
+            writer.write_all(b"x").unwrap();
+        }
+        let line = long_line();
+        let pipe = PipeWriter {
+            fd: Some(writer),
+            // Simulate the reported capacity for preparation only; these tests don't write the line.
+            capacity: line.len() + 2 * launcher::page_size() + spare,
+            pending: [Pending::new("marker".into(), line)].into(),
+        };
+        (reader, pipe)
+    }
+
+    fn prepared_checkpoint(occupied: bool) -> Vec<u8> {
+        let (_reader, mut pipe) = pipe_with_line(occupied, 1);
+        assert!(
+            pipe.prepare_write(WritePolicy::Replay)
+                .unwrap()
+                .unwrap()
+                .checkpoint
+        );
+        serde_json::to_vec(&pipe).unwrap()
+    }
+
+    fn repair_line(saved: &[u8], capacity: usize) -> String {
+        let mut pipe: PipeWriter = serde_json::from_slice(saved).unwrap();
+        pipe.capacity = capacity;
+        pipe.repair("test", WritePolicy::Replay, &mut Tracker::fresh(0));
+        let pending = pipe.pending.pop_front().unwrap();
+        assert!(!pending.uncertain);
+        assert!(pending.write_window.is_none());
+        pending.line
+    }
+
+    #[test]
+    fn preparation_waits_for_a_fitting_frame_when_unread_data_leaves_too_little_room() {
+        let (mut reader, mut pipe) = pipe_with_line(true, 0);
+        assert!(pipe.prepare_write(WritePolicy::Replay).unwrap().is_none());
+        reader.read_exact(&mut [0]).unwrap();
+        assert!(pipe.prepare_write(WritePolicy::Replay).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_fitting_empty_attempt_replays_whole_even_if_capacity_shrinks() {
+        assert_eq!(
+            repair_line(&prepared_checkpoint(false), launcher::page_size()),
+            long_line()
+        );
+    }
+
+    #[test]
+    fn a_part_full_pipe_is_not_proof_of_a_whole_large_write() {
+        let line = long_line();
+        let reopened = line.len() + 4 * launcher::page_size();
+        assert_eq!(
+            repair_line(&prepared_checkpoint(true), reopened),
+            format!("\n{line}")
+        );
+    }
+
+    #[test]
+    fn an_old_uncertain_checkpoint_loads_without_a_write_window() {
+        let line = long_line();
+        let checkpoint = json!([{"marker":"marker", "line":line, "written":0, "uncertain":true}]);
+        let reopened = line.len() + 4 * launcher::page_size();
+        assert_eq!(
+            repair_line(&serde_json::to_vec(&checkpoint).unwrap(), reopened),
+            format!("\n{line}")
+        );
+    }
 }

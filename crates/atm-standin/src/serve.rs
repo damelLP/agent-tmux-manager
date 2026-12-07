@@ -4,11 +4,11 @@
 use crate::world::World;
 use atm_core::address::Address;
 use atm_core::limits::MAX_LINE;
-use atm_core::seat::ListEntry;
 use atm_protocol::{
     code, Answer, Body, HistoryImageLine, HistoryImageParams, HistoryLine, HistoryParams,
-    InterruptParams, ListResult, MeResult, Request, Response, SeenParams, SeenResult, SendParams,
-    Sent, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams, WireError,
+    InterruptParams, MeResult, Request, Response, SeatShowParams, SeatUpdateParams, SeenParams,
+    SeenResult, SendParams, Sent, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams,
+    WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -126,18 +126,31 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             address: me.to_string(),
         }),
         "list" => {
-            let ids = shared.lock().ids();
-            let entries = ids
-                .iter()
-                .map(|id| ListEntry {
-                    id: id.clone(),
-                    running: true,
-                    seat: false,
-                    summary: String::new(),
-                })
-                .collect();
-            out.result(&ListResult { ids, entries })
+            let list = shared.lock().list();
+            out.result(&list)
         }
+        "seat.show" => with(params, &mut out, |p: SeatShowParams, out| {
+            let seat = shared.lock().seat(&p.name);
+            match seat {
+                Some(view) => out.result(&view),
+                None => out.error(WireError::new(
+                    code::NOT_FOUND,
+                    format!("seat '{}' not found", p.name),
+                )),
+            }
+        }),
+        "seat.update" => with(params, &mut out, |p: SeatUpdateParams, out| {
+            let Some(section) = p.section else {
+                return out.error(WireError::new(
+                    code::INVALID_PARAMS,
+                    "the stand-in only updates section names",
+                ));
+            };
+            match shared.change(|w, _| w.name_section(&p.name, section)) {
+                Ok(view) => out.result(&view),
+                Err(e) => out.error(e),
+            }
+        }),
         "status" => with(params, &mut out, |p: StatusParams, out| {
             status(shared, p, out)
         }),

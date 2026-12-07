@@ -2,13 +2,14 @@
 //! help, a pane to open, a command's output), and the frame around a part's body. Pure but for drawing: keys and
 //! the daemon's updates come in, effects (requests, focus changes, layout actions) go out to the runner. Every part
 //! shares this one key map, so a key means the same thing wherever it applies; what a key does in one part alone
-//! (moving, Enter, writing), its state and its body are that part's own, in agents.rs, talk.rs and trace.rs.
+//! (moving, Enter, writing), its state and its body are that part's own.
 
 use super::agents::{self, Agents, HitRows};
 use super::command::{complete, parse};
 use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
+use super::profile::{self, Profile};
 use super::talk::{self, MessageRows, Talk};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::trace::{self, Trace};
@@ -22,6 +23,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::collections::BTreeMap;
 
 /// A `:` command still running after this long opens its output, so it can be seen and stopped.
 const SHOW_RUNNING_AFTER_MS: u64 = 1_000;
@@ -29,6 +31,8 @@ const SHOW_RUNNING_AFTER_MS: u64 = 1_000;
 const OUTPUT_LINES: usize = 5_000;
 /// The rows of conversation one notch of the mouse wheel scrolls.
 const WHEEL_ROWS: isize = 3;
+/// Mirrors the daemon's section name limit. The daemon still validates the name.
+const SECTION_NAME_CHARS: usize = 40;
 /// A part with no keys of its own to list after the shared ones.
 const NO_KEYS: &[(&str, &str)] = &[];
 /// A second Space in this window means the key is repeating, not a second tap.
@@ -41,6 +45,7 @@ pub enum Kind {
     Agents,
     Talk,
     Trace,
+    Profile,
 }
 
 impl Kind {
@@ -49,6 +54,7 @@ impl Kind {
             Kind::Agents => "agents",
             Kind::Talk => "talk",
             Kind::Trace => "trace",
+            Kind::Profile => "profile",
         }
     }
 }
@@ -64,6 +70,10 @@ pub enum Mode {
     Normal,
     Insert,
     Jump(String),
+    RenameSection {
+        head: String,
+        text: String,
+    },
     Help,
     /// Typing a `:` command.
     Command(String),
@@ -101,6 +111,10 @@ pub enum Effect {
     Focus(String),
     Interrupt(String),
     StopAgent(String),
+    RenameSection {
+        head: String,
+        text: String,
+    },
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
     Send(String, SendParams),
     /// Read the clipboard's picture, for the draft to this agent.
@@ -116,6 +130,7 @@ pub enum Effect {
     /// The turn before one: agent, that turn, and what the trace shows.
     Earlier(String, u64, Shown),
     ToggleTrace,
+    ToggleProfile,
     SecondTalk(String),
     DefaultLayout,
     /// Move the cursor to the talk pane, in insert mode if asked.
@@ -146,6 +161,7 @@ pub struct Common {
     /// The terminal has input focus, independent of the agent selected or whether the pane is visible.
     pub terminal_focused: bool,
     pub agents: Vec<AgentStatus>,
+    pub section_names: BTreeMap<String, String>,
     /// Why the daemon cannot be reached, while it cannot.
     pub lost: Option<String>,
     pub mode: Mode,
@@ -213,6 +229,7 @@ pub enum Part {
     Agents(Agents),
     Talk(Box<Talk>),
     Trace(Trace),
+    Profile(Profile),
 }
 
 impl Part {
@@ -221,6 +238,7 @@ impl Part {
             Part::Agents(_) => Kind::Agents,
             Part::Talk(_) => Kind::Talk,
             Part::Trace(_) => Kind::Trace,
+            Part::Profile(_) => Kind::Profile,
         }
     }
 }
@@ -312,8 +330,8 @@ pub struct App {
     selection: Option<Selection>,
     /// The number typed before the key being handled, as the 3 of `3j`: a moving action repeats that often.
     pub(super) count: Option<usize>,
-    /// A `d` waiting for its second key.
-    pub(super) pending_d: bool,
+    /// `c` or `d` waiting for its second key.
+    pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
@@ -333,6 +351,7 @@ impl App {
                 shown: true,
                 terminal_focused: true,
                 agents: Vec::new(),
+                section_names: BTreeMap::new(),
                 lost: None,
                 mode: Mode::Normal,
                 said: None,
@@ -342,6 +361,7 @@ impl App {
                 Kind::Agents => Part::Agents(Agents),
                 Kind::Talk => Part::Talk(Box::default()),
                 Kind::Trace => Part::Trace(Trace::default()),
+                Kind::Profile => Part::Profile(Profile::default()),
             },
             commands: Vec::new(),
             history: Vec::new(),
@@ -357,7 +377,7 @@ impl App {
             screen: Vec::new(),
             selection: None,
             count: None,
-            pending_d: false,
+            prefix: None,
             stopping: None,
             dictations: 0,
             dictated_for: None,
@@ -390,6 +410,7 @@ impl App {
             Part::Agents(_) => {}
             Part::Talk(t) => t.switched(),
             Part::Trace(t) => t.switched(),
+            Part::Profile(p) => p.switched(),
         }
     }
 
@@ -399,6 +420,7 @@ impl App {
                 // The order of the list is the order every part moves through the agents in.
                 let previous =
                     std::mem::replace(&mut self.common.agents, agents::arrange(line.agents));
+                self.common.section_names = line.section_names;
                 self.common.lost = None;
                 if let Part::Agents(list) = &self.part {
                     let neighbors = if self.stopping.is_some() {
@@ -503,11 +525,12 @@ impl App {
                     }
                 }
             }
-            // The rest is a part's own: the conversation's or the trace's.
+            // The rest is a part's own.
             update => match &mut self.part {
                 Part::Agents(_) => {}
                 Part::Talk(t) => t.update(&self.common, update),
                 Part::Trace(t) => t.update(&self.common, update),
+                Part::Profile(p) => p.update(update),
             },
         }
         Vec::new()
@@ -617,6 +640,32 @@ impl App {
             }
         }
         Vec::new()
+    }
+
+    /// Like `ds`, acts on the selected agent's section, not on its own seat.
+    pub fn section_rename(&mut self) -> Vec<Effect> {
+        if self.kind() != Kind::Agents {
+            self.common.say("cs names sections from the agents list");
+        } else if self.common.status().is_none() {
+            self.common.say("no agent selected");
+        } else if let Some(head) = agents::section_head(&self.common) {
+            self.common.mode = Mode::RenameSection {
+                head: head.to_owned(),
+                text: String::new(),
+            };
+        } else {
+            self.common.say("not in a section");
+        }
+        Vec::new()
+    }
+
+    pub fn confirm_section_name(&mut self) -> Vec<Effect> {
+        let Mode::RenameSection { head, text } =
+            std::mem::replace(&mut self.common.mode, Mode::Normal)
+        else {
+            return Vec::new();
+        };
+        vec![Effect::RenameSection { head, text }]
     }
 
     fn stop_target(&mut self) -> Option<String> {
@@ -816,6 +865,11 @@ impl App {
         self.common.needs_tmux(Effect::ToggleTrace)
     }
 
+    /// Opens the profile pane, or closes it.
+    pub fn profile_toggle(&mut self) -> Vec<Effect> {
+        self.common.needs_tmux(Effect::ToggleProfile)
+    }
+
     /// A second talk pane, pinned to the selected agent.
     pub fn talk_second(&mut self) -> Vec<Effect> {
         match self.common.agent().map(str::to_owned) {
@@ -893,6 +947,14 @@ impl App {
         match self.kind() {
             Kind::Agents => self.mouse_agents(event),
             Kind::Talk if !self.dictating() => self.mouse_talk(event),
+            Kind::Profile if self.common.mode == Mode::Normal => {
+                self.mouse_next_key(event.kind);
+                match event.kind {
+                    MouseEventKind::ScrollUp => self.move_by(-WHEEL_ROWS),
+                    MouseEventKind::ScrollDown => self.move_by(WHEEL_ROWS),
+                    _ => Vec::new(),
+                }
+            }
             _ => Vec::new(),
         }
     }
@@ -913,7 +975,7 @@ impl App {
         self.common.said = None;
         self.clear_stop_notice();
         self.clear_dictation_notice();
-        self.pending_d = false;
+        self.prefix = None;
         self.count = None;
     }
 
@@ -1134,6 +1196,10 @@ impl App {
                 Part::Agents(list) => list.scroll_by(&self.common, by),
                 Part::Talk(t) => t.scroll_by(by),
                 Part::Trace(t) => t.scroll_by(&self.common, by),
+                Part::Profile(p) => {
+                    p.scroll_by(by);
+                    Vec::new()
+                }
             },
         }
     }
@@ -1216,16 +1282,20 @@ impl App {
 
     // ---- typing: keys that edit text are not actions ----
 
-    /// A key typed into the jump prompt.
-    pub fn type_jump(&mut self, key: KeyEvent) {
-        if let Mode::Jump(text) = &mut self.common.mode {
-            match key.code {
-                KeyCode::Backspace => {
-                    text.pop();
-                }
-                KeyCode::Char(c) => text.push(c),
-                _ => {}
+    /// A key typed into the jump or section name prompt.
+    pub fn type_prompt(&mut self, key: KeyEvent) {
+        let (text, section) = match &mut self.common.mode {
+            Mode::Jump(text) => (text, false),
+            Mode::RenameSection { text, .. } => (text, true),
+            _ => return,
+        };
+        match key.code {
+            KeyCode::Backspace => {
+                text.pop();
             }
+            KeyCode::Char(c) if section => append_section_name(text, std::iter::once(c)),
+            KeyCode::Char(c) => text.push(c),
+            _ => {}
         }
     }
 
@@ -1330,11 +1400,15 @@ impl App {
         self.ran = None;
     }
 
-    /// Insert text pasted in one go: into the `:` line, or the draft being written. The terminal's own paste key
+    /// Insert text pasted in one go: into a prompt, or the draft being written. The terminal's own paste key
     /// brings no text when the clipboard holds a picture: in the box, that asks for the picture.
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
         if let Mode::Command(line) = &mut self.common.mode {
             line.push_str(&text.replace(['\n', '\r'], " "));
+            return Vec::new();
+        }
+        if let Mode::RenameSection { text: line, .. } = &mut self.common.mode {
+            append_section_name(line, text.chars());
             return Vec::new();
         }
         if text.is_empty() {
@@ -1345,6 +1419,14 @@ impl App {
         }
         Vec::new()
     }
+}
+
+fn append_section_name(line: &mut String, text: impl Iterator<Item = char>) {
+    let room = SECTION_NAME_CHARS.saturating_sub(line.chars().count());
+    line.extend(text.take(room).map(|ch| match ch {
+        '\n' | '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => ' ',
+        ch => ch,
+    }));
 }
 
 // ---- drawing ----
@@ -1369,7 +1451,9 @@ impl App {
             (None, None) => "follows: none",
         };
         let (name, name_style, rest, right) = match (self.kind(), c.agent()) {
-            (Kind::Agents, _) => ("agents".to_owned(), BOLD, String::new(), None),
+            (kind @ (Kind::Agents | Kind::Profile), _) => {
+                (kind.name().to_owned(), BOLD, String::new(), None)
+            }
             (Kind::Talk, Some(id)) => (id.to_owned(), GREEN.patch(BOLD), String::new(), Some(how)),
             (kind, Some(id)) => {
                 let live = match c.status().map(|s| &s.work) {
@@ -1407,6 +1491,14 @@ impl App {
 
     /// The last row: the mode and the main keys or notice, or a prompt with its cursor column.
     pub fn footer(&self, width_: usize) -> (Line<'static>, Option<u16>) {
+        self.footer_with_hidden_rows(width_, 0)
+    }
+
+    fn footer_with_hidden_rows(
+        &self,
+        width_: usize,
+        more_below: usize,
+    ) -> (Line<'static>, Option<u16>) {
         let c = &self.common;
         // Do not replace a live confirmation with a connection notice: y still acts on its snapshot.
         if let Mode::ConfirmStop(ids) = &c.mode {
@@ -1420,8 +1512,8 @@ impl App {
                 None,
             );
         }
-        let prefix = self.pending_d && c.mode == Mode::Normal;
-        if c.mode == Mode::Normal && !prefix && self.count.is_none() {
+        let prefix = self.prefix.filter(|_| c.mode == Mode::Normal);
+        if c.mode == Mode::Normal && prefix.is_none() && self.count.is_none() {
             if let Some(agent) = &self.dictated_for {
                 let (head, tail) = ("the words are in ", "'s draft");
                 let name = fit(agent, width_.saturating_sub(width(head) + width(tail)));
@@ -1435,7 +1527,11 @@ impl App {
                 return (Line::styled(fit(&text, width_), style), None);
             }
         }
-        if let Some(why) = c.lost.as_ref().filter(|_| !prefix && !self.dictating()) {
+        if let Some(why) = c
+            .lost
+            .as_ref()
+            .filter(|_| prefix.is_none() && !self.dictating())
+        {
             return (
                 Line::styled(fit(&format!("{why}; retrying"), width_), RED),
                 None,
@@ -1443,18 +1539,29 @@ impl App {
         }
         let (tag, rest, style) = match &c.mode {
             Mode::Command(text) => {
-                let prompt = prompt(':', text, width_);
+                let prompt = prompt(":", text, width_);
                 let cursor = prompt.width() as u16;
                 return (Line::from(prompt), Some(cursor));
             }
             Mode::Jump(text) => {
-                let prompt = prompt('/', text, width_);
+                let prompt = prompt("/", text, width_);
                 let cursor = prompt.width();
                 let hit = c.jump_match(text).unwrap_or_else(|| "no match".into());
                 let hint = fit(&format!("   → {hit}"), width_.saturating_sub(cursor));
                 return (
                     Line::from(vec![prompt, Span::styled(hint, DIM)]),
                     Some(cursor as u16),
+                );
+            }
+            Mode::RenameSection { head, text } => {
+                let title = fit(agents::section_title(c, head), width_.saturating_sub(7) / 2);
+                let label = fit(&format!("name {title}: "), width_.saturating_sub(1));
+                let label_width = width(&label);
+                let text = prompt("", text, width_.saturating_sub(label_width));
+                let cursor = (label_width + text.width()) as u16;
+                return (
+                    Line::from(vec![Span::styled(label, DIM), text]),
+                    Some(cursor),
                 );
             }
             Mode::ConfirmStop(_) => unreachable!("confirmation rendered above"),
@@ -1556,6 +1663,14 @@ impl App {
                             }
                             (None, None) => "j k pick a message · ? keys".to_owned(),
                         },
+                        Part::Profile(_) => {
+                            let hints = "j k · p hide · ? keys";
+                            if more_below > 0 {
+                                format!("{more_below} more below · {hints}")
+                            } else {
+                                hints.to_owned()
+                            }
+                        }
                         _ => "? keys".to_owned(),
                     };
                     ("NORMAL".to_owned(), keys, DIM)
@@ -1564,7 +1679,7 @@ impl App {
         };
         // A number waiting for its key is shown in place of the hints.
         let (rest, style) = match (prefix, self.count) {
-            (true, _) => ("d".into(), Style::new()),
+            (Some(prefix), _) => (prefix.to_string(), Style::new()),
             (_, Some(count)) => (count.to_string(), Style::new()),
             _ => (rest, style),
         };
@@ -1591,6 +1706,7 @@ impl App {
             ("s", "interrupt the agent's turn"),
             ("i", "write to the agent"),
             ("t", "trace pane open / close"),
+            ("p", "profile pane open / close"),
             ("v", "second talk pane, pinned"),
             ("=", "default layout back"),
             ("o", "open a pane of your own: atm-chat-NAME on PATH"),
@@ -1601,6 +1717,7 @@ impl App {
             Part::Agents(_) => (agents::HELP, NO_KEYS),
             Part::Talk(_) => (talk::HELP, talk::HELP_WRITING),
             Part::Trace(_) => (trace::HELP, NO_KEYS),
+            Part::Profile(_) => (profile::HELP, NO_KEYS),
         };
         first
             .iter()
@@ -1663,7 +1780,7 @@ impl App {
 }
 
 /// Keep the tail of a prompt in view and reserve one terminal cell for the cursor, even when unfocused.
-fn prompt(prefix: char, text: &str, width_: usize) -> Span<'static> {
+fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
     let shown = clean(&format!("{prefix}{text}")).replace('\n', " ");
     let room = width_.saturating_sub(1);
     let mut used = 0;
@@ -1679,7 +1796,7 @@ fn prompt(prefix: char, text: &str, width_: usize) -> Span<'static> {
 }
 
 /// Draws a part: its title, its body (or an overlay over it), the part's own rows below the body, and the last row.
-/// The list, trace, overlays and footer are inset here; talk places its own body and composer in the same inset.
+/// The parts share the same inset; talk places its own body and composer in it.
 pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width as usize;
@@ -1688,9 +1805,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         Part::Talk(t) => t.below(&app.common, width, area.height as usize, now),
         _ => (Vec::new(), None),
     };
-    let (footer, footer_cursor) = app.footer(inset(area).width as usize);
-    below.push(vec![footer]);
-    let heights: Vec<u16> = below.iter().map(|rows| rows.len() as u16).collect();
+    let mut heights: Vec<u16> = below.iter().map(|rows| rows.len() as u16).collect();
+    heights.push(1); // the footer, whose profile hint depends on what fits in the body
     let (title, body, rects) = rows_of(area, 1, &heights);
     frame.render_widget(Paragraph::new(app.title(width)), title);
     app.common.height = body.height as usize;
@@ -1702,6 +1818,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.cuts.clear();
     let inner = inset(body);
     let uncovered = !overlay(app, frame, inner);
+    let mut more_below = 0;
     if uncovered {
         match &mut app.part {
             Part::Agents(list) => app.agent_hits = Some(list.draw(&app.common, frame, body, now)),
@@ -1712,8 +1829,16 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
                 }
             }
             Part::Trace(t) => t.draw(&app.common, frame, inner),
+            Part::Profile(p) => more_below = p.draw(&app.common, frame, inner),
         }
     }
+    let footer_width = usize::from(inner.width);
+    let (footer, footer_cursor) = if more_below == 0 {
+        app.footer(footer_width)
+    } else {
+        app.footer_with_hidden_rows(footer_width, more_below)
+    };
+    below.push(vec![footer]);
     let last = rects.len().saturating_sub(1);
     for (i, (rect, rows)) in rects.into_iter().zip(below).enumerate() {
         let (rect, cursor) = if i == last {
@@ -1989,7 +2114,7 @@ mod tests {
             painted(&mut a, 32, 8);
             a.common.mode = mode.clone();
             a.common.say("keep this");
-            a.pending_d = true;
+            a.prefix = Some('d');
             a.count = Some(2);
             for event in [
                 LEFT,
@@ -2005,7 +2130,7 @@ mod tests {
                     a.common.said.as_ref().unwrap().as_ref().unwrap_err(),
                     "keep this"
                 );
-                assert!(a.pending_d);
+                assert_eq!(a.prefix, Some('d'));
                 assert_eq!(a.count, Some(2));
             }
         }
@@ -2016,7 +2141,7 @@ mod tests {
         let mut a = app(Kind::Agents);
         painted(&mut a, 32, 8);
         a.common.say("keep this");
-        a.pending_d = true;
+        a.prefix = Some('d');
         a.count = Some(2);
         for event in [
             MouseEvent {
@@ -2028,7 +2153,7 @@ mod tests {
         ] {
             assert!(a.mouse(event).is_empty());
             assert!(a.common.said.is_some());
-            assert!(a.pending_d);
+            assert_eq!(a.prefix, Some('d'));
             assert_eq!(a.count, Some(2));
         }
         for event in [
@@ -2055,12 +2180,12 @@ mod tests {
                 failure: None,
                 schedules: None,
             });
-            a.pending_d = true;
+            a.prefix = Some('d');
             a.count = Some(3);
             a.mouse(mouse(event, 1, row));
             assert_eq!(a.common.said, None);
             assert!(a.stopping.is_none());
-            assert!(!a.pending_d);
+            assert_eq!(a.prefix, None);
             assert_eq!(a.count, None);
         }
     }

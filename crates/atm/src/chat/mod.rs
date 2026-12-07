@@ -1,5 +1,5 @@
-//! `atm chat`: the owner's terminal client. Three parts (agents, talk, trace), each a program in its own tmux pane,
-//! laid out by `atm chat` and sharing one focus through tmux. Everything shown comes from the daemon's socket.
+//! `atm chat`: agents, profile, talk and trace, each a program in its own tmux pane. They share the selected
+//! agent through tmux. Everything shown comes from the daemon's socket.
 
 pub(crate) mod agents;
 mod app;
@@ -12,6 +12,7 @@ pub(crate) mod markdown;
 mod nvim;
 mod panes;
 mod picture;
+mod profile;
 mod run;
 mod scratch;
 mod talk;

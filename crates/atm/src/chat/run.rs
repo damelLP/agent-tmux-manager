@@ -1,7 +1,8 @@
 //! Runs one part in its terminal: draws it, reads keys, follows the daemon's streams for the agent it shows, polls
 //! tmux for the window's focus, and carries out what the part asks.
 
-use super::app::{draw, App, Effect, Kind};
+use super::agents;
+use super::app::{draw, App, Effect, Kind, Part};
 use super::command::{self, Running};
 use super::copy;
 use super::feed::{self, Feed, Stream, Update};
@@ -11,7 +12,7 @@ use super::text::now_ms;
 use super::tmux::{classify, Launch, Tmux};
 use super::{picture, scratch, voice};
 use atm_core::paths::Paths;
-use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StepBody, StepBodyParams};
+use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
@@ -32,8 +33,8 @@ const FRAME: Duration = Duration::from_millis(100);
 /// limit on columns. Not every move of the pointer, which crossterm's own switch would ask for.
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
-/// The agents pane's width in the default layout: 30 columns of list and a column of margin each side.
-const AGENTS_WIDTH: u16 = 32;
+/// Profile's height in a roomy column, including title and footer.
+const PROFILE_ROWS: u16 = 20;
 
 /// Refuses an agent: `atm chat` is for people. Also says plainly when the daemon is not there.
 pub fn person_only(socket: &Path) -> Result<(), String> {
@@ -51,17 +52,26 @@ pub fn person_only(socket: &Path) -> Result<(), String> {
 /// tmux's `focus-events` is server-wide, so leave it to the user's configuration.
 pub fn layout(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
     let tmux = Tmux::here().ok_or(
-        "atm chat needs tmux: it opens the three parts in the current window. Outside tmux, run one part:\n  \
-         atm chat agents\n  atm chat talk [ID]\n  atm chat trace [ID]",
+        "atm chat needs tmux: it opens its parts in the current window. Outside tmux, run one part:\n  \
+         atm chat agents\n  atm chat profile\n  atm chat talk [ID]\n  atm chat trace [ID]",
     )?;
     let show_layout = |launch: &Launch| {
-        let agents = default_layout(&tmux, launch)?;
+        let status = crate::client::call(
+            &paths.socket(),
+            "status",
+            serde_json::json!({}),
+            Duration::from_secs(2),
+        )
+        .ok()
+        .and_then(|value| serde_json::from_value::<StatusLine>(value).ok());
+        let list_rows = status.map_or(12, |s| agents::rows_needed(&agents::arrange(s.agents)));
+        let agents = default_layout(&tmux, launch, list_rows)?;
         tmux.select(&agents)
     };
     if tmux.panes()?.iter().any(|p| !p.part.is_empty()) {
         return show_layout(&launch(paths)?);
     }
-    // The caller's pane is not ours to kill, even though we lay out the two new ones around it.
+    // The caller's pane is not ours to kill, even though we lay out new ones around it.
     run_part(paths, Kind::Talk, None, commands, show_layout)
 }
 
@@ -126,8 +136,8 @@ fn run_part(
         return Err(why);
     }
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
-    // The agents part takes clicks and the wheel; the talk part takes drags and the wheel.
-    let mouse = matches!(kind, Kind::Agents | Kind::Talk);
+    // Agents takes clicks, Talk takes drags, and both scroll with the wheel, as does Profile.
+    let mouse = matches!(kind, Kind::Agents | Kind::Talk | Kind::Profile);
     if mouse {
         let _ = execute!(std::io::stdout(), Print(MOUSE_ON));
         // A part that dies must not leave its pane sending mouse moves and focus reports to the shell. This
@@ -146,6 +156,9 @@ fn run_part(
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(kind, pinned, tmux.is_some());
     app.commands = commands;
+    if let Part::Profile(profile) = &mut app.part {
+        profile.home.clone_from(&launch.home);
+    }
     let mut runner = Runner {
         paths,
         socket: socket.to_path_buf(),
@@ -345,6 +358,11 @@ impl Runner<'_> {
             self.shows = shows;
             self.app.switched();
         }
+        if let Part::Profile(profile) = &mut self.app.part {
+            if let Some((id, generation)) = profile.refresh(&self.app.common, Instant::now()) {
+                feed::seat(self.socket.clone(), id, generation, self.tx.clone());
+            }
+        }
         let wanted = self.app.streams();
         self.feeds.retain(|(stream, _)| wanted.contains(stream));
         for stream in wanted {
@@ -360,6 +378,12 @@ impl Runner<'_> {
         let socket = self.socket.clone();
         match effect {
             Effect::Quit | Effect::QuitChat | Effect::StopAgent(_) => {}
+            Effect::RenameSection { head, text } => {
+                if let Err(e) = feed::rename_section(socket, head, text, tx) {
+                    self.app
+                        .update(Update::Said(Err(format!("cannot start seat update: {e}"))));
+                }
+            }
             Effect::Focus(id) => {
                 if let Some(t) = &self.tmux {
                     if let Err(e) = t.set_focus(&id) {
@@ -491,9 +515,16 @@ impl Runner<'_> {
                 }
             }
             Effect::ToggleTrace => self.arrange(toggle_trace),
+            Effect::ToggleProfile => {
+                let list_rows = agents::rows_needed(&self.app.common.agents);
+                self.arrange(|t, launch| toggle_profile(t, launch, list_rows));
+            }
             Effect::SecondTalk(id) => self.arrange(|t, launch| second_talk(t, launch, &id)),
             Effect::DefaultLayout => {
-                self.arrange(|t, launch| default_layout(t, launch).map(|_| "default layout".into()))
+                let list_rows = agents::rows_needed(&self.app.common.agents);
+                self.arrange(|t, launch| {
+                    default_layout(t, launch, list_rows).map(|_| "default layout".into())
+                })
             }
             Effect::ListPanes => {
                 let path = self.launch.path.clone().unwrap_or_default();
@@ -553,6 +584,34 @@ fn toggle_trace(t: &Tmux, launch: &Launch) -> Result<String, String> {
     }
 }
 
+fn toggle_profile(t: &Tmux, launch: &Launch, list_rows: usize) -> Result<String, String> {
+    let layout = classify(&t.panes()?, &t.pane);
+    if let Some(profile) = layout.profile {
+        t.close(&profile)?;
+        return Ok("profile closed".into());
+    }
+    let agents = layout
+        .agents
+        .ok_or("no agents pane in this window; = puts the layout back")?;
+    t.unzoom()?;
+    let rows = profile_rows(t.rect(&agents)?.height, list_rows)
+        .ok_or("the agents pane is too short to split")?;
+    t.split_rows(&agents, rows, &launch.command(&["chat", "profile"]))?;
+    Ok("profile opened".into())
+}
+
+/// Leave the list its drawn rows and keep Profile at its fixed height when there is room.
+/// In a short column both parts can scroll, but each needs room for a body.
+fn profile_rows(height: u16, list_rows: usize) -> Option<u16> {
+    const MIN_PART: u16 = 3; // title, one body row, footer
+    let max = height.checked_sub(1 + MIN_PART)?.min(PROFILE_ROWS);
+    if max < MIN_PART {
+        return None;
+    }
+    let spare = usize::from(height - 1).saturating_sub(list_rows);
+    Some(spare.clamp(usize::from(5.min(max)), usize::from(max)) as u16)
+}
+
 fn second_talk(t: &Tmux, launch: &Launch, id: &str) -> Result<String, String> {
     let layout = classify(&t.panes()?, &t.pane);
     let target = layout.talk.unwrap_or_else(|| t.pane.clone());
@@ -571,9 +630,9 @@ fn go_talk(t: &Tmux, insert: bool) -> Result<(), String> {
     t.select(&talk)
 }
 
-/// The agents, talk and trace parts side by side, the latter two following one focus. Parts beyond them go (the
-/// asking pane last, since it may be one); panes that are not parts stay. Returns the agents pane.
-fn default_layout(t: &Tmux, launch: &Launch) -> Result<String, String> {
+/// Agents and Profile on the left, then Talk and Trace. Extra chat parts go (the asking pane last, since
+/// it may be one); panes that are not parts stay. Returns the agents pane.
+fn default_layout(t: &Tmux, launch: &Launch, list_rows: usize) -> Result<String, String> {
     t.unzoom()?;
     let layout = classify(&t.panes()?, &t.pane);
     let cmd = |args: &[&str]| launch.command(args);
@@ -607,18 +666,48 @@ fn default_layout(t: &Tmux, launch: &Launch) -> Result<String, String> {
             Some(trace) => trace,
             None => t.split(&talk, 40, false, &cmd(&["chat", "trace"]))?,
         };
-        fit_default_widths(t, &agents, &talk, &trace)?;
+        fit_default_widths(t, &agents, &talk, &trace, layout.profile.as_deref())?;
         agents
     };
-    if mine {
+    let a = t.rect(&agents)?;
+    let profile = layout.profile.as_deref();
+    let column = profile
+        .map(|p| t.rect(p))
+        .transpose()?
+        .and_then(|p| a.with_below(&p));
+    let mut replaced = None;
+    if let Some(column) = column {
+        if let Some(rows) = profile_rows(column.height, list_rows) {
+            // Resize the top pane against the profile just below it.
+            t.resize_height(&agents, column.height - rows - 1)?;
+        }
+    } else if let Some(rows) = profile_rows(a.height, list_rows) {
+        t.split_rows(&agents, rows, &cmd(&["chat", "profile"]))?;
+        replaced = profile;
+    }
+    if let Some(profile) = replaced.filter(|p| *p != t.pane) {
+        t.close(profile)?;
+    }
+    if mine || replaced == Some(&t.pane) {
         t.select(&agents)?;
         t.close(&t.pane)?;
     }
     Ok(agents)
 }
 
-fn fit_default_widths(t: &Tmux, agents: &str, talk: &str, trace: &str) -> Result<(), String> {
-    let (a, b, c) = (t.rect(agents)?, t.rect(talk)?, t.rect(trace)?);
+fn fit_default_widths(
+    t: &Tmux,
+    agents: &str,
+    talk: &str,
+    trace: &str,
+    profile: Option<&str>,
+) -> Result<(), String> {
+    let (mut a, b, c) = (t.rect(agents)?, t.rect(talk)?, t.rect(trace)?);
+    if let Some(profile) = profile {
+        if let Some(column) = a.with_below(&t.rect(profile)?) {
+            a = column;
+        }
+    }
     // Move only the two internal boundaries of the chat. If the parts aren't side by side (e.g. parts
     // started by hand), resizing might borrow from an unrelated pane; leave their sizes alone.
     if a.is_left_of(&b) && b.is_left_of(&c) {
@@ -630,12 +719,13 @@ fn fit_default_widths(t: &Tmux, agents: &str, talk: &str, trace: &str) -> Result
     Ok(())
 }
 
-/// The trace gets two fifths of the space after agents; two columns are needed for pane separators.
+/// The left column gets one sixth, bounded for readability, and Trace gets two fifths of the rest.
+/// Leave two columns for pane separators and at least one column for each part.
 fn default_widths(width: u16) -> Option<(u16, u16, u16)> {
     if width < 5 {
         return None;
     }
-    let agents = AGENTS_WIDTH.min(width - 4);
+    let agents = (width / 6).clamp(32, 80).min(width - 4);
     let rest = width - agents;
     let trace = ((u32::from(rest) * 2 / 5) as u16).clamp(1, rest - 3);
     Some((agents, rest - trace - 2, trace))
@@ -653,11 +743,23 @@ mod tests {
 
     #[test]
     fn layout_widths_fit_the_talk_pane_including_two_separators() {
-        assert_eq!(default_widths(200), Some((32, 99, 67)));
+        assert_eq!(default_widths(600), Some((80, 310, 208)));
+        assert_eq!(default_widths(480), Some((80, 238, 160)));
+        assert_eq!(default_widths(200), Some((33, 99, 66)));
         assert_eq!(default_widths(100), Some((32, 39, 27)));
         assert_eq!(default_widths(30), Some((26, 1, 1)));
         assert_eq!(default_widths(5), Some((1, 1, 1)));
         assert_eq!(default_widths(4), None);
+    }
+
+    #[test]
+    fn profile_uses_up_to_twenty_rows_without_squeezing_out_the_list() {
+        assert_eq!(profile_rows(120, 23), Some(20));
+        assert_eq!(profile_rows(44, 23), Some(20));
+        assert_eq!(profile_rows(43, 23), Some(19));
+        assert_eq!(profile_rows(24, 23), Some(5));
+        assert_eq!(profile_rows(7, 10), Some(3));
+        assert_eq!(profile_rows(6, 10), None);
     }
 
     #[test]

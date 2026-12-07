@@ -5,12 +5,15 @@ use atm_core::address::Address;
 use atm_core::id::MessageId;
 use atm_core::limits::{MAX_IMAGE, MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL};
 use atm_core::message::{image_type, Image, Message};
+use atm_core::seat::{
+    ListEntry, McpServer, McpSource, ResolvedMcp, ResolvedSkill, SeatView, SkillSource,
+};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
-    code, AgentStatus, Ended, Hold, Interrupted, SendImage, SendParams, StatusLine, StepBody,
-    StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
+    code, AgentStatus, Ended, Hold, Interrupted, ListResult, SendImage, SendParams, StatusLine,
+    StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -109,6 +112,8 @@ pub struct World {
     pictures: HashMap<MessageId, Vec<Picture>>,
     seen: HashMap<String, u64>,
     agents: Vec<Agent>,
+    /// Seats outlast their running agents, so their section names do too.
+    seats: BTreeMap<String, SeatView>,
     /// Bumped on every change; followers compare it.
     pub version: u64,
 }
@@ -204,9 +209,21 @@ impl World {
             pictures: HashMap::new(),
             seen: HashMap::new(),
             agents: Vec::new(),
+            seats: BTreeMap::new(),
             version: 0,
         };
         world.cast(now);
+        world.seats = world
+            .agents
+            .iter()
+            .filter(|agent| agent.id != "pi-1")
+            .map(|agent| {
+                (
+                    agent.id.clone(),
+                    demo_seat(agent, world.work.join(&agent.id)),
+                )
+            })
+            .collect();
         world
     }
 
@@ -1131,6 +1148,9 @@ impl World {
             .position(|a| a.id == id)
             .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("no agent '{id}'")))?;
         let agent = self.agents.remove(at);
+        if let Some(seat) = self.seats.get_mut(id) {
+            seat.running = false;
+        }
         let from = Address::Agent(agent.id.clone());
         let owed = agent
             .running
@@ -1235,14 +1255,50 @@ impl World {
                     unseen,
                     untaken,
                     lead: a.lead.clone(),
-                    manage: false,
+                    manage: self.seats.get(&a.id).is_some_and(|seat| seat.manage),
                 }
             })
             .collect();
+        let section_names = self
+            .seats
+            .iter()
+            .filter_map(|(id, seat)| Some((id.clone(), seat.section.clone()?)))
+            .collect();
         StatusLine {
             agents,
-            ..StatusLine::default()
+            section_names,
         }
+    }
+
+    pub fn seat(&self, id: &str) -> Option<SeatView> {
+        self.seats.get(id).cloned()
+    }
+
+    pub fn name_section(
+        &mut self,
+        head: &str,
+        text: Option<String>,
+    ) -> Result<SeatView, WireError> {
+        let seat = self
+            .seats
+            .get_mut(head)
+            .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("seat '{head}' not found")))?;
+        let text = text.as_deref().unwrap_or_default();
+        let invalid =
+            |why| WireError::new(code::INVALID_PARAMS, format!("invalid seat config: {why}"));
+        if text.contains(['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return Err(invalid("a section name must be one line"));
+        }
+        let text = text.trim();
+        if text.chars().count() > 40 {
+            return Err(invalid("a section name must be at most 40 characters"));
+        }
+        let name = (!text.is_empty()).then(|| text.to_owned());
+        if seat.section != name {
+            seat.section = name;
+            self.version += 1;
+        }
+        Ok(seat.clone())
     }
 
     /// `history`'s selection: the caller's conversation with one address, two addresses' conversation, or all.
@@ -1351,9 +1407,20 @@ impl World {
             })
     }
 
-    /// Ids of the running agents, sorted as `status` lists them.
-    pub fn ids(&self) -> Vec<String> {
-        self.agents.iter().map(|a| a.id.clone()).collect()
+    pub fn list(&self) -> ListResult {
+        ListResult {
+            ids: self.agents.iter().map(|a| a.id.clone()).collect(),
+            entries: self
+                .agents
+                .iter()
+                .map(|a| ListEntry {
+                    id: a.id.clone(),
+                    running: true,
+                    seat: self.seats.contains_key(&a.id),
+                    summary: a.summary.clone(),
+                })
+                .collect(),
+        }
     }
 
     /// The answer to a message, if any: a message from its recipient pointing at it.
@@ -1364,6 +1431,62 @@ impl World {
             .find(|m| m.reply_to.as_ref() == Some(id) && m.from == asked.to)
             .cloned()
     }
+}
+
+/// The demo's seat profiles are fictional. No commands, tools or paths here are used to run agents.
+fn demo_seat(agent: &Agent, dir: PathBuf) -> SeatView {
+    let id = agent.id.as_str();
+    let mut view = SeatView {
+        name: agent.id.clone(),
+        running: true,
+        summary: agent.summary.clone(),
+        lead: agent.lead.as_ref().and_then(|lead| lead.parse().ok()),
+        section: (id == "ux").then(|| "design".into()),
+        voice: None,
+        responsibilities: String::new(),
+        soul_bytes: None,
+        harness: Some(agent.harness.into()),
+        model: agent.model.clone(),
+        effort: None,
+        dir: Some(dir),
+        manage: matches!(id, "chief" | "core" | "ux"),
+        sandbox: Default::default(),
+        skills: Vec::new(),
+        mcps: Vec::new(),
+    };
+    match id {
+        "reviewer" => {
+            view.effort = Some("high".into());
+            view.skills = ["code-review", "release-notes"]
+                .into_iter()
+                .map(|name| ResolvedSkill {
+                    name: name.parse().unwrap(),
+                    dir: PathBuf::from("~/demo/skills").join(name),
+                    source: SkillSource::Shared,
+                })
+                .collect();
+            view.mcps.push(ResolvedMcp {
+                name: "pull-requests".parse().unwrap(),
+                source: McpSource::Local,
+                server: McpServer::Stdio {
+                    command: "example-pr-index".into(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            });
+            view.sandbox.ro = vec![
+                "~/projects/handbook".into(),
+                "~/projects/test-fixtures".into(),
+            ];
+            view.sandbox.rw = vec!["~/projects/demo-shop/.worktrees/review-12".into()];
+        }
+        "builder-i12" => {
+            view.sandbox.offline = true;
+            view.sandbox.ro = vec!["~/projects/test-fixtures".into()];
+        }
+        _ => {}
+    }
+    view
 }
 
 /// What the designer does once the person has answered.
@@ -1433,7 +1556,7 @@ mod tests {
         let w = world();
         let s = w.status();
         assert_eq!(
-            w.ids(),
+            w.list().ids,
             [
                 "chief",
                 "designer3",

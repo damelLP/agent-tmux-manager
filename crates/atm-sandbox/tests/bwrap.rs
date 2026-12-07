@@ -108,12 +108,20 @@ fn run_boxed(prepared: &PreparedSandbox) -> Output {
     command.output().unwrap()
 }
 
-/// Lets `command`, and what it runs, inherit the descriptors `bwrap` mounts.
+/// Like the launcher, lets `bwrap` inherit only stdio and the descriptors it mounts.
 fn keep_fds(command: &mut Command, prepared: &PreparedSandbox) {
     let fds: Vec<i32> = prepared.fds.iter().map(|fd| fd.as_raw_fd()).collect();
-    // SAFETY: the closure runs in the child before exec and makes only fcntl calls, which are async-signal-safe.
+    // SAFETY: the closure runs in the child before exec. These calls only change descriptor flags.
     unsafe {
         command.pre_exec(move || {
+            if libc::close_range(
+                3,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
             for &fd in &fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
@@ -391,6 +399,7 @@ fn check_box(external: bool) {
     // Avoid the kernel's short Unix socket pathname limit on deep checkouts.
     let unix = UnixListener::bind(format!("/proc/self/fd/{}/atmd.sock", run.as_raw_fd())).unwrap();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // The workspace schedule test exercises the real CLI. Probe the socket directly here.
     let command = format!(
         r#"set -eu
         test "$PWD" = '{project}'
@@ -398,7 +407,6 @@ fn check_box(external: bool) {
         test "$(cat "$CARGO_HOME/registry/fixture")" = cache
         test -z "${{ATM_CORE_HOME+x}}${{ATM_SOCKET+x}}${{CLAUDE_CONFIG_DIR+x}}${{OTEL_RESOURCE_ATTRIBUTES+x}}"
         test ! -e "$HOME/.cargo/bin/atm"
-        if atm me; then exit 20; fi
         test ! -e '{socket}'
         test ! -e '{configured_socket}'
         test ! -e /var/tmp/cargo-home/git/run/atmd.sock
@@ -926,7 +934,6 @@ ls /proc/$$/fd > "$TMPDIR/fds"
 
 /// Task s10: a folder mounted inside the shared login folder, swapped for a link after `prepare`, makes the start fail:
 /// the mount's destination is that link.
-/// Captured: bubblewrap 0.13.1, 2026-12-02 — "Can't mount on symlink destination".
 #[test]
 fn real_bwrap_refuses_a_login_folder_entry_swapped_for_a_link_after_prepare() {
     let host = Host::new();
@@ -936,18 +943,14 @@ fn real_bwrap_refuses_a_login_folder_entry_swapped_for_a_link_after_prepare() {
         .home
         .join(".claude/projects")
         .join(dir.to_str().unwrap().replace(['/', '.', '_'], "-"));
-    let script = format!("echo w > '{}/w'", own.display());
+    let script = format!("echo started; echo w > '{}/w'", own.display());
     let prepared = prepare(&host.spec(&dir, &script, SandboxConfig::default())).unwrap();
     fs::rename(&own, host.home.join("own.old")).unwrap();
     symlink(&elsewhere, &own).unwrap();
 
     let out = run_boxed(&prepared);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("Can't mount on symlink destination"),
-        "{stderr}"
-    );
+    // bwrap versions report the mount error differently. What matters is that the box never starts.
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     assert!(!host.home.join("own.old/w").exists());
 }

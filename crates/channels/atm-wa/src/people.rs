@@ -62,7 +62,7 @@ pub async fn update(config_path: &Path, action: Action) -> Result<()> {
     }
     let original = fs::read_to_string(&path).context("read config for update")?;
     let config = Config::parse_at(config_path, &original)?;
-    let owner = &config.owner_address[1..] == name;
+    let owner = config.owner_name() == Some(name);
     let old = config.route_for_person(name);
     let mut document: DocumentMut = original.parse().context("parse config for editing")?;
     match &action {

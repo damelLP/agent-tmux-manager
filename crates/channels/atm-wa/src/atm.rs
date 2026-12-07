@@ -18,18 +18,18 @@ use tokio::{
 };
 
 pub async fn add_person(atm: &Path, name: &str, agent: &str) -> Result<()> {
-    person_command(atm, &["add", name, "--reach", agent]).await
+    person_command(atm, "add", &[name, "--reach", agent]).await
 }
 
 pub async fn remove_person(atm: &Path, name: &str) -> Result<()> {
-    person_command(atm, &["remove", name]).await
+    person_command(atm, "remove", &[name]).await
 }
 
-async fn person_command(atm: &Path, args: &[&str]) -> Result<()> {
+async fn person_command(atm: &Path, action: &str, args: &[&str]) -> Result<()> {
     let output = timeout(
         Duration::from_secs(8),
         Command::new(atm)
-            .arg("person")
+            .args(["person", action])
             .args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -40,8 +40,7 @@ async fn person_command(atm: &Path, args: &[&str]) -> Result<()> {
     .context("run atm person command")?;
     ensure!(
         output.status.success(),
-        "atm person {} failed ({}): {}",
-        args[0],
+        "atm person {action} failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
@@ -209,7 +208,7 @@ async fn send_once(
     let write = child
         .stdin
         .take()
-        .expect("piped atm send stdin")
+        .context("missing atm send stdin pipe")?
         .write_all(text.as_bytes())
         .await;
     let output = child
@@ -421,7 +420,10 @@ async fn follow_once(
         .kill_on_drop(true)
         .spawn()
         .context("start atm history")?;
-    let stdout = child.stdout.take().expect("piped atm history stdout");
+    let stdout = child
+        .stdout
+        .take()
+        .context("missing atm history stdout pipe")?;
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines.next_line().await.context("read atm history")? {
         // A follower restart can replay replies already queued.

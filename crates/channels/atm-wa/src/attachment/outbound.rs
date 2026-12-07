@@ -67,8 +67,9 @@ impl Reply {
                     .peek()
                     .and_then(|line| line_body(line).strip_prefix("- "))
                 {
+                    let Some(line) = lines.next() else { break };
                     options.push(option.trim().to_owned());
-                    block.push_str(lines.next().expect("peeked poll option"));
+                    block.push_str(line);
                 }
                 if let Some(definition) = poll::Definition::from_lines(question, options) {
                     reply.items.push(Item::Poll(definition));
@@ -123,19 +124,16 @@ impl Reply {
                 }
                 Item::File(path) => path,
             };
-            if seat.is_none() {
-                seat = Some(
+            let seat = match &mut seat {
+                Some(seat) => seat,
+                empty @ None => empty.insert(
                     seat_dir()
                         .await
                         .and_then(|path| SeatFolder::open(&path, home.as_deref())),
-                );
-            }
+                ),
+            };
             let attempt = async {
-                let seat = seat
-                    .as_ref()
-                    .expect("looked up seat")
-                    .as_ref()
-                    .map_err(|error| anyhow!("{error}"))?;
+                let seat = seat.as_ref().map_err(|error| anyhow!("{error}"))?;
                 let attachment = seat.attachment(&requested, home.as_deref())?;
                 upload(attachment).await
             }

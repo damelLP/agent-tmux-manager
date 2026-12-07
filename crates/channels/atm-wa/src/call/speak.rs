@@ -258,9 +258,11 @@ fn last_sentence_end(head: &str, next: char) -> Option<usize> {
         .into_iter()
         .chain(word_ends)
         .find(|&end| {
-            head[..end]
-                .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']'])
-                .ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '॥'])
+            head.get(..end).is_some_and(|sentence| {
+                sentence
+                    .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']'])
+                    .ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '॥'])
+            })
         })
 }
 
@@ -274,7 +276,9 @@ pub(super) fn chunks(text: &str) -> Result<VecDeque<String>> {
     let mut chunks = VecDeque::new();
     while !remaining.is_empty() {
         let end = if let Some((limit, next)) = remaining.char_indices().nth(CHUNK_CHARS) {
-            let head = &remaining[..limit];
+            let head = remaining
+                .get(..limit)
+                .context("invalid speech chunk boundary")?;
             // Separate synthesis requests create an audible pause. Prefer a sentence
             // end, then a word break, then the UTF-8-safe limit for an unbroken word.
             last_sentence_end(head, next)
@@ -284,8 +288,12 @@ pub(super) fn chunks(text: &str) -> Result<VecDeque<String>> {
         } else {
             remaining.len()
         };
-        chunks.push_back(remaining[..end].trim_end().to_owned());
-        remaining = remaining[end..].trim_start();
+        let (chunk, rest) = remaining
+            .split_at_checked(end)
+            .filter(|(chunk, _)| !chunk.is_empty())
+            .context("invalid speech chunk boundary")?;
+        chunks.push_back(chunk.trim_end().to_owned());
+        remaining = rest.trim_start();
     }
     Ok(chunks)
 }
@@ -350,26 +358,31 @@ struct OggPage<'a> {
 
 impl<'a> OggPage<'a> {
     fn read(input: &mut &'a [u8]) -> Result<Self> {
-        let header = input.get(..27).context("truncated Ogg page header")?;
-        ensure!(
-            header.starts_with(b"OggS\0"),
-            "invalid Ogg capture pattern or version"
-        );
-        ensure!(header[5] & !7 == 0, "invalid Ogg page flags");
-        let lace_end = 27 + usize::from(header[26]);
-        let lacing = input
-            .get(27..lace_end)
+        let (header, body) = input
+            .split_first_chunk::<27>()
+            .context("truncated Ogg page header")?;
+        let [b'O', b'g', b'g', b'S', 0, flags, fields @ .., segments] = *header else {
+            anyhow::bail!("invalid Ogg capture pattern or version");
+        };
+        ensure!(flags & !7 == 0, "invalid Ogg page flags");
+        // Granule, stream serial, page sequence, then four checksum bytes.
+        let truncated = "truncated Ogg page header";
+        let (granule, fields) = fields.split_first_chunk::<8>().context(truncated)?;
+        let (serial, fields) = fields.split_first_chunk::<4>().context(truncated)?;
+        let sequence = fields.first_chunk::<4>().context(truncated)?;
+        let (lacing, body) = body
+            .split_at_checked(usize::from(segments))
             .context("truncated Ogg lacing table")?;
-        let end = lace_end + lacing.iter().map(|&n| usize::from(n)).sum::<usize>();
-        let data = input
-            .get(lace_end..end)
+        let size = lacing.iter().map(|&n| usize::from(n)).sum();
+        let (data, rest) = body
+            .split_at_checked(size)
             .context("truncated Ogg page body")?;
-        *input = &input[end..];
+        *input = rest;
         Ok(Self {
-            flags: header[5],
-            granule: u64::from_le_bytes(header[6..14].try_into().unwrap()),
-            serial: u32::from_le_bytes(header[14..18].try_into().unwrap()),
-            sequence: u32::from_le_bytes(header[18..22].try_into().unwrap()),
+            flags,
+            granule: u64::from_le_bytes(*granule),
+            serial: u32::from_le_bytes(*serial),
+            sequence: u32::from_le_bytes(*sequence),
             lacing,
             data,
         })
@@ -386,19 +399,14 @@ pub(super) fn decode_ogg(mut input: &[u8]) -> Result<Vec<i16>> {
         header.flags == 2 && header.granule == 0 && header.sequence == 0,
         "missing Ogg Opus start page"
     );
-    let head = header.data;
-    ensure!(
-        header.lacing.len() == 1
-            && head.len() == 19
-            && head.starts_with(b"OpusHead")
-            && head[8] == 1
-            && matches!(head[9], 1 | 2)
-            && head[18] == 0,
-        "unsupported Ogg Opus header (expected mono or stereo mapping family 0)"
-    );
-    let skip = usize::from(u16::from_le_bytes(head[10..12].try_into().unwrap()))
-        .div_ceil(GRANULE_STEP as usize);
-    let gain = i16::from_le_bytes(head[16..18].try_into().unwrap());
+    let ([_], Some([1, 1 | 2, skip_lo, skip_hi, _, _, _, _, gain_lo, gain_hi, 0])) =
+        (header.lacing, header.data.strip_prefix(b"OpusHead"))
+    else {
+        anyhow::bail!("unsupported Ogg Opus header (expected mono or stereo mapping family 0)");
+    };
+    let skip =
+        usize::from(u16::from_le_bytes([*skip_lo, *skip_hi])).div_ceil(GRANULE_STEP as usize);
+    let gain = i16::from_le_bytes([*gain_lo, *gain_hi]);
     let mut decoder =
         Decoder::new(WA_SAMPLE_RATE, Channels::Mono).context("create Opus decoder")?;
     decoder
@@ -425,7 +433,9 @@ pub(super) fn decode_ogg(mut input: &[u8]) -> Result<Vec<i16>> {
         let before = pcm.len();
         let mut data = page.data;
         for &length in page.lacing {
-            let (part, rest) = data.split_at(usize::from(length));
+            let (part, rest) = data
+                .split_at_checked(usize::from(length))
+                .context("truncated Ogg page body")?;
             data = rest;
             ensure!(
                 packet.len() + part.len() <= MAX_PACKET_BYTES,
@@ -451,7 +461,11 @@ pub(super) fn decode_ogg(mut input: &[u8]) -> Result<Vec<i16>> {
                     pcm.len() + decoded <= MAX_PCM_SAMPLES,
                     "speech chunk exceeds three minutes"
                 );
-                pcm.extend_from_slice(&samples[..decoded]);
+                pcm.extend_from_slice(
+                    samples
+                        .get(..decoded)
+                        .context("invalid decoded Opus sample count")?,
+                );
             }
             packet.clear();
         }

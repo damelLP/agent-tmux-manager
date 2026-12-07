@@ -2784,10 +2784,10 @@ mod tests {
         }];
         a.key(key(KeyCode::Char('e')));
         assert_eq!(said(&a), "m4 has a picture; it cannot be edited yet");
-        // In the other parts e is no key.
-        let mut list = app(Kind::Agents);
-        assert!(list.key(key(KeyCode::Char('e'))).is_empty());
-        assert_eq!(list.common.said, None);
+        // Trace has no edit action.
+        let mut trace = app(Kind::Trace);
+        assert!(trace.key(key(KeyCode::Char('e'))).is_empty());
+        assert_eq!(trace.common.said, None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::links::Marks;
 use super::panes::programs;
 use super::text::now_ms;
 use super::tmux::{classify, Launch, Tmux};
-use super::{picture, scratch, voice};
+use super::{picture, scratch, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -382,6 +382,26 @@ impl Runner<'_> {
                 if let Err(e) = feed::rename_section(socket, head, text, tx) {
                     self.app
                         .update(Update::Said(Err(format!("cannot start seat update: {e}"))));
+                }
+            }
+            Effect::EditSeat(name) => {
+                let started = self
+                    .tmux
+                    .clone()
+                    .ok_or("seat edit needs tmux".to_owned())
+                    .and_then(|t| {
+                        seat_edit::start(
+                            self.paths.clone(),
+                            socket,
+                            name.clone(),
+                            t,
+                            self.launch.clone(),
+                            tx,
+                        )
+                        .map_err(|e| format!("cannot start seat edit: {e}"))
+                    });
+                if let Err(why) = started {
+                    self.app.update(Update::SeatEdited(name, Err(why)));
                 }
             }
             Effect::Focus(id) => {

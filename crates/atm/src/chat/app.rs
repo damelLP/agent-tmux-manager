@@ -10,10 +10,11 @@ use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
 use super::profile::{self, Profile};
+use super::seat_edit::Outcome;
 use super::talk::{self, MessageRows, Talk};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::trace::{self, Trace};
-use atm_core::id::MessageId;
+use atm_core::id::{MessageId, SeatName};
 use atm_protocol::{AgentStatus, SendParams, StopResult, Work};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -115,6 +116,7 @@ pub enum Effect {
         head: String,
         text: String,
     },
+    EditSeat(SeatName),
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
     Send(String, SendParams),
     /// Read the clipboard's picture, for the draft to this agent.
@@ -333,6 +335,7 @@ pub struct App {
     /// `c` or `d` waiting for its second key.
     pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
+    seat_editing: bool,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
     /// The draft the transcript went into, when its box was not opened.
@@ -379,6 +382,7 @@ impl App {
             count: None,
             prefix: None,
             stopping: None,
+            seat_editing: false,
             dictations: 0,
             dictated_for: None,
             last_space: None,
@@ -437,6 +441,17 @@ impl App {
             }
             Update::Lost(why) => self.common.lost = Some(why),
             Update::Said(said) => self.common.said = Some(said),
+            Update::SeatEdited(name, result) => {
+                self.seat_editing = false;
+                if let (Ok(Outcome::Saved), true, Part::Profile(profile)) = (
+                    &result,
+                    self.common.agent() == Some(name.as_str()),
+                    &mut self.part,
+                ) {
+                    profile.reread();
+                }
+                self.common.said = Some(result.map(|done| done.notice().into()));
+            }
             Update::AgentStopped(result) => {
                 if let Some(batch) = &mut self.stopping {
                     batch.answered(result);
@@ -868,6 +883,24 @@ impl App {
     /// Opens the profile pane, or closes it.
     pub fn profile_toggle(&mut self) -> Vec<Effect> {
         self.common.needs_tmux(Effect::ToggleProfile)
+    }
+
+    /// Edit the selected seat in a popup; Talk's `e` edits a message instead.
+    pub fn edit_seat(&mut self) -> Vec<Effect> {
+        if self.seat_editing {
+            self.common.say("seat edit already open");
+            return Vec::new();
+        }
+        let Some(name) = self.common.agent().and_then(|id| id.parse().ok()) else {
+            self.common.say("no agent selected");
+            return Vec::new();
+        };
+        if !self.common.in_tmux {
+            self.common.say("seat edit needs tmux");
+            return Vec::new();
+        }
+        self.seat_editing = true;
+        vec![Effect::EditSeat(name)]
     }
 
     /// A second talk pane, pinned to the selected agent.
@@ -2358,6 +2391,28 @@ mod tests {
         a.key(key(KeyCode::Char('e')));
         a.key(key(KeyCode::Tab));
         assert_eq!(a.common.mode, Mode::Command("history reviewer ".into()));
+    }
+
+    #[test]
+    fn seat_edit_key_is_normal_mode_only_in_agents_and_profile() {
+        let e = key(KeyCode::Char('e'));
+        let name: SeatName = "chief".parse().unwrap();
+        for kind in [Kind::Agents, Kind::Profile] {
+            let mut a = app(kind);
+            assert_eq!(a.key(e), [Effect::EditSeat(name.clone())]);
+            assert!(a.key(e).is_empty());
+            assert_eq!(a.common.said, Some(Err("seat edit already open".into())));
+            a.update(Update::SeatEdited(name.clone(), Ok(Outcome::Saved)));
+            assert_eq!(text(&a.footer(32).0), "NORMAL  saved for next start");
+            assert_eq!(a.key(e), [Effect::EditSeat(name.clone())]);
+            a.update(Update::SeatEdited(name.clone(), Ok(Outcome::Unchanged)));
+            a.common.in_tmux = false;
+            assert!(a.key(e).is_empty());
+            assert_eq!(a.common.said, Some(Err("seat edit needs tmux".into())));
+            a.key(key(KeyCode::Char(':')));
+            assert!(a.key(e).is_empty());
+            assert_eq!(a.common.mode, Mode::Command("e".into()));
+        }
     }
 
     #[test]

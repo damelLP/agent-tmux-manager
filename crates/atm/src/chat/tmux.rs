@@ -10,7 +10,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// One part's view of tmux: the pane it runs in.
 #[derive(Clone, Debug)]
@@ -252,12 +252,16 @@ fn atm_made(mark: &str, pid: &str) -> bool {
     !mark.is_empty() && mark == pid
 }
 
-/// Runs tmux with `args` and returns what it printed, trimmed of its last newline.
-fn run(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String, String> {
-    let out = Command::new("tmux")
+fn output(args: &[impl AsRef<OsStr>]) -> Result<Output, String> {
+    Command::new("tmux")
         .args(args)
         .output()
-        .map_err(|e| format!("cannot run tmux: {e}"))?;
+        .map_err(|e| format!("cannot run tmux: {e}"))
+}
+
+/// Runs tmux with `args` and returns what it printed, trimmed of its last newline.
+fn run(args: &[impl AsRef<OsStr>]) -> Result<String, String> {
+    let out = output(args)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let what = args
@@ -268,6 +272,17 @@ fn run(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String, String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
+}
+
+fn popup_result(out: Output) -> Result<bool, String> {
+    if out.status.success() {
+        return Ok(true);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    match err.trim() {
+        "" => Ok(false), // tmux returned the editor's failure status, without a diagnostic of its own.
+        why => Err(format!("tmux display-popup: {why}")),
+    }
 }
 
 impl Tmux {
@@ -318,6 +333,35 @@ impl Tmux {
 
     pub fn clear_insert(&self) -> Result<(), String> {
         run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-insert"]).map(drop)
+    }
+
+    /// Blocks until the popup closes. False when the editor didn't exit successfully.
+    pub fn popup(&self, title: &str, command: &str) -> Result<bool, String> {
+        let commands = run(&["list-commands"])?;
+        let usage = commands
+            .lines()
+            .find(|line| line.starts_with("display-popup "))
+            .ok_or("tmux has no popups")?;
+        let mut args = vec![
+            "display-popup",
+            "-E",
+            "-w",
+            "80%",
+            "-h",
+            "80%",
+            "-x",
+            "C",
+            "-y",
+            "C",
+        ];
+        if usage.contains("[-t target-pane]") {
+            args.extend(["-t", &self.pane]);
+        }
+        if usage.contains("[-T title]") {
+            args.extend(["-T", title]);
+        }
+        args.push(command);
+        popup_result(output(&args)?)
     }
 
     pub fn panes(&self) -> Result<Vec<Pane>, String> {
@@ -502,6 +546,26 @@ mod tests {
             part: part.into(),
             pin: pin.into(),
         }
+    }
+
+    #[test]
+    fn popup_exit_distinguishes_editor_cancellation_from_a_tmux_error() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let result = |status, stderr: &str| {
+            popup_result(Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        assert_eq!(result(0, ""), Ok(true));
+        assert_eq!(result(1 << 8, ""), Ok(false));
+        assert_eq!(result(libc::SIGTERM, ""), Ok(false));
+        assert_eq!(
+            result(1 << 8, "no current client\n"),
+            Err("tmux display-popup: no current client".into())
+        );
     }
 
     #[test]

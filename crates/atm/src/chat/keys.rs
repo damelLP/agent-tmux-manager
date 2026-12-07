@@ -168,6 +168,11 @@ impl App {
                 }
                 KeyCode::Char('r') if self.kind() == Kind::Talk => self.reply(),
                 KeyCode::Char('e') if self.kind() == Kind::Talk => self.edit(),
+                KeyCode::Char('e')
+                    if !alt && matches!(self.kind(), Kind::Agents | Kind::Profile) =>
+                {
+                    self.edit_seat()
+                }
                 KeyCode::Char('y') if self.kind() == Kind::Talk => self.copy_message(),
                 KeyCode::Enter => match self.kind() {
                     Kind::Agents => self.go_talk(),

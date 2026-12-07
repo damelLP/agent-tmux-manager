@@ -15,6 +15,7 @@ mod picture;
 mod profile;
 mod run;
 mod scratch;
+mod seat_edit;
 mod talk;
 mod text;
 mod tmux;

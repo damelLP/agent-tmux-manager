@@ -13,7 +13,10 @@ use ratatui::Frame;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const HELP: &[(&str, &str)] = &[("j k", "scroll the profile (or use the wheel)")];
+pub const HELP: &[(&str, &str)] = &[
+    ("j k", "scroll the profile (or use the wheel)"),
+    ("e", "edit the selected agent's seat.toml"),
+];
 const REFRESH: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default)]
@@ -37,11 +40,16 @@ pub struct Profile {
 
 impl Profile {
     pub fn switched(&mut self) {
+        self.reread();
+        self.seat = Seat::Reading;
+        self.scroll = 0;
+    }
+
+    /// Ask again next frame, ignoring any lookup started before the edit completed.
+    pub fn reread(&mut self) {
         self.generation += 1;
         self.asked = None;
         self.pending = false;
-        self.seat = Seat::Reading;
-        self.scroll = 0;
     }
 
     /// Ask immediately for a new selection, then again for any edits to the same seat.
@@ -452,6 +460,29 @@ mod tests {
         p.update(Update::Profile(0, Seat::Known(seat())));
         assert!(matches!(p.seat, Seat::Reading));
         assert_eq!(p.scroll, 0);
+    }
+
+    #[test]
+    fn saved_edit_refreshes_the_same_profile_even_with_a_read_pending() {
+        let mut a = app(Kind::Profile);
+        let now = Instant::now();
+        let refresh = |a: &mut App| {
+            let Part::Profile(p) = &mut a.part else {
+                panic!("not a profile")
+            };
+            p.refresh(&a.common, now)
+        };
+        assert_eq!(refresh(&mut a), Some(("chief".into(), 0)));
+        a.update(Update::SeatEdited(
+            "reviewer".parse().unwrap(),
+            Ok(super::super::seat_edit::Outcome::Saved),
+        ));
+        assert!(refresh(&mut a).is_none(), "another seat was saved");
+        a.update(Update::SeatEdited(
+            "chief".parse().unwrap(),
+            Ok(super::super::seat_edit::Outcome::Saved),
+        ));
+        assert_eq!(refresh(&mut a), Some(("chief".into(), 1)));
     }
 
     #[test]

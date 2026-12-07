@@ -3,7 +3,9 @@
 //! backlog again on every connection. One-shot requests also run off the drawing thread.
 
 use super::profile::Seat;
+use super::seat_edit;
 use crate::client::{self, CallError};
+use atm_core::id::SeatName;
 use atm_core::message::Message;
 use atm_core::seat::SeatView;
 use atm_protocol::{
@@ -44,6 +46,8 @@ pub enum Update {
     Body(String, u64, u64, String),
     /// The seat lookup for this profile selection's generation.
     Profile(u64, Seat),
+    /// The editor closed; a successful save may invalidate a pending profile read.
+    SeatEdited(SeatName, Result<seat_edit::Outcome, String>),
     /// The outcome of an action, for the part's last line.
     Said(Result<String, String>),
     /// One answer from a confirmed stop batch.

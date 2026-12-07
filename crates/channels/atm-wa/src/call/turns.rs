@@ -62,11 +62,14 @@ impl Vad {
     }
 
     fn trimmed_len(&self) -> usize {
-        self.pcm.len() - self.quiet.saturating_sub(CONTEXT_FRAMES) * PLAYOUT_SAMPLES
+        let trailing = self.quiet.saturating_sub(CONTEXT_FRAMES) * PLAYOUT_SAMPLES;
+        self.pcm.len().saturating_sub(trailing)
     }
 
     fn preview(&self) -> Option<&[i16]> {
-        (self.quiet >= PREVIEW_FRAMES).then(|| &self.pcm[..self.trimmed_len()])
+        (self.quiet >= PREVIEW_FRAMES)
+            .then(|| self.pcm.get(..self.trimmed_len()))
+            .flatten()
     }
 
     fn push(&mut self, frame: [i16; PLAYOUT_SAMPLES]) -> Option<Utterance> {
@@ -146,8 +149,11 @@ struct Playback {
 
 impl Playback {
     fn next_frame(&self) -> Vec<i16> {
-        let end = (self.offset + WA_FRAME_SAMPLES).min(self.pcm.len());
-        let mut frame = self.pcm[self.offset..end].to_vec();
+        let end = self
+            .offset
+            .saturating_add(WA_FRAME_SAMPLES)
+            .min(self.pcm.len());
+        let mut frame = self.pcm.get(self.offset..end).unwrap_or_default().to_vec();
         frame.resize(WA_FRAME_SAMPLES, 0);
         frame
     }
@@ -186,11 +192,14 @@ impl Output {
             vec![0; WA_FRAME_SAMPLES] // Keep DTX/comfort noise alive without beeps or ticks.
         };
         match mic.try_send(frame) {
-            Ok(()) if self.speech.is_some() => {
-                self.speech.as_mut().unwrap().offset += WA_FRAME_SAMPLES
+            Ok(()) => {
+                if let Some(speech) = &mut self.speech {
+                    speech.offset = speech.offset.saturating_add(WA_FRAME_SAMPLES);
+                } else if self.error_frames != 0 {
+                    self.error_frames -= 1;
+                }
             }
-            Ok(()) if self.error_frames != 0 => self.error_frames -= 1,
-            Ok(()) | Err(TrySendError::Full(_)) => (), // Retry real audio on the next clock slot.
+            Err(TrySendError::Full(_)) => (), // Retry real audio on the next clock slot.
             Err(TrySendError::Closed(_)) => bail!("media: mic port closed"),
         }
         Ok(())
@@ -200,6 +209,14 @@ impl Output {
 enum SpeechRequest<F> {
     Running(Pin<Box<F>>),
     Ready(Result<String>),
+}
+
+// An idle job has no completion to select. Keep that branch pending without touching the other clocks.
+async fn await_job<F: Future>(job: Option<F>) -> F::Output {
+    match job {
+        Some(job) => job.await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(super) async fn run<H, D, S>(
@@ -230,10 +247,10 @@ where
     let mut rendering = None;
     let mut pending: Option<PendingReply> = None;
     loop {
-        if confirmed && matches!(recognizing, Some(SpeechRequest::Ready(_))) {
-            let Some(SpeechRequest::Ready(result)) = recognizing.take() else {
-                unreachable!()
-            };
+        if confirmed
+            && let Some(SpeechRequest::Ready(result)) =
+                recognizing.take_if(|request| matches!(request, SpeechRequest::Ready(_)))
+        {
             delivering = Some(Box::pin(deliver(result)));
         }
         if recognizing.is_none() && delivering.is_none() {
@@ -247,17 +264,18 @@ where
                 recognizing = Some(SpeechRequest::Running(Box::pin(recognize(wav(pcm)))));
             }
         }
-        if rendering.is_none()
-            && audio.speech.is_none()
-            && let Some(reply) = pending.as_mut()
-        {
-            if let Some(chunk) = reply.chunks.pop_front() {
+        if rendering.is_none() && audio.speech.is_none() {
+            if let Some(chunk) = pending.as_mut().and_then(|reply| reply.chunks.pop_front()) {
                 rendering = Some(Box::pin(render(chunk)));
-            } else {
+            } else if let Some(reply) = pending.take() {
                 // Mark delivered only after every chunk has played, not when curl returns.
-                let _ = pending.take().unwrap().spoken.send(());
+                let _ = reply.spoken.send(());
             }
         }
+        let recognition = match recognizing.as_mut() {
+            Some(SpeechRequest::Running(job)) => Some(job.as_mut()),
+            _ => None,
+        };
         tokio::select! {
             _ = output.tick() => audio.tick(&mic)?,
             _ = input.tick() => {
@@ -284,13 +302,10 @@ where
                     recognizing = None; // Speech resumed; drop the result or kill pending curl.
                 }
             }
-            result = async {
-                let Some(SpeechRequest::Running(job)) = recognizing.as_mut() else { unreachable!() };
-                job.as_mut().await
-            }, if matches!(recognizing, Some(SpeechRequest::Running(_))) => {
+            result = await_job(recognition) => {
                 recognizing = Some(SpeechRequest::Ready(result));
             }
-            result = async { delivering.as_mut().unwrap().await }, if delivering.is_some() => {
+            result = await_job(delivering.as_mut()) => {
                 if let Err(error) = result {
                     eprintln!("atm-wa: call: hear: {error:#}");
                     audio.error();
@@ -304,7 +319,7 @@ where
                     Err(error) => audio.speech_failed(&error),
                 }
             }
-            result = async { rendering.as_mut().unwrap().await }, if rendering.is_some() => {
+            result = await_job(rendering.as_mut()) => {
                 rendering = None;
                 let result = result.and_then(|pcm| {
                     anyhow::ensure!(!pcm.is_empty(), "no decoded speech audio");
@@ -314,7 +329,10 @@ where
                     Ok(pcm) => {
                         vad.discard_utterance();
                         if !confirmed { recognizing = None; }
-                        pending.as_mut().unwrap().started = true;
+                        let Some(reply) = pending.as_mut() else {
+                            bail!("call speech rendered without a pending reply");
+                        };
+                        reply.started = true;
                         audio.speech = Some(Playback { pcm, offset: 0 });
                     }
                     Err(error) => {

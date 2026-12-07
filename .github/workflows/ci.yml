@@ -17,8 +17,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install bubblewrap, tmux and neovim
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap tmux neovim
+      - name: Install bubblewrap and tmux
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap tmux
+      # Ubuntu's neovim (0.9) is older than the chat's hidden nvim needs; use a current release.
+      - name: Install neovim
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nvim.tar.gz" https://github.com/neovim/neovim/releases/download/v0.12.7/nvim-linux-x86_64.tar.gz
+          sudo tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C /opt
+          echo /opt/nvim-linux-x86_64/bin >> "$GITHUB_PATH"
       # Ubuntu 24.04 blocks unprivileged user namespaces by default; the sandbox needs them.
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -32,10 +38,16 @@ jobs:
       - name: Report failing tests
         if: failure()
         run: |
-          awk '/^---- .* stdout ----$/ {n=8} n>0 {print; n--}' "$RUNNER_TEMP/test.log" | cut -c1-300 > "$RUNNER_TEMP/failures.txt"
-          grep -E '^    [a-z_:]+$' "$RUNNER_TEMP/test.log" | sort -u > "$RUNNER_TEMP/names.txt" || true
-          body=$(cat "$RUNNER_TEMP/names.txt" "$RUNNER_TEMP/failures.txt" | head -c 60000 | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
-          echo "::error title=Failing tests::$body"
+          log="$RUNNER_TEMP/test.log"
+          names=$(grep -E '^    [a-z_:]+$' "$log" | sort -u | paste -sd, - || true)
+          echo "::error title=Failing tests::$names"
+          # One annotation per failing test (a step shows at most 10), each its first lines.
+          awk -v dir="$RUNNER_TEMP" '/^---- .* stdout ----$/ {f=""; n=0} /^---- .* stdout ----$/ && !/chat::(nvim|talk)::/ {f=sprintf("%s/fail-%03d.txt", dir, ++k); n=10} f!="" && n>0 {print substr($0,1,400) > f; n--}' "$log"
+          for f in $(ls "$RUNNER_TEMP"/fail-*.txt 2>/dev/null | head -9); do
+            body=$(head -c 3500 "$f" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=Failure::$body"
+          done
+
 
   atm-wa:
     runs-on: ubuntu-24.04

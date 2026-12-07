@@ -461,7 +461,7 @@ impl App {
             }
             Update::Picture(agent, Ok(picture)) => {
                 if let Part::Talk(t) = &mut self.part {
-                    t.attach(&self.common, &agent, picture);
+                    t.attach(&mut self.common, &agent, picture);
                 }
             }
             Update::Picture(_, Err(why)) => self.common.said = Some(Err(why)),
@@ -835,7 +835,7 @@ impl App {
     /// Sends the draft, unless plain Enter follows a backslash (which continues the draft on a new line).
     pub fn send(&mut self, plain_enter: bool) -> Vec<Effect> {
         if let (true, Part::Talk(t)) = (plain_enter, &mut self.part) {
-            if t.continue_line(&self.common) {
+            if t.continue_line(&mut self.common) {
                 return Vec::new();
             }
         }
@@ -1415,7 +1415,7 @@ impl App {
             return self.picture();
         }
         if let Part::Talk(t) = &mut self.part {
-            t.paste(&self.common, text);
+            t.paste(&mut self.common, text);
         }
         Vec::new()
     }

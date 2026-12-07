@@ -62,10 +62,7 @@ pub const HELP_WRITING: &[(&str, &str)] = &[
     ),
     ("Alt-Enter", "(writing) hold until its turn ends"),
     ("\\ Enter", "(writing) start a new line without sending"),
-    (
-        "Esc",
-        "Vim's keys if nvim is installed; otherwise stop writing",
-    ),
+    ("Esc", "Vim keys with nvim 0.10 or newer; else stop writing"),
     (
         "j",
         "(conversation, newest picked or none) enter the Vim box",
@@ -384,6 +381,18 @@ impl Talk {
         self.editor
             .enter(self.drafts.entry(agent.to_owned()).or_default(), writing);
         c.mode = Mode::Insert;
+        self.report_editor(c);
+    }
+
+    fn report_editor(&mut self, c: &mut Common) {
+        if let Some(note) = self.editor.take_note() {
+            // Finishing dictation can both report a fault and try to open the Vim box.
+            let note = match c.said.take() {
+                Some(Err(earlier)) => format!("{earlier}; {note}"),
+                _ => note,
+            };
+            c.say(note);
+        }
     }
 
     pub fn begin_dictation(&mut self, agent: String) {
@@ -436,6 +445,8 @@ impl Talk {
                 if !self.editor.on {
                     c.mode = Mode::Normal;
                 }
+            } else {
+                self.report_editor(c);
             }
             None
         } else {
@@ -449,6 +460,7 @@ impl Talk {
             return false;
         }
         if !self.editor.activate() {
+            self.report_editor(c);
             return false;
         }
         self.deselect();
@@ -509,6 +521,7 @@ impl Talk {
         if c.mode == Mode::Insert {
             if let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) {
                 self.editor.keys(draft, "<C-\\><C-n>");
+                self.report_editor(c);
             }
             c.mode = Mode::Normal;
             self.follow_reply = false;
@@ -547,7 +560,7 @@ impl Talk {
     }
 
     /// Plain Enter replaces a backslash just before the writing cursor with a newline, leaving the draft unsent.
-    pub fn continue_line(&mut self, c: &Common) -> bool {
+    pub fn continue_line(&mut self, c: &mut Common) -> bool {
         let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) else {
             return false;
         };
@@ -563,6 +576,7 @@ impl Talk {
                     .is_some_and(|before| before.ends_with('\\'));
             if escaped {
                 self.editor.keys(draft, "<BS><CR>");
+                self.report_editor(c);
             }
             return escaped;
         }
@@ -711,7 +725,7 @@ impl Talk {
 
     /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
     /// used twice in one draft, so undoing a deleted label brings back the picture it stood for.
-    pub fn attach(&mut self, c: &Common, agent: &str, picture: Picture) {
+    pub fn attach(&mut self, c: &mut Common, agent: &str, picture: Picture) {
         if c.agent() != Some(agent) {
             // Read for a draft no longer shown: there is no cursor to put its label at.
             let _ = std::fs::remove_file(&picture.path);
@@ -725,6 +739,7 @@ impl Talk {
         if !self.editor.paste(draft, &label) {
             draft.push_str(&label);
         }
+        self.report_editor(c);
     }
 
     /// The draft's pictures that would go with it now, in words.
@@ -779,10 +794,11 @@ impl Talk {
             KeyCode::Char(ch) if !ctrl => draft.push(ch),
             _ => {}
         }
+        self.report_editor(c);
     }
 
     /// Text pasted in one go, while writing.
-    pub fn paste(&mut self, c: &Common, text: &str) {
+    pub fn paste(&mut self, c: &mut Common, text: &str) {
         if c.mode != Mode::Insert {
             return;
         }
@@ -791,6 +807,7 @@ impl Talk {
             if !self.editor.paste(draft, text) {
                 draft.push_str(text);
             }
+            self.report_editor(c);
         }
     }
 
@@ -1628,6 +1645,33 @@ mod tests {
         for c in text.chars() {
             a.key(key(KeyCode::Char(c)));
         }
+    }
+
+    const OLD_NVIM_NOTE: &str =
+        "nvim 0.9.5 is too old for Vim keys (0.10 or newer); this is the plain box";
+
+    fn simulate_old_nvim(a: &mut App) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let program = nvim::test_program(dir.path(), "nvim", "echo 'NVIM v0.9.5'");
+        *talk_mut(a).editor = Editor::with_program(program);
+        dir
+    }
+
+    #[test]
+    fn insert_footer_explains_why_the_vim_box_is_plain_once() {
+        let mut a = app(Kind::Talk);
+        let _dir = simulate_old_nvim(&mut a);
+        a.key(key(KeyCode::Char('i')));
+        assert_eq!(a.common.mode, Mode::Insert);
+        let line = a.footer(100).0;
+        assert_eq!(text(&line), format!("INSERT  {OLD_NVIM_NOTE}"));
+        assert_eq!(line.spans.last().unwrap().style.fg, RED.fg);
+        a.key(key(KeyCode::Char('x')));
+        assert_eq!(draft(&a, "chief"), "x");
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char('i')));
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert!(a.common.said.is_none());
     }
 
     #[test]
@@ -3212,6 +3256,22 @@ mod tests {
         let line = a.footer(100).0;
         assert_eq!(text(&line), "NORMAL  heard nothing");
         assert_eq!(line.spans.last().unwrap().style.fg, RED.fg);
+    }
+
+    #[test]
+    fn failed_dictation_and_plain_box_both_report_their_reason() {
+        let mut a = app(Kind::Talk);
+        let _dir = simulate_old_nvim(&mut a);
+        space(&mut a, 0);
+        a.update(Update::DictationPreview(1, "kept words".into()));
+        a.key_at(key(KeyCode::Enter), 3_000);
+        a.update(Update::Dictated(1, Err("heard nothing".into())));
+        assert_eq!(draft(&a, "chief"), "kept words");
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(
+            text(&a.footer(120).0),
+            format!("NORMAL  heard nothing; {OLD_NVIM_NOTE}")
+        );
     }
 
     #[test]

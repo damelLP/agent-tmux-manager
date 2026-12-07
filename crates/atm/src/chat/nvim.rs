@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 /// How long nvim has to answer before the box starts another.
 const WAIT: Duration = Duration::from_millis(500);
+const MINIMUM: (u32, u32) = (0, 10);
 // A draft may be larger than a sendable message, but don't buffer an unlimited response from the child.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
@@ -339,7 +340,10 @@ impl Vim {
             told: Vec::new(),
         };
         let info = vim.call("nvim_get_chan_info", vec![Val::Int(0)])?;
-        let chan = info.get("id").and_then(Val::int).ok_or("no channel")?;
+        let chan = info
+            .get("id")
+            .and_then(Val::int)
+            .ok_or("nvim did not report its RPC channel")?;
         vim.lua(SETUP, vec![Val::Int(chan)])?;
         Ok(vim)
     }
@@ -375,7 +379,7 @@ impl Vim {
                 [Val::Int(1), Val::Int(id), err, result] if *id == self.id => {
                     return match err {
                         Val::Nil => Ok(result.clone()),
-                        err => Err(format!("nvim: {err:?}")),
+                        err => Err(format!("nvim reported an error: {err:?}")),
                     };
                 }
                 _ => {}
@@ -399,10 +403,44 @@ impl Drop for Vim {
     }
 }
 
+fn parse_version(output: &str) -> Option<(&str, (u32, u32))> {
+    let mut words = output.lines().next()?.split_whitespace();
+    if words.next()? != "NVIM" {
+        return None;
+    }
+    let version = words.next()?.strip_prefix('v')?;
+    let mut numbers = version.split('.');
+    let release = (numbers.next()?.parse().ok()?, numbers.next()?.parse().ok()?);
+    Some((version, release))
+}
+
+fn minimum_version() -> String {
+    format!("{}.{}", MINIMUM.0, MINIMUM.1)
+}
+
+enum Version {
+    Missing,
+    Old(String),
+    Try,
+}
+
+fn version(mut command: Command) -> Version {
+    match command.arg("--version").stderr(Stdio::null()).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Version::Missing,
+        Ok(out) => match parse_version(&String::from_utf8_lossy(&out.stdout)) {
+            Some((name, release)) if release < MINIMUM => Version::Old(name.to_owned()),
+            _ => Version::Try,
+        },
+        Err(_) => Version::Try,
+    }
+}
+
 /// The box's editor: the hidden nvim, and the copy of what it holds that the box is drawn from.
 #[derive(Default)]
 pub struct Editor {
     tried: bool,
+    /// Why the box went plain, until Talk shows it once.
+    note: Option<String>,
     /// Vim's keys are on: an nvim was started. Off, the box is plain.
     pub on: bool,
     vim: Option<Vim>,
@@ -432,18 +470,43 @@ impl Editor {
     pub fn activate(&mut self) -> bool {
         if !self.tried {
             self.tried = true;
-            self.vim = self.start().ok();
-            self.on = self.vim.is_some();
+            match version(self.command()) {
+                Version::Missing => (),
+                Version::Old(name) => self.use_plain(format!(
+                    "nvim {name} is too old for Vim keys ({} or newer)",
+                    minimum_version()
+                )),
+                Version::Try => self.start(),
+            }
         }
         self.on
     }
 
-    fn start(&self) -> Result<Vim, String> {
+    fn command(&self) -> Command {
         #[cfg(test)]
         if let Some(program) = &self.program {
-            return Vim::start(Command::new(program));
+            return Command::new(program);
         }
-        Vim::start(Command::new("nvim"))
+        Command::new("nvim")
+    }
+
+    fn start(&mut self) {
+        match Vim::start(self.command()) {
+            Ok(vim) => {
+                self.vim = Some(vim);
+                self.on = true;
+            }
+            Err(why) => self.use_plain(why),
+        }
+    }
+
+    fn use_plain(&mut self, why: String) {
+        self.on = false;
+        self.note = Some(format!("{why}; this is the plain box"));
+    }
+
+    pub fn take_note(&mut self) -> Option<String> {
+        self.note.take()
     }
 
     #[cfg(test)]
@@ -552,12 +615,9 @@ impl Editor {
         }
         for _ in 0..2 {
             if self.vim.is_none() {
-                match self.start() {
-                    Ok(vim) => self.vim = Some(vim),
-                    Err(_) => {
-                        self.on = false;
-                        return None;
-                    }
+                self.start();
+                if !self.on {
+                    return None;
                 }
                 self.held = None;
             }
@@ -688,18 +748,37 @@ pub fn name(key: KeyEvent) -> Option<String> {
 
 #[cfg(test)]
 pub fn available() -> bool {
-    match Command::new("nvim")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        found => {
-            assert!(found.expect("start nvim --version").success());
-            true
+    match version(Command::new("nvim")) {
+        Version::Missing => eprintln!("skipped: nvim is not installed"),
+        Version::Old(name) => eprintln!("skipped: nvim {name} is older than {}", minimum_version()),
+        Version::Try => {
+            Vim::start(Command::new("nvim"))
+                .expect("nvim is installed but could not be initialized");
+            return true;
         }
     }
+    false
+}
+
+#[cfg(test)]
+pub(super) fn test_program(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    // Write in a child so other tests' concurrent forks cannot inherit our writable fd (ETXTBSY).
+    assert!(Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s\\n' '#!/bin/sh' \"$2\" >\"$1\"",
+            "test program"
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
 }
 
 #[cfg(test)]
@@ -863,26 +942,68 @@ mod tests {
     }
 
     #[test]
-    fn without_an_nvim_that_answers_the_box_stays_plain() {
-        use std::os::unix::fs::PermissionsExt;
+    fn version_uses_only_the_first_lines_major_and_minor() {
+        for (reported, release) in [
+            ("0.9.5", (0, 9)),
+            ("0.10.4", (0, 10)),
+            ("0.12.7", (0, 12)),
+            ("1.0.0", (1, 0)),
+            ("0.11.0-dev-1234+gabc", (0, 11)),
+        ] {
+            let output = format!("NVIM v{reported}\nBuild type: Release");
+            assert_eq!(parse_version(&output), Some((reported, release)));
+            assert_eq!(release < MINIMUM, reported == "0.9.5");
+        }
+        for not_a_version in ["nonsense", "", "\nNVIM v0.9.5", "NVIM v0.xy.5"] {
+            assert!(parse_version(not_a_version).is_none());
+        }
+    }
 
+    #[test]
+    fn old_nvim_is_reported_once_and_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = test_program(
+            dir.path(),
+            "old",
+            r#"
+            if [ "$1" = --version ]; then echo 'NVIM v0.9.5'; else touch "$0.started"; fi
+        "#,
+        );
+        let mut editor = Editor::with_program(program.clone());
+        assert!(!editor.activate());
+        assert_eq!(
+            editor.take_note().as_deref(),
+            Some("nvim 0.9.5 is too old for Vim keys (0.10 or newer); this is the plain box")
+        );
+        assert!(!editor.activate());
+        assert!(editor.take_note().is_none());
+        assert!(!program.with_extension("started").exists());
+    }
+
+    #[test]
+    fn without_an_nvim_that_answers_the_box_stays_plain() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let script = |name, body| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            path
-        };
-        let exits = script("exits", "exit 0");
-        // Unlike a command that rejects the nvim flags, this process stays alive but never answers the RPC.
-        let impostor = script(
+        let exits = test_program(
+            dir.path(),
+            "exits",
+            r#"
+            if [ "$1" = --version ]; then echo 'NVIM v0.12.7'; fi
+        "#,
+        );
+        // An unreadable version is tried. This process stays alive but never answers the RPC.
+        let impostor = test_program(
+            dir.path(),
             "impostor",
             "printf 'not nvim\\n'; while IFS= read -r line; do :; done",
         );
-        for program in [missing, exits, impostor] {
+        let fault = Some("nvim did not answer; this is the plain box");
+        for (program, expected) in [(missing, None), (exits, fault), (impostor, fault)] {
             let mut editor = Editor::with_program(program.clone());
             assert!(!editor.activate(), "{program:?}");
+            assert_eq!(editor.take_note().as_deref(), expected, "{program:?}");
+            assert!(!editor.activate());
+            assert!(editor.take_note().is_none());
             let mut text = "kept".to_owned();
             editor.enter(&mut text, true);
             assert_eq!(editor.keys(&mut text, "x"), None, "{program:?}");
@@ -902,6 +1023,13 @@ mod tests {
         editor.vim.as_mut().unwrap().child.kill().unwrap();
         assert_eq!(editor.keys(&mut text, "!"), None);
         assert_eq!((text.as_str(), editor.on), ("kept", false));
+        let note = editor
+            .take_note()
+            .expect("fallback notice on restart failure");
+        assert!(note.starts_with("cannot start nvim: "), "{note}");
+        assert!(note.ends_with("; this is the plain box"), "{note}");
+        assert!(!editor.activate());
+        assert!(editor.take_note().is_none());
     }
 
     #[test]

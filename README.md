@@ -37,8 +37,13 @@ boot-time offset, this fallback requires Linux 5.11 or newer.
 
 The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It
 shows its model, skills, MCP servers, working folder and configured access. Press `p` in chat's normal mode
-to hide or show it. In the profile, `j` and `k` scroll; the mouse wheel works with tmux's `mouse on`. Try it
-with `scripts/chat-demo.sh`.
+to hide or show it. In the profile, `j` and `k` scroll; the mouse wheel works with tmux's `mouse on`.
+
+Press `e` in Agents or Profile to edit the selected agent's `seat.toml` in a tmux popup. It opens a copy in
+`$VISUAL`, `$EDITOR`, `nvim`, or `vi`, in that order. If a save is rejected or the file changed meanwhile, the
+editor reopens with a comment explaining why. Fix and save, or quit unchanged to cancel. Saved settings are
+read the next time the agent starts; this does not restart it. In Talk, `e` still edits your message.
+Try this on fictional seats with `scripts/chat-demo.sh`.
 
 ## Restarting a seat
 

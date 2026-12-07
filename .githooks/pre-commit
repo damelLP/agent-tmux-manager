@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fast check on every commit; the full check runs on pre-push.
+exec cargo fmt --all --check

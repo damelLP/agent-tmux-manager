@@ -1,0 +1,95 @@
+//! `atm chat`: the owner's terminal client. Three parts (agents, talk, trace), each a program in its own tmux pane,
+//! laid out by `atm chat` and sharing one focus through tmux. Everything shown comes from the daemon's socket.
+
+pub(crate) mod agents;
+mod app;
+mod command;
+mod copy;
+mod feed;
+mod keys;
+mod links;
+pub(crate) mod markdown;
+mod nvim;
+mod panes;
+mod picture;
+mod run;
+mod scratch;
+mod talk;
+mod text;
+mod tmux;
+mod trace;
+mod voice;
+mod wav;
+
+#[cfg(test)]
+mod fixtures;
+
+pub use app::Kind;
+pub use panes::{focus, run_named, BUILT_IN};
+pub use run::{layout, part, person_only};
+pub use text::{clock, elapsed, messages, now_ms, size};
+
+use atm_protocol::{StatusLine, Work};
+
+/// `atm status`'s line for a tmux status bar: `◐ 3 working  ● 1 blocked on you`.
+pub fn status_line(status: &StatusLine) -> String {
+    let working = status
+        .agents
+        .iter()
+        .filter(|a| matches!(a.work, Work::Working { .. }))
+        .count();
+    let blocked = status
+        .agents
+        .iter()
+        .filter(|a| !a.blocked.is_empty())
+        .count();
+    format!("◐ {working} working  ● {blocked} blocked on you")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atm_protocol::AgentStatus;
+
+    #[test]
+    fn status_line_counts_working_and_blocked() {
+        let agent = |id: &str, work: Work, blocked: Vec<String>| AgentStatus {
+            id: id.into(),
+            harness: "pi".into(),
+            model: None,
+            dir: None,
+            summary: String::new(),
+            work,
+            context: None,
+            context_tokens: None,
+            context_window: None,
+            interrupt: true,
+            hold: None,
+            blocked,
+            unseen: 0,
+            untaken: Vec::new(),
+            lead: None,
+            manage: false,
+        };
+        let busy = || Work::Working {
+            since: 0,
+            step: None,
+            message: None,
+            from: None,
+            schedule: None,
+        };
+        let line = StatusLine {
+            agents: vec![
+                agent("a", busy(), vec![]),
+                agent("b", busy(), vec!["m1".into(), "m2".into()]),
+                agent("c", Work::Idle, vec![]),
+            ],
+            ..StatusLine::default()
+        };
+        assert_eq!(status_line(&line), "◐ 2 working  ● 1 blocked on you");
+        assert_eq!(
+            status_line(&StatusLine::default()),
+            "◐ 0 working  ● 0 blocked on you"
+        );
+    }
+}

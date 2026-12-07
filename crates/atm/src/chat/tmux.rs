@@ -1,0 +1,596 @@
+//! Asking the running tmux: the pane a part runs in, the window's focus, and the layout actions. atm never edits
+//! the owner's tmux configuration; everything here is a command to the tmux server the part runs under.
+//!
+//! What a part keeps in tmux: the window option `@atm-focus` (the selected agent, shared by the parts that follow
+//! it), and on its own pane `@atm-part` (agents, talk or trace), `@atm-pin` (the agent it is pinned to) and
+//! `@atm-insert` (set by the agents part to send the talk part into insert mode). A pane atm made itself carries
+//! `@atm-made`, the process atm started in it: only such a pane, still running that process, is ever killed. A part
+//! started by hand, or in a pane respawned since, is asked to end with `@atm-quit` instead, so its pane, and the
+//! shell it ran from, stay.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// One part's view of tmux: the pane it runs in.
+#[derive(Clone, Debug)]
+pub struct Tmux {
+    pub pane: String,
+}
+
+/// What a part reads from tmux on each poll.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Poll {
+    pub focus: Option<String>,
+    /// Its window is the active window of an attached session.
+    pub shown: bool,
+    pub insert: bool,
+    /// A layout action asked this part to end.
+    pub quit: bool,
+}
+
+/// A pane of the part's window, as `list-panes` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pane {
+    pub id: String,
+    /// `agents`, `talk`, `trace`, or empty for a pane that is not a part.
+    pub part: String,
+    /// The agent a pinned part shows; empty when it follows.
+    pub pin: String,
+}
+
+/// A pane's rectangle in the window, in cells.
+pub struct Rect {
+    left: u16,
+    top: u16,
+    pub width: u16,
+    height: u16,
+}
+
+impl Rect {
+    /// Is `right` directly beside this pane, with only a separator between them?
+    pub fn is_left_of(&self, right: &Self) -> bool {
+        self.top == right.top
+            && self.height == right.height
+            && self.left + self.width + 1 == right.left
+    }
+}
+
+/// The panes of the default layout that exist, and the parts beyond it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub agents: Option<String>,
+    pub talk: Option<String>,
+    pub trace: Option<String>,
+    /// Parts that are not one of the three above (a second talk pane, a pinned trace). Panes that are not parts
+    /// are never listed: atm leaves them alone.
+    pub extra: Vec<String>,
+}
+
+/// What `poll` asked tmux, one line of tab-separated fields.
+fn parse_poll(text: &str) -> Option<Poll> {
+    let mut fields = text.split('\t');
+    let focus = fields.next().filter(|f| !f.is_empty()).map(str::to_owned);
+    let active = fields.next() == Some("1");
+    let attached = fields.next().is_some_and(|n| n != "0" && !n.is_empty());
+    let insert = fields.next() == Some("1");
+    // With another pane of the window zoomed, this one is not on screen.
+    let zoomed = fields.next() == Some("1");
+    let this_active = fields.next() == Some("1");
+    let quit = fields.next() == Some("1");
+    Some(Poll {
+        focus,
+        shown: active && attached && (!zoomed || this_active),
+        insert,
+        quit,
+    })
+}
+
+/// `list-panes` lines: id, part, pin and the pid that marked the part. A part whose process is not `alive` has
+/// ended, and its pane (a shell that ran it, say) is no part: a layout action must not close it.
+pub fn parse_panes(text: &str, alive: impl Fn(u32) -> bool) -> Vec<Pane> {
+    text.lines()
+        .map(|line| {
+            let mut f = line.split('\t');
+            let id = f.next().unwrap_or_default().to_owned();
+            let part = f.next().unwrap_or_default();
+            let pin = f.next().unwrap_or_default();
+            let running = f
+                .next()
+                .and_then(|pid| pid.parse().ok())
+                .is_some_and(&alive);
+            let (part, pin) = if running { (part, pin) } else { ("", "") };
+            Pane {
+                id,
+                part: part.to_owned(),
+                pin: pin.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Sorts a window's panes into the default layout's three and the rest. `keep` (the pane asking) is preferred for
+/// its own role.
+pub fn classify(panes: &[Pane], keep: &str) -> Layout {
+    let mut layout = Layout::default();
+    let mut ordered: Vec<&Pane> = panes.iter().filter(|p| p.id == keep).collect();
+    ordered.extend(panes.iter().filter(|p| p.id != keep));
+    for p in ordered {
+        let slot = match (p.part.as_str(), p.pin.is_empty()) {
+            ("agents", _) => &mut layout.agents,
+            ("talk", true) => &mut layout.talk,
+            ("trace", true) => &mut layout.trace,
+            ("", _) => continue,
+            _ => {
+                layout.extra.push(p.id.clone());
+                continue;
+            }
+        };
+        if slot.is_none() {
+            *slot = Some(p.id.clone());
+        } else {
+            layout.extra.push(p.id.clone());
+        }
+    }
+    layout
+}
+
+/// Other parts of the same chat window; leave ordinary and custom panes alone.
+fn chat_peers<'a>(panes: &'a [Pane], current: &'a str) -> impl Iterator<Item = &'a str> {
+    panes
+        .iter()
+        .filter(move |p| p.id != current && matches!(p.part.as_str(), "agents" | "talk" | "trace"))
+        .map(|p| p.id.as_str())
+}
+
+/// `text` as one word for a POSIX shell.
+pub fn quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+    {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// How a new pane starts: a program by its full path, with this part's state, settings and PATH, and
+/// `ATM_SOCKET` removed. Restate these after tmux's login shell runs its startup files.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// This same atm.
+    pub exe: PathBuf,
+    /// The explicit state and settings override, if any. The default state folder is not an override.
+    pub atm_core_home: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    pub xdg_config_home: Option<OsString>,
+    /// The part's own PATH, where it found it; a pane of his own calls `atm` and finds programs through it.
+    pub path: Option<OsString>,
+}
+
+impl Launch {
+    fn environment(&self) -> [(&'static str, Option<&OsStr>); 4] {
+        [
+            ("ATM_SOCKET", None),
+            (
+                "ATM_CORE_HOME",
+                self.atm_core_home.as_deref().map(Path::as_os_str),
+            ),
+            ("HOME", self.home.as_deref().map(Path::as_os_str)),
+            ("XDG_CONFIG_HOME", self.xdg_config_home.as_deref()),
+        ]
+    }
+
+    /// Start this atm directly (for a `:` command), without a shell or a new pane.
+    pub(super) fn process(&self) -> Command {
+        let mut command = Command::new(&self.exe);
+        for (key, value) in self.environment() {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        command
+    }
+
+    /// The shell command a new pane runs for this atm with `args`.
+    pub fn command(&self, args: &[&str]) -> String {
+        self.program(&self.exe, args)
+    }
+
+    /// The shell command a new pane runs for `program` with `args`.
+    pub fn program(&self, program: &Path, args: &[&str]) -> String {
+        let mut words = vec!["env".to_owned()];
+        let settings = self.environment();
+        for (key, value) in settings {
+            if value.is_none() {
+                words.extend(["-u".to_owned(), key.to_owned()]);
+            }
+        }
+        for (key, value) in settings {
+            if let Some(value) = value {
+                words.push(quote(&format!("{key}={}", value.to_string_lossy())));
+            }
+        }
+        if let Some(path) = &self.path {
+            words.push(quote(&format!("PATH={}", path.to_string_lossy())));
+        }
+        words.push(quote(&program.to_string_lossy()));
+        words.extend(args.iter().map(|a| quote(a)));
+        words.join(" ")
+    }
+}
+
+/// Marks `pane`, just made by atm, as atm's own while it runs the process atm started in it, and returns it. tmux
+/// never gives a pane id twice in a server's life, so the mark cannot pass to another pane; a pane respawned with
+/// another process (`respawn-pane`) keeps the mark, which no longer names its process.
+fn made(pane: String) -> Result<String, String> {
+    let pid = run(&["display-message", "-p", "-t", &pane, "#{pane_pid}"])?;
+    run(&["set-option", "-p", "-t", &pane, "@atm-made", &pid])?;
+    Ok(pane)
+}
+
+/// Whether a pane whose `@atm-made` is `mark` and whose process is `pid` is atm's to kill.
+fn atm_made(mark: &str, pid: &str) -> bool {
+    !mark.is_empty() && mark == pid
+}
+
+/// Runs tmux with `args` and returns what it printed, trimmed of its last newline.
+fn run(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String, String> {
+    let out = Command::new("tmux")
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run tmux: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let what = args
+            .first()
+            .map(|a| a.as_ref().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Err(format!("tmux {what}: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
+}
+
+impl Tmux {
+    /// The pane this process runs in, when it runs inside tmux.
+    pub fn here() -> Option<Tmux> {
+        std::env::var_os("TMUX").filter(|t| !t.is_empty())?;
+        let pane = std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())?;
+        Some(Tmux { pane })
+    }
+
+    pub fn poll(&self) -> Option<Poll> {
+        let text = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.pane,
+            "#{@atm-focus}\t#{window_active}\t#{session_attached}\t#{@atm-insert}\t#{window_zoomed_flag}\t#{pane_active}\t#{@atm-quit}",
+        ])
+        .ok()?;
+        parse_poll(&text)
+    }
+
+    pub fn set_focus(&self, id: &str) -> Result<(), String> {
+        run(&["set-option", "-w", "-t", &self.pane, "@atm-focus", id]).map(drop)
+    }
+
+    /// Names this pane's part, so layout actions can find it, with the process that runs it: once that has
+    /// ended, the pane counts as a part no more (see [`parse_panes`]).
+    pub fn mark(&self, part: &str, pin: Option<&str>) -> Result<(), String> {
+        let pid = std::process::id().to_string();
+        // An ask to end, left for a part before this one, is not for this one.
+        run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-quit"])?;
+        run(&["set-option", "-p", "-t", &self.pane, "@atm-pid", &pid])?;
+        run(&["set-option", "-p", "-t", &self.pane, "@atm-part", part])?;
+        match pin {
+            Some(pin) => run(&["set-option", "-p", "-t", &self.pane, "@atm-pin", pin]).map(drop),
+            // A part that follows: no pin left from one before it.
+            None => run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-pin"]).map(drop),
+        }
+    }
+
+    /// The part in this pane has ended: the pane (a shell it ran from, say) is an ordinary one again.
+    pub fn unmark(&self) {
+        for option in ["@atm-part", "@atm-pin", "@atm-pid", "@atm-quit"] {
+            let _ = run(&["set-option", "-p", "-u", "-t", &self.pane, option]);
+        }
+    }
+
+    pub fn clear_insert(&self) -> Result<(), String> {
+        run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-insert"]).map(drop)
+    }
+
+    pub fn panes(&self) -> Result<Vec<Pane>, String> {
+        let text = run(&[
+            "list-panes",
+            "-t",
+            &self.pane,
+            "-F",
+            "#{pane_id}\t#{@atm-part}\t#{@atm-pin}\t#{@atm-pid}",
+        ])?;
+        Ok(parse_panes(&text, |pid| {
+            Path::new("/proc").join(pid.to_string()).exists()
+        }))
+    }
+
+    /// Splits `target` side by side; the new pane, `percent` of the width, runs `command`, on the left when
+    /// `before`. Returns its id.
+    pub fn split(
+        &self,
+        target: &str,
+        percent: u8,
+        before: bool,
+        command: &str,
+    ) -> Result<String, String> {
+        self.split_sized(target, &format!("{percent}%"), before, command)
+    }
+
+    /// Like `split`, with an exact width in columns.
+    pub fn split_columns(
+        &self,
+        target: &str,
+        columns: u16,
+        before: bool,
+        command: &str,
+    ) -> Result<String, String> {
+        self.split_sized(target, &columns.to_string(), before, command)
+    }
+
+    fn split_sized(
+        &self,
+        target: &str,
+        size: &str,
+        before: bool,
+        command: &str,
+    ) -> Result<String, String> {
+        let side = if before { "-hb" } else { "-h" };
+        run(&[
+            "split-window",
+            side,
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            target,
+            "-l",
+            size,
+            command,
+        ])
+        .and_then(made)
+    }
+
+    /// Splits `target` top and bottom; the new pane, below and `percent` of the height, runs `command`. Returns
+    /// its id.
+    pub fn split_below(&self, target: &str, percent: u8, command: &str) -> Result<String, String> {
+        let size = format!("{percent}%");
+        run(&[
+            "split-window",
+            "-v",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            target,
+            "-l",
+            &size,
+            command,
+        ])
+        .and_then(made)
+    }
+
+    /// Names a pane of his own that the client opened, so `=` leaves it alone and checks can find it.
+    pub fn mark_own(&self, pane: &str, name: &str) -> Result<(), String> {
+        run(&["set-option", "-p", "-t", pane, "@atm-pane", name]).map(drop)
+    }
+
+    /// Closes a part's pane: kills it when atm made it, else asks the part in it to end and leaves the pane
+    /// (a shell the part was started from, say) to its owner.
+    pub fn close(&self, pane: &str) -> Result<(), String> {
+        let marks = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{@atm-made}\t#{pane_pid}",
+        ])?;
+        let (mark, pid) = marks.split_once('\t').unwrap_or_default();
+        if atm_made(mark, pid) {
+            run(&["kill-pane", "-t", pane]).map(drop)
+        } else {
+            Self::request_quit(pane)
+        }
+    }
+
+    fn request_quit(pane: &str) -> Result<(), String> {
+        run(&["set-option", "-p", "-t", pane, "@atm-quit", "1"]).map(drop)
+    }
+
+    /// Ask the other parts to exit normally, so they can clean up like the initiating part does.
+    pub fn quit_chat_peers(&self) -> Result<(), String> {
+        chat_peers(&self.panes()?, &self.pane).try_for_each(Self::request_quit)
+    }
+
+    pub fn select(&self, pane: &str) -> Result<(), String> {
+        run(&["select-pane", "-t", pane]).map(drop)
+    }
+
+    pub fn set_insert(&self, pane: &str) -> Result<(), String> {
+        run(&["set-option", "-p", "-t", pane, "@atm-insert", "1"]).map(drop)
+    }
+
+    /// A layout action needs the real pane sizes, not the temporary size of a zoomed pane.
+    pub fn unzoom(&self) -> Result<(), String> {
+        let zoomed = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.pane,
+            "#{window_zoomed_flag}",
+        ])?;
+        if zoomed == "1" {
+            run(&["resize-pane", "-Z", "-t", &self.pane])?;
+        }
+        Ok(())
+    }
+
+    pub fn rect(&self, pane: &str) -> Result<Rect, String> {
+        let text = run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{pane_left} #{pane_top} #{pane_width} #{pane_height}",
+        ])?;
+        let mut fields = text.split_whitespace().map(str::parse);
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(Ok(left)), Some(Ok(top)), Some(Ok(width)), Some(Ok(height))) => Ok(Rect {
+                left,
+                top,
+                width,
+                height,
+            }),
+            _ => Err(format!("tmux gave no rectangle for pane {pane}")),
+        }
+    }
+
+    pub fn resize_width(&self, pane: &str, columns: u16) -> Result<(), String> {
+        run(&["resize-pane", "-t", pane, "-x", &columns.to_string()]).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(id: &str, part: &str, pin: &str) -> Pane {
+        Pane {
+            id: id.into(),
+            part: part.into(),
+            pin: pin.into(),
+        }
+    }
+
+    #[test]
+    fn a_pane_is_shown_in_the_window_on_screen_unless_another_is_zoomed() {
+        let shown = |text: &str| parse_poll(text).map(|p| p.shown);
+        // focus, window active, clients attached, insert, zoomed, this pane active, quit
+        assert_eq!(shown("chief\t1\t1\t\t0\t0"), Some(true));
+        assert_eq!(shown("chief\t1\t1\t\t1\t1"), Some(true), "this pane zoomed");
+        assert_eq!(shown("chief\t1\t1\t\t1\t0"), Some(false), "another zoomed");
+        assert_eq!(shown("chief\t0\t1\t\t0\t0"), Some(false));
+        assert_eq!(shown("chief\t1\t0\t\t0\t0"), Some(false));
+    }
+
+    #[test]
+    fn a_part_reads_an_ask_to_end() {
+        let quit = |text: &str| parse_poll(text).map(|p| p.quit);
+        assert_eq!(quit("chief\t1\t1\t\t0\t0\t1"), Some(true));
+        assert_eq!(quit("chief\t1\t1\t\t0\t0\t"), Some(false));
+        assert_eq!(quit("chief\t1\t1\t\t0\t0"), Some(false));
+    }
+
+    #[test]
+    fn only_a_pane_still_running_what_atm_started_in_it_is_killed() {
+        assert!(atm_made("4242", "4242"));
+        assert!(!atm_made("4242", "5151"), "respawned since");
+        assert!(!atm_made("", "4242"), "started by hand");
+        assert!(!atm_made("", ""));
+    }
+
+    #[test]
+    fn a_part_that_has_ended_leaves_an_ordinary_pane() {
+        // %1 runs a part; %2's part ended and left its shell; %3 was tagged by something that recorded no
+        // process; %4 is no part.
+        let text = "%1\ttrace\t\t100\n%2\ttrace\treviewer\t200\n%3\ttalk\t\t\n%4\t\t\t\n";
+        assert_eq!(
+            parse_panes(text, |pid| pid == 100),
+            [
+                pane("%1", "trace", ""),
+                pane("%2", "", ""),
+                pane("%3", "", ""),
+                pane("%4", "", "")
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_chat_targets_only_other_running_builtin_parts() {
+        let panes = parse_panes(
+            "%1\tagents\t\t101\n%2\ttalk\t\t102\n%3\ttrace\t\t103\n%4\ttalk\tpinned\t104\n%5\t\t\t\n%6\ttrace\t\t106\n%7\tcustom\t\t107\n",
+            |pid| pid != 106,
+        );
+        assert_eq!(
+            chat_peers(&panes, "%2").collect::<Vec<_>>(),
+            ["%1", "%3", "%4"]
+        );
+    }
+
+    #[test]
+    fn classify_finds_the_three_and_the_rest() {
+        let panes = [
+            pane("%1", "agents", ""),
+            pane("%2", "talk", ""),
+            pane("%3", "talk", "chief"),
+            pane("%4", "", ""),
+            pane("%5", "trace", ""),
+            pane("%6", "talk", ""),
+        ];
+        assert_eq!(
+            classify(&panes, "%1"),
+            Layout {
+                agents: Some("%1".into()),
+                talk: Some("%2".into()),
+                trace: Some("%5".into()),
+                extra: vec!["%3".into(), "%6".into()],
+            }
+        );
+        // The asking pane keeps its role over an earlier one.
+        let l = classify(&panes, "%6");
+        assert_eq!(l.talk.as_deref(), Some("%6"));
+        assert!(l.extra.contains(&"%2".to_owned()));
+        assert!(
+            !l.extra.contains(&"%4".to_owned()),
+            "his own panes are left alone"
+        );
+    }
+
+    #[test]
+    fn commands_are_quoted_for_the_shell() {
+        assert_eq!(quote("talk"), "talk");
+        assert_eq!(quote("/a b/atm"), "'/a b/atm'");
+        assert_eq!(quote("it's"), r"'it'\''s'");
+        assert_eq!(quote(""), "''");
+        let mut launch = Launch {
+            exe: "/x/target/debug/atm".into(),
+            atm_core_home: Some("/tmp/a b".into()),
+            home: Some("/home/user".into()),
+            xdg_config_home: None,
+            path: None,
+        };
+        // The live ATM's socket is removed and the explicit state folder is passed to the new pane.
+        assert_eq!(
+            launch.command(&["chat", "talk", "reviewer"]),
+            "env -u ATM_SOCKET -u XDG_CONFIG_HOME 'ATM_CORE_HOME=/tmp/a b' HOME=/home/user /x/target/debug/atm chat talk reviewer"
+        );
+        // The part's PATH is restated, so a pane's bare `atm` is the one the part would find.
+        launch.path = Some("/demo/bin:/usr/bin".into());
+        assert_eq!(
+            launch.program(Path::new("/demo/bin/atm-chat-diff"), &[]),
+            "env -u ATM_SOCKET -u XDG_CONFIG_HOME 'ATM_CORE_HOME=/tmp/a b' HOME=/home/user PATH=/demo/bin:/usr/bin /demo/bin/atm-chat-diff"
+        );
+        // For a default state folder, don't set an override that would hide the XDG config.
+        launch.atm_core_home = None;
+        launch.xdg_config_home = Some("/x/config folder".into());
+        assert_eq!(
+            launch.command(&["chat", "talk", "reviewer"]),
+            "env -u ATM_SOCKET -u ATM_CORE_HOME HOME=/home/user 'XDG_CONFIG_HOME=/x/config folder' PATH=/demo/bin:/usr/bin /x/target/debug/atm chat talk reviewer"
+        );
+    }
+}

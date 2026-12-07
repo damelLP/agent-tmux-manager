@@ -1,5 +1,6 @@
 [package]
 name = "atm-claude-adapter"
+description = "How atm starts claude: its command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,16 +9,9 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Claude Code adapter for ATM — translates Claude raw hook events into vendor-neutral LifecycleEvent and status lines into StatusLineData"
-readme = "../../README.md"
+publish.workspace = true
 
 [dependencies]
 atm-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-proptest = { workspace = true }
-
-[lints]
-workspace = true

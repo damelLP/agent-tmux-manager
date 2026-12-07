@@ -1,3 +1,0 @@
-{"event":"session_start","payload":{"type":"session_start","reason":"startup"},"model":{"id":"alpha-1","provider":"fakep","contextWindow":111000,"thinkingLevel":"medium"},"session_id":"capture","pid":23,"tmux_pane":"%0"}
-{"event":"model_select","payload":{"type":"model_select","source":"set","model":{"id":"gamma-3","provider":"fakep","contextWindow":333000}},"model":{"id":"gamma-3","provider":"fakep","contextWindow":333000,"thinkingLevel":"medium"},"session_id":"capture","pid":23,"tmux_pane":"%0"}
-{"event":"thinking_level_select","payload":{"type":"thinking_level_select","level":"high","previousLevel":"medium"},"model":{"id":"gamma-3","provider":"fakep","contextWindow":333000,"thinkingLevel":"high"},"session_id":"capture","pid":23,"tmux_pane":"%0"}

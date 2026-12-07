@@ -1,0 +1,708 @@
+//! Runs one part in its terminal: draws it, reads keys, follows the daemon's streams for the agent it shows, polls
+//! tmux for the window's focus, and carries out what the part asks.
+
+use super::app::{draw, App, Effect, Kind};
+use super::command::{self, Running};
+use super::copy;
+use super::feed::{self, Feed, Stream, Update};
+use super::links::Marks;
+use super::panes::programs;
+use super::text::now_ms;
+use super::tmux::{classify, Launch, Tmux};
+use super::{picture, scratch, voice};
+use atm_core::paths::Paths;
+use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StepBody, StepBodyParams};
+use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::style::Print;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+/// How often a part asks tmux for the window's focus.
+const POLL: Duration = Duration::from_millis(300);
+/// How long the loop waits for a key before drawing again.
+const FRAME: Duration = Duration::from_millis(100);
+/// Asks the terminal for the mouse: presses and releases, moves while a button is down, in the form that has no
+/// limit on columns. Not every move of the pointer, which crossterm's own switch would ask for.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+/// The agents pane's width in the default layout: 30 columns of list and a column of margin each side.
+const AGENTS_WIDTH: u16 = 32;
+
+/// Refuses an agent: `atm chat` is for people. Also says plainly when the daemon is not there.
+pub fn person_only(socket: &Path) -> Result<(), String> {
+    let me: MeResult =
+        crate::client::call(socket, "me", serde_json::json!({}), Duration::from_secs(10))
+            .map_err(|e| e.to_string())
+            .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+    match me {
+        MeResult::Person { .. } => Ok(()),
+        _ => Err("atm chat is for people; agents use atm send and atm history".into()),
+    }
+}
+
+/// `atm chat` alone runs talk in the caller's pane, with the other parts beside it.
+/// tmux's `focus-events` is server-wide, so leave it to the user's configuration.
+pub fn layout(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
+    let tmux = Tmux::here().ok_or(
+        "atm chat needs tmux: it opens the three parts in the current window. Outside tmux, run one part:\n  \
+         atm chat agents\n  atm chat talk [ID]\n  atm chat trace [ID]",
+    )?;
+    let show_layout = |launch: &Launch| {
+        let agents = default_layout(&tmux, launch)?;
+        tmux.select(&agents)
+    };
+    if tmux.panes()?.iter().any(|p| !p.part.is_empty()) {
+        return show_layout(&launch(paths)?);
+    }
+    // The caller's pane is not ours to kill, even though we lay out the two new ones around it.
+    run_part(paths, Kind::Talk, None, commands, show_layout)
+}
+
+/// This same `atm`, started with the same state and settings selection.
+fn launch(paths: &Paths) -> Result<Launch, String> {
+    let atm_core_home = std::env::var_os("ATM_CORE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(|_| std::path::absolute(&paths.root))
+        .transpose()
+        .map_err(|e| format!("cannot resolve ATM_CORE_HOME: {e}"))?;
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| format!("cannot resolve HOME: {e}"))?;
+    Ok(Launch {
+        exe: std::env::current_exe().map_err(|e| format!("cannot find this atm: {e}"))?,
+        atm_core_home,
+        home,
+        xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+        path: std::env::var_os("PATH"),
+    })
+}
+
+/// Runs one part until it is quit.
+/// `commands` are atm's subcommand names, for completing the `:` line.
+pub fn part(
+    paths: &Paths,
+    kind: Kind,
+    pinned: Option<String>,
+    commands: Vec<String>,
+) -> Result<(), String> {
+    run_part(paths, kind, pinned, commands, |_| Ok(()))
+}
+
+fn run_part(
+    paths: &Paths,
+    kind: Kind,
+    pinned: Option<String>,
+    commands: Vec<String>,
+    setup: impl FnOnce(&Launch) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(id) = &pinned {
+        if !atm_core::registry::valid_id(id) {
+            return Err(format!("atm chat takes an agent ID, not '{id}'; use atm history to read other conversations"));
+        }
+    }
+    let socket = &paths.socket();
+    let tmux = Tmux::here();
+    let launch = launch(paths)?;
+    let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use this terminal: {e}"))?;
+    if let Err(why) = (|| {
+        if let Some(t) = &tmux {
+            t.mark(kind.name(), pinned.as_deref())?;
+        }
+        setup(&launch)
+    })() {
+        let _ = ratatui::try_restore();
+        if let Some(t) = &tmux {
+            t.unmark();
+        }
+        return Err(why);
+    }
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    // The agents part takes clicks and the wheel; the talk part takes drags and the wheel.
+    let mouse = matches!(kind, Kind::Agents | Kind::Talk);
+    if mouse {
+        let _ = execute!(std::io::stdout(), Print(MOUSE_ON));
+        // A part that dies must not leave its pane sending mouse moves and focus reports to the shell. This
+        // runs before the hook that gives the screen back, which `try_init` set.
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(
+                std::io::stdout(),
+                Print(MOUSE_OFF),
+                DisableFocusChange,
+                DisableBracketedPaste
+            );
+            earlier(info);
+        }));
+    }
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(kind, pinned, tmux.is_some());
+    app.commands = commands;
+    let mut runner = Runner {
+        paths,
+        socket: socket.to_path_buf(),
+        launch,
+        app,
+        tmux,
+        feeds: Vec::new(),
+        shows: None,
+        tx,
+        running: None,
+        voice: voice::Jobs::default(),
+        cursor_bar: None,
+        marks: Marks::default(),
+    };
+    let outcome = runner.run(&mut terminal, &rx);
+    runner.voice.clear();
+    scratch::clear();
+    if runner.cursor_bar.is_some() {
+        let _ = execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
+    }
+    if mouse {
+        let _ = execute!(std::io::stdout(), Print(MOUSE_OFF));
+    }
+    let _ = execute!(std::io::stdout(), DisableFocusChange, DisableBracketedPaste);
+    let _ = ratatui::try_restore();
+    if let Some(t) = &runner.tmux {
+        t.unmark();
+    }
+    outcome
+}
+
+fn terminal_event(app: &mut App, event: Event) -> Vec<Effect> {
+    match event {
+        Event::FocusGained => app.common.terminal_focused = true,
+        Event::FocusLost => app.common.terminal_focused = false,
+        Event::Key(key) if key.kind != KeyEventKind::Release => return app.key(key),
+        Event::Mouse(mouse) => return app.mouse(mouse),
+        Event::Paste(text) => return app.paste(&text),
+        _ => {}
+    }
+    Vec::new()
+}
+
+struct Runner<'a> {
+    paths: &'a Paths,
+    socket: PathBuf,
+    launch: Launch,
+    app: App,
+    tmux: Option<Tmux>,
+    feeds: Vec<(Stream, Feed)>,
+    /// The agent the part showed at the last pass.
+    shows: Option<String>,
+    tx: Sender<Update>,
+    /// The `:` command started last.
+    running: Option<Running>,
+    voice: voice::Jobs,
+    /// Latest cursor shape sent to the terminal, or None for its usual shape.
+    cursor_bar: Option<bool>,
+    /// The web links the terminal has been told of.
+    marks: Marks,
+}
+
+impl Runner<'_> {
+    fn run(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        rx: &Receiver<Update>,
+    ) -> Result<(), String> {
+        let mut polled: Option<Instant> = None;
+        loop {
+            let mut effects = Vec::new();
+            if polled.is_none_or(|at| at.elapsed() >= POLL) {
+                polled = Some(Instant::now());
+                if self.poll() {
+                    return Ok(());
+                }
+            }
+            self.follow();
+            while let Ok(update) = rx.try_recv() {
+                if matches!(&update, Update::Dictated(..)) && self.app.dictating() {
+                    // Another pane may have changed focus since the last regular poll. Do not open
+                    // a box for that new focus just because we saw the result before seeing the switch.
+                    polled = Some(Instant::now());
+                    if self.poll() {
+                        return Ok(());
+                    }
+                    self.follow();
+                }
+                effects.extend(self.app.update(update));
+            }
+            effects.extend(self.app.tick(now_ms()));
+            let cursor_bar = self.app.cursor_bar();
+            if cursor_bar != self.cursor_bar {
+                let shape = match cursor_bar {
+                    Some(true) => SetCursorStyle::SteadyBar,
+                    Some(false) => SetCursorStyle::SteadyBlock,
+                    None => SetCursorStyle::DefaultUserShape,
+                };
+                let _ = execute!(std::io::stdout(), shape);
+                self.cursor_bar = cursor_bar;
+            }
+            let frame = terminal
+                .draw(|frame| draw(&mut self.app, frame))
+                .map_err(|e| format!("cannot draw: {e}"))?;
+            if let Some(marks) = self.marks.after(frame.buffer, self.app.links()) {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(&marks).and_then(|()| out.flush());
+            }
+            // Wake at the release deadline, and dispatch a stop the tick already requested without
+            // another full frame's wait.
+            let wait = if effects
+                .iter()
+                .any(|e| matches!(e, Effect::KeepDictation(_)))
+            {
+                Duration::ZERO
+            } else {
+                self.app
+                    .held_space_left(now_ms())
+                    .map_or(FRAME, |left| FRAME.min(Duration::from_millis(left)))
+            };
+            if event::poll(wait).map_err(|e| format!("cannot read keys: {e}"))? {
+                effects.extend(terminal_event(
+                    &mut self.app,
+                    event::read().map_err(|e| format!("cannot read keys: {e}"))?,
+                ));
+            }
+            let mut stops = Vec::new();
+            for effect in effects {
+                if let Effect::StopAgent(id) = effect {
+                    stops.push(id);
+                    continue;
+                }
+                if effect == Effect::QuitChat {
+                    if let Some(t) = &self.tmux {
+                        if let Err(why) = t.quit_chat_peers() {
+                            self.app.common.say(why);
+                            continue;
+                        }
+                    }
+                }
+                if matches!(effect, Effect::Quit | Effect::QuitChat) {
+                    if let Some(r) = &self.running {
+                        r.stop();
+                    }
+                    return Ok(());
+                }
+                self.carry_out(effect);
+            }
+            if !stops.is_empty() {
+                let count = stops.len();
+                if let Err(why) = feed::stop_agents(self.socket.clone(), stops, self.tx.clone()) {
+                    for _ in 0..count {
+                        self.app.update(Update::AgentStopped(Err(format!(
+                            "cannot start stop: {why}"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the window's focus, whether it is shown, and whether the agents part asked for insert mode. True when
+    /// a layout action asked this part to end.
+    fn poll(&mut self) -> bool {
+        let Some(poll) = self.tmux.as_ref().and_then(Tmux::poll) else {
+            return false;
+        };
+        if poll.quit {
+            // A layout action closed this part, in a pane atm did not make.
+            if let Some(r) = &self.running {
+                r.stop();
+            }
+            return true;
+        }
+        if self.app.kind() != Kind::Agents || poll.focus.is_some() {
+            self.app.common.focus = poll.focus;
+        }
+        self.app.common.shown = poll.shown;
+        if poll.insert {
+            if let Some(t) = &self.tmux {
+                let _ = t.clear_insert();
+            }
+            if self.app.kind() == Kind::Talk
+                && self.app.common.agent().is_some()
+                && !self.app.dictating()
+            {
+                self.app.write();
+            }
+        }
+        false
+    }
+
+    /// Keeps one feed open for each stream the part needs, and starts over when it shows another agent.
+    fn follow(&mut self) {
+        let shows = self.app.common.agent().map(str::to_owned);
+        if shows != self.shows {
+            self.shows = shows;
+            self.app.switched();
+        }
+        let wanted = self.app.streams();
+        self.feeds.retain(|(stream, _)| wanted.contains(stream));
+        for stream in wanted {
+            if !self.feeds.iter().any(|(s, _)| *s == stream) {
+                let feed = Feed::start(self.socket.clone(), stream.clone(), self.tx.clone());
+                self.feeds.push((stream, feed));
+            }
+        }
+    }
+
+    fn carry_out(&mut self, effect: Effect) {
+        let tx = self.tx.clone();
+        let socket = self.socket.clone();
+        match effect {
+            Effect::Quit | Effect::QuitChat | Effect::StopAgent(_) => {}
+            Effect::Focus(id) => {
+                if let Some(t) = &self.tmux {
+                    if let Err(e) = t.set_focus(&id) {
+                        self.app.common.said = Some(Err(e));
+                    }
+                }
+                self.app.common.focus = Some(id);
+            }
+            Effect::Interrupt(id) => feed::call(
+                socket,
+                "interrupt",
+                serde_json::json!({ "id": id }),
+                tx,
+                |r| {
+                    Some(Update::Said(r.map(|i: Interrupted| {
+                        match (i.held_until, i.kept) {
+                            (Some(_), 0) => {
+                                format!("interrupted {}; your next message goes first", i.id)
+                            }
+                            (_, 0) => format!("interrupted {}", i.id),
+                            (_, kept) => format!(
+                                "interrupted {}; it would not give back {}, which it runs next",
+                                i.id,
+                                super::messages(kept)
+                            ),
+                        }
+                    })))
+                },
+            ),
+            Effect::Send(agent, params) => {
+                let answers = params.reply_to.clone();
+                let value = serde_json::to_value(&params).unwrap_or_default();
+                let target = agent.clone();
+                let started = feed::try_call(socket, "send", value, tx, move |r| {
+                    Some(Update::Sent(
+                        target,
+                        r.map(|s: Sent| match answers {
+                            Some(open) => format!("{} answers {open}", s.id),
+                            None => format!("{} sent to {}", s.id, s.to),
+                        }),
+                    ))
+                });
+                if let Err(e) = started {
+                    self.app
+                        .update(Update::Sent(agent, Err(format!("cannot start send: {e}"))));
+                }
+            }
+            Effect::Copy(text) => {
+                // Outside tmux the terminal itself is asked, here, between two frames.
+                let asked = copy::osc52(&text).is_some_and(|ask| {
+                    let mut out = std::io::stdout();
+                    out.write_all(ask.as_bytes())
+                        .and_then(|()| out.flush())
+                        .is_ok()
+                });
+                // tmux and the display's program may wait: never on the drawing thread.
+                let _ = std::thread::Builder::new()
+                    .name("copy".into())
+                    .spawn(move || {
+                        let said = copy::to_clipboard(&text, asked).map(|()| copy::copied(&text));
+                        let _ = tx.send(Update::Said(said));
+                    });
+            }
+            Effect::Picture(agent) => {
+                // wl-paste waits on whichever program holds the clipboard: never on the drawing thread.
+                let _ = std::thread::Builder::new()
+                    .name("picture".into())
+                    .spawn(move || {
+                        let _ = tx.send(Update::Picture(agent, picture::from_clipboard()));
+                    });
+            }
+            Effect::StartDictation(id) => {
+                let started = self
+                    .voice
+                    .start(id, self.paths, self.launch.path.clone(), tx);
+                if let Err(why) = started {
+                    self.app.update(Update::Dictated(id, Err(why)));
+                }
+            }
+            Effect::KeepDictation(id) => self.voice.finish(id),
+            Effect::DropDictation(id) => self.voice.cancel(id),
+            Effect::Seen(with, up_to) => {
+                let value = serde_json::json!({ "with": with, "up_to": up_to });
+                feed::call(
+                    socket,
+                    "seen",
+                    value,
+                    tx,
+                    move |r: Result<SeenResult, String>| {
+                        r.err().map(|e| Update::NotSeen(with, up_to, e))
+                    },
+                );
+            }
+            Effect::Body(id, step, shown) => {
+                let generation = shown.generation;
+                let value = serde_json::to_value(StepBodyParams {
+                    id: id.clone(),
+                    step,
+                    run: shown.run,
+                })
+                .unwrap_or_default();
+                feed::call(
+                    socket,
+                    "trace.step",
+                    value,
+                    tx,
+                    move |r: Result<StepBody, String>| {
+                        Some(match r {
+                            Ok(b) => Update::Body(id, step, generation, b.body),
+                            Err(e) => Update::Said(Err(e)),
+                        })
+                    },
+                );
+            }
+            Effect::Earlier(id, before, shown) => feed::earlier(socket, id, before, shown, tx),
+            Effect::Run(run, args) => {
+                if let Some(r) = self.running.take() {
+                    r.stop();
+                }
+                self.running = command::start(&self.launch, run, args, tx);
+            }
+            Effect::Stop => {
+                if let Some(r) = self
+                    .running
+                    .as_ref()
+                    .filter(|r| Some(r.run) == self.app.ran.as_ref().map(|a| a.run))
+                {
+                    r.stop();
+                }
+            }
+            Effect::ToggleTrace => self.arrange(toggle_trace),
+            Effect::SecondTalk(id) => self.arrange(|t, launch| second_talk(t, launch, &id)),
+            Effect::DefaultLayout => {
+                self.arrange(|t, launch| default_layout(t, launch).map(|_| "default layout".into()))
+            }
+            Effect::ListPanes => {
+                let path = self.launch.path.clone().unwrap_or_default();
+                self.app
+                    .pick(programs(&path).into_iter().map(|(name, _)| name).collect());
+            }
+            Effect::OpenPane(name) => self.arrange(|t, launch| open_pane(t, launch, &name)),
+            Effect::GoTalk { insert } => {
+                if let Err(e) = self
+                    .tmux
+                    .as_ref()
+                    .ok_or("layout actions need tmux".to_owned())
+                    .and_then(|t| go_talk(t, insert))
+                {
+                    self.app.common.said = Some(Err(e));
+                }
+            }
+        }
+    }
+
+    /// Runs a layout action and shows what it says.
+    fn arrange(&mut self, action: impl FnOnce(&Tmux, &Launch) -> Result<String, String>) {
+        let said = match &self.tmux {
+            Some(t) => action(t, &self.launch),
+            None => Err("layout actions need tmux".into()),
+        };
+        self.app.common.said = Some(said);
+    }
+}
+
+/// Opens `atm-chat-NAME` below the trace pane (else the talk pane, else this one), with this part's environment.
+fn open_pane(t: &Tmux, launch: &Launch, name: &str) -> Result<String, String> {
+    let path = launch.path.clone().unwrap_or_default();
+    let (_, exe) = programs(&path)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .ok_or(format!("no atm-chat-{name} on PATH"))?;
+    let layout = classify(&t.panes()?, &t.pane);
+    let target = layout
+        .trace
+        .or(layout.talk)
+        .unwrap_or_else(|| t.pane.clone());
+    let pane = t.split_below(&target, 50, &launch.program(&exe, &[]))?;
+    t.mark_own(&pane, name)?;
+    Ok(format!("opened {name}"))
+}
+
+fn toggle_trace(t: &Tmux, launch: &Launch) -> Result<String, String> {
+    let layout = classify(&t.panes()?, &t.pane);
+    match layout.trace {
+        Some(trace) => t.close(&trace).map(|()| "trace closed".into()),
+        None => {
+            let target = layout.talk.unwrap_or_else(|| t.pane.clone());
+            t.split(&target, 40, false, &launch.command(&["chat", "trace"]))
+                .map(|_| "trace opened".into())
+        }
+    }
+}
+
+fn second_talk(t: &Tmux, launch: &Launch, id: &str) -> Result<String, String> {
+    let layout = classify(&t.panes()?, &t.pane);
+    let target = layout.talk.unwrap_or_else(|| t.pane.clone());
+    t.split(&target, 50, false, &launch.command(&["chat", "talk", id]))
+        .map(|_| format!("talk pinned to {id} opened"))
+}
+
+/// Moves the cursor to the talk pane that follows, in insert mode if asked.
+fn go_talk(t: &Tmux, insert: bool) -> Result<(), String> {
+    let talk = classify(&t.panes()?, &t.pane)
+        .talk
+        .ok_or("no talk pane following in this window; = puts the layout back")?;
+    if insert {
+        t.set_insert(&talk)?;
+    }
+    t.select(&talk)
+}
+
+/// The agents, talk and trace parts side by side, the latter two following one focus. Parts beyond them go (the
+/// asking pane last, since it may be one); panes that are not parts stay. Returns the agents pane.
+fn default_layout(t: &Tmux, launch: &Launch) -> Result<String, String> {
+    t.unzoom()?;
+    let layout = classify(&t.panes()?, &t.pane);
+    let cmd = |args: &[&str]| launch.command(args);
+    let mine = layout.extra.contains(&t.pane);
+    for pane in layout.extra.iter().filter(|p| **p != t.pane) {
+        t.close(pane)?;
+    }
+    let agents = if let (None, Some(talk), None) = (&layout.agents, &layout.talk, &layout.trace) {
+        // Use the space the talk pane has before either split, not the whole window.
+        let (agents_width, _, trace_width) = default_widths(t.rect(talk)?.width)
+            .ok_or("the talk pane is too narrow to split into three parts")?;
+        let agents = t.split_columns(talk, agents_width, true, &cmd(&["chat", "agents"]))?;
+        if let Err(why) = t.split_columns(talk, trace_width, false, &cmd(&["chat", "trace"])) {
+            let _ = t.close(&agents);
+            return Err(why);
+        }
+        agents
+    } else {
+        let agents = match layout.agents {
+            Some(a) => a,
+            None => {
+                let anchor = layout.talk.as_deref().unwrap_or(&t.pane);
+                t.split(anchor, 25, true, &cmd(&["chat", "agents"]))?
+            }
+        };
+        let talk = match layout.talk {
+            Some(talk) => talk,
+            None => t.split(&agents, 75, false, &cmd(&["chat", "talk"]))?,
+        };
+        let trace = match layout.trace {
+            Some(trace) => trace,
+            None => t.split(&talk, 40, false, &cmd(&["chat", "trace"]))?,
+        };
+        fit_default_widths(t, &agents, &talk, &trace)?;
+        agents
+    };
+    if mine {
+        t.select(&agents)?;
+        t.close(&t.pane)?;
+    }
+    Ok(agents)
+}
+
+fn fit_default_widths(t: &Tmux, agents: &str, talk: &str, trace: &str) -> Result<(), String> {
+    let (a, b, c) = (t.rect(agents)?, t.rect(talk)?, t.rect(trace)?);
+    // Move only the two internal boundaries of the chat. If the parts aren't side by side (e.g. parts
+    // started by hand), resizing might borrow from an unrelated pane; leave their sizes alone.
+    if a.is_left_of(&b) && b.is_left_of(&c) {
+        let (agents_width, talk_width, _) = default_widths(a.width + b.width + c.width + 2)
+            .expect("three panes and their separators occupy at least five columns");
+        t.resize_width(agents, agents_width)?;
+        t.resize_width(talk, talk_width)?;
+    }
+    Ok(())
+}
+
+/// The trace gets two fifths of the space after agents; two columns are needed for pane separators.
+fn default_widths(width: u16) -> Option<(u16, u16, u16)> {
+    if width < 5 {
+        return None;
+    }
+    let agents = AGENTS_WIDTH.min(width - 4);
+    let rest = width - agents;
+    let trace = ((u32::from(rest) * 2 / 5) as u16).clamp(1, rest - 3);
+    Some((agents, rest - trace - 2, trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::app::Mode;
+    use crate::chat::fixtures::{app, key};
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
+    use ratatui::layout::Position;
+    use ratatui::Terminal;
+
+    #[test]
+    fn layout_widths_fit_the_talk_pane_including_two_separators() {
+        assert_eq!(default_widths(200), Some((32, 99, 67)));
+        assert_eq!(default_widths(100), Some((32, 39, 27)));
+        assert_eq!(default_widths(30), Some((26, 1, 1)));
+        assert_eq!(default_widths(5), Some((1, 1, 1)));
+        assert_eq!(default_widths(4), None);
+    }
+
+    #[test]
+    fn focus_events_hide_and_restore_the_composer_cursor_without_changing_the_draft() {
+        let mut app = app(Kind::Talk);
+        terminal_event(&mut app, Event::Key(key(KeyCode::Char('i'))));
+        terminal_event(&mut app, Event::Paste("a界".into()));
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+
+        // No focus notification is required to show the cursor after starting.
+        term.draw(|f| draw(&mut app, f)).unwrap();
+        term.backend_mut().assert_cursor_position((7, 17));
+        let drawn = term.backend().buffer().clone();
+        assert_eq!(drawn[(5, 17)].symbol(), "界");
+        assert_eq!(drawn[(7, 17)].symbol(), " ");
+
+        terminal_event(&mut app, Event::FocusLost);
+        term.set_cursor_position(Position::ORIGIN).unwrap();
+        term.draw(|f| draw(&mut app, f)).unwrap();
+        term.backend_mut().assert_cursor_position(Position::ORIGIN);
+        assert_eq!(term.backend().buffer(), &drawn);
+
+        terminal_event(&mut app, Event::FocusGained);
+        term.draw(|f| draw(&mut app, f)).unwrap();
+        term.backend_mut().assert_cursor_position((7, 17));
+        assert_eq!(app.common.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn both_footer_prompts_show_a_terminal_cursor_only_while_focused() {
+        for (kind, mode, col) in [
+            (Kind::Agents, Mode::Jump("ch".into()), 5),
+            (Kind::Trace, Mode::Command("status".into()), 9),
+        ] {
+            let mut app = app(kind);
+            app.common.mode = mode;
+            let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            term.draw(|f| draw(&mut app, f)).unwrap();
+            term.backend_mut().assert_cursor_position((col, 19));
+            assert_eq!(term.backend().buffer()[(col, 19)].symbol(), " ");
+
+            terminal_event(&mut app, Event::FocusLost);
+            term.set_cursor_position(Position::ORIGIN).unwrap();
+            term.draw(|f| draw(&mut app, f)).unwrap();
+            term.backend_mut().assert_cursor_position(Position::ORIGIN);
+        }
+    }
+}

@@ -1,0 +1,3601 @@
+//! The talk part: the conversation with one agent, what it is doing above the input, and the drafts written to each
+//! agent.
+
+use super::agents::working;
+use super::app::{bottom, margin, Common, Effect, Mode, BLUE, BOLD, DIM, GREEN, RED, YELLOW};
+use super::copy::{Cut, Join};
+use super::feed::{Stream, Update};
+use super::links::Link;
+use super::markdown;
+use super::nvim::{self, Editor};
+use super::picture::{self, Picture};
+use super::text::{clock, countdown, fit, local_time, shown, width, wrap, wrap_ranges};
+use atm_core::address::Address;
+use atm_core::id::MessageId;
+use atm_core::limits::{MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL};
+use atm_core::message::Message;
+use atm_protocol::{SendImage, SendParams};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::Frame;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+/// How long a talk pane shows a message before it counts as seen.
+pub const SEEN_AFTER_MS: u64 = 2_000;
+/// The most rows of draft the input box shows.
+const INPUT_ROWS: usize = 8;
+/// Below this many columns a header drops its message's id.
+const IDS_FROM: usize = 40;
+
+/// The messages of a conversation loaded at first, and how many more each time the reader scrolls past them.
+pub const PAGE: usize = 200;
+
+/// The keys of this part alone: first in its help, then last.
+pub const HELP: &[(&str, &str)] = &[
+    ("j k", "pick a message; G newest"),
+    ("Space", "dictate: hold to talk, or tap to start and stop"),
+    ("r", "reply to the picked message"),
+    (
+        "e",
+        "edit the picked message, if it is yours and not yet seen",
+    ),
+    ("y", "copy the picked message, as it was written"),
+    ("click", "pick a message, or click the box to start writing"),
+    ("Esc", "let go of the picked message; drops an edit"),
+    (
+        "drag",
+        "copy the text under the mouse: no bar or padding, wraps undone",
+    ),
+    ("wheel", "scroll the conversation"),
+    (
+        "Ctrl-click",
+        "open a web link; in tmux that takes a line in tmux.conf (README)",
+    ),
+];
+pub const HELP_WRITING: &[(&str, &str)] = &[
+    (
+        "Enter",
+        "(writing) reply to selection, answer question, or send",
+    ),
+    ("Alt-Enter", "(writing) hold until its turn ends"),
+    ("\\ Enter", "(writing) start a new line without sending"),
+    (
+        "Esc",
+        "Vim's keys if nvim is installed; otherwise stop writing",
+    ),
+    (
+        "j",
+        "(conversation, newest picked or none) enter the Vim box",
+    ),
+    (
+        "k Esc",
+        "(Vim's keys) k on line one goes up; Esc leaves the box",
+    ),
+    ("PgUp PgDn", "(Vim box) scroll the messages"),
+    (
+        "Ctrl-V",
+        "(writing) the clipboard's picture, as [Image #1]; so does the terminal's paste key",
+    ),
+];
+
+/// Snapshot of the draft at Enter. The draft and its picture files stay editable until the send is acknowledged.
+#[derive(Debug)]
+struct PendingDraft {
+    text: String,
+    picture_count: usize,
+    picked: Option<MessageId>,
+    /// The send is an edit of this message.
+    edits: Option<MessageId>,
+}
+
+/// Snapshot of the draft at the start, and the last good interim transcript, for the original agent.
+#[derive(Debug)]
+struct SpeechDraft {
+    agent: String,
+    base: Option<String>,
+    preview: Option<String>,
+}
+
+impl SpeechDraft {
+    fn with_words(&self, text: &str) -> String {
+        let mut draft = self.base.clone().unwrap_or_default();
+        if draft
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !ch.is_whitespace())
+        {
+            draft.push(' ');
+        }
+        draft.push_str(text);
+        draft
+    }
+}
+
+/// The message (if any) under each visible row of the conversation, including a picked outline.
+#[derive(Default)]
+pub(super) struct MessageRows {
+    area: Rect,
+    ids: Vec<Option<MessageId>>,
+}
+
+impl MessageRows {
+    pub fn at(&self, at: Position) -> Option<MessageId> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        self.ids[usize::from(at.y - self.area.y)]
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Talk {
+    pub messages: Vec<Message>,
+    pub drafts: HashMap<String, String>,
+    speech: Option<SpeechDraft>,
+    /// The pictures pasted into each agent's draft, under the number of their `[Image #N]` label. One goes with
+    /// the message while its label is still in the text.
+    pictures: HashMap<String, Vec<(u32, Picture)>>,
+    pending: HashMap<String, PendingDraft>,
+    /// Rows scrolled up from the newest.
+    pub scroll: usize,
+    newest_shown: Option<(String, u64)>,
+    seen_sent: Option<String>,
+    /// Pages loaded beyond the first.
+    pages: usize,
+    /// The messages with a row on screen at the last draw, the pane shown.
+    drawn: HashSet<MessageId>,
+    /// The messages on screen, and since when, while the pane is shown and uncovered.
+    on_screen: HashMap<MessageId, u64>,
+    /// The messages that have been on screen for two seconds at a stretch.
+    displayed: HashSet<MessageId>,
+    picked: Option<MessageId>,
+    /// The message of his own being edited, and the agent it is to: the draft in the box replaces it when sent.
+    /// It stays picked until the edit is sent or dropped.
+    editing: Option<(String, MessageId)>,
+    /// Reveal the selection at the next draw, once its wrapped position is known.
+    reveal_pick: bool,
+    /// Keep the answered message in view as the box grows, until the user scrolls the conversation.
+    follow_reply: bool,
+    editor: Box<Editor>,
+    /// First wrapped draft row visible at the last draw.
+    box_top: Cell<usize>,
+}
+
+impl Talk {
+    /// The part now shows another agent: what it held for the last one goes (its draft stays).
+    pub fn switched(&mut self) {
+        self.messages.clear();
+        self.scroll = 0;
+        self.newest_shown = None;
+        self.seen_sent = None;
+        self.pages = 0;
+        self.drawn.clear();
+        self.on_screen.clear();
+        self.displayed.clear();
+        self.let_go();
+        self.editor.forget_draft();
+        self.box_top.set(0);
+    }
+
+    /// How many of the conversation's latest messages the pane asks for.
+    pub fn last(&self) -> usize {
+        PAGE.saturating_mul(self.pages + 1)
+    }
+
+    /// The conversation's updates for the agent shown; others are dropped.
+    pub fn update(&mut self, c: &Common, update: Update) {
+        match update {
+            // A first page starts over; a longer one brings the earlier messages, each put in its place.
+            Update::Reset(Stream::History(id, last)) if c.agent() == Some(&id) && last == PAGE => {
+                self.messages.clear();
+            }
+            // Asked again once shown two seconds more; the part's last line says why (see App::update).
+            Update::NotSeen(id, up_to, _) if c.agent() == Some(&id) => {
+                if self.seen_sent.as_ref() == Some(&up_to) {
+                    self.seen_sent = None;
+                    self.newest_shown = None;
+                }
+            }
+            // A message is shown once, and not at all when another has replaced it (an edit): history says
+            // so of the old one, and one that came before its edit goes when the new one arrives.
+            Update::Message(id, m)
+                if c.agent() == Some(&id)
+                    && !m.withdrawn
+                    && !self
+                        .messages
+                        .iter()
+                        .any(|old| old.id == m.id || old.edits == Some(m.id)) =>
+            {
+                if let Some(replaced) = m.edits {
+                    self.messages.retain(|old| old.id != replaced);
+                    if self.picked == Some(replaced) && self.editing.is_none() {
+                        self.deselect();
+                    }
+                }
+                let at = self
+                    .messages
+                    .partition_point(|old| old.number() < m.number());
+                self.messages.insert(at, m);
+            }
+            _ => {}
+        }
+    }
+
+    /// Marks the newest message seen once shown for two seconds: the pane's window on screen, no other pane zoomed
+    /// over it, nothing open over the conversation, and every unseen message among those it holds and has had on
+    /// screen for two seconds itself.
+    pub fn tick(&mut self, c: &Common, now: u64) -> Vec<Effect> {
+        let covered = matches!(c.mode, Mode::Help | Mode::Pick(..) | Mode::Output);
+        if !c.shown || covered {
+            self.on_screen.clear();
+            self.newest_shown = None;
+            return Vec::new();
+        }
+        // Each message's two seconds, scrolled up included: off screen, it starts again.
+        self.on_screen.retain(|id, _| self.drawn.contains(id));
+        for id in &self.drawn {
+            let since = *self.on_screen.entry(*id).or_insert(now);
+            if now.saturating_sub(since) >= SEEN_AFTER_MS {
+                self.displayed.insert(*id);
+            }
+        }
+        if self.scroll > 0 {
+            self.newest_shown = None;
+            return Vec::new();
+        }
+        let (Some(agent), Some(newest)) = (c.agent(), self.messages.last()) else {
+            return Vec::new();
+        };
+        let (agent, newest) = (agent.to_owned(), newest.id.to_string());
+        match &self.newest_shown {
+            Some((id, since)) if *id == newest => {
+                // The unseen are the agent's latest messages, and the pane holds the conversation's latest: it
+                // showed them all only if it holds at least that many of the agent's, and each was on screen for
+                // two seconds.
+                // One above a newest that fills the pane has not; nor one before what the pane has loaded, until
+                // the reader scrolls up to it.
+                let from = Address::Agent(agent.clone());
+                // A firing the seat set itself is to the seat, not to the reader: atmd does not count it.
+                let theirs = self
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m.from == from && m.firing.is_none());
+                let wanted = c.status().map_or(0, |s| s.unseen as usize);
+                let unseen = wanted > 0
+                    && theirs.clone().count() >= wanted
+                    && theirs.take(wanted).all(|m| self.displayed.contains(&m.id));
+                if now.saturating_sub(*since) >= SEEN_AFTER_MS
+                    && unseen
+                    && self.seen_sent.as_ref() != Some(&newest)
+                {
+                    self.seen_sent = Some(newest.clone());
+                    return vec![Effect::Seen(agent, newest)];
+                }
+            }
+            _ => self.newest_shown = Some((newest, now)),
+        }
+        Vec::new()
+    }
+
+    /// i or Enter: start writing to the agent shown.
+    pub fn write(&mut self, c: &mut Common) {
+        if c.agent().is_some() {
+            self.deselect();
+            self.enter_box(c, true);
+        } else {
+            c.say("no agent selected");
+        }
+    }
+
+    pub fn reply(&mut self, c: &mut Common) {
+        if self.picked.is_some() && c.agent().is_some() {
+            self.follow_reply = true;
+            self.enter_box(c, true);
+        } else {
+            c.say("j k pick a message, then r replies to it");
+        }
+    }
+
+    /// e: the picked message's text goes into the box, to replace the message when sent. Only a message of his
+    /// own that the agent has not taken, without pictures, and only into an empty box.
+    pub fn edit(&mut self, c: &mut Common) {
+        let Some(agent) = c.agent().map(str::to_owned) else {
+            return;
+        };
+        if self.editing(c).is_some() {
+            return self.enter_box(c, true);
+        }
+        let picked = self.picked.and_then(|id| self.message_index(id));
+        let Some(m) = picked.map(|i| &self.messages[i]) else {
+            return c.say("j k pick a message, then e edits it");
+        };
+        let id = m.id;
+        if matches!(&m.from, Address::Agent(_)) || m.firing.is_some() {
+            return c.say("only your own messages can be edited");
+        }
+        if !untaken(c).contains(&id) {
+            return c.say(format!("{id} has been seen; it can no longer be edited"));
+        }
+        if !m.images.is_empty() {
+            return c.say(format!("{id} has a picture; it cannot be edited yet"));
+        }
+        if self
+            .drafts
+            .get(&agent)
+            .is_some_and(|d| !d.trim().is_empty())
+        {
+            return c.say("the box has a draft; send or clear it first");
+        }
+        let text = m.body.clone();
+        // The cursor goes after the text.
+        self.editor.forget_draft();
+        let last = text.split('\n').next_back().unwrap_or("");
+        self.editor.at = (text.split('\n').count() - 1, last.len());
+        self.drafts.insert(agent.clone(), text);
+        self.editing = Some((agent, id));
+        self.follow_reply = true;
+        self.enter_box(c, true);
+    }
+
+    /// The picked message can be edited: his own, not yet taken by the agent, and without pictures.
+    pub fn can_edit(&self, c: &Common) -> bool {
+        let picked = self.picked.and_then(|id| self.message_index(id));
+        picked.is_some_and(|i| {
+            let m = &self.messages[i];
+            !matches!(m.from, Address::Agent(_))
+                && m.firing.is_none()
+                && m.images.is_empty()
+                && untaken(c).contains(&m.id)
+        })
+    }
+
+    /// The message being edited, in the conversation shown.
+    pub fn editing(&self, c: &Common) -> Option<MessageId> {
+        let (agent, id) = self.editing.as_ref()?;
+        (c.agent() == Some(agent)).then_some(*id)
+    }
+
+    /// Esc, or another agent shown: lets go of the picked message, and drops an edit with what the box held of it.
+    pub fn let_go(&mut self) {
+        if let Some((agent, _)) = self.editing.take() {
+            // Dropping the edit target on a switch does not take already displayed speech with it.
+            if !self
+                .speech
+                .as_ref()
+                .is_some_and(|s| s.agent == agent && s.preview.is_some())
+            {
+                self.drafts.remove(&agent);
+            }
+            self.editor.forget_draft();
+            self.box_top.set(0);
+        }
+        self.deselect();
+    }
+
+    fn enter_box(&mut self, c: &mut Common, writing: bool) {
+        let Some(agent) = c.agent() else { return };
+        self.editor.activate();
+        self.editor
+            .enter(self.drafts.entry(agent.to_owned()).or_default(), writing);
+        c.mode = Mode::Insert;
+    }
+
+    pub fn begin_dictation(&mut self, agent: String) {
+        self.speech = Some(SpeechDraft {
+            base: self.drafts.get(&agent).cloned(),
+            agent,
+            preview: None,
+        });
+    }
+
+    pub fn dictation_preview(&mut self, text: String) {
+        if let Some(speech) = &mut self.speech {
+            self.drafts
+                .insert(speech.agent.clone(), speech.with_words(&text));
+            speech.preview = Some(text);
+        }
+    }
+
+    pub fn cancel_dictation(&mut self) {
+        if let Some(speech) = self.speech.take() {
+            if let Some(base) = speech.base {
+                self.drafts.insert(speech.agent, base);
+            } else {
+                self.drafts.remove(&speech.agent);
+            }
+        }
+    }
+
+    /// Settle the draft. On success return the agent's name if their box is not shown.
+    pub fn finish_dictation(
+        &mut self,
+        c: &mut Common,
+        result: Result<String, String>,
+    ) -> Option<String> {
+        let speech = self.speech.take()?;
+        let words = match &result {
+            Ok(text) => text,
+            Err(why) => {
+                c.say(why.clone());
+                speech.preview.as_ref()?
+            }
+        };
+        self.drafts
+            .insert(speech.agent.clone(), speech.with_words(words));
+        if c.status().is_some_and(|status| status.id == speech.agent) {
+            self.deselect();
+            self.editor.forget_draft();
+            if self.editor.activate() {
+                self.enter_box(c, false);
+                if !self.editor.on {
+                    c.mode = Mode::Normal;
+                }
+            }
+            None
+        } else {
+            result.is_ok().then_some(speech.agent)
+        }
+    }
+
+    /// j from the newest message or no selection hands the keys to the Vim box if available.
+    pub fn down_into_box(&mut self, c: &mut Common) -> bool {
+        if c.agent().is_none() || (self.picked.is_some() && self.picked != self.newest_pickable()) {
+            return false;
+        }
+        if !self.editor.activate() {
+            return false;
+        }
+        self.deselect();
+        self.enter_box(c, false);
+        true
+    }
+
+    pub fn vim_idle(&self) -> bool {
+        self.editor.idle()
+    }
+
+    pub fn vim_mode(&self) -> Option<&str> {
+        self.editor.on.then_some(self.editor.mode.as_str())
+    }
+
+    #[cfg(test)]
+    pub fn without_nvim(&mut self) {
+        *self.editor = Editor::plain();
+    }
+
+    fn newest_pickable(&self) -> Option<MessageId> {
+        self.messages.iter().rfind(|m| !m.notice).map(|m| m.id)
+    }
+
+    pub fn picked(&self) -> Option<MessageId> {
+        self.picked
+    }
+
+    /// The picked message as it was written, to copy whole.
+    pub fn picked_text(&self) -> Option<String> {
+        let at = self.picked.and_then(|id| self.message_index(id))?;
+        Some(self.messages[at].body.clone())
+    }
+
+    /// The first press picks the lowest visible message. Subsequent presses step to the next one, skipping notices.
+    pub fn pick(&mut self, by: isize) {
+        if self.editing.is_some() {
+            return;
+        }
+        let pickable = |m: &Message| !m.notice;
+        let current = self.picked.and_then(|id| self.message_index(id));
+        let next = match current {
+            None => self
+                .messages
+                .iter()
+                .rfind(|m| pickable(m) && self.drawn.contains(&m.id)),
+            Some(i) if by < 0 => self.messages[..i].iter().rfind(|m| pickable(m)),
+            Some(i) => self.messages[i + 1..].iter().find(|m| pickable(m)),
+        };
+        self.picked = next.map(|m| m.id).or(self.picked);
+        self.reveal_pick = self.picked.is_some();
+    }
+
+    /// A click outside the composer leaves it without changing the draft, then picks the clicked message.
+    pub(super) fn pick_at(&mut self, c: &mut Common, id: MessageId) {
+        if !self
+            .message_index(id)
+            .is_some_and(|i| !self.messages[i].notice)
+        {
+            return;
+        }
+        if c.mode == Mode::Insert {
+            if let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) {
+                self.editor.keys(draft, "<C-\\><C-n>");
+            }
+            c.mode = Mode::Normal;
+            self.follow_reply = false;
+        }
+        // An edit stays tied to its message, just as it does on Esc then k.
+        if self.editing.is_none() {
+            self.picked = Some(id);
+            self.reveal_pick = true;
+        }
+    }
+
+    pub fn deselect(&mut self) {
+        // The message being edited stays picked until its edit is sent or dropped (`let_go`).
+        if self.editing.is_some() {
+            return;
+        }
+        self.picked = None;
+        self.reveal_pick = false;
+        self.follow_reply = false;
+    }
+
+    /// Down (`by` > 0) moves toward the newest.
+    pub fn scroll_by(&mut self, by: isize) -> Vec<Effect> {
+        self.reveal_pick = false;
+        self.follow_reply = false;
+        if by == isize::MAX {
+            self.deselect();
+        }
+        self.scroll = match by {
+            isize::MIN => usize::MAX / 2,
+            isize::MAX => 0,
+            by if by > 0 => self.scroll.saturating_sub(by as usize),
+            by => self.scroll.saturating_add(by.unsigned_abs()),
+        };
+        Vec::new()
+    }
+
+    /// Plain Enter replaces a backslash just before the writing cursor with a newline, leaving the draft unsent.
+    pub fn continue_line(&mut self, c: &Common) -> bool {
+        let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) else {
+            return false;
+        };
+        if self.editor.on {
+            let (row, byte) = self.editor.at;
+            let escaped = self.editor.holds(draft)
+                && self.editor.writing()
+                && !self.editor.waiting
+                && draft
+                    .split('\n')
+                    .nth(row)
+                    .and_then(|line| line.get(..byte))
+                    .is_some_and(|before| before.ends_with('\\'));
+            if escaped {
+                self.editor.keys(draft, "<BS><CR>");
+            }
+            return escaped;
+        }
+        if !draft.ends_with('\\') {
+            return false;
+        }
+        draft.pop();
+        draft.push('\n');
+        true
+    }
+
+    /// Sends the draft to the agent shown; `hold`: held until its turn ends (see `send_params`).
+    pub fn send(&mut self, c: &mut Common, hold: bool) -> Vec<Effect> {
+        let Some(agent) = c.agent().map(str::to_owned) else {
+            c.mode = Mode::Normal;
+            return Vec::new();
+        };
+        if self.send_pending(&agent) {
+            c.say("still sending this draft");
+            return Vec::new();
+        }
+        let Some(draft) = self.drafts.get(&agent) else {
+            return Vec::new();
+        };
+        let body = draft.trim();
+        if body.is_empty() {
+            return Vec::new();
+        }
+        let kept = self.pictures.get(&agent).map_or(&[][..], Vec::as_slice);
+        // Deleting a label excludes that file from the send and its limits. Keep it for undo or retry.
+        let attached: Vec<_> = kept
+            .iter()
+            .filter(|(number, _)| body.contains(&picture::label(*number)))
+            .collect();
+        if attached.len() > MAX_IMAGE_COUNT {
+            c.say(format!(
+                "a message can have at most {MAX_IMAGE_COUNT} pictures"
+            ));
+            return Vec::new();
+        }
+        let bytes = attached.iter().fold(0u64, |total, (_, picture)| {
+            total.saturating_add(picture.bytes)
+        });
+        if bytes > MAX_IMAGE_TOTAL {
+            let limit = MAX_IMAGE_TOTAL / (1024 * 1024);
+            c.say(format!("the pictures exceed the {limit} MB total limit"));
+            return Vec::new();
+        }
+        let edits = self.editing(c);
+        if edits.is_some_and(|id| !untaken(c).contains(&id)) {
+            // The agent took it meanwhile: what the box holds is an ordinary draft from here on.
+            self.editing = None;
+            self.deselect();
+            c.say("the agent has seen that message; Enter sends this as a new one");
+            return Vec::new();
+        }
+        let mut params = match edits {
+            Some(id) => SendParams {
+                as_: None,
+                sent_at: None,
+                to: None,
+                reply_to: None,
+                edits: Some(id.to_string()),
+                body: body.to_owned(),
+                blocker: false,
+                wait: false,
+                images: Vec::new(),
+            },
+            None => send_params(c, &agent, body.to_owned(), hold, self.picked),
+        };
+        params.images = attached
+            .into_iter()
+            .map(|(number, picture)| SendImage {
+                number: *number,
+                path: picture.path.to_string_lossy().into_owned(),
+            })
+            .collect();
+        self.pending.insert(
+            agent.clone(),
+            PendingDraft {
+                text: draft.clone(),
+                picture_count: kept.len(),
+                picked: self.picked,
+                edits,
+            },
+        );
+        vec![Effect::Send(agent, params)]
+    }
+
+    pub fn send_pending(&self, agent: &str) -> bool {
+        self.pending.contains_key(agent)
+    }
+
+    /// A refusal leaves text, pictures, and reply selection alone. Success consumes only the unchanged draft
+    /// for the agent it was sent to, not new edits or the draft for another agent. True when an edit was
+    /// refused: its text stays, as an ordinary draft from then on.
+    pub fn finish_send(&mut self, c: &Common, agent: &str, sent: bool) -> bool {
+        let Some(pending) = self.pending.remove(agent) else {
+            return false;
+        };
+        // Made, or refused (the daemon can no longer take the old message back): either way the box no longer
+        // holds an edit, and its message does not stay picked.
+        let edit =
+            pending.edits.is_some() && self.editing.as_ref().is_some_and(|(to, _)| to == agent);
+        if edit {
+            self.editing = None;
+        }
+        if !sent {
+            if edit {
+                self.deselect();
+            }
+            return edit;
+        }
+        if self.pictures.get(agent).map_or(0, Vec::len) != pending.picture_count {
+            return false;
+        }
+        let Some(draft) = self
+            .drafts
+            .get_mut(agent)
+            .filter(|draft| **draft == pending.text)
+        else {
+            return false;
+        };
+        draft.clear();
+        for (_, picture) in self.pictures.remove(agent).unwrap_or_default() {
+            let _ = std::fs::remove_file(picture.path);
+        }
+        if c.agent() == Some(agent) {
+            self.editor.forget_draft();
+            self.box_top.set(0);
+            self.scroll = 0;
+            if self.picked == pending.picked {
+                self.deselect();
+            }
+        }
+        false
+    }
+
+    /// Asks for the clipboard's picture, for the draft being written.
+    pub fn picture(&self, c: &Common) -> Vec<Effect> {
+        match c.agent() {
+            Some(agent) if c.mode == Mode::Insert => vec![Effect::Picture(agent.to_owned())],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
+    /// used twice in one draft, so undoing a deleted label brings back the picture it stood for.
+    pub fn attach(&mut self, c: &Common, agent: &str, picture: Picture) {
+        if c.agent() != Some(agent) {
+            // Read for a draft no longer shown: there is no cursor to put its label at.
+            let _ = std::fs::remove_file(&picture.path);
+            return;
+        }
+        let kept = self.pictures.entry(agent.to_owned()).or_default();
+        let number = kept.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
+        kept.push((number, picture));
+        let label = picture::label(number);
+        let draft = self.drafts.entry(agent.to_owned()).or_default();
+        if !self.editor.paste(draft, &label) {
+            draft.push_str(&label);
+        }
+    }
+
+    /// The draft's pictures that would go with it now, in words.
+    fn attached(&self, agent: &str, draft: &str) -> Vec<String> {
+        let kept = self.pictures.get(agent).map_or(&[][..], Vec::as_slice);
+        kept.iter()
+            .filter(|(number, _)| draft.contains(&picture::label(*number)))
+            .map(|(number, p)| picture::words(*number, p.media_type, p.bytes))
+            .collect()
+    }
+
+    /// A key typed into the draft for the agent shown.
+    pub fn type_key(&mut self, c: &mut Common, key: KeyEvent) {
+        let Some(agent) = c.agent() else {
+            c.mode = Mode::Normal;
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let draft = self.drafts.entry(agent.to_owned()).or_default();
+        if self.editor.on {
+            // Keep Ctrl-G out of the embedded editor (external editing is a separate feature), and do not add
+            // Ctrl-J as a newline shortcut.
+            if ctrl
+                && (key.code == KeyCode::Char('g')
+                    || (key.code == KeyCode::Char('j') && self.editor.writing()))
+            {
+                return;
+            }
+            let Some(keys) = nvim::name(key) else { return };
+            if let Some(told) = self.editor.keys(draft, &keys) {
+                if !told.is_empty() {
+                    c.mode = Mode::Normal;
+                    self.follow_reply = false;
+                    if told.iter().any(|what| what == "up") {
+                        self.picked = self.picked.or_else(|| self.newest_pickable());
+                        self.reveal_pick = self.picked.is_some();
+                    }
+                }
+                return;
+            }
+        }
+        match key.code {
+            KeyCode::Esc => c.mode = Mode::Normal,
+            KeyCode::Backspace => {
+                draft.pop();
+            }
+            KeyCode::Char('u') if ctrl => draft.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let kept = draft.trim_end().rfind(' ').map_or(0, |at| at + 1);
+                draft.truncate(kept);
+            }
+            KeyCode::Char(ch) if !ctrl => draft.push(ch),
+            _ => {}
+        }
+    }
+
+    /// Text pasted in one go, while writing.
+    pub fn paste(&mut self, c: &Common, text: &str) {
+        if c.mode != Mode::Insert {
+            return;
+        }
+        if let Some(agent) = c.agent() {
+            let draft = self.drafts.entry(agent.to_owned()).or_default();
+            if !self.editor.paste(draft, text) {
+                draft.push_str(text);
+            }
+        }
+    }
+
+    /// The conversation in `area`, the newest at the bottom. Notes which messages are on screen, and scrolled to
+    /// the top of a full page, asks for the next. Returns links, cuts for copying text, and the message
+    /// under each visible row, all in the same frame coordinates.
+    pub(super) fn draw(
+        &mut self,
+        c: &Common,
+        frame: &mut Frame,
+        area: Rect,
+    ) -> (Vec<Link>, Vec<Cut>, MessageRows) {
+        self.drawn.clear();
+        if area.is_empty() {
+            return (Vec::new(), Vec::new(), MessageRows::default());
+        }
+        let (rows, spans, links, cuts) = self.rows(c, area.width as usize);
+        let total = rows.len();
+        let height = area.height as usize;
+        let picked = self.picked.and_then(|id| self.message_index(id));
+        if std::mem::take(&mut self.reveal_pick) || (c.mode == Mode::Insert && self.follow_reply) {
+            if let Some((first, last)) = picked.and_then(|i| spans.get(i)).copied() {
+                let border = usize::from(margin(area.width as usize) > 0);
+                let top = first.saturating_sub(border);
+                let foot = (last + border).min(total);
+                let end = total - self.scroll.min(total.saturating_sub(height));
+                let start = end.saturating_sub(height);
+                let start = if foot - top > height || top < start {
+                    top
+                } else {
+                    start.max(foot.saturating_sub(height))
+                };
+                self.scroll = total.saturating_sub(start + height);
+            }
+        }
+        self.scroll = bottom(frame, area, rows, self.scroll);
+        let end = total.saturating_sub(self.scroll);
+        let start = end.saturating_sub(area.height as usize);
+        // The rows sit at the bottom of the area when they do not fill it.
+        let top = area.y as usize + height - (end - start);
+        let links = links
+            .into_iter()
+            .filter(|link| (start..end).contains(&link.row))
+            .map(|link| Link {
+                row: top + link.row - start,
+                col: area.x as usize + link.col,
+                ..link
+            })
+            .collect();
+        let cuts = cuts
+            .into_iter()
+            .filter(|cut| (start..end).contains(&cut.row))
+            .map(|cut| Cut {
+                row: top + cut.row - start,
+                from: area.x as usize + cut.from,
+                to: area.x as usize + cut.to,
+                ..cut
+            })
+            .collect();
+        let outlined = self.outlined(area.width as usize);
+        let hits_end = end + usize::from(self.outline_in_gap(area.width as usize));
+        let mut ids = vec![None; hits_end - start];
+        for (m, &(from, to)) in self.messages.iter().zip(&spans) {
+            if c.shown && from < end && to > start {
+                self.drawn.insert(m.id);
+            }
+            if !m.notice {
+                let edge = usize::from(outlined == Some(m.id));
+                let first = from.saturating_sub(edge).max(start);
+                let last = (to + edge).min(hits_end);
+                if first < last {
+                    ids[first - start..last - start].fill(Some(m.id));
+                }
+            }
+        }
+        let hits = MessageRows {
+            area: Rect {
+                y: top as u16,
+                height: ids.len() as u16,
+                ..area
+            },
+            ids,
+        };
+        // The first picked block's top can be just below the date rule; still load earlier messages there.
+        let at_first_pick =
+            picked == Some(0) && spans.first().is_some_and(|(first, _)| start <= *first);
+        if (start == 0 || at_first_pick) && self.scroll > 0 && self.messages.len() >= self.last() {
+            self.pages += 1;
+        }
+        (links, cuts, hits)
+    }
+
+    /// The rows below the body: a gap, the agent's status, and the input box (with a cursor relative to the box).
+    pub fn below(
+        &self,
+        c: &Common,
+        width_: usize,
+        height: usize,
+        now: u64,
+    ) -> (Vec<Vec<Line<'static>>>, Option<Position>) {
+        let (off, col) = column(width_);
+        let replying = c.mode == Mode::Insert && self.picked.is_some();
+        let status = indicator(c, col, now, replying)
+            .into_iter()
+            .map(|mut row| {
+                row.spans.insert(0, Span::raw(" ".repeat(off)));
+                row
+            })
+            .collect();
+        let max = (height / 3).clamp(1, INPUT_ROWS);
+        let (input, cursor) = self.input(c, width_, max);
+        (vec![vec![Line::raw("")], status, input], cursor)
+    }
+
+    fn outlined(&self, width: usize) -> Option<MessageId> {
+        self.picked.filter(|_| margin(width) > 0)
+    }
+
+    fn outline_in_gap(&self, width: usize) -> bool {
+        self.outlined(width)
+            .is_some_and(|id| self.scroll == 0 && self.messages.last().is_some_and(|m| m.id == id))
+    }
+
+    /// Close a highlighted newest message in the reserved gap below the conversation.
+    pub fn gap(&self, width: usize) -> Line<'static> {
+        if self.outline_in_gap(width) {
+            let (pad, col) = column(width);
+            selection_edge(pad, col, '╰', '╯')
+        } else {
+            Line::raw("")
+        }
+    }
+
+    /// The conversation, oldest first, wrapped to `width_`.
+    #[cfg(test)]
+    pub fn body(&self, c: &Common, width_: usize) -> Vec<Line<'static>> {
+        self.rows(c, width_).0
+    }
+
+    /// The body, each message's rows in it (first, and one past its last), in the order of `messages`, and the
+    /// web links by the body's rows and columns. A message is a block: the line it answers (when that is not the
+    /// message right above), its header, its text. Last, what of each row is text to copy: a message's name and
+    /// time, its text, a notice, and the gap between two messages; not the bar, an id, a flag or a quoted line.
+    #[allow(clippy::type_complexity)]
+    fn rows(
+        &self,
+        c: &Common,
+        width_: usize,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize)>, Vec<Link>, Vec<Cut>) {
+        let (off, col) = column(width_);
+        let pad = " ".repeat(off);
+        // Align the body with the composer text, leaving space for the bar and matching space at the right.
+        let gutter = usize::from(col >= 3) + usize::from(col >= 5);
+        let text_w = col.saturating_sub(2 * gutter);
+        let aside = |text: String, style: Style| {
+            Line::from(vec![
+                Span::raw(format!("{pad}{}", " ".repeat(gutter))),
+                Span::styled(text, style),
+            ])
+        };
+        let Some(agent) = c.agent() else {
+            let rows = wrap(
+                "No agent selected. Choose one in the agents pane, or J/K.",
+                text_w,
+            )
+            .into_iter()
+            .map(|r| aside(r, DIM))
+            .collect();
+            return (rows, Vec::new(), Vec::new(), Vec::new());
+        };
+        if self.messages.is_empty() {
+            let row = aside(
+                fit(&format!("Nothing between you and {agent} yet."), text_w),
+                DIM,
+            );
+            return (vec![row], Vec::new(), Vec::new(), Vec::new());
+        }
+        let open: Vec<MessageId> = c
+            .status()
+            .map(|s| s.blocked.iter().filter_map(|id| id.parse().ok()).collect())
+            .unwrap_or_default();
+        let untaken = untaken(c);
+        let mut rows = Vec::new();
+        let mut spans = Vec::new();
+        let mut links = Vec::new();
+        let mut cuts = Vec::new();
+        // Where a message's text starts: past the margin and the bar.
+        let text_at = off + gutter;
+        let mut shown_day = None;
+        let mut above = None;
+        for m in &self.messages {
+            let when = local_time(m.at);
+            // Compare full local dates, even though the displayed label doesn't show the year.
+            if let Some(date) = when
+                .as_ref()
+                .map(|t| t.date())
+                .filter(|d| Some(*d) != shown_day)
+            {
+                if !rows.is_empty() {
+                    rows.push(Line::raw(""));
+                }
+                let label = format!(" {} ", date.strftime("%a %-d %b"));
+                let fill = col.saturating_sub(width(&label));
+                let rule = format!(
+                    "{}{label}{}",
+                    "─".repeat(fill / 2),
+                    "─".repeat(fill - fill / 2)
+                );
+                rows.push(Line::styled(format!("{pad}{}", fit(&rule, col)), DIM));
+                shown_day = Some(date);
+            }
+            // This gap also gives the selection an edge above the first message, even without a date rule.
+            cuts.push(Cut {
+                row: rows.len(),
+                from: 0,
+                to: 0,
+                join: Join::Line,
+            });
+            rows.push(Line::raw(""));
+            let first = rows.len();
+            let time = when.map_or_else(|| "--:--".into(), |t| t.strftime("%H:%M").to_string());
+            if m.notice {
+                // Nobody said it: one row, with its time and no bar.
+                let text = fit(&format!("{time}  {}", m.body), text_w);
+                cuts.push(Cut {
+                    row: rows.len(),
+                    from: text_at,
+                    to: text_at + width(&text),
+                    join: Join::Line,
+                });
+                rows.push(aside(text, DIM.add_modifier(Modifier::ITALIC)));
+                spans.push((first, rows.len()));
+                continue;
+            }
+            let from_agent =
+                matches!(&m.from, Address::Agent(id) if id == agent) && m.firing.is_none();
+            let colour = match (&m.firing, from_agent) {
+                (Some(_), _) => YELLOW,
+                (None, true) => GREEN,
+                (None, false) => BLUE,
+            };
+            let narrow_pick = self.picked == Some(m.id) && off == 0;
+            let bar = if gutter == 0 {
+                ""
+            } else if narrow_pick {
+                "█"
+            } else {
+                "▎"
+            };
+            let lead = || {
+                vec![
+                    Span::raw(pad.clone()),
+                    Span::styled(bar, colour),
+                    Span::raw(if gutter == 2 { " " } else { "" }),
+                ]
+            };
+            // The line this answers, unless that is the message right above (notices aside).
+            if let Some(id) = m.reply_to.filter(|r| Some(*r) != above) {
+                let quote = self.message_index(id).map_or_else(
+                    || format!("╭ re {id}"),
+                    |i| format!("╭ {}", preview(&self.messages[i])),
+                );
+                let mut row = lead();
+                row.push(Span::styled(fit(&quote, text_w), DIM));
+                rows.push(Line::from(row));
+            }
+            above = Some(m.id);
+
+            // The header: who, when, what is true of the message, and its id at the right.
+            let (flag, flag_style) = if m.blocker && from_agent {
+                if open.contains(&m.id) {
+                    ("  asks you, waiting", RED)
+                } else {
+                    ("  asked you", DIM)
+                }
+            } else if !from_agent && untaken.contains(&m.id) {
+                if m.edits.is_some() {
+                    ("  edited · not yet seen", DIM)
+                } else {
+                    ("  not yet seen", DIM)
+                }
+            } else if m.edits.is_some() {
+                ("  edited", DIM)
+            } else {
+                ("", DIM)
+            };
+            let mut head = lead();
+            let mut used = 0;
+            let mut named = 0;
+            let name_style = colour.patch(BOLD);
+            let name_style = if narrow_pick {
+                name_style.add_modifier(Modifier::REVERSED)
+            } else {
+                name_style
+            };
+            for (n, (text, style)) in [
+                (sender(m), name_style),
+                (format!("  {time}"), DIM),
+                (flag.into(), flag_style),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let text = fit(&text, text_w.saturating_sub(used));
+                used += width(&text);
+                // The name and the time are text to copy; the flag after them is not.
+                if n < 2 {
+                    named = used;
+                }
+                head.push(Span::styled(text, style));
+            }
+            cuts.push(Cut {
+                row: rows.len(),
+                from: text_at,
+                to: text_at + named,
+                join: Join::Line,
+            });
+            let id = m.id.to_string();
+            if width_ >= IDS_FROM && used + 2 + width(&id) <= text_w {
+                head.push(Span::raw(" ".repeat(text_w - used - width(&id))));
+                head.push(Span::styled(id, DIM));
+            }
+            rows.push(Line::from(head));
+            let (text, found, kept) = markdown::rows_cut(&m.body, text_w);
+            links.extend(found.into_iter().map(|link| Link {
+                row: rows.len() + link.row,
+                // Past the margin and the bar.
+                col: off + gutter + link.col,
+                ..link
+            }));
+            for (row, kept) in text.into_iter().zip(kept) {
+                if let Some((skip, join)) = kept {
+                    let wide: usize = row.iter().map(|span| width(&span.content)).sum();
+                    cuts.push(Cut {
+                        row: rows.len(),
+                        from: text_at + skip.min(wide),
+                        to: text_at + wide,
+                        join,
+                    });
+                }
+                let mut line = lead();
+                line.extend(row);
+                rows.push(Line::from(line));
+            }
+            // The pictures that went with it, one to a row.
+            for image in &m.images {
+                let words = picture::words(image.number, &image.media_type, image.bytes);
+                let mut line = lead();
+                line.push(Span::styled(fit(&format!("▸ {words}"), text_w), DIM));
+                rows.push(Line::from(line));
+            }
+            spans.push((first, rows.len()));
+        }
+        // Reuse gap rows and margin columns for the outline; no message moves when it is highlighted.
+        if let Some((first, last)) = self
+            .outlined(width_)
+            .and_then(|id| self.message_index(id))
+            .map(|i| spans[i])
+        {
+            rows[first - 1] = selection_edge(off, col, '╭', '╮');
+            for row in &mut rows[first..last] {
+                let used = row
+                    .spans
+                    .iter()
+                    .map(|span| width(&span.content))
+                    .sum::<usize>();
+                row.spans[0] = Span::raw(format!("{}│", " ".repeat(off - 1)));
+                row.spans.push(Span::raw(format!(
+                    "{}│",
+                    " ".repeat((off + col).saturating_sub(used))
+                )));
+            }
+            if let Some(row) = rows.get_mut(last) {
+                *row = selection_edge(off, col, '╰', '╯');
+            }
+        }
+        (rows, spans, links, cuts)
+    }
+
+    fn message_index(&self, id: MessageId) -> Option<usize> {
+        self.messages.binary_search_by_key(&id, |m| m.id).ok()
+    }
+
+    /// Writing or dictating: the wrapped draft and a green border, with a cursor only when writing.
+    /// Inactive: a dim preview or hint.
+    fn input(
+        &self,
+        c: &Common,
+        width_: usize,
+        max: usize,
+    ) -> (Vec<Line<'static>>, Option<Position>) {
+        let (off, col) = column(width_);
+        let pad = " ".repeat(off);
+        let boxed = col >= 5;
+        let inner = if boxed { col - 4 } else { col };
+        let agent = c.agent().unwrap_or("nobody");
+        let draft = self.drafts.get(agent).map(String::as_str).unwrap_or("");
+        let writing = c.mode == Mode::Insert;
+        let dictating = matches!(c.mode, Mode::Dictate { .. })
+            && self.speech.as_ref().is_some_and(|s| s.agent == agent);
+        let (border, text_style) = if writing || dictating {
+            (GREEN, Style::new())
+        } else {
+            (DIM, DIM)
+        };
+        let max = max.max(1);
+        let one = |text: &str| vec![Span::styled(fit(text, inner), text_style)];
+        let (texts, caret) = if writing && inner > 0 && self.editor.on {
+            let (rows, at) = self.vim_rows(draft, inner, max);
+            (rows, Some(at))
+        } else if writing || dictating {
+            let mut rows = wrap(draft, inner);
+            // A full last row has no cell for the cursor; give it the next row when writing.
+            if writing && inner > 0 && rows.last().is_some_and(|row| width(row) >= inner) {
+                rows.push(String::new());
+            }
+            let skip = rows.len().saturating_sub(max);
+            let rows: Vec<_> = rows.into_iter().skip(skip).map(|text| one(&text)).collect();
+            let caret = writing
+                .then(|| rows.last().map(|last| (last[0].width(), rows.len() - 1)))
+                .flatten();
+            (rows, caret)
+        } else {
+            let hint = match draft.trim() {
+                "" => format!("i to write to {agent}"),
+                kept => kept.replace('\n', " ⏎ "),
+            };
+            (vec![one(&hint)], None)
+        };
+        let cursor = caret.filter(|_| inner > 0).map(|(x, y)| {
+            let x = if boxed {
+                off + 2 + x.min(inner)
+            } else {
+                x.min(inner - 1)
+            };
+            Position::new(x as u16, (y + usize::from(boxed)) as u16)
+        });
+        if !boxed {
+            return (texts.into_iter().map(Line::from).collect(), cursor);
+        }
+        let edge = |left: char, right: char| {
+            Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled(
+                    format!("{left}{}{right}", "─".repeat(col.saturating_sub(2))),
+                    border,
+                ),
+            ])
+        };
+        let answered = self
+            .picked
+            .filter(|_| writing && col >= 16)
+            .and_then(|id| self.message_index(id));
+        let top = if let Some(i) = answered {
+            let label = match self.editing(c) {
+                Some(id) => format!("editing {id}"),
+                None => format!("reply to {}", preview(&self.messages[i])),
+            };
+            let label = fit(&label, col - 6);
+            let fill = col - 5 - width(&label);
+            Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled("╭─ ", border),
+                Span::raw(label),
+                Span::styled(format!(" {}╮", "─".repeat(fill)), border),
+            ])
+        } else {
+            edge('╭', '╮')
+        };
+        let mut rows = vec![top];
+        for text in texts {
+            let used = text.iter().map(|span| width(&span.content)).sum::<usize>();
+            let mut spans = vec![Span::raw(pad.clone()), Span::styled("│ ", border)];
+            spans.extend(text);
+            let fill = " ".repeat(inner.saturating_sub(used));
+            spans.push(Span::styled(format!("{fill} │"), border));
+            rows.push(Line::from(spans));
+        }
+        let attached = self.attached(agent, draft);
+        if attached.is_empty() || col < 16 {
+            rows.push(edge('╰', '╯'));
+        } else {
+            // All of them where they fit, else how many.
+            let all = attached.join(" · ");
+            let label = if width(&all) <= col - 6 {
+                all
+            } else {
+                format!("{} pictures", attached.len())
+            };
+            let label = fit(&label, col - 6);
+            let fill = col - 5 - width(&label);
+            rows.push(Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled("╰─ ", border),
+                Span::styled(label, text_style),
+                Span::styled(format!(" {}╯", "─".repeat(fill)), border),
+            ]));
+        }
+        (rows, cursor)
+    }
+
+    /// Wrap Vim's buffer while retaining the source byte offsets needed for its cursor and selection.
+    fn vim_rows(
+        &self,
+        draft: &str,
+        inner: usize,
+        max: usize,
+    ) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
+        let lines: Vec<_> = draft.split('\n').collect();
+        let known = self.editor.holds(draft);
+        let (line, byte) = if known {
+            self.editor.at
+        } else {
+            (lines.len() - 1, lines.last().map_or(0, |l| l.len()))
+        };
+        let mut wrapped = Vec::new();
+        let mut caret = (0, 0);
+        for (i, text) in lines.iter().enumerate() {
+            let mut ranges = wrap_ranges(text, inner);
+            if i == line {
+                let mut byte = byte.min(text.len());
+                while !text.is_char_boundary(byte) {
+                    byte -= 1;
+                }
+                let row = ranges
+                    .partition_point(|&(from, _)| from <= byte)
+                    .saturating_sub(1);
+                let (from, to) = ranges[row];
+                let before: String = text[from..byte.min(to)].chars().map(shown).collect();
+                let x = Span::raw(before).width();
+                if x >= inner && byte == text.len() && self.editor.writing() {
+                    caret = (0, wrapped.len() + ranges.len());
+                    ranges.push((byte, byte));
+                } else {
+                    caret = (x, wrapped.len() + row);
+                }
+            }
+            wrapped.extend(ranges.into_iter().map(|(from, to)| (i, from, to)));
+        }
+        let top = self.box_top.get().clamp(
+            (caret.1 + 1).saturating_sub(max),
+            caret.1.min(wrapped.len().saturating_sub(max)),
+        );
+        self.box_top.set(top);
+        let reversed = Style::new().add_modifier(Modifier::REVERSED);
+        let rows = wrapped
+            .into_iter()
+            .skip(top)
+            .take(max)
+            .map(|(line, from, to)| {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for (offset, ch) in lines[line][from..to].char_indices() {
+                    let style = if known && self.editor.selected(line, from + offset) {
+                        reversed
+                    } else {
+                        Style::new()
+                    };
+                    let ch = shown(ch);
+                    let ch = if width(ch.encode_utf8(&mut [0; 4])) > inner {
+                        '…'
+                    } else {
+                        ch
+                    };
+                    match spans.last_mut() {
+                        Some(span) if span.style == style => span.content.to_mut().push(ch),
+                        _ => spans.push(Span::styled(ch.to_string(), style)),
+                    }
+                }
+                spans
+            })
+            .collect();
+        (rows, (caret.0, caret.1 - top))
+    }
+}
+
+fn column(width: usize) -> (usize, usize) {
+    let pad = margin(width);
+    (pad, width - 2 * pad)
+}
+
+fn selection_edge(off: usize, col: usize, left: char, right: char) -> Line<'static> {
+    Line::raw(format!(
+        "{}{left}{}{right}",
+        " ".repeat(off - 1),
+        "─".repeat(col)
+    ))
+}
+
+/// A one-line preview for replies: sender, time, and the first visible bit of text.
+fn preview(m: &Message) -> String {
+    format!(
+        "{} {}  {}",
+        sender(m),
+        clock(m.at),
+        markdown::preview(&m.body)
+    )
+}
+
+/// Who a message is shown as from. A firing is not a message from whoever set it: it is named as the schedule's.
+fn sender(m: &Message) -> String {
+    match &m.firing {
+        Some(f) => format!("schedule {} (set by {})", f.schedule, m.from),
+        None => m.from.to_string(),
+    }
+}
+
+/// Reply to the explicit target, or when not holding, to the oldest open question. A reply to a blocker already
+/// has urgency in the daemon; `blocker` adds urgency to other sends on Enter, not on Alt-Enter.
+/// His messages that the agent shown has not taken in yet.
+fn untaken(c: &Common) -> Vec<MessageId> {
+    let status = c.status();
+    status.map_or_else(Vec::new, |s| {
+        s.untaken.iter().filter_map(|id| id.parse().ok()).collect()
+    })
+}
+
+fn send_params(
+    c: &Common,
+    agent: &str,
+    body: String,
+    hold: bool,
+    picked: Option<MessageId>,
+) -> SendParams {
+    let blocked = c.status().map_or(&[][..], |s| s.blocked.as_slice());
+    let reply_to = picked
+        .map(|id| id.to_string())
+        .or_else(|| (!hold).then(|| blocked.first().cloned()).flatten());
+    let answers_blocker = reply_to.as_ref().is_some_and(|id| blocked.contains(id));
+    SendParams {
+        as_: None,
+        sent_at: None,
+        edits: None,
+        to: reply_to.is_none().then(|| agent.to_owned()),
+        blocker: !hold && !answers_blocker,
+        reply_to,
+        body,
+        wait: false,
+        images: Vec::new(),
+    }
+}
+
+/// The rows above the input: blocked, held or working.
+fn indicator(c: &Common, width_: usize, now: u64, replying: bool) -> Vec<Line<'static>> {
+    let Some(a) = c.status() else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if let Some(open) = a.blocked.first() {
+        let hint = if replying { "" } else { ": Enter answers" };
+        rows.push(Line::styled(
+            fit(&format!("● {} asks you ({open}){hint}", a.id), width_),
+            RED,
+        ));
+    }
+    if let Some(hold) = &a.hold {
+        let left = countdown(hold.until.saturating_sub(now));
+        let next = match hold.kept {
+            0 => "next message goes first".to_owned(),
+            kept => format!("{} it kept run first", super::messages(kept)),
+        };
+        rows.push(Line::styled(
+            fit(&format!("held for {} {left}: {next}", hold.by), width_),
+            YELLOW,
+        ));
+    }
+    if let Some(w) = working(a, now) {
+        rows.push(Line::from(vec![
+            Span::styled("◐ working ", YELLOW),
+            Span::styled(fit(&w, width_.saturating_sub(10)), DIM),
+        ]));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::app::{App, Kind, Part};
+    use crate::chat::fixtures::{alt, app, key, message, status, text, working};
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    fn talk(a: &App) -> &Talk {
+        let Part::Talk(t) = &a.part else {
+            panic!("not a talk part")
+        };
+        t
+    }
+
+    fn talk_mut(a: &mut App) -> &mut Talk {
+        let Part::Talk(t) = &mut a.part else {
+            panic!("not a talk part")
+        };
+        t
+    }
+
+    #[test]
+    fn drafts_are_kept_per_agent() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        for c in "hello".chars() {
+            a.key(key(KeyCode::Char(c)));
+        }
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        a.key(key(KeyCode::Char('x')));
+        a.common.focus = Some("chief".into());
+        a.switched();
+        assert_eq!(
+            talk(&a).drafts.get("chief").map(String::as_str),
+            Some("hello")
+        );
+        assert_eq!(
+            talk(&a).drafts.get("reviewer").map(String::as_str),
+            Some("x")
+        );
+        // Back on an agent, its draft shows even before writing again.
+        a.key(key(KeyCode::Esc));
+        // The box's one row of text, without its border.
+        let input = |a: &App| {
+            let row = text(&talk(a).input(&a.common, 30, 3).0[1]);
+            row.trim().trim_matches('│').trim().to_owned()
+        };
+        assert_eq!(input(&a), "hello");
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        assert_eq!(input(&a), "x");
+        talk_mut(&mut a).drafts.clear();
+        assert_eq!(input(&a), "i to write to reviewer");
+    }
+
+    #[test]
+    fn enter_sends_urgent_without_waiting_and_alt_enter_holds() {
+        let mut a = app(Kind::Talk);
+        a.common.focus = Some("reviewer".into());
+        a.key(key(KeyCode::Char('i')));
+        a.key(key(KeyCode::Char('x')));
+        let Ok::<[Effect; 1], _>([Effect::Send(agent, p)]) = a.key(key(KeyCode::Enter)).try_into()
+        else {
+            panic!()
+        };
+        assert_eq!(agent, "reviewer");
+        assert_eq!(
+            (p.to.as_deref(), p.blocker, p.wait, p.reply_to),
+            (Some("reviewer"), true, false, None)
+        );
+        assert_eq!(draft(&a, "reviewer"), "x");
+        a.update(Update::Sent(agent, Ok("m1 sent to reviewer".into())));
+        assert_eq!(draft(&a, "reviewer"), "");
+        a.key(key(KeyCode::Char('y')));
+        let Ok::<[Effect; 1], _>([Effect::Send(agent, p)]) = a.key(alt(KeyCode::Enter)).try_into()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (p.to.as_deref(), p.blocker, p.wait),
+            (Some("reviewer"), false, false)
+        );
+        a.update(Update::Sent(agent, Ok("m2 sent to reviewer".into())));
+        // Nothing to send: nothing happens.
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn backslash_enter_continues_the_draft_until_plain_enter_sends_it() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        a.paste("first");
+        let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        assert!(a.key(ctrl_j).is_empty());
+        for _ in 0..2 {
+            a.key(key(KeyCode::Char('\\')));
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            assert_eq!(a.common.mode, Mode::Insert);
+        }
+        a.paste("last");
+        let (input, cursor) = talk(&a).input(&a.common, 80, INPUT_ROWS);
+        assert_eq!(input.len(), 5); // two borders and three draft rows
+        assert!(text(&input[1]).contains("first") && text(&input[3]).contains("last"));
+        assert_eq!(cursor, Some(Position::new(8, 3)));
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = sent.as_slice() else {
+            panic!("expected a single multipart draft")
+        };
+        assert_eq!(p.body, "first\n\nlast");
+    }
+
+    #[test]
+    fn the_cursor_wraps_to_a_blank_row_if_the_draft_fills_its_last_row() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        a.paste("a界b界");
+        let (rows, cursor) = talk(&a).input(&a.common, 10, 3);
+        assert_eq!(text(&rows[1]), "│ a界b界 │");
+        assert_eq!(text(&rows[2]), "│        │");
+        assert_eq!(cursor, Some(Position::new(2, 2)));
+    }
+
+    #[test]
+    fn modified_enter_retains_its_old_send_behavior_even_after_backslash() {
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::SHIFT] {
+            let mut a = app(Kind::Talk);
+            a.key(key(KeyCode::Char('i')));
+            a.paste("keep this slash\\");
+            let sent = a.key(KeyEvent::new(KeyCode::Enter, modifiers));
+            let [Effect::Send(_, p)] = sent.as_slice() else {
+                panic!("expected a send")
+            };
+            assert_eq!(p.body, "keep this slash\\");
+            assert_eq!(p.blocker, modifiers != KeyModifiers::ALT);
+        }
+    }
+
+    fn vim_app() -> Option<App> {
+        nvim::available().then(|| crate::chat::fixtures::app_with_vim(Kind::Talk))
+    }
+
+    fn type_text(a: &mut App, text: &str) {
+        for c in text.chars() {
+            a.key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn a_missing_nvim_leaves_the_original_composer_and_keys() {
+        let mut a = app(Kind::Talk);
+        let dir = tempfile::tempdir().unwrap();
+        *talk_mut(&mut a).editor = Editor::with_program(dir.path().join("missing"));
+        a.update(Update::Message(
+            "chief".into(),
+            message("m1", "chief", "@me", "first"),
+        ));
+        on_screen(&mut a, 25);
+        type_text(&mut a, "j");
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+
+        type_text(&mut a, "ihello 0dd");
+        a.key(key(KeyCode::Backspace));
+        let (rows, cursor) = talk(&a).input(&a.common, 20, 3);
+        assert_eq!(text(&rows[1]), "│ hello 0d         │");
+        assert_eq!(cursor, Some(Position::new(10, 1)));
+        assert_eq!(a.cursor_bar(), None);
+        assert!(text(&a.footer(200).0).ends_with("new line · Esc"));
+        assert!(a.common.said.is_none(), "fallback should be silent");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).input(&a.common, 20, 3).1, None);
+
+        type_text(&mut a, "i");
+        a.paste(" pasted");
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = sent.as_slice() else {
+            panic!("expected one message")
+        };
+        assert_eq!(p.body, "hello 0d pasted");
+    }
+
+    #[test]
+    fn vim_boundary_keeps_replies_and_returns_the_keys_to_chat() {
+        let Some(mut a) = vim_app() else { return };
+        for (id, body) in [("m1", "first"), ("m2", "second")] {
+            a.update(Update::Message(
+                "chief".into(),
+                message(id, "chief", "@me", body),
+            ));
+        }
+        assert!(!talk(&a).editor.on, "nvim must start lazily");
+        on_screen(&mut a, 25);
+        type_text(&mut a, "krhelo world");
+        assert_eq!(a.vim_mode(), Some("i"));
+        assert_eq!(a.cursor_bar(), Some(true));
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.vim_mode(), Some("n"));
+        assert_eq!(a.cursor_bar(), Some(false));
+        assert!(text(&a.footer(200).0).starts_with("NORMAL"));
+        assert!(text(&a.footer(200).0).contains("Enter replies to m2"));
+        type_text(&mut a, "0foslo");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(talk(&a).drafts["chief"], "hello world");
+        type_text(&mut a, "k");
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        type_text(&mut a, "k");
+        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        type_text(&mut a, "jj");
+        assert_eq!(a.vim_mode(), Some("n"));
+        assert_eq!(talk(&a).picked(), None);
+        type_text(&mut a, "d");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.vim_mode(), Some("n"));
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.common.mode, Mode::Normal);
+        type_text(&mut a, "j:");
+        assert_eq!(a.common.mode, Mode::Command(String::new()));
+    }
+
+    #[test]
+    fn vim_cursor_and_selection_follow_wrapped_rows_and_focus() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "ione two three four five six seven");
+        let (rows, cursor) = talk(&a).input(&a.common, 20, 8);
+        assert_eq!(
+            rows[1..4].iter().map(text).collect::<Vec<_>>(),
+            [
+                "│ one two three    │",
+                "│ four five six    │",
+                "│ seven            │"
+            ]
+        );
+        assert_eq!(cursor, Some(Position::new(7, 3)));
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "0");
+        let (_, cursor) = talk(&a).input(&a.common, 20, 2);
+        assert_eq!(cursor, Some(Position::new(2, 1)));
+        type_text(&mut a, "$vb");
+        let (rows, cursor) = talk(&a).input(&a.common, 20, 2);
+        let selected = rows[2]
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert_eq!(selected, "seven");
+        assert_eq!(cursor, Some(Position::new(2, 2)));
+        assert!(text(&a.footer(60).0).starts_with("VISUAL"));
+        a.common.terminal_focused = false;
+        assert_eq!(a.cursor_bar(), None);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 20)).unwrap();
+        term.draw(|f| crate::chat::app::draw(&mut a, f)).unwrap();
+        term.backend_mut().assert_cursor_position(Position::ORIGIN);
+    }
+
+    #[test]
+    fn vim_multiline_send_and_agent_switch_do_not_reuse_undo_history() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "ione two\\");
+        assert!(a
+            .key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .is_empty());
+        assert_eq!(talk(&a).drafts["chief"], "one two\\");
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        type_text(&mut a, "three");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "gg0wi\\");
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        a.paste("2\n");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "v");
+        assert_eq!(a.vim_mode(), Some("v"));
+        let sent = a.key(alt(KeyCode::Enter));
+        let [Effect::Send(agent, p)] = sent.as_slice() else {
+            panic!("expected one held message")
+        };
+        assert_eq!(p.body, "one \n2\ntwo\nthree");
+        assert!(!p.blocker);
+        a.update(Update::Sent(agent.clone(), Ok("m1 sent to chief".into())));
+        assert_eq!(a.vim_mode(), Some("n"));
+
+        type_text(&mut a, "inext");
+        a.key(key(KeyCode::Esc));
+        talk_mut(&mut a)
+            .drafts
+            .insert("reviewer".into(), "next".into());
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        type_text(&mut a, "u");
+        assert_eq!(
+            talk(&a).drafts["reviewer"],
+            "next",
+            "identical text must not share undo"
+        );
+        assert_eq!(talk(&a).drafts["chief"], "next");
+    }
+
+    #[test]
+    fn page_up_while_replying_does_not_snap_back_to_the_selected_message() {
+        let Some(mut a) = vim_app() else { return };
+        for n in 1..=20 {
+            a.update(Update::Message(
+                "chief".into(),
+                message(&format!("m{n}"), "chief", "@me", "message"),
+            ));
+        }
+        on_screen(&mut a, 20);
+        type_text(&mut a, "kr");
+        on_screen(&mut a, 20);
+        let initial = talk(&a).scroll;
+        a.key(key(KeyCode::PageUp));
+        on_screen(&mut a, 20);
+        assert!(talk(&a).scroll > initial);
+        assert_eq!(talk(&a).picked(), "m20".parse().ok());
+        assert_eq!(a.vim_mode(), Some("i"));
+    }
+
+    #[test]
+    fn enter_answers_the_oldest_open_blocker() {
+        let mut a = app(Kind::Talk);
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.blocked = vec!["m31".into(), "m40".into()];
+        }
+        let p = send_params(&a.common, "chief", "yes".into(), false, None);
+        assert_eq!(
+            (p.to, p.reply_to.as_deref(), p.blocker),
+            (None, Some("m31"), false)
+        );
+        let p = send_params(&a.common, "chief", "unrelated".into(), true, None);
+        assert_eq!((p.to.as_deref(), p.reply_to), (Some("chief"), None));
+    }
+
+    #[test]
+    fn selecting_and_replying_uses_the_existing_gaps_and_keeps_the_draft() {
+        let mut a = app(Kind::Talk);
+        let mut notice = message("m3", "chief", "@me", "chief was interrupted");
+        notice.notice = true;
+        for m in [
+            message("m1", "@me", "chief", "first"),
+            message("m2", "chief", "@me", "**second**\nits next line"),
+            notice,
+            message("m4", "chief", "@me", "fourth"),
+        ] {
+            a.update(Update::Message("chief".into(), m));
+        }
+        let rows = |a: &App, w| {
+            talk(a)
+                .body(&a.common, w)
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>()
+        };
+        let picked = |a: &App| talk(a).picked().map(|id| id.to_string());
+        let press = |a: &mut App, ch| a.key(key(KeyCode::Char(ch)));
+        press(&mut a, 'r');
+        assert_eq!(a.common.mode, Mode::Normal);
+        on_screen(&mut a, 25);
+        let unpicked = rows(&a, 60);
+        press(&mut a, 'k');
+        assert_eq!(picked(&a).as_deref(), Some("m4"));
+        assert!(text(&talk(&a).gap(60)).ends_with('╯'));
+        press(&mut a, 'k');
+        assert_eq!(picked(&a).as_deref(), Some("m2"));
+        let body = rows(&a, 60);
+        let i = body.iter().position(|row| row.contains("m2")).unwrap();
+        assert_eq!(unpicked.len(), body.len());
+        assert!(body[i - 1].starts_with(" ╭─") && body[i + 3].ends_with('╯'));
+        assert!(body[i..i + 3]
+            .iter()
+            .all(|r| r.starts_with(" │▎ ") && r.ends_with('│') && width(r) == 59));
+        assert!(rows(&a, 20).iter().any(|r| r.starts_with("█ chief")));
+        press(&mut a, 'j');
+        assert_eq!(picked(&a).as_deref(), Some("m4"));
+        press(&mut a, 'k');
+
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .blocked = vec!["m4".into()];
+        press(&mut a, 'r');
+        assert_eq!(a.common.mode, Mode::Insert);
+        let top = text(&talk(&a).input(&a.common, 60, 3).0[0]);
+        assert!(top.contains("reply to chief") && top.contains("second") && !top.contains('*'));
+        assert!(text(&a.footer(60).0).contains("Enter replies to m2"));
+        let (below, _) = talk(&a).below(&a.common, 60, 25, 0);
+        let status = text(&below[1][0]);
+        assert!(status.contains("asks you") && !status.contains("Enter answers"));
+        press(&mut a, 'x');
+        a.key(key(KeyCode::Esc));
+        assert_eq!(
+            (a.common.mode.clone(), picked(&a).as_deref()),
+            (Mode::Normal, Some("m2"))
+        );
+        press(&mut a, 'r');
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(agent, p)] = sent.as_slice() else {
+            panic!("expected a reply")
+        };
+        assert_eq!(
+            (
+                p.to.as_deref(),
+                p.reply_to.as_deref(),
+                p.blocker,
+                p.wait,
+                p.body.as_str()
+            ),
+            (None, Some("m2"), true, false, "x")
+        );
+        a.update(Update::Sent(agent.clone(), Err("not delivered".into())));
+        assert_eq!(picked(&a).as_deref(), Some("m2"));
+        assert_eq!(draft(&a, "chief"), "x");
+        assert_eq!(a.key(key(KeyCode::Enter)), sent);
+        a.update(Update::Sent(agent.clone(), Ok("m5 answers m2".into())));
+        assert_eq!(picked(&a), None);
+
+        a.key(key(KeyCode::Esc));
+        press(&mut a, 'k');
+        a.key(key(KeyCode::Esc));
+        assert_eq!(picked(&a), None);
+        press(&mut a, 'k');
+        press(&mut a, 'i');
+        assert_eq!((a.common.mode.clone(), picked(&a)), (Mode::Insert, None));
+    }
+
+    #[test]
+    fn held_replies_keep_the_target_and_open_questions_do_not_propagate_urgency() {
+        let mut a = app(Kind::Talk);
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .blocked = vec!["m4".into()];
+        let held = send_params(
+            &a.common,
+            "chief",
+            "on your next turn".into(),
+            true,
+            Some("m3".parse().unwrap()),
+        );
+        assert_eq!(
+            (held.to, held.reply_to.as_deref(), held.blocker, held.wait),
+            (None, Some("m3"), false, false)
+        );
+        let answer = send_params(
+            &a.common,
+            "chief",
+            "yes".into(),
+            false,
+            Some("m4".parse().unwrap()),
+        );
+        assert_eq!(
+            (
+                answer.to,
+                answer.reply_to.as_deref(),
+                answer.blocker,
+                answer.wait
+            ),
+            (None, Some("m4"), false, false)
+        );
+    }
+
+    #[test]
+    fn picking_starts_at_the_lowest_visible_message_and_reveals_tall_blocks_from_their_top() {
+        let mut a = app(Kind::Talk);
+        for (n, body) in [
+            (1, "first".into()),
+            (2, "tall\n".repeat(30)),
+            (3, "last".into()),
+        ] {
+            a.update(Update::Message(
+                "chief".into(),
+                message(&format!("m{n}"), "chief", "@me", &body),
+            ));
+        }
+        on_screen(&mut a, 15);
+        a.key(key(KeyCode::Up));
+        assert_eq!(talk(&a).scroll, 1);
+        assert_eq!(talk(&a).picked(), None);
+        a.key(key(KeyCode::Char('g')));
+        on_screen(&mut a, 15);
+        a.key(key(KeyCode::Char('j')));
+        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        let backend = ratatui::backend::TestBackend::new(60, 15);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| crate::chat::app::draw(&mut a, f)).unwrap();
+        assert_eq!(term.backend().buffer()[(1, 1)].symbol(), "╭");
+        assert_eq!(term.backend().buffer()[(1, 2)].symbol(), "│");
+        a.key(key(KeyCode::Char('G')));
+        assert_eq!((talk(&a).scroll, talk(&a).picked()), (0, None));
+        on_screen(&mut a, 15);
+        a.key(key(KeyCode::Char('k')));
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        // A number before the key repeats it: two up from the newest, then one more than there is.
+        a.key(key(KeyCode::Char('2')));
+        a.key(key(KeyCode::Char('k')));
+        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        a.key(key(KeyCode::Char('9')));
+        a.key(key(KeyCode::Char('j')));
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        assert_eq!(talk(&a).picked(), None);
+    }
+
+    /// Draws the part `rows` high and reads the frame's text under each link it reports, with the link's target.
+    fn links_on_screen(a: &mut App, rows: u16) -> Vec<(String, String)> {
+        let backend = ratatui::backend::TestBackend::new(60, rows);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::chat::app::draw(a, frame))
+            .unwrap();
+        let frame = terminal.backend().buffer();
+        a.links()
+            .iter()
+            .map(|link| {
+                let text = (link.col..link.col + link.width)
+                    .map(|x| frame[(x as u16, link.row as u16)].symbol())
+                    .collect();
+                (text, link.target.clone())
+            })
+            .collect()
+    }
+
+    /// Draws the part 60 columns wide and `rows` high, as the terminal would.
+    fn drawn(a: &mut App, rows: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let backend = ratatui::backend::TestBackend::new(60, rows);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::chat::app::draw(a, frame))
+            .unwrap();
+        terminal
+    }
+
+    /// The first cell of the frame's first row that holds `text`.
+    fn find(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, text: &str) -> (u16, u16) {
+        let frame = terminal.backend().buffer();
+        let wanted: Vec<char> = text.chars().collect();
+        for y in 0..frame.area.height {
+            let row: Vec<char> = (0..frame.area.width)
+                .map(|x| frame[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect();
+            if let Some(x) = row.windows(wanted.len()).position(|w| w == wanted) {
+                return (x as u16, y);
+            }
+        }
+        panic!("{text:?} is not on screen");
+    }
+
+    fn mouse(a: &mut App, kind: MouseEventKind, at: (u16, u16)) -> Vec<Effect> {
+        a.mouse(MouseEvent {
+            kind,
+            column: at.0,
+            row: at.1,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Presses at `from`, drags to `to`, draws, and lets go: what the part asks for.
+    fn drag(a: &mut App, rows: u16, from: (u16, u16), to: (u16, u16)) -> Vec<Effect> {
+        let left = MouseButton::Left;
+        assert_eq!(mouse(a, MouseEventKind::Down(left), from), []);
+        assert_eq!(mouse(a, MouseEventKind::Drag(left), to), []);
+        drawn(a, rows);
+        mouse(a, MouseEventKind::Up(left), to)
+    }
+
+    #[test]
+    fn a_drag_copies_the_text_alone_with_its_wraps_undone() {
+        let mut a = app(Kind::Talk);
+        let command = "cargo test --workspace --all-targets -- --nocapture --test-threads 1";
+        talk_mut(&mut a).messages = vec![
+            message(
+                "m1",
+                "chief",
+                "@me",
+                &format!(
+                    "Run **this** before you merge anything at all today:\n\n```\n{command}\n```\n\n- first the unit tests of the store and of the daemon\n- then the rest"
+                ),
+            ),
+            message("m2", "@me", "chief", "ok, will do"),
+        ];
+        let terminal = drawn(&mut a, 24);
+        // From the first word of the message to the end of the second message: everything between, less the
+        // bar, the padding and the ids, with each wrapped line whole again and the marks of markdown left out.
+        let from = find(&terminal, "Run");
+        let to = find(&terminal, "will do");
+        let copied = drag(&mut a, 24, from, (to.0 + 6, to.1));
+        let sender = format!("{}  ", super::sender(&talk(&a).messages[1]));
+        let Some(Effect::Copy(text)) = copied.first() else {
+            panic!("no copy: {copied:?}");
+        };
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("Run this before you merge anything at all today:")
+        );
+        assert_eq!(lines.next(), Some(""));
+        assert_eq!(lines.next(), Some(command));
+        assert_eq!(lines.next(), Some(""));
+        assert_eq!(
+            lines.next(),
+            Some("- first the unit tests of the store and of the daemon")
+        );
+        assert_eq!(lines.next(), Some("- then the rest"));
+        assert_eq!(lines.next(), Some(""));
+        assert!(lines.next().is_some_and(|head| head.starts_with(&sender)));
+        assert_eq!(lines.next(), Some("ok, will do"));
+        assert_eq!(lines.next(), None);
+
+        // The selection is lit until the next key, on the text's cells only: not on the bar beside them.
+        let terminal = drawn(&mut a, 24);
+        let lit = |x: u16, y: u16| {
+            terminal.backend().buffer()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        };
+        assert!(lit(from.0, from.1) && !lit(from.0 - 2, from.1));
+        a.key(key(KeyCode::Char('j')));
+        let terminal = drawn(&mut a, 24);
+        assert!(!terminal.backend().buffer()[(from.0, from.1)]
+            .modifier
+            .contains(Modifier::REVERSED));
+
+        // Part of one row; a click alone copies nothing; nor does a drag over the ids.
+        let at = find(&terminal, "will do");
+        let part = drag(&mut a, 24, at, (at.0 + 3, at.1));
+        assert_eq!(part, [Effect::Copy("will".into())]);
+        let left = MouseButton::Left;
+        mouse(&mut a, MouseEventKind::Down(left), at);
+        assert_eq!(mouse(&mut a, MouseEventKind::Up(left), at), []);
+        let id = find(&terminal, "m2");
+        assert_eq!(drag(&mut a, 24, id, (id.0 + 1, id.1)), []);
+    }
+
+    fn click(a: &mut App, at: (u16, u16)) {
+        assert_eq!(mouse(a, MouseEventKind::Down(MouseButton::Left), at), []);
+        assert_eq!(mouse(a, MouseEventKind::Up(MouseButton::Left), at), []);
+    }
+
+    #[test]
+    fn a_click_in_the_draft_starts_writing_and_a_message_click_leaves_its_text_kept() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![
+            message("m1", "chief", "@me", "first message"),
+            message("m2", "chief", "@me", "latest one"),
+        ];
+        let term = drawn(&mut a, 20);
+        let msg = find(&term, "latest one");
+        assert_eq!(
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), msg),
+            []
+        );
+        assert_eq!(talk(&a).picked(), None, "pick only on release");
+        assert_eq!(
+            mouse(&mut a, MouseEventKind::Up(MouseButton::Left), msg),
+            []
+        );
+        assert_eq!(talk(&a).picked(), Some("m2".parse().unwrap()));
+        let at = find(&drawn(&mut a, 20), "i to write to chief");
+        click(&mut a, at);
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(talk(&a).picked(), None, "a box click is i, not reply");
+        a.paste("kept draft");
+        let term = drawn(&mut a, 20);
+        click(&mut a, find(&term, "kept draft"));
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(draft(&a, "chief"), "kept draft");
+        a.common.said = Some(Ok("old footer notice".into()));
+        click(&mut a, find(&term, "first message"));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).picked(), Some("m1".parse().unwrap()));
+        assert_eq!(draft(&a, "chief"), "kept draft");
+        assert_eq!(a.common.said, None);
+        assert_eq!(
+            a.key(key(KeyCode::Char('y'))),
+            [Effect::Copy("first message".into())]
+        );
+        a.key(key(KeyCode::Char('r')));
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(talk(&a).picked(), Some("m1".parse().unwrap()));
+        assert!(talk(&a).follow_reply);
+    }
+
+    #[test]
+    fn clicking_the_visible_tail_of_a_tall_message_reveals_its_top() {
+        let mut a = app(Kind::Talk);
+        let body = (0..35)
+            .map(|i| format!("long line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        talk_mut(&mut a).messages = vec![
+            message("m1", "chief", "@me", &body),
+            message("m2", "chief", "@me", "latest one"),
+        ];
+        let tail = find(&drawn(&mut a, 14), "long line 34");
+        click(&mut a, tail);
+        assert_eq!(talk(&a).picked(), Some("m1".parse().unwrap()));
+        assert!(talk(&a).scroll == 0);
+        let term = drawn(&mut a, 14);
+        find(&term, "long line 00");
+        assert!(talk(&a).scroll > 0);
+    }
+
+    #[test]
+    fn clicks_on_the_picked_outline_include_its_top_and_its_bottom_in_the_reserved_gap() {
+        for edge in ['╭', '╰'] {
+            let mut a = app(Kind::Talk);
+            talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "latest")];
+            drawn(&mut a, 20);
+            pick_message(&mut a, "m1");
+            a.key(key(KeyCode::Char('r')));
+            let term = drawn(&mut a, 20);
+            // The picked message's outline comes before the composer (which uses the same corner glyphs).
+            let at = find(&term, &edge.to_string());
+            click(&mut a, at);
+            assert_eq!(a.common.mode, Mode::Normal, "corner {edge}");
+            assert_eq!(talk(&a).picked(), Some("m1".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn non_message_clicks_clear_the_drag_highlight_but_not_the_pick() {
+        let mut a = app(Kind::Talk);
+        let mut notice = message("m2", "chief", "@me", "a timestamped notice");
+        notice.notice = true;
+        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "pick this"), notice];
+        let term = drawn(&mut a, 22);
+        let line = find(&term, "pick this");
+        click(&mut a, line);
+        let term = drawn(&mut a, 22);
+        let line = find(&term, "pick this");
+        let ns = find(&term, "a timestamped notice");
+        let day = (
+            2,
+            find(
+                &term,
+                &local_time(0)
+                    .unwrap()
+                    .date()
+                    .strftime("%a %-d %b")
+                    .to_string(),
+            )
+            .1,
+        );
+        let footer = find(&term, "NORMAL");
+        for at in [(2, 0), (2, 1), day, ns, footer] {
+            assert_eq!(
+                drag(&mut a, 22, line, (line.0 + 3, line.1)),
+                [Effect::Copy("pick".into())]
+            );
+            let lit = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+                term.backend().buffer()[line]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            };
+            assert!(lit(&drawn(&mut a, 22)));
+            click(&mut a, at);
+            assert!(!lit(&drawn(&mut a, 22)));
+            assert_eq!(talk(&a).picked(), Some("m1".parse().unwrap()));
+            assert_eq!(a.common.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn talk_clicks_require_a_plain_press_and_release_without_a_drag_in_a_clickable_mode() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "the target")];
+        let term = drawn(&mut a, 20);
+        let at = find(&term, "the target");
+        let box_at = find(&term, "i to write to chief");
+        let left = MouseButton::Left;
+        assert_eq!(mouse(&mut a, MouseEventKind::Up(left), at), []);
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+        ] {
+            for kind in [MouseEventKind::Down(left), MouseEventKind::Up(left)] {
+                assert_eq!(
+                    a.mouse(MouseEvent {
+                        kind,
+                        column: at.0,
+                        row: at.1,
+                        modifiers
+                    }),
+                    []
+                );
+            }
+            assert_eq!(talk(&a).picked(), None);
+        }
+        mouse(&mut a, MouseEventKind::Down(left), at);
+        mouse(&mut a, MouseEventKind::Drag(left), at);
+        assert_eq!(mouse(&mut a, MouseEventKind::Up(left), at), []);
+        assert_eq!(talk(&a).picked(), None);
+        mouse(&mut a, MouseEventKind::Down(left), at);
+        assert_eq!(mouse(&mut a, MouseEventKind::Up(left), box_at), []);
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).picked(), None);
+        for mode in [
+            Mode::Jump("ch".into()),
+            Mode::Command("status".into()),
+            Mode::Help,
+            Mode::Output,
+            Mode::Pick(vec![], 0),
+            Mode::Dictate {
+                id: 1,
+                recording: None,
+            },
+        ] {
+            a.common.mode = mode.clone();
+            drawn(&mut a, 20);
+            for coord in [at, box_at] {
+                click(&mut a, coord);
+                assert_eq!(talk(&a).picked(), None);
+                assert_eq!(a.common.mode, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn an_untaken_message_can_be_edited_after_a_click_but_the_edit_stays_tied_to_it() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![
+            message("m1", "chief", "@me", "earlier message"),
+            message("m2", "@me", "chief", "my own message"),
+        ];
+        a.common.agents[0].untaken.push("m2".into());
+        let term = drawn(&mut a, 20);
+        click(&mut a, find(&term, "my own message"));
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(talk(&a).editing(&a.common), Some("m2".parse().unwrap()));
+        let term = drawn(&mut a, 20);
+        click(&mut a, find(&term, "earlier message"));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).picked(), Some("m2".parse().unwrap()));
+        assert_eq!(talk(&a).editing(&a.common), Some("m2".parse().unwrap()));
+        assert_eq!(draft(&a, "chief"), "my own message");
+    }
+
+    #[test]
+    fn y_copies_the_picked_message_as_written_and_the_wheel_scrolls() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![
+            message(
+                "m1",
+                "chief",
+                "@me",
+                "Run **this**:\n\n```\ncargo test\n```",
+            ),
+            message("m2", "@me", "chief", "ok"),
+        ];
+        drawn(&mut a, 24);
+        assert_eq!(a.key(key(KeyCode::Char('y'))), []);
+        assert_eq!(
+            a.common.said,
+            Some(Err("j k pick a message, then y copies it".into()))
+        );
+        pick_message(&mut a, "m1");
+        assert_eq!(
+            a.key(key(KeyCode::Char('y'))),
+            [Effect::Copy("Run **this**:\n\n```\ncargo test\n```".into())]
+        );
+        mouse(&mut a, MouseEventKind::ScrollUp, (5, 5));
+        assert_eq!(talk(&a).scroll, 3);
+        mouse(&mut a, MouseEventKind::ScrollDown, (5, 5));
+        assert_eq!(talk(&a).scroll, 0);
+        // A turn of the wheel counts as the next key: a `d` that waited for its second key waits no longer.
+        assert_eq!(a.key(key(KeyCode::Char('d'))), []);
+        assert!(a.pending_d);
+        mouse(&mut a, MouseEventKind::ScrollUp, (5, 5));
+        assert!(!a.pending_d);
+        // The other parts leave the mouse to tmux.
+        let mut list = app(Kind::Agents);
+        assert_eq!(mouse(&mut list, MouseEventKind::ScrollUp, (5, 5)), []);
+    }
+
+    #[test]
+    fn links_are_reported_where_the_frame_shows_them() {
+        let mut a = app(Kind::Talk);
+        let address = "https://example.com/a-long-path/that-the-chat-has-to-wrap/numbers.html";
+        talk_mut(&mut a).messages = vec![
+            message(
+                "m1",
+                "chief",
+                "@me",
+                "The plan is in [the pull request](https://example.com/pull/12).",
+            ),
+            message("m2", "@me", "chief", &format!("> see {address} for more")),
+        ];
+        // The conversation is shorter than the pane and sits at its bottom.
+        let links = links_on_screen(&mut a, 30);
+        assert_eq!(
+            links[0],
+            (
+                "the pull request".into(),
+                "https://example.com/pull/12".into()
+            )
+        );
+        let wrapped: String = links[1..].iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(wrapped, address);
+        assert_eq!(links.len(), 3);
+        assert!(links[1..].iter().all(|(_, target)| target == address));
+        // The box round a picked message moves nothing.
+        a.key(key(KeyCode::Char('k')));
+        assert!(talk(&a).picked().is_some());
+        assert_eq!(links_on_screen(&mut a, 30), links);
+        a.key(key(KeyCode::Esc));
+        // A pane too short for all of it reports what it shows.
+        let fewer = links_on_screen(&mut a, 11);
+        assert!(!fewer.is_empty() && fewer.len() < links.len());
+        assert!(fewer.iter().all(|link| links.contains(link)));
+        // Nothing under an overlay is a link.
+        a.common.mode = Mode::Help;
+        assert_eq!(links_on_screen(&mut a, 30), []);
+    }
+
+    /// Draws the part once, `rows` high, as the terminal would.
+    fn on_screen(a: &mut App, rows: u16) {
+        let backend = ratatui::backend::TestBackend::new(60, rows);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::super::app::draw(a, frame))
+            .unwrap();
+    }
+
+    #[test]
+    fn seen_after_two_seconds_shown_and_not_while_hidden() {
+        let mut a = app(Kind::Talk);
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.unseen = 1;
+        }
+        a.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        on_screen(&mut a, 20);
+        assert!(a.tick(1_000).is_empty());
+        assert!(a.tick(2_999).is_empty());
+        assert_eq!(a.tick(3_000), [Effect::Seen("chief".into(), "m5".into())]);
+        assert!(a.tick(9_000).is_empty(), "sent once");
+
+        let mut hidden = app(Kind::Talk);
+        hidden.common.shown = false;
+        if let Some(s) = hidden.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.unseen = 1;
+        }
+        hidden.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        on_screen(&mut hidden, 20);
+        hidden.tick(0);
+        assert!(hidden.tick(10_000).is_empty());
+
+        // The agents part never marks anything.
+        let mut list = app(Kind::Agents);
+        list.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        list.tick(0);
+        assert!(list.tick(10_000).is_empty());
+    }
+
+    #[test]
+    fn seen_only_for_what_was_on_screen_and_again_after_a_failure() {
+        let unseen = |a: &mut App, n| {
+            if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+                s.unseen = n;
+            }
+        };
+        // Help over the conversation: nothing is shown, so nothing is seen; closed, the two seconds start.
+        let mut a = app(Kind::Talk);
+        unseen(&mut a, 1);
+        a.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        a.common.mode = Mode::Help;
+        on_screen(&mut a, 20);
+        a.tick(0);
+        assert!(a.tick(5_000).is_empty(), "covered by help");
+        a.common.mode = Mode::Normal;
+        on_screen(&mut a, 20);
+        assert!(a.tick(6_000).is_empty());
+        assert_eq!(a.tick(8_000), [Effect::Seen("chief".into(), "m5".into())]);
+        // atmd did not take it: asked again once shown two seconds more.
+        a.update(Update::NotSeen(
+            "chief".into(),
+            "m5".into(),
+            "atmd is not running".into(),
+        ));
+        assert_eq!(a.common.said, Some(Err("atmd is not running".into())));
+        assert!(a.tick(8_100).is_empty());
+        assert_eq!(a.tick(10_100), [Effect::Seen("chief".into(), "m5".into())]);
+
+        // Three unseen, two of them loaded (the conversation's backlog is its latest messages): the first was never
+        // on screen here, so none is marked.
+        let mut a = app(Kind::Talk);
+        unseen(&mut a, 3);
+        for (id, from) in [("m7", "chief"), ("m8", "@me"), ("m9", "chief")] {
+            let to = if from == "chief" { "@me" } else { "chief" };
+            a.update(Update::Message("chief".into(), message(id, from, to, "x")));
+        }
+        on_screen(&mut a, 20);
+        a.tick(0);
+        assert!(a.tick(9_000).is_empty(), "m6 or before was skipped");
+        // Once it holds them all (here: one fewer unseen), the newest is marked: it has been on screen throughout.
+        unseen(&mut a, 2);
+        assert_eq!(a.tick(9_100), [Effect::Seen("chief".into(), "m9".into())]);
+    }
+
+    #[test]
+    fn unseen_messages_above_a_newest_that_fills_the_pane_are_not_seen_until_scrolled_to() {
+        let mut a = app(Kind::Talk);
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.unseen = 2;
+        }
+        let long = vec!["line"; 40].join("\n");
+        for (id, body) in [("m1", "short"), ("m2", long.as_str())] {
+            a.update(Update::Message(
+                "chief".into(),
+                message(id, "chief", "@me", body),
+            ));
+        }
+        on_screen(&mut a, 12);
+        a.tick(0);
+        assert!(a.tick(5_000).is_empty(), "m1 was never on screen");
+        let scroll = |a: &mut App, to| {
+            talk_mut(a).scroll = to;
+            on_screen(a, 12);
+        };
+        // Scrolled up to it for a moment, then back down to the newest: m1 went by, unread.
+        scroll(&mut a, usize::MAX / 2);
+        a.tick(5_100);
+        scroll(&mut a, 0);
+        a.tick(5_200);
+        assert!(a.tick(7_200).is_empty(), "m1 was on screen for 100 ms");
+        // Up to it for two seconds, then down: both have been shown.
+        scroll(&mut a, usize::MAX / 2);
+        a.tick(7_300);
+        a.tick(9_300);
+        scroll(&mut a, 0);
+        a.tick(9_400);
+        assert_eq!(a.tick(11_400), [Effect::Seen("chief".into(), "m2".into())]);
+    }
+
+    #[test]
+    fn scrolled_to_the_top_of_a_full_page_it_asks_for_the_next() {
+        let mut a = app(Kind::Talk);
+        let number = |n: usize| format!("m{}", n + 1000);
+        for n in 0..PAGE {
+            a.update(Update::Message(
+                "chief".into(),
+                message(&number(n), "chief", "@me", "x"),
+            ));
+        }
+        assert!(a.streams().contains(&Stream::History("chief".into(), PAGE)));
+        on_screen(&mut a, 12);
+        assert_eq!(talk(&a).last(), PAGE, "not at the top");
+        talk_mut(&mut a).scroll = usize::MAX / 2;
+        on_screen(&mut a, 12);
+        assert!(a
+            .streams()
+            .contains(&Stream::History("chief".into(), 2 * PAGE)));
+        // The longer page keeps what is loaded, and the earlier messages go in their places.
+        a.update(Update::Reset(Stream::History("chief".into(), 2 * PAGE)));
+        a.update(Update::Message(
+            "chief".into(),
+            message("m900", "chief", "@me", "x"),
+        ));
+        a.update(Update::Message(
+            "chief".into(),
+            message(&number(0), "chief", "@me", "x"),
+        ));
+        let ids: Vec<String> = talk(&a).messages.iter().map(|m| m.id.to_string()).collect();
+        assert_eq!(ids.len(), PAGE + 1);
+        assert_eq!(&ids[..2], ["m900", "m1000"]);
+    }
+
+    #[test]
+    fn talk_draws_in_30_columns() {
+        let mut a = app(Kind::Talk);
+        let mut ask = message(
+            "m3",
+            "chief",
+            "@ada",
+            "Should the trace pane open by itself when an agent starts working?",
+        );
+        ask.blocker = true;
+        if let Part::Talk(t) = &mut a.part {
+            t.messages = vec![message("m1", "@ada", "chief", "look at PR 12"), ask];
+        }
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.blocked = vec!["m3".into()];
+            s.work = working(0, "waiting on @ada");
+        }
+        let mut all = talk(&a).body(&a.common, 30);
+        all.extend(indicator(&a.common, 30, 60_000, false));
+        all.extend(talk(&a).input(&a.common, 30, 3).0);
+        all.push(a.footer(30).0);
+        all.push(a.title(30));
+        for row in &all {
+            assert!(width(&text(row)) <= 30, "'{}'", text(row));
+        }
+        let joined: Vec<String> = all.iter().map(text).collect();
+        assert!(joined.iter().any(|r| r.contains("asks you")), "{joined:?}");
+        assert!(
+            joined.iter().any(|r| r.contains("◐ working 1m")),
+            "{joined:?}"
+        );
+    }
+
+    fn set_untaken(a: &mut App, ids: &[&str]) {
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.untaken = ids.iter().map(|id| id.to_string()).collect();
+        }
+    }
+
+    /// A talk part on chief with three of his messages and one of chief's; m2 and m4 are not yet taken.
+    fn with_untaken() -> App {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![
+            message("m1", "@ada", "chief", "look at PR 12"),
+            message("m2", "@ada", "chief", "and PR 13"),
+            message("m3", "chief", "@ada", "on it"),
+            message("m4", "@ada", "chief", "also the lints"),
+        ];
+        set_untaken(&mut a, &["m2", "m4"]);
+        on_screen(&mut a, 30);
+        a
+    }
+
+    fn pick_message(a: &mut App, id: &str) {
+        talk_mut(a).picked = id.parse().ok();
+    }
+
+    fn footer(a: &App) -> String {
+        text(&a.footer(100).0).trim_end().to_owned()
+    }
+
+    #[test]
+    fn e_puts_an_untaken_message_of_mine_in_the_box_and_enter_replaces_it() {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m2");
+        assert!(footer(&a).contains("· e edit ·"), "{}", footer(&a));
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(talk(&a).drafts["chief"], "and PR 13");
+        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert!(footer(&a).contains("Enter replaces m2"), "{}", footer(&a));
+        assert!(!footer(&a).contains("Alt-Enter"), "{}", footer(&a));
+        let (below, _) = talk(&a).below(&a.common, 60, 30, 0);
+        let title = below
+            .concat()
+            .iter()
+            .map(text)
+            .find(|row| row.contains('╭'));
+        assert!(
+            title
+                .as_ref()
+                .is_some_and(|row| row.contains("╭─ editing m2 ─")),
+            "{title:?}"
+        );
+        type_text(&mut a, " first");
+        let effects = a.key(key(KeyCode::Enter));
+        let [Effect::Send(agent, p)] = &effects[..] else {
+            panic!("no send: {effects:?}")
+        };
+        assert_eq!(agent, "chief");
+        assert_eq!(
+            (p.edits.as_deref(), p.to.as_deref(), p.reply_to.as_deref()),
+            (Some("m2"), None, None)
+        );
+        assert_eq!(p.body, "and PR 13 first");
+        // The daemon took it: the new message arrives, the old one goes, and nothing stays picked or in the box.
+        a.update(Update::Sent("chief".into(), Ok("m5 sent".into())));
+        let mut new = message("m5", "@ada", "chief", "and PR 13 first");
+        new.edits = "m2".parse().ok();
+        a.update(Update::Message("chief".into(), new));
+        set_untaken(&mut a, &["m4", "m5"]);
+        let ids: Vec<String> = talk(&a).messages.iter().map(|m| m.id.to_string()).collect();
+        assert_eq!(ids, ["m1", "m3", "m4", "m5"]);
+        assert_eq!(
+            (talk(&a).picked(), talk(&a).editing(&a.common)),
+            (None, None)
+        );
+        assert_eq!(talk(&a).drafts["chief"], "");
+        let rows: Vec<String> = talk(&a).body(&a.common, 60).iter().map(text).collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("edited · not yet seen") && row.ends_with("m5")),
+            "{rows:?}"
+        );
+        // The replaced message does not come back with an earlier page.
+        a.update(Update::Message(
+            "chief".into(),
+            message("m2", "@ada", "chief", "and PR 13"),
+        ));
+        assert_eq!(talk(&a).messages.len(), 4);
+        // Nor is one shown that history marks as replaced, whether or not its edit is on this page.
+        let mut withdrawn = message("m9", "@ada", "chief", "another text");
+        withdrawn.withdrawn = true;
+        a.update(Update::Message("chief".into(), withdrawn));
+        assert_eq!(talk(&a).messages.len(), 4);
+        // Once taken, an edited message still says so.
+        set_untaken(&mut a, &["m4"]);
+        let rows: Vec<String> = talk(&a).body(&a.common, 60).iter().map(text).collect();
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("  edited") && row.ends_with("m5")));
+    }
+
+    #[test]
+    fn e_says_why_when_a_message_cannot_be_edited() {
+        let mut a = with_untaken();
+        let said = |a: &App| match &a.common.said {
+            Some(Err(text)) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(said(&a), "j k pick a message, then e edits it");
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(said(&a), "only your own messages can be edited");
+        pick_message(&mut a, "m1");
+        a.common.said = None;
+        assert!(!footer(&a).contains("· e edit ·"), "{}", footer(&a));
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(said(&a), "m1 has been seen; it can no longer be edited");
+        // A draft in the box is not written over.
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "half a thought".into());
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(said(&a), "the box has a draft; send or clear it first");
+        assert_eq!(talk(&a).drafts["chief"], "half a thought");
+        assert_eq!(
+            (a.common.mode.clone(), talk(&a).editing(&a.common)),
+            (Mode::Normal, None)
+        );
+        // Nor is a message with a picture edited.
+        talk_mut(&mut a).drafts.clear();
+        talk_mut(&mut a).messages[3].images = vec![atm_core::message::Image {
+            number: 1,
+            media_type: "image/png".into(),
+            bytes: 10,
+        }];
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(said(&a), "m4 has a picture; it cannot be edited yet");
+        // In the other parts e is no key.
+        let mut list = app(Kind::Agents);
+        assert!(list.key(key(KeyCode::Char('e'))).is_empty());
+        assert_eq!(list.common.said, None);
+    }
+
+    #[test]
+    fn an_edit_stays_until_it_is_sent_or_dropped() {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, " too");
+        // Esc leaves the box and keeps the edit: the message stays picked, and j and k do not move off it.
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(talk(&a).editing(&a.common), "m4".parse().ok());
+        assert!(footer(&a).contains("editing m4"), "{}", footer(&a));
+        for c in ['k', 'j', 'G'] {
+            a.key(key(KeyCode::Char(c)));
+            assert_eq!(talk(&a).picked(), "m4".parse().ok(), "{c}");
+        }
+        // i, e and r all go back into the box, with the edit as it was.
+        for c in ['i', 'e', 'r'] {
+            a.key(key(KeyCode::Char(c)));
+            assert_eq!(a.common.mode, Mode::Insert, "{c}");
+            assert_eq!(talk(&a).drafts["chief"], "also the lints too");
+            assert!(
+                footer(&a).contains("Enter replaces m4"),
+                "{c}: {}",
+                footer(&a)
+            );
+            a.key(key(KeyCode::Esc));
+        }
+        // A second Esc drops it: nothing picked, the box empty, the message as it was.
+        a.key(key(KeyCode::Esc));
+        assert_eq!(
+            (talk(&a).picked(), talk(&a).editing(&a.common)),
+            (None, None)
+        );
+        assert!(!talk(&a).drafts.contains_key("chief"));
+        assert_eq!(talk(&a).messages[3].body, "also the lints");
+
+        // Another agent shown drops it too.
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        a.key(key(KeyCode::Esc));
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        assert_eq!(talk(&a).editing(&a.common), None);
+        assert!(!talk(&a).drafts.contains_key("chief"));
+    }
+
+    #[test]
+    fn an_edit_of_a_message_taken_meanwhile_becomes_an_ordinary_draft() {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, " too");
+        // The agent takes m4 before Enter: nothing is sent, and the text stays.
+        set_untaken(&mut a, &["m2"]);
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "the agent has seen that message; Enter sends this as a new one".into()
+            ))
+        );
+        assert_eq!(
+            (talk(&a).picked(), talk(&a).editing(&a.common)),
+            (None, None)
+        );
+        assert_eq!(talk(&a).drafts["chief"], "also the lints too");
+        let effects = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = &effects[..] else {
+            panic!("no send: {effects:?}")
+        };
+        assert_eq!((p.edits.as_deref(), p.to.as_deref()), (None, Some("chief")));
+
+        // The daemon refuses an edit: a message handed to the agent's program cannot be taken back, though it
+        // still says `not yet seen`. The text stays, and the next Enter sends it as a new message.
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, "!");
+        assert_eq!(a.key(key(KeyCode::Enter)).len(), 1);
+        a.update(Update::Sent(
+            "chief".into(),
+            Err("m4 has already been taken".into()),
+        ));
+        assert_eq!(talk(&a).drafts["chief"], "also the lints!");
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "m4 has already been taken; Enter sends it as a new one".into()
+            ))
+        );
+        assert_eq!(
+            (talk(&a).editing(&a.common), talk(&a).picked()),
+            (None, None)
+        );
+        let effects = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = &effects[..] else {
+            panic!("no send: {effects:?}")
+        };
+        assert_eq!((p.edits.as_deref(), p.to.as_deref()), (None, Some("chief")));
+    }
+
+    #[test]
+    fn my_message_the_agent_has_not_taken_says_not_yet_seen() {
+        let mut a = app(Kind::Talk);
+        if let Part::Talk(t) = &mut a.part {
+            t.messages = vec![
+                message("m1", "@ada", "chief", "look at PR 12"),
+                message("m2", "@ada", "chief", "and PR 13"),
+                message("m3", "chief", "@ada", "on it"),
+            ];
+        }
+        let header = |a: &App, id: &str| {
+            let rows: Vec<String> = talk(a).body(&a.common, 60).iter().map(text).collect();
+            let at = talk(a)
+                .messages
+                .iter()
+                .position(|m| Some(m.id) == id.parse().ok())
+                .unwrap();
+            // The day's line and a blank row, then each message: its header, its body, a blank row.
+            rows[2 + at * 3].clone()
+        };
+        set_untaken(&mut a, &["m2"]);
+        assert!(!header(&a, "m1").contains("not yet seen"));
+        assert!(
+            header(&a, "m2").contains("  not yet seen") && header(&a, "m2").ends_with("m2"),
+            "{}",
+            header(&a, "m2")
+        );
+        // Taken: it goes.
+        set_untaken(&mut a, &[]);
+        assert!(!header(&a, "m2").contains("not yet seen"));
+    }
+
+    #[test]
+    fn a_reply_quotes_what_it_answers_unless_that_is_right_above() {
+        let mut a = app(Kind::Talk);
+        let reply = |id: &str, to: &str| {
+            let mut m = message(id, "chief", "@me", "It is intentional.");
+            m.reply_to = to.parse().ok();
+            m
+        };
+        if let Part::Talk(t) = &mut a.part {
+            t.messages = vec![
+                message("m1", "@me", "chief", "and the 0042 migration?\nsecond line"),
+                message("m2", "@me", "chief", "also: is PR 13 rebased yet?"),
+                reply("m3", "m1"),
+                reply("m4", "m3"),
+                reply("m5", "m900"),
+            ];
+        }
+        let rows: Vec<String> = talk(&a).body(&a.common, 60).iter().map(text).collect();
+        let quotes: Vec<&String> = rows.iter().filter(|r| r.contains('╭')).collect();
+        // m3 answers m1, two above: quoted by its first line. m4 answers m3, right above: not quoted. m5 answers a
+        // message the pane does not hold: named by its id.
+        assert_eq!(quotes.len(), 2, "{rows:?}");
+        assert!(
+            quotes[0].contains("╭ @me") && quotes[0].ends_with("and the 0042 migration?"),
+            "{}",
+            quotes[0]
+        );
+        assert!(quotes[1].ends_with("╭ re m900"), "{}", quotes[1]);
+        // One line for the day, since every message here is of the same day.
+        assert_eq!(rows.iter().filter(|r| r.contains("──")).count(), 1);
+    }
+
+    #[test]
+    fn the_box_and_conversation_fill_wide_and_narrow_panes() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", &"word ".repeat(80))];
+        for (pane, pad) in [(270, 2), (150, 2), (30, 1), (20, 0)] {
+            let rows = talk(&a).body(&a.common, pane);
+            let bar = " ".repeat(pad) + "▎ ";
+            assert!(text(&rows[2]).starts_with(&bar));
+            let edge = text(&talk(&a).input(&a.common, pane, 3).0[0]);
+            assert_eq!(width(&edge), pane - pad);
+            assert_eq!(width(&edge) - width(edge.trim_start()), pad);
+            assert!(rows.iter().all(|row| width(&text(row)) <= pane - pad));
+            let header = text(&rows[2]);
+            assert_eq!(header.ends_with("m1"), pane >= IDS_FROM);
+            if pane >= IDS_FROM {
+                assert_eq!(width(&header), width(&edge) - 2);
+            }
+        }
+    }
+
+    #[test]
+    fn updates_for_another_agent_are_dropped() {
+        let mut t = app(Kind::Talk);
+        t.update(Update::Message(
+            "reviewer".into(),
+            message("m1", "reviewer", "@me", "x"),
+        ));
+        assert!(talk(&t).messages.is_empty());
+        t.update(Update::Message(
+            "chief".into(),
+            message("m1", "chief", "@me", "x"),
+        ));
+        t.update(Update::Message(
+            "chief".into(),
+            message("m1", "chief", "@me", "x"),
+        ));
+        assert_eq!(talk(&t).messages.len(), 1, "a message is shown once");
+    }
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    /// A picture as the clipboard reader hands it over: a file in `dir`, of the size it is said to be.
+    fn png(dir: &tempfile::TempDir, name: &str, bytes: u64) -> Picture {
+        let path = dir.path().join(name);
+        std::fs::write(&path, picture::PNG).unwrap();
+        Picture {
+            path,
+            media_type: "image/png",
+            bytes,
+        }
+    }
+
+    fn draft(a: &App, agent: &str) -> String {
+        talk(a).drafts.get(agent).cloned().unwrap_or_default()
+    }
+
+    fn bottom_edge(a: &App, pane: usize) -> String {
+        text(talk(a).input(&a.common, pane, 3).0.last().unwrap())
+    }
+
+    fn space(a: &mut App, now: u64) -> Vec<Effect> {
+        a.key_at(key(KeyCode::Char(' ')), now)
+    }
+
+    #[test]
+    fn dictation_waits_for_its_text_then_appends_without_sending() {
+        for (initial, expected, stop) in [
+            ("", "spoken words", KeyCode::Char(' ')),
+            ("draft", "draft spoken words", KeyCode::Enter),
+            ("draft\n", "draft\nspoken words", KeyCode::Enter),
+        ] {
+            let mut a = app(Kind::Talk);
+            talk_mut(&mut a)
+                .drafts
+                .insert("chief".into(), initial.into());
+            assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+            let footer = text(&a.footer(100).0);
+            assert!(footer.starts_with("NORMAL  ● recording "));
+            assert!(footer.ends_with(" · Space stops · Esc drops it"));
+            for other in ['j', 'K', 'i', 's', ':', '?'] {
+                assert!(a.key(key(KeyCode::Char(other))).is_empty());
+                assert!(a.dictating());
+            }
+            assert_eq!(a.common.agent(), Some("chief"));
+            assert!(
+                a.tick(1_000).is_empty(),
+                "a tap keeps recording with no repeats"
+            );
+            assert_eq!(a.key_at(key(stop), 1_000), [Effect::KeepDictation(1)]);
+            assert_eq!(
+                text(&a.footer(100).0),
+                "NORMAL  turning speech into text… · Esc drops it"
+            );
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            assert_eq!(draft(&a, "chief"), initial);
+            assert!(a
+                .update(Update::Dictated(1, Ok("spoken words".into())))
+                .is_empty());
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(draft(&a, "chief"), expected);
+            type_text(&mut a, "i!");
+            assert_eq!(draft(&a, "chief"), format!("{expected}!"));
+        }
+    }
+
+    #[test]
+    fn repeat_turns_a_tap_into_a_hold_and_silence_finishes_it() {
+        let mut a = app(Kind::Talk);
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        assert!(a.tick(399).is_empty(), "not yet a hold");
+        assert!(space(&mut a, 400).is_empty());
+        assert!(text(&a.footer(100).0).ends_with(" · let go to finish · Esc drops it"));
+        for now in (430..=1_000).step_by(30) {
+            assert!(a.tick(now).is_empty());
+            assert!(
+                space(&mut a, now).is_empty(),
+                "a held repeat must not finish the recording"
+            );
+        }
+        assert_eq!(a.held_space_left(1_299), Some(1));
+        assert!(a.tick(1_299).is_empty());
+        assert_eq!(a.tick(1_300), [Effect::KeepDictation(1)]);
+        assert_eq!(a.held_space_left(1_300), None);
+        assert!(a.tick(1_301).is_empty());
+
+        // Ignore Space while waiting, but remember it. Neither a tail repeat on return nor
+        // the next repeat 299 ms later gets a fresh recording.
+        assert!(space(&mut a, 1_310).is_empty());
+        a.update(Update::Dictated(1, Ok("kept words".into())));
+        assert!(space(&mut a, 1_320).is_empty());
+        assert!(space(&mut a, 1_619).is_empty());
+        assert_eq!(space(&mut a, 1_919), [Effect::StartDictation(2)]);
+    }
+
+    #[test]
+    fn enter_finishes_even_a_held_recording() {
+        let mut a = app(Kind::Talk);
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        assert!(space(&mut a, 400).is_empty());
+        assert_eq!(
+            a.key_at(key(KeyCode::Enter), 410),
+            [Effect::KeepDictation(1)]
+        );
+        assert!(a.tick(700).is_empty());
+    }
+
+    #[test]
+    fn dictation_cancels_in_both_modes_and_ignores_a_late_result() {
+        let mut a = app(Kind::Talk);
+        for id in 1..=2 {
+            let start = id * 1_000;
+            assert_eq!(space(&mut a, start), [Effect::StartDictation(id)]);
+            assert!(space(&mut a, start + 400).is_empty());
+            if id == 2 {
+                a.update(Update::Transcribing(id));
+                assert!(text(&a.footer(100).0).contains("turning speech into text"));
+                assert!(a
+                    .update(Update::Dictated(1, Ok("discarded".into())))
+                    .is_empty());
+                assert!(a.dictating());
+            }
+            assert_eq!(a.key(key(KeyCode::Esc)), [Effect::DropDictation(id)]);
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert!(a
+                .update(Update::Dictated(id, Ok("too late".into())))
+                .is_empty());
+            assert_eq!(draft(&a, "chief"), "");
+        }
+        assert_eq!(space(&mut a, 3_000), [Effect::StartDictation(3)]);
+        a.update(Update::Dictated(3, Err("heard nothing".into())));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(text(&a.footer(100).0), "NORMAL  heard nothing");
+        assert_eq!(draft(&a, "chief"), "");
+    }
+
+    #[test]
+    fn live_dictation_replaces_its_own_words_and_the_final_pass_settles_them() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "draft".into());
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        a.update(Update::DictationPreview(1, "first reading".into()));
+        assert_eq!(draft(&a, "chief"), "draft first reading");
+        a.update(Update::DictationPreview(1, "new reading at the end".into()));
+        assert_eq!(draft(&a, "chief"), "draft new reading at the end");
+        let (rows, cursor) = talk(&a).input(&a.common, 22, 3);
+        assert!(rows.iter().any(|row| text(row).contains("at the end")));
+        assert!(cursor.is_none(), "the live box is not entered");
+        assert!(a.dictating());
+        assert_eq!(
+            a.key_at(key(KeyCode::Enter), 5_000),
+            [Effect::KeepDictation(1)]
+        );
+        a.update(Update::DictationPreview(1, "overtaken".into()));
+        assert_eq!(draft(&a, "chief"), "draft new reading at the end");
+        assert!(a
+            .update(Update::Dictated(1, Ok("final reading".into())))
+            .is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(draft(&a, "chief"), "draft final reading");
+    }
+
+    #[test]
+    fn the_dictation_box_is_lit_from_an_empty_start_through_the_final_pass() {
+        let mut a = app(Kind::Talk);
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        let lit_rows = |a: &App| {
+            let (rows, cursor) = talk(a).input(&a.common, 40, 2);
+            assert!(cursor.is_none());
+            assert_eq!(rows[0].spans[1].style, GREEN);
+            assert_eq!(rows.last().unwrap().spans[1].style, GREEN);
+            rows[1..rows.len() - 1]
+                .iter()
+                .map(|row| {
+                    assert_eq!(row.spans[1].style, GREEN);
+                    assert_eq!(row.spans[2].style, Style::new());
+                    row.spans[2].content.to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lit_rows(&a), [""]);
+        a.update(Update::DictationPreview(1, "first\nsecond\nthird".into()));
+        assert_eq!(lit_rows(&a), ["second", "third"]);
+        assert_eq!(
+            a.key_at(key(KeyCode::Enter), 5_000),
+            [Effect::KeepDictation(1)]
+        );
+        assert_eq!(lit_rows(&a), ["second", "third"]);
+    }
+
+    #[test]
+    fn the_unspoken_draft_wraps_before_the_first_preview_and_other_agents_stay_dim() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "first\nsecond\nthird".into());
+        talk_mut(&mut a)
+            .drafts
+            .insert("reviewer".into(), "another draft".into());
+        space(&mut a, 0);
+        let (rows, cursor) = talk(&a).input(&a.common, 40, 2);
+        assert!(cursor.is_none());
+        assert_eq!(rows[0].spans[1].style, GREEN);
+        assert_eq!(rows[1].spans[2].content, "second");
+        assert_eq!(rows[2].spans[2].content, "third");
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        let (idle, cursor) = talk(&a).input(&a.common, 40, 2);
+        assert!(cursor.is_none());
+        assert_eq!(idle[0].spans[1].style, DIM);
+        assert_eq!(idle[1].spans[2].style, DIM);
+        assert_eq!(idle[1].spans[2].content, "another draft");
+        a.update(Update::DictationPreview(1, "still for chief".into()));
+        assert_eq!(talk(&a).input(&a.common, 40, 2), (idle, None));
+    }
+
+    #[test]
+    fn escape_restores_the_exact_base_after_a_preview_even_while_waiting() {
+        for base in [None, Some("  draft\n  ")] {
+            for waiting in [false, true] {
+                let mut a = app(Kind::Talk);
+                if let Some(base) = base {
+                    talk_mut(&mut a).drafts.insert("chief".into(), base.into());
+                }
+                space(&mut a, 0);
+                a.update(Update::DictationPreview(1, "some words".into()));
+                if let Some(base) = base {
+                    assert_eq!(draft(&a, "chief"), format!("{base}some words"));
+                }
+                if waiting {
+                    a.key_at(key(KeyCode::Enter), 3_000);
+                }
+                assert_eq!(a.key(key(KeyCode::Esc)), [Effect::DropDictation(1)]);
+                a.update(Update::DictationPreview(1, "late preview".into()));
+                a.update(Update::Dictated(1, Ok("late final".into())));
+                assert_eq!(talk(&a).drafts.get("chief").map(String::as_str), base);
+                assert_eq!(a.common.mode, Mode::Normal);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_final_keeps_the_preview_and_returns_to_vim_normal_with_the_fault() {
+        let Some(mut a) = vim_app() else { return };
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "draft".into());
+        space(&mut a, 0);
+        a.update(Update::DictationPreview(1, "kept words".into()));
+        a.key_at(key(KeyCode::Enter), 3_000);
+        assert!(a
+            .update(Update::Dictated(1, Err("heard nothing".into())))
+            .is_empty());
+        assert_eq!(draft(&a, "chief"), "draft kept words");
+        assert!(a.vim_idle());
+        assert_eq!(talk(&a).editor.at, (0, "draft kept words".len() - 1));
+        let line = a.footer(100).0;
+        assert_eq!(text(&line), "NORMAL  heard nothing");
+        assert_eq!(line.spans.last().unwrap().style.fg, RED.fg);
+    }
+
+    #[test]
+    fn a_failed_final_on_another_agent_keeps_the_original_preview_and_the_fault() {
+        let mut a = app(Kind::Talk);
+        space(&mut a, 0);
+        a.update(Update::DictationPreview(1, "kept for chief".into()));
+        a.key_at(key(KeyCode::Enter), 3_000);
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        a.update(Update::Dictated(1, Err("failed to transcribe".into())));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(draft(&a, "chief"), "kept for chief");
+        assert_eq!(draft(&a, "reviewer"), "");
+        assert_eq!(text(&a.footer(100).0), "NORMAL  failed to transcribe");
+    }
+
+    #[test]
+    fn dictation_keeps_following_but_stores_words_for_the_original_agent() {
+        for waiting in [false, true] {
+            let mut a = app(Kind::Talk);
+            talk_mut(&mut a)
+                .drafts
+                .insert("chief".into(), "first draft".into());
+            talk_mut(&mut a)
+                .drafts
+                .insert("reviewer".into(), "other draft".into());
+            assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+            if waiting {
+                assert_eq!(a.key(key(KeyCode::Enter)), [Effect::KeepDictation(1)]);
+            }
+            a.common.focus = Some("reviewer".into());
+            a.switched();
+            assert_eq!(a.common.agent(), Some("reviewer"));
+            assert!(a.dictating());
+            if !waiting {
+                a.update(Update::DictationPreview(1, "different words so far".into()));
+                assert_eq!(draft(&a, "chief"), "first draft different words so far");
+                assert_eq!(draft(&a, "reviewer"), "other draft");
+                assert_eq!(space(&mut a, 3_000), [Effect::KeepDictation(1)]);
+            }
+            assert!(a
+                .update(Update::Dictated(1, Ok("spoken words".into())))
+                .is_empty());
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(draft(&a, "chief"), "first draft spoken words");
+            assert_eq!(draft(&a, "reviewer"), "other draft");
+            assert_eq!(text(&a.footer(30).0), "the words are in chief's draft");
+            a.common.focus = Some("chief".into());
+            a.switched();
+            assert!(
+                text(&talk(&a).input(&a.common, 80, 3).0[1]).contains("first draft spoken words")
+            );
+        }
+    }
+
+    #[test]
+    fn dictation_keeps_the_words_even_after_the_agent_goes_and_fits_the_notice() {
+        let id = "long-agent-name-for-the-footer";
+        let mut a = app(Kind::Talk);
+        a.common.pinned = Some(id.into());
+        a.common.agents.push(status(id, atm_protocol::Work::Idle));
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        a.common.agents.retain(|a| a.id != id);
+        assert_eq!(
+            a.common.agent(),
+            Some(id),
+            "a pinned conversation can still be shown"
+        );
+        assert!(a
+            .update(Update::Dictated(1, Ok("kept words".into())))
+            .is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(draft(&a, id), "kept words");
+        assert_eq!(text(&a.footer(30).0), "the words are in long…'s draft");
+    }
+
+    #[test]
+    fn only_plain_space_starts_dictation_and_only_in_talk_normal_mode() {
+        for kind in [Kind::Agents, Kind::Trace] {
+            let mut a = app(kind);
+            assert!(space(&mut a, 0).is_empty());
+            assert!(!a.dictating());
+        }
+        let mut a = app(Kind::Talk);
+        for key in [ctrl(' '), alt(KeyCode::Char(' '))] {
+            assert!(a.key_at(key, 0).is_empty());
+            assert!(!a.dictating());
+        }
+        a.key(key(KeyCode::Char('i')));
+        assert!(space(&mut a, 0).is_empty());
+        assert_eq!(a.common.mode, Mode::Insert);
+        assert_eq!(draft(&a, "chief"), " ");
+    }
+
+    #[test]
+    fn space_is_still_vims_key_during_insert_or_a_pending_vim_command() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "iword");
+        assert!(space(&mut a, 0).is_empty());
+        assert_eq!(a.vim_mode(), Some("i"));
+        assert_eq!(draft(&a, "chief"), "word ");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "0f");
+        assert!(!a.vim_idle());
+        assert!(space(&mut a, 500).is_empty());
+        assert!(!a.dictating());
+    }
+
+    #[test]
+    fn dictated_text_returns_to_vim_normal_at_the_end_and_can_be_extended_or_sent() {
+        let Some(mut a) = vim_app() else { return };
+        a.key(key(KeyCode::Char('i')));
+        a.paste("old text");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "0");
+        assert!(a.vim_idle());
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        assert_eq!(
+            a.key_at(key(KeyCode::Enter), 1_000),
+            [Effect::KeepDictation(1)]
+        );
+        assert!(a
+            .update(Update::Dictated(1, Ok("spoken words".into())))
+            .is_empty());
+        assert!(a.vim_idle());
+        assert_eq!(
+            a.common.mode,
+            Mode::Insert,
+            "the box takes the keys in Vim normal mode"
+        );
+        assert_eq!(talk(&a).editor.at, (0, "old text spoken words".len() - 1));
+        type_text(&mut a, "a!");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(draft(&a, "chief"), "old text spoken words!");
+
+        assert_eq!(space(&mut a, 2_000), [Effect::StartDictation(2)]);
+        assert!(space(&mut a, 2_400).is_empty());
+        assert_eq!(a.tick(2_700), [Effect::KeepDictation(2)]);
+        assert!(a.update(Update::Dictated(2, Ok("more".into()))).is_empty());
+        assert!(a.vim_idle());
+        let effects = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, params)] = effects.as_slice() else {
+            panic!("expected a send")
+        };
+        assert_eq!(params.body, "old text spoken words! more");
+    }
+
+    #[test]
+    fn ctrl_v_or_a_paste_without_text_asks_for_the_clipboards_picture_only_in_the_box() {
+        let mut a = app(Kind::Talk);
+        // In the conversation Ctrl-V is no key, and a paste that brings nothing is nothing.
+        assert_eq!(a.key(ctrl('v')), Vec::new());
+        assert_eq!(a.paste(""), Vec::new());
+        a.key(key(KeyCode::Char('i')));
+        let wanted = vec![Effect::Picture("chief".into())];
+        assert_eq!(a.key(ctrl('v')), wanted);
+        // The terminal's own paste key, with a picture on the clipboard, brings no text.
+        assert_eq!(a.paste(""), wanted);
+        assert_eq!(draft(&a, "chief"), "", "neither typed anything");
+        // A paste with text is still text, and the `:` line takes no picture.
+        assert_eq!(a.paste("x"), Vec::new());
+        assert_eq!(draft(&a, "chief"), "x");
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char(':')));
+        assert_eq!(a.paste(""), Vec::new());
+    }
+
+    #[test]
+    fn a_pasted_picture_is_a_label_in_the_draft_named_on_the_box_and_sent_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(Kind::Talk);
+        let plain = bottom_edge(&a, 70);
+        type_text(&mut a, "ilook at ");
+        let first = png(&dir, "a.png", 245_760);
+        let second = png(&dir, "b.png", 2_000);
+        a.update(Update::Picture("chief".into(), Ok(first.clone())));
+        type_text(&mut a, " and ");
+        a.update(Update::Picture("chief".into(), Ok(second.clone())));
+        assert_eq!(draft(&a, "chief"), "look at [Image #1] and [Image #2]");
+
+        // The box's bottom edge names what goes with the draft; too narrow for that, how many.
+        let edge = bottom_edge(&a, 70);
+        let names = "╰─ Image #1  PNG  240 KB · Image #2  PNG  2 KB ─";
+        assert!(edge.trim_start().starts_with(names), "{edge}");
+        assert!(edge.ends_with("─╯"), "{edge}");
+        assert_eq!(width(&edge), width(&plain));
+        assert!(bottom_edge(&a, 30).contains("╰─ 2 pictures ─"));
+        assert!(!bottom_edge(&a, 14).contains("pictures"));
+        // It stays named when the box is left with the draft in it.
+        a.key(key(KeyCode::Esc));
+        assert!(bottom_edge(&a, 70).contains(names));
+
+        // Another agent's draft has none of them.
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        assert_eq!(bottom_edge(&a, 70), plain);
+        a.common.focus = Some("chief".into());
+        a.switched();
+
+        // A label deleted, even in part, takes its picture off the draft.
+        a.key(key(KeyCode::Char('i')));
+        a.key(key(KeyCode::Backspace));
+        assert_eq!(draft(&a, "chief"), "look at [Image #1] and [Image #2");
+        let edge = bottom_edge(&a, 70);
+        assert!(edge.contains("╰─ Image #1  PNG  240 KB ─"), "{edge}");
+        assert!(!edge.contains("Image #2"), "{edge}");
+
+        // The message names the pictures whose labels it still has, by their files.
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(agent, p)] = sent.as_slice() else {
+            panic!("expected one message")
+        };
+        assert_eq!(p.body, "look at [Image #1] and [Image #2");
+        let path = first.path.to_string_lossy().into_owned();
+        assert_eq!(p.images, [SendImage { number: 1, path }]);
+        assert!(text(&a.footer(80).0).contains("sending draft"));
+        assert!(
+            a.key(key(KeyCode::Enter)).is_empty(),
+            "one pending send per draft"
+        );
+        assert!(first.path.exists() && second.path.exists());
+        a.update(Update::Sent(
+            agent.clone(),
+            Err("recipient refused images".into()),
+        ));
+        assert_eq!(draft(&a, "chief"), p.body);
+        assert!(first.path.exists() && second.path.exists());
+        assert!(text(&a.footer(80).0).contains("recipient refused images"));
+        assert_eq!(a.key(key(KeyCode::Enter)), sent);
+        a.update(Update::Sent(agent.clone(), Ok("m1 sent to chief".into())));
+        assert!(!first.path.exists() && !second.path.exists());
+
+        // The next draft starts again at one.
+        assert_eq!(bottom_edge(&a, 70), plain);
+        a.update(Update::Picture("chief".into(), Ok(png(&dir, "c.png", 100))));
+        assert_eq!(draft(&a, "chief"), "[Image #1]");
+    }
+
+    #[test]
+    fn picture_limits_only_count_labels_still_in_the_draft() {
+        let cases = [
+            (
+                vec![100; MAX_IMAGE_COUNT + 1],
+                format!("at most {MAX_IMAGE_COUNT} pictures"),
+            ),
+            (
+                vec![MAX_IMAGE_TOTAL / 2, MAX_IMAGE_TOTAL / 2, 100],
+                "20 MB total limit".into(),
+            ),
+        ];
+        for (sizes, error) in cases {
+            let mut a = app(Kind::Talk);
+            let dir = tempfile::tempdir().unwrap();
+            a.key(key(KeyCode::Char('i')));
+            for (i, &bytes) in sizes.iter().enumerate() {
+                let picture = png(&dir, &format!("{i}.png"), bytes);
+                a.update(Update::Picture("chief".into(), Ok(picture)));
+            }
+            let original = draft(&a, "chief");
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            assert!(text(&a.footer(80).0).contains(&error));
+            assert_eq!(draft(&a, "chief"), original);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), sizes.len());
+            // Break the final label. The remaining images are exactly at the limit in each case.
+            a.key(key(KeyCode::Backspace));
+            let sent = a.key(key(KeyCode::Enter));
+            let [Effect::Send(_, params)] = sent.as_slice() else {
+                panic!("expected a send at the limit")
+            };
+            assert_eq!(params.images.len(), sizes.len() - 1);
+        }
+    }
+
+    #[test]
+    fn send_results_do_not_overwrite_edits_or_another_agents_draft() {
+        let mut a = app(Kind::Talk);
+        type_text(&mut a, "ichief draft");
+        assert!(
+            matches!(a.key(key(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "chief")
+        );
+        a.paste(" edited while sending");
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        a.paste("reviewer draft");
+        assert!(
+            matches!(a.key(alt(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "reviewer")
+        );
+        a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
+        assert_eq!(draft(&a, "reviewer"), "reviewer draft");
+        a.update(Update::Sent(
+            "reviewer".into(),
+            Err("agent is offline".into()),
+        ));
+        assert!(text(&a.footer(80).0).contains("agent is offline"));
+        assert_eq!(draft(&a, "reviewer"), "reviewer draft");
+        assert!(
+            matches!(a.key(alt(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "reviewer")
+        );
+        a.common.focus = Some("chief".into());
+        a.switched();
+        a.update(Update::Sent(
+            "reviewer".into(),
+            Ok("m2 sent to reviewer".into()),
+        ));
+        assert_eq!(draft(&a, "reviewer"), "");
+        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
+    }
+
+    #[test]
+    fn a_picture_read_for_a_draft_no_longer_shown_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        let late = png(&dir, "late.png", 100);
+        a.update(Update::Picture("reviewer".into(), Ok(late.clone())));
+        assert_eq!(draft(&a, "chief"), "");
+        assert_eq!(draft(&a, "reviewer"), "");
+        assert!(!late.path.exists());
+    }
+
+    #[test]
+    fn a_message_lists_the_pictures_that_went_with_it() {
+        let mut a = app(Kind::Talk);
+        let mut m = message("m1", "@me", "chief", "what is wrong in [Image #1]?");
+        m.images = vec![
+            atm_core::message::Image {
+                number: 1,
+                media_type: "image/png".into(),
+                bytes: 245_760,
+            },
+            atm_core::message::Image {
+                number: 2,
+                media_type: "image/jpeg".into(),
+                bytes: 1_258_291,
+            },
+        ];
+        a.update(Update::Message("chief".into(), m));
+        a.update(Update::Message(
+            "chief".into(),
+            message("m2", "chief", "@me", "the title is cut off"),
+        ));
+        let rows: Vec<String> = talk(&a)
+            .body(&a.common, 60)
+            .iter()
+            .map(|row| text(row).trim().to_owned())
+            .collect();
+        let at = rows.iter().position(|row| row.contains("[Image #1]?"));
+        let at = at.expect("the message's text");
+        assert_eq!(rows[at + 1], "▎ ▸ Image #1  PNG  240 KB");
+        assert_eq!(rows[at + 2], "▎ ▸ Image #2  JPEG  1.2 MB");
+        // A message without pictures has no such row.
+        assert_eq!(rows.iter().filter(|row| row.contains('▸')).count(), 2);
+    }
+
+    #[test]
+    fn a_fault_shows_on_the_last_row_while_writing_until_the_next_key() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        let none = "no picture on the clipboard";
+        a.update(Update::Picture("chief".into(), Err(none.into())));
+        assert_eq!(text(&a.footer(80).0), format!("INSERT  {none}"));
+        a.key(key(KeyCode::Char('x')));
+        assert!(text(&a.footer(80).0).starts_with("INSERT  Enter send"));
+        assert_eq!(a.common.said, None);
+        // What went well is not shown over the keys while writing: it waits, as before.
+        a.update(Update::Said(Ok("m9 sent to chief".into())));
+        a.key(key(KeyCode::Char('y')));
+        assert!(text(&a.footer(80).0).starts_with("INSERT  Enter send"));
+        assert_eq!(a.common.said, Some(Ok("m9 sent to chief".into())));
+    }
+
+    #[test]
+    fn in_the_vim_box_the_label_goes_in_at_the_cursor_and_ctrl_v_stays_vims_on_its_keys() {
+        let Some(mut a) = vim_app() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        type_text(&mut a, "iab");
+        a.key(key(KeyCode::Esc));
+        // On Vim's keys Ctrl-V selects a block, as in Vim.
+        assert_eq!(a.key(ctrl('v')), Vec::new());
+        assert_eq!(a.vim_mode(), Some("\u{16}"));
+        a.key(key(KeyCode::Esc));
+        // Writing again, before the b.
+        type_text(&mut a, "i");
+        assert_eq!(a.key(ctrl('v')), vec![Effect::Picture("chief".into())]);
+        a.update(Update::Picture(
+            "chief".into(),
+            Ok(png(&dir, "a.png", 245_760)),
+        ));
+        assert_eq!(draft(&a, "chief"), "a[Image #1]b");
+        assert!(bottom_edge(&a, 70).contains("╰─ Image #1  PNG  240 KB ─"));
+        // Vim's undo takes the label out, and with it the picture; redo brings both back.
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "u");
+        assert!(!draft(&a, "chief").contains("[Image #1]"));
+        assert!(!bottom_edge(&a, 70).contains("Image #1"));
+        a.key(ctrl('r'));
+        assert_eq!(draft(&a, "chief"), "a[Image #1]b");
+        assert!(bottom_edge(&a, 70).contains("╰─ Image #1  PNG  240 KB ─"));
+    }
+}

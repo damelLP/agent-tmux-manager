@@ -1,0 +1,32 @@
+{
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "u1",
+    "response": {
+      "rate_limits_available": true,
+      "rate_limits": {
+        "limits": [
+          {
+            "kind": "weekly_all",
+            "group": "weekly",
+            "percent": 37,
+            "percent_precise": 36.8,
+            "resets_at": "2026-12-11T15:59:59.656042+00:00",
+            "scope": null,
+            "is_active": false
+          },
+          {
+            "kind": "weekly_scoped",
+            "group": "weekly",
+            "percent": 64,
+            "percent_precise": 63.1,
+            "resets_at": "2026-12-11T15:59:59.656211+00:00",
+            "scope": {"model": {"display_name": "Fable"}},
+            "is_active": true
+          }
+        ]
+      }
+    }
+  }
+}

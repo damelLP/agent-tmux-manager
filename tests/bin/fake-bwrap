@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Test stand-in for bwrap: no namespaces and no mounts, so the daemon's tests need no user namespace. It takes
+the box's environment and folder from the command line, then becomes the boxed command."""
+
+# Captured: the flags atm-sandbox passes to bubblewrap 0.13.1, 2 Dec 2026 (a seat's masks and empty-form files, 3 Dec). A flag not listed here fails the start.
+
+import os
+import sys
+
+# `--new-session` is taken and not acted on: with no PID namespace here, the launcher's session is all that
+# holds the agent's processes together.
+VALUES = {
+    "--die-with-parent": 0, "--new-session": 0, "--unshare-pid": 0, "--unshare-ipc": 0, "--unshare-net": 0,
+    "--clearenv": 0,
+    "--tmpfs": 1, "--remount-ro": 1, "--dev": 1, "--proc": 1, "--chdir": 1,
+    "--ro-bind": 2, "--bind": 2, "--ro-bind-fd": 2, "--bind-fd": 2, "--ro-bind-data": 2, "--symlink": 2,
+    "--setenv": 2,
+}
+
+args = sys.argv[1:]
+env = dict(os.environ)
+folder = None
+at = 0
+while at < len(args) and args[at] != "--":
+    flag = args[at]
+    if flag not in VALUES:
+        sys.exit(f"fake-bwrap: unknown flag {flag}")
+    values = args[at + 1:at + 1 + VALUES[flag]]
+    if flag == "--clearenv":
+        # The FAKE_* variables steer the fake harnesses, so they outlive the clearing.
+        env = {key: value for key, value in env.items() if key.startswith("FAKE_")}
+    elif flag == "--setenv":
+        env[values[0]] = values[1]
+    elif flag == "--chdir":
+        folder = values[0]
+    elif flag in ("--ro-bind-fd", "--bind-fd", "--ro-bind-data"):
+        # The descriptor must have come through the launcher open. Like bwrap, close it before the box runs.
+        try:
+            os.fstat(int(values[0]))
+        except OSError as error:
+            sys.exit(f"bwrap: {flag} {values[0]}: {error.strerror}")
+        os.close(int(values[0]))
+    at += 1 + len(values)
+inner = args[at + 1:]
+if not inner:
+    sys.exit("fake-bwrap: no command")
+
+if path := env.get("FAKE_LOG"):
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(f"boxed: {' '.join(inner)}\n")
+if folder is not None:
+    os.chdir(folder)
+try:
+    os.execvpe(inner[0], inner, env)
+except OSError as error:
+    sys.exit(f"bwrap: execvp {inner[0]}: {error.strerror}")

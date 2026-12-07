@@ -1,5 +1,6 @@
 [package]
-name = "atm-tui"
+name = "atm-cli"
+description = "The atm command line and the client for atmd's socket"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,37 +9,22 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "TUI client library for ATM - coding-agent management"
-readme = "../../README.md"
-
-[lib]
-name = "atm_tui"
-path = "src/lib.rs"
+publish.workspace = true
+autobins = false
 
 [dependencies]
 atm-core = { workspace = true }
 atm-protocol = { workspace = true }
-atm-tmux = { workspace = true }
-atm-claude-adapter = { workspace = true }
-atm-codex-adapter = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
-socket2 = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-clap = { workspace = true }
-dirs = { workspace = true }
-
-[dev-dependencies]
-insta = { workspace = true }
+toml = { workspace = true }
+ratatui = { workspace = true }
+unicode-width = { workspace = true }
+jiff = { workspace = true }
+libc = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
-
-[lints]
-workspace = true
+tiny_http = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }

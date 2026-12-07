@@ -1,7 +1,0 @@
-Synthetic: stock pi 1.5.2 Editor.render, one reserved cell. Private tmux 3.8; trailing grid padding trimmed.
-────────────────────────────────────────
-[m123] New session: run the shell
-command atm me[7m [0m
-────────────────────────────────────────
-/project
-0.0%/272k

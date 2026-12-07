@@ -1,0 +1,10 @@
+#!/bin/sh
+# atm-chat-diff
+# Demo only, not shipped: the design's illustration of a pane of his own (goal 27), put on PATH by
+# scripts/chat-demo.sh. It shows the selected agent's uncommitted changes and redraws when the selection moves.
+# One change from the design's text: --no-pager, since in a pane git would page into less and stop the loop.
+atm chat focus --follow --json | while read -r line; do
+  dir=$(printf '%s' "$line" | jq -r .dir)
+  clear
+  git -C "$dir" --no-pager diff --stat --color=always
+done

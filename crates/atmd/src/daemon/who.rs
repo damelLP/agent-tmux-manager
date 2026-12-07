@@ -1,0 +1,186 @@
+//! Who is calling: an agent when a launcher of the registry is above the caller, else the login that owns it.
+//! Nothing the caller says is used: the kernel names the process, and `/proc` names its parents.
+//!
+//! Whatever cannot be read is a refusal, never a person.
+//!
+//! One known limit: if a launcher is killed outright, a process of that agent that had moved to its own session
+//! can survive, and with the record gone it is taken for a person (first plan, assumption 8; the sandbox design
+//! closes it).
+
+use super::{refused, Caller};
+use crate::procid::{self, Held};
+use crate::registry::Registry;
+
+use atm_core::procid::ProcId;
+use atm_core::registry::Record;
+use atm_protocol::WireError;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+/// How many parents the walk reads before it gives up.
+const STEPS: usize = 64;
+
+/// The file name of the launcher binary, as `atmd` runs it.
+const LAUNCHER: &str = "atm-launcher";
+
+/// Records keyed by verified launcher identity.
+type Launchers = HashMap<(u32, u64), Record>;
+
+pub fn caller(registry: &Registry, stream: &UnixStream) -> Result<Caller, WireError> {
+    let uid = procid::peer(stream).map_err(|_| unknown())?.uid;
+    require_owner(uid)?;
+    // The hold is of the process that connected. `SO_PEERCRED` alone gives a pid, and a caller that connects
+    // and exits could wait for a process outside its agent to take that pid before it sends its request.
+    let held = Held::connected(stream).ok().flatten().ok_or_else(unknown)?;
+    let mut launchers = Launchers::new();
+    let mut unreadable = None;
+    for record in registry.all() {
+        match record {
+            Ok(record) => {
+                launchers.insert((record.launcher.pid, record.launcher.start), record);
+            }
+            Err((path, error)) => {
+                unreadable.get_or_insert((path, error));
+            }
+        }
+    }
+    let agent = above(held.id(), &mut launchers)?;
+    // The walk read `/proc` by pid. If the caller has exited, its pid may have been reused while we read.
+    if !matches!(held.exited(Duration::ZERO), Ok(false)) {
+        return Err(unknown());
+    }
+    match agent {
+        Some(record) => Ok(Caller::Agent(Box::new(record))),
+        // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
+        // included) can start or stop agents, so say which file it is.
+        None => match unreadable {
+            Some((path, error)) => {
+                let fix = if path.ends_with("record.json") {
+                    "; remove that file"
+                } else {
+                    ""
+                };
+                Err(refused(format!(
+                    "{UNKNOWN}: cannot read {} ({error}){fix}",
+                    path.display()
+                )))
+            }
+            None => person(procid::login(uid), uid),
+        },
+    }
+}
+
+/// Walks up from `caller` by parent pid. The agent of the first recorded launcher met; `None` when the walk
+/// reaches the top without one.
+fn above(caller: ProcId, launchers: &mut Launchers) -> Result<Option<Record>, WireError> {
+    let mut pid = caller.pid;
+    let mut found = procid::stat(pid).ok_or_else(unknown)?;
+    for _ in 0..STEPS {
+        if let Some(record) = launchers.remove(&(pid, found.start)) {
+            return Ok(Some(record));
+        }
+        if unrecorded_launcher(pid) {
+            return Err(unknown());
+        }
+        if found.ppid == 0 {
+            return Ok(None);
+        }
+        let parent = procid::stat(found.ppid).ok_or_else(unknown)?;
+        // A parent can exit between the two reads above, and its pid go to a process outside the agent. If the
+        // child is still here and still has that parent, the parent never exited, so `parent` is its stat.
+        if !procid::stat(pid).is_some_and(|now| now.start == found.start && now.ppid == found.ppid)
+        {
+            return Err(unknown());
+        }
+        (pid, found) = (found.ppid, parent);
+    }
+    Err(unknown())
+}
+
+/// True when `pid` runs the launcher binary. Called for a pid that matches no readable record: `start` puts
+/// the record only after the launcher has started the agent, so until then whatever the agent runs (a wrapper,
+/// a startup hook) is under a launcher the registry does not know yet.
+///
+/// The match is on the file name alone (`(deleted)` is what `/proc` adds once the binary is replaced). An exe
+/// that cannot be read counts as not a launcher: root's processes above a person answer so, and our own
+/// launchers are always readable to `atmd`. Every mistake this can make is a refusal, never a wrong stamp.
+fn unrecorded_launcher(pid: u32) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+        exe.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.strip_suffix(" (deleted)").unwrap_or(name) == LAUNCHER)
+    })
+}
+
+/// The person with this login. Today that is the login running `atmd`; the rule sits here so it can widen.
+fn person(login: Option<String>, uid: u32) -> Result<Caller, WireError> {
+    let name = login.ok_or_else(|| refused(format!("no login for uid {uid}")))?;
+    name.parse()
+        .map(Caller::Person)
+        .map_err(|_| refused(format!("login {name} of uid {uid} cannot be an address")))
+}
+
+fn require_owner(uid: u32) -> Result<(), WireError> {
+    // SAFETY: getuid has no arguments and cannot fail.
+    if uid == unsafe { libc::getuid() } {
+        Ok(())
+    } else {
+        Err(refused("the caller does not own this daemon"))
+    }
+}
+
+const UNKNOWN: &str = "cannot tell who is calling";
+
+fn unknown() -> WireError {
+    refused(UNKNOWN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atm_protocol::code;
+
+    #[test]
+    fn only_the_daemon_owner_can_be_a_caller() {
+        let own = unsafe { libc::getuid() };
+        assert!(require_owner(own).is_ok());
+        assert_eq!(
+            require_owner(own.wrapping_add(1)).unwrap_err().code,
+            code::REFUSED
+        );
+    }
+
+    #[test]
+    fn a_login_becomes_a_person() {
+        let address = person(Some("ada".into()), 1000).unwrap();
+        assert_eq!(
+            address.address(),
+            atm_core::address::Address::Person("ada".into())
+        );
+    }
+
+    #[test]
+    fn a_uid_with_no_login_is_refused() {
+        let error = person(None, 7).unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            (code::REFUSED, "no login for uid 7")
+        );
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_an_address_is_refused() {
+        for name in ["_apt", "box$", ""] {
+            let error = person(Some(name.into()), 105).unwrap_err();
+            assert_eq!(
+                (error.code, error.message),
+                (
+                    code::REFUSED.to_owned(),
+                    format!("login {name} of uid 105 cannot be an address")
+                )
+            );
+        }
+    }
+}

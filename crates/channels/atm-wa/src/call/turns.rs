@@ -1,0 +1,751 @@
+//! Clocked PCM ports and the half-duplex conversation. HTTP/ATM I/O is polled alongside
+//! the media clocks, never awaited in a clock branch.
+
+use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
+
+use anyhow::{Result, bail};
+use async_channel::{Receiver, Sender, TrySendError};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, MissedTickBehavior, interval_at},
+};
+use whatsapp_rust::voip::audio::WA_FRAME_SAMPLES;
+
+use super::{MIC_FRAME, PLAYOUT_FRAME, PLAYOUT_SAMPLES, speak, tone_frame, wav};
+
+// Tune on 16 kHz signed PCM, not on the Opus RTP clock.
+const END_PAUSE: Duration = Duration::from_millis(800);
+const PREVIEW_PAUSE: Duration = Duration::from_millis(700);
+const PAUSE_FRAMES: usize = (END_PAUSE.as_millis() / PLAYOUT_FRAME.as_millis()) as usize;
+const PREVIEW_FRAMES: usize = (PREVIEW_PAUSE.as_millis() / PLAYOUT_FRAME.as_millis()) as usize;
+const MIN_NOISE_RMS: f64 = 55.;
+const START_RATIO: f64 = 2.5;
+const CONTINUE_RATIO: f64 = 1.5;
+const NOISE_UPDATE: f64 = 0.06; // Idle-only adaptation, never learn sustained speech.
+const RELEASE_DECAY: f64 = 0.75; // Capped envelope gives at most ~100 ms of hangover.
+const ONSET_FRAMES: usize = 3;
+const CONTEXT_FRAMES: usize = 5;
+const MAX_UTTERANCE_FRAMES: usize = 1500; // 30 s, even for continuous noise/speech.
+const ERROR_FRAMES: usize = 2;
+
+#[derive(Default)]
+struct Vad {
+    lead: VecDeque<[i16; PLAYOUT_SAMPLES]>,
+    pcm: Vec<i16>,
+    onset: usize,
+    quiet: usize,
+    background: f64,
+    envelope: f64,
+}
+
+struct Utterance {
+    pcm: Vec<i16>,
+    preview_valid: bool,
+}
+
+fn rms(pcm: &[i16]) -> f64 {
+    let power: u64 = pcm.iter().map(|s| u64::from(s.unsigned_abs()).pow(2)).sum();
+    (power as f64 / pcm.len() as f64).sqrt()
+}
+
+impl Vad {
+    fn floor(&self) -> f64 {
+        self.background.max(MIN_NOISE_RMS)
+    }
+
+    fn discard_utterance(&mut self) {
+        self.lead.clear();
+        self.pcm.clear();
+        self.onset = 0;
+        self.quiet = 0;
+        self.envelope = 0.;
+    }
+
+    fn trimmed_len(&self) -> usize {
+        self.pcm.len() - self.quiet.saturating_sub(CONTEXT_FRAMES) * PLAYOUT_SAMPLES
+    }
+
+    fn preview(&self) -> Option<&[i16]> {
+        (self.quiet >= PREVIEW_FRAMES).then(|| &self.pcm[..self.trimmed_len()])
+    }
+
+    fn push(&mut self, frame: [i16; PLAYOUT_SAMPLES]) -> Option<Utterance> {
+        let level = rms(&frame);
+        let floor = self.floor();
+        let release_gate = floor * CONTINUE_RATIO;
+        if self.pcm.is_empty() {
+            if level >= floor * START_RATIO {
+                self.onset += 1;
+            } else {
+                self.onset = 0;
+                // Learn while listening, with no calibration delay. Missing playout
+                // still counts as quiet but must not drag the measured floor down.
+                if level > 0. {
+                    self.background = floor + NOISE_UPDATE * (level - floor);
+                }
+            }
+            self.lead.push_back(frame);
+            if self.lead.len() > CONTEXT_FRAMES + ONSET_FRAMES {
+                self.lead.pop_front();
+            }
+            if self.onset >= ONSET_FRAMES {
+                self.pcm.extend(self.lead.drain(..).flatten());
+                self.envelope = level.min(4. * release_gate);
+            }
+            return None;
+        }
+        self.pcm.extend(frame);
+        // Hysteresis keeps quieter words in the utterance. A fast attack and a capped
+        // decay bridge short dips; limiting the envelope prevents loud samples from
+        // extending the hangover indefinitely. Missing playout still counts as quiet.
+        self.envelope = level
+            .min(4. * release_gate)
+            .max(self.envelope * RELEASE_DECAY);
+        self.quiet = if self.envelope >= release_gate {
+            0
+        } else {
+            self.quiet + 1
+        };
+        let paused = self.quiet >= PAUSE_FRAMES;
+        if paused || self.pcm.len() >= MAX_UTTERANCE_FRAMES * PLAYOUT_SAMPLES {
+            let len = self.trimmed_len();
+            let mut pcm = std::mem::take(&mut self.pcm);
+            pcm.truncate(len);
+            let duration_ms = pcm.len() / PLAYOUT_SAMPLES * PLAYOUT_FRAME.as_millis() as usize;
+            eprintln!(
+                "atm-wa: call: utterance duration_ms={duration_ms} rms={:.1} noise_floor_rms={floor:.1} end={}",
+                rms(&pcm),
+                if paused { "pause" } else { "limit" }
+            );
+            // A hard duration limit can coincide with speech resuming. In that case
+            // the preview no longer covers the full utterance, even at this boundary.
+            let preview_valid = self.quiet >= PREVIEW_FRAMES;
+            self.discard_utterance();
+            return Some(Utterance { pcm, preview_valid });
+        }
+        None
+    }
+}
+
+pub(super) struct Reply {
+    pub text: String,
+    // Dropping this (e.g. hangup mid-reply) also requests text fallback.
+    pub spoken: oneshot::Sender<()>,
+}
+
+struct PendingReply {
+    chunks: VecDeque<String>,
+    spoken: oneshot::Sender<()>,
+    started: bool,
+}
+
+struct Playback {
+    pcm: Vec<i16>,
+    offset: usize,
+}
+
+impl Playback {
+    fn next_frame(&self) -> Vec<i16> {
+        let end = (self.offset + WA_FRAME_SAMPLES).min(self.pcm.len());
+        let mut frame = self.pcm[self.offset..end].to_vec();
+        frame.resize(WA_FRAME_SAMPLES, 0);
+        frame
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    speech: Option<Playback>,
+    error_frames: usize,
+}
+
+impl Output {
+    fn error(&mut self) {
+        self.error_frames = ERROR_FRAMES;
+    }
+
+    fn speech_failed(&mut self, error: &anyhow::Error) {
+        eprintln!("atm-wa: call: speak: {error:#}");
+        self.error();
+    }
+
+    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<()> {
+        // Keep the last frame active for its full 60 ms slot, including padding.
+        if self
+            .speech
+            .as_ref()
+            .is_some_and(|speech| speech.offset >= speech.pcm.len())
+        {
+            self.speech = None;
+        }
+        let frame = if let Some(speech) = &self.speech {
+            speech.next_frame()
+        } else if self.error_frames != 0 {
+            tone_frame(260., 4000., ERROR_FRAMES - self.error_frames, ERROR_FRAMES)
+        } else {
+            vec![0; WA_FRAME_SAMPLES] // Keep DTX/comfort noise alive without beeps or ticks.
+        };
+        match mic.try_send(frame) {
+            Ok(()) if self.speech.is_some() => {
+                self.speech.as_mut().unwrap().offset += WA_FRAME_SAMPLES
+            }
+            Ok(()) if self.error_frames != 0 => self.error_frames -= 1,
+            Ok(()) | Err(TrySendError::Full(_)) => (), // Retry real audio on the next clock slot.
+            Err(TrySendError::Closed(_)) => bail!("media: mic port closed"),
+        }
+        Ok(())
+    }
+}
+
+enum SpeechRequest<F> {
+    Running(Pin<Box<F>>),
+    Ready(Result<String>),
+}
+
+pub(super) async fn run<H, D, S>(
+    mic: Sender<Vec<i16>>,
+    speaker: Receiver<Vec<i16>>,
+    mut replies: mpsc::Receiver<Reply>,
+    recognize: impl Fn(Vec<u8>) -> H,
+    deliver: impl Fn(Result<String>) -> D,
+    render: impl Fn(String) -> S,
+) -> Result<()>
+where
+    H: Future<Output = Result<String>>,
+    D: Future<Output = Result<bool>>,
+    S: Future<Output = Result<Vec<i16>>>,
+{
+    let start = Instant::now();
+    let mut input = interval_at(start + PLAYOUT_FRAME, PLAYOUT_FRAME);
+    let mut output = interval_at(start, MIC_FRAME);
+    input.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    output.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut vad = Vad::default();
+    let mut audio = Output::default();
+    let mut recognizing = None;
+    let mut confirmed = false;
+    let mut delivering = None;
+    let mut queued: Option<Vec<i16>> = None; // At most one more completed utterance.
+    let mut rendering = None;
+    let mut pending: Option<PendingReply> = None;
+    loop {
+        if confirmed && matches!(recognizing, Some(SpeechRequest::Ready(_))) {
+            let Some(SpeechRequest::Ready(result)) = recognizing.take() else {
+                unreachable!()
+            };
+            delivering = Some(Box::pin(deliver(result)));
+        }
+        if recognizing.is_none() && delivering.is_none() {
+            if let Some(pcm) = queued.take() {
+                confirmed = true;
+                recognizing = Some(SpeechRequest::Running(Box::pin(recognize(wav(&pcm)))));
+            } else if let Some(pcm) = vad.preview() {
+                // Whisper can work during the rest of the pause, but its result (even an
+                // error) must not leave this task until VAD confirms the end of the turn.
+                confirmed = false;
+                recognizing = Some(SpeechRequest::Running(Box::pin(recognize(wav(pcm)))));
+            }
+        }
+        if rendering.is_none()
+            && audio.speech.is_none()
+            && let Some(reply) = pending.as_mut()
+        {
+            if let Some(chunk) = reply.chunks.pop_front() {
+                rendering = Some(Box::pin(render(chunk)));
+            } else {
+                // Mark delivered only after every chunk has played, not when curl returns.
+                let _ = pending.take().unwrap().spoken.send(());
+            }
+        }
+        tokio::select! {
+            _ = output.tick() => audio.tick(&mic)?,
+            _ = input.tick() => {
+                // Drain input even while speaking. No part of an interrupted utterance is
+                // forwarded after playback ends.
+                let frame: Option<[i16; PLAYOUT_SAMPLES]> = speaker.try_recv().ok().and_then(|f| f.try_into().ok());
+                if pending.as_ref().is_some_and(|reply| reply.started) {
+                    vad.discard_utterance();
+                    continue;
+                }
+                if let Some(utterance) = vad.push(frame.unwrap_or([0; PLAYOUT_SAMPLES])) {
+                    if recognizing.is_some() && !confirmed && utterance.preview_valid {
+                        confirmed = true; // Same PCM prefix; only trailing silence followed it.
+                    } else {
+                        if !confirmed { recognizing = None; }
+                        if queued.is_none() {
+                            queued = Some(utterance.pcm);
+                        } else {
+                            eprintln!("atm-wa: call: transcription queue full; dropping utterance");
+                            audio.error();
+                        }
+                    }
+                } else if !confirmed && vad.preview().is_none() {
+                    recognizing = None; // Speech resumed; drop the result or kill pending curl.
+                }
+            }
+            result = async {
+                let Some(SpeechRequest::Running(job)) = recognizing.as_mut() else { unreachable!() };
+                job.as_mut().await
+            }, if matches!(recognizing, Some(SpeechRequest::Running(_))) => {
+                recognizing = Some(SpeechRequest::Ready(result));
+            }
+            result = async { delivering.as_mut().unwrap().await }, if delivering.is_some() => {
+                if let Err(error) = result {
+                    eprintln!("atm-wa: call: hear: {error:#}");
+                    audio.error();
+                }
+                delivering = None;
+            }
+            reply = replies.recv(), if audio.error_frames == 0 && pending.is_none() => {
+                let Some(reply) = reply else { bail!("call reply queue closed") };
+                match speak::chunks(&reply.text) {
+                    Ok(chunks) => pending = Some(PendingReply { chunks, spoken: reply.spoken, started: false }),
+                    Err(error) => audio.speech_failed(&error),
+                }
+            }
+            result = async { rendering.as_mut().unwrap().await }, if rendering.is_some() => {
+                rendering = None;
+                let result = result.and_then(|pcm| {
+                    anyhow::ensure!(!pcm.is_empty(), "no decoded speech audio");
+                    Ok(pcm)
+                });
+                match result {
+                    Ok(pcm) => {
+                        vad.discard_utterance();
+                        if !confirmed { recognizing = None; }
+                        pending.as_mut().unwrap().started = true;
+                        audio.speech = Some(Playback { pcm, offset: 0 });
+                    }
+                    Err(error) => {
+                        audio.speech_failed(&error);
+                        pending = None; // Follower sends the original (whole) reply as text.
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, timeout};
+
+    fn finish_after_pause(vad: &mut Vad, quiet: [i16; PLAYOUT_SAMPLES]) -> Vec<i16> {
+        for _ in 1..PAUSE_FRAMES {
+            assert!(
+                vad.push(quiet).is_none(),
+                "split before the configured pause"
+            );
+        }
+        (0..=5)
+            .find_map(|_| vad.push(quiet))
+            .expect("utterance should end within 100 ms of the configured pause")
+            .pcm
+    }
+
+    #[test]
+    fn vad_separates_utterances_after_the_pause_and_rejects_short_spikes() {
+        let mut vad = Vad::default();
+        let quiet = [40; PLAYOUT_SAMPLES];
+        assert!(vad.push([4000; PLAYOUT_SAMPLES]).is_none());
+        for _ in 0..60 {
+            assert!(vad.push(quiet).is_none());
+        }
+        for (amplitude, frames) in [(1400, 12), (-2000, 20)] {
+            let speech = [amplitude; PLAYOUT_SAMPLES];
+            for _ in 0..frames {
+                assert!(vad.push(speech).is_none());
+            }
+            let pcm = finish_after_pause(&mut vad, quiet);
+            assert_eq!(
+                pcm.iter().filter(|&&s| s == amplitude).count(),
+                frames * PLAYOUT_SAMPLES
+            );
+            assert!(pcm.len() <= (frames + 2 * CONTEXT_FRAMES + 5) * PLAYOUT_SAMPLES);
+        }
+    }
+
+    #[test]
+    fn adaptive_vad_bridges_dips_and_keeps_quiet_words_in_one_turn() {
+        let mut vad = Vad::default();
+        for level in [110, 200, 285] {
+            for _ in 0..50 {
+                assert!(vad.push([level; PLAYOUT_SAMPLES]).is_none());
+            }
+        }
+        assert!(vad.pcm.is_empty());
+        assert!((275. ..285.).contains(&vad.floor()));
+        let background = vad.floor();
+        for _ in 0..60 {
+            assert!(vad.push([0; PLAYOUT_SAMPLES]).is_none());
+        }
+        assert_eq!(
+            vad.floor(),
+            background,
+            "missing playout isn't a background sample"
+        );
+        let ambient = [285; PLAYOUT_SAMPLES];
+        for _ in 0..10 {
+            assert!(vad.push([1000; PLAYOUT_SAMPLES]).is_none());
+        }
+        for _ in 0..3 {
+            assert!(vad.push(ambient).is_none());
+        }
+        assert_eq!(
+            vad.quiet, 0,
+            "brief dips should stay voiced under the release envelope"
+        );
+        for _ in 0..36 {
+            assert!(vad.push(ambient).is_none());
+        } // Over the old 700 ms cutoff.
+        for _ in 0..10 {
+            assert!(vad.push([435; PLAYOUT_SAMPLES]).is_none());
+        }
+        let pcm = finish_after_pause(&mut vad, ambient);
+        assert_eq!(
+            pcm.iter().filter(|&&s| s == 1000).count(),
+            10 * PLAYOUT_SAMPLES
+        );
+        assert_eq!(
+            pcm.iter().filter(|&&s| s == 435).count(),
+            10 * PLAYOUT_SAMPLES
+        );
+        vad.discard_utterance();
+        assert_eq!(
+            vad.floor(),
+            background,
+            "playback resets the utterance, not room calibration"
+        );
+    }
+
+    async fn utterance(sink: &Sender<Vec<i16>>, amplitude: i16) {
+        for _ in 0..10 {
+            sink.send(vec![amplitude; PLAYOUT_SAMPLES]).await.unwrap();
+            sleep(PLAYOUT_FRAME).await;
+        }
+        // No chunks: receive-side padding must still close the utterance.
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speculative_whisper_never_publishes_a_resumed_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OnCancel(mpsc::UnboundedSender<()>);
+        impl Drop for OnCancel {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        // Exercise both a cached transcript and a request still waiting for Whisper.
+        for fast in [true, false] {
+            let (mic, _out) = async_channel::unbounded();
+            let (input, speaker) = async_channel::bounded(4);
+            let (_tx, rx) = mpsc::channel(1);
+            let (started, mut requests) = mpsc::unbounded_channel();
+            let (cancel, mut cancelled) = mpsc::unbounded_channel();
+            let (deliver, mut delivered) = mpsc::unbounded_channel();
+            let attempts = AtomicUsize::new(0);
+            let worker = tokio::spawn(run(
+                mic,
+                speaker,
+                rx,
+                move |wav| {
+                    let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                    let (started, cancel) = (started.clone(), cancel.clone());
+                    async move {
+                        started.send(wav).unwrap();
+                        if attempt == 0 && !fast {
+                            let _on_cancel = OnCancel(cancel);
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(format!("attempt {attempt}"))
+                    }
+                },
+                move |text: Result<String>| {
+                    deliver.send(text.unwrap()).unwrap();
+                    async { Ok(true) }
+                },
+                |_| async { bail!("unexpected reply") },
+            ));
+
+            utterance(&input, 1400).await;
+            let pause = Instant::now();
+            let preview = timeout(PREVIEW_PAUSE + Duration::from_millis(150), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pause.elapsed() >= PREVIEW_PAUSE - PLAYOUT_FRAME);
+            assert!(delivered.try_recv().is_err());
+            // Let a fast preview finish, then resume before VAD confirms the turn.
+            sleep((END_PAUSE - PREVIEW_PAUSE) / 2).await;
+            assert!(delivered.try_recv().is_err());
+
+            utterance(&input, 750).await;
+            if !fast {
+                assert!(
+                    cancelled.try_recv().is_ok(),
+                    "resumed speech must cancel pending Whisper"
+                );
+            }
+            let pause = Instant::now();
+            let retry = timeout(PREVIEW_PAUSE + Duration::from_millis(150), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let contains = |wav: &[u8], sample: i16| {
+                wav[44..].as_chunks::<2>().0.contains(&sample.to_le_bytes())
+            };
+            assert!(!contains(&preview, 750));
+            assert!(
+                contains(&retry, 1400) && contains(&retry, 750),
+                "retry must include both phrases"
+            );
+            assert!(delivered.try_recv().is_err());
+            assert_eq!(
+                timeout(END_PAUSE, delivered.recv())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("attempt 1")
+            );
+            assert!(pause.elapsed() >= END_PAUSE - PLAYOUT_FRAME);
+            assert!(delivered.try_recv().is_err());
+            worker.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmation_keeps_an_in_flight_whisper_preview() {
+        let (mic, _out) = async_channel::unbounded();
+        let (input, speaker) = async_channel::bounded(4);
+        let (_tx, rx) = mpsc::channel(1);
+        let (started, mut requests) = mpsc::unbounded_channel();
+        let (deliver, mut delivered) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            move |_| {
+                let (ready, result) = oneshot::channel();
+                started.send(ready).unwrap();
+                async move { Ok(result.await?) }
+            },
+            move |text: Result<String>| {
+                deliver.send(text.unwrap()).unwrap();
+                async { Ok(true) }
+            },
+            |_| async { bail!("unexpected reply") },
+        ));
+
+        utterance(&input, 1400).await;
+        let preview = timeout(PREVIEW_PAUSE + Duration::from_millis(150), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Keep Whisper pending past confirmation. The original request must survive.
+        sleep(END_PAUSE - PREVIEW_PAUSE + 2 * PLAYOUT_FRAME).await;
+        assert!(delivered.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+        preview.send("original preview".to_owned()).unwrap();
+        assert_eq!(
+            timeout(PLAYOUT_FRAME, delivered.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("original preview")
+        );
+        assert!(requests.try_recv().is_err());
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listens_immediately_and_plays_only_the_failure_tone() {
+        let (mic, out) = async_channel::unbounded();
+        let (input, speaker) = async_channel::bounded(4);
+        // The first three quiet speech frames are already buffered when media attaches.
+        // Losing or muting any of them would prevent the VAD from opening this turn.
+        for _ in 0..ONSET_FRAMES {
+            input.try_send(vec![210; PLAYOUT_SAMPLES]).unwrap();
+        }
+        let (_tx, rx) = mpsc::channel(1);
+        let (heard, mut heard_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            move |wav| {
+                heard.send(wav).unwrap();
+                async { bail!("fake Whisper failed") }
+            },
+            |text| async move { text.map(|_| true) },
+            |_| async { bail!("unexpected speech request") },
+        ));
+        for _ in 0..5 {
+            assert_eq!(
+                out.recv().await.unwrap(),
+                [0; WA_FRAME_SAMPLES],
+                "no pick-up beep"
+            );
+        }
+        let wav = timeout(END_PAUSE + Duration::from_millis(200), heard_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        for frame in 0..ERROR_FRAMES {
+            loop {
+                let pcm = out.recv().await.unwrap();
+                if pcm.iter().any(|&s| s != 0) {
+                    assert_eq!(pcm, tone_frame(260., 4000., frame, ERROR_FRAMES));
+                    break;
+                }
+            }
+        }
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_speech_is_silent_and_synthesis_failure_plays_the_low_tone() {
+        let (mic, out) = async_channel::unbounded();
+        let (input, speaker) = async_channel::bounded(4);
+        let (tx, rx) = mpsc::channel(1);
+        let (heard, mut heard_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { Ok("words".into()) },
+            move |_| {
+                heard.send(Instant::now()).unwrap();
+                async { Ok(true) }
+            },
+            |_| async {
+                sleep(Duration::from_millis(4400)).await;
+                bail!("fake speech failed")
+            },
+        ));
+        utterance(&input, 1400).await;
+        let started = heard_rx.recv().await.unwrap();
+        let (spoken, mut ack) = oneshot::channel();
+        tx.send(Reply {
+            text: "reply".into(),
+            spoken,
+        })
+        .await
+        .unwrap();
+        // Beyond both former two-second tick deadlines, while synthesis is still pending.
+        let mut frames = 0;
+        while started.elapsed() <= Duration::from_millis(4100) {
+            assert_eq!(out.recv().await.unwrap(), [0; WA_FRAME_SAMPLES]);
+            frames += 1;
+        }
+        assert!(frames >= 68, "mic fell silent instead of feeding PCM");
+        assert!(matches!(
+            ack.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(ack.await.is_err());
+        timeout(MIC_FRAME * 2, async {
+            let low = tone_frame(260., 4000., 0, ERROR_FRAMES);
+            while out.recv().await.unwrap() != low {}
+        })
+        .await
+        .unwrap();
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plays_all_unicode_reply_chunks_before_the_next_reply() {
+        let (mic, out) = async_channel::unbounded();
+        let (_input, speaker) = async_channel::bounded(4);
+        let (tx, rx) = mpsc::channel(2);
+        let (renders, mut requested) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { Ok(String::new()) },
+            |text| async move { text.map(|_| false) },
+            move |chunk| {
+                renders.send(chunk).unwrap();
+                async { Ok(vec![4321; WA_FRAME_SAMPLES + 1]) }
+            },
+        ));
+        let original = "貝".repeat(5002);
+        let expected = speak::chunks(&original).unwrap();
+        assert!(expected.len() > 1);
+        let (spoken, mut first_ack) = oneshot::channel();
+        tx.send(Reply {
+            text: original,
+            spoken,
+        })
+        .await
+        .unwrap();
+        let (spoken, second_ack) = oneshot::channel();
+        tx.send(Reply {
+            text: "next".into(),
+            spoken,
+        })
+        .await
+        .unwrap();
+        for chunk in expected {
+            assert_eq!(requested.recv().await.unwrap(), chunk);
+            let mut pcm = out.recv().await.unwrap();
+            while pcm[0] == 0 {
+                pcm = out.recv().await.unwrap();
+            }
+            assert_eq!(pcm, vec![4321; WA_FRAME_SAMPLES]);
+            assert!(matches!(
+                first_ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let padded = out.recv().await.unwrap();
+            assert_eq!(padded[0], 4321);
+            assert!(padded[1..].iter().all(|&s| s == 0));
+        }
+        first_ack.await.unwrap();
+        assert_eq!(requested.recv().await.as_deref(), Some("next"));
+        second_ack.await.unwrap();
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audio_heard_during_playback_never_becomes_an_utterance() {
+        let (mic, out) = async_channel::unbounded();
+        let (input, speaker) = async_channel::bounded(4);
+        let (tx, rx) = mpsc::channel(1);
+        let (heard, mut heard_rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            move |_| {
+                heard.send(()).unwrap();
+                async { Ok("words".into()) }
+            },
+            |text| async move { text.map(|_| true) },
+            |_| async { Ok(vec![3000; 10 * WA_FRAME_SAMPLES]) },
+        ));
+        let (spoken, played) = oneshot::channel();
+        tx.send(Reply {
+            text: "reply".into(),
+            spoken,
+        })
+        .await
+        .unwrap();
+        while out.recv().await.unwrap()[0] != 3000 {}
+        utterance(&input, 1400).await;
+        played.await.unwrap();
+        sleep(END_PAUSE + MIC_FRAME).await;
+        assert!(heard_rx.try_recv().is_err());
+        utterance(&input, 1400).await;
+        timeout(END_PAUSE + Duration::from_millis(200), heard_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        worker.abort();
+    }
+}

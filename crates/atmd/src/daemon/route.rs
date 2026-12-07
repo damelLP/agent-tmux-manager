@@ -1,0 +1,679 @@
+//! send, quiet and waiting; `deliver` hands a stored message to a waiting command or its recipient.
+//!
+//! Every agent's thread and every request here stores a message and tells its recipient about it (`offer` or
+//! `skip`) as one step, under the routing gate. Locks are taken in one order: the gate, then
+//! `waiters`, then `agents`. Nothing waits, joins a thread or writes to a client while it holds the gate.
+
+use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
+use crate::{harness, images, store::Store};
+use atm_core::address::Address;
+use atm_core::harness::Harness;
+use atm_core::id::MessageId;
+use atm_core::limits::MAX_BODY;
+use atm_core::message::{Draft, Message};
+use atm_core::registry::Record;
+use atm_core::render;
+use atm_protocol::{code, Answer, QuietParams, QuietResult, SendParams, Sent, WireError};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How often a waiting send looks for a client that has hung up.
+const POLL: Duration = Duration::from_millis(250);
+
+/// The most agent messages in a row a thread holds: an agent's `--reply-to` send that would add one more is
+/// refused. One value for everyone.
+pub const THREAD_CAP: usize = 8;
+
+/// Owns the locks that order append, waiter handoff and publication to an agent.
+#[derive(Default)]
+pub(super) struct Router {
+    gate: Arc<Mutex<()>>,
+    waiters: Mutex<HashMap<MessageId, mpsc::Sender<Message>>>,
+    agents: Mutex<HashMap<String, agent::Handle>>,
+}
+
+impl Router {
+    pub(super) fn synchronized<R>(&self, operation: impl FnOnce() -> R) -> R {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        operation()
+    }
+
+    /// The endpoint belongs to one generation. Callers never hold the map lock while using it.
+    pub(super) fn agent(&self, id: &str) -> Option<agent::AgentRun> {
+        self.agents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .map(|handle| handle.endpoint().clone())
+    }
+
+    /// Look up and append an occurrence under the same routing gate as a worker's recovery cut.
+    pub(super) fn store_firing(
+        &self,
+        store: &Store,
+        from: Address,
+        seat: Address,
+        text: String,
+        mark: atm_core::message::Firing,
+    ) -> io::Result<Message> {
+        let _route = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut found = None;
+        store.each(&mut |m| {
+            let same = m.firing.as_ref().is_some_and(|f| {
+                f.schedule == mark.schedule && f.due == mark.due && f.attempt == mark.attempt
+            });
+            if same && m.to == seat {
+                found = Some(m.clone());
+            }
+        });
+        match found {
+            Some(message) => Ok(message),
+            None => store.append(Draft {
+                from,
+                to: seat,
+                body: text,
+                reply_to: None,
+                blocker: false,
+                notice: false,
+                final_text: false,
+                firing: Some(mark),
+                sent_at: None,
+            }),
+        }
+    }
+}
+
+pub(super) fn ctx(d: &Arc<Daemon>) -> agent::Ctx {
+    let daemon = Arc::clone(d);
+    agent::Ctx {
+        daemon: Arc::downgrade(d),
+        paths: d.config().paths.clone(),
+        store: Arc::clone(d.store()),
+        atm: d.config().atm_exe.clone(),
+        timeout: d.config().limits.timeout,
+        delivery: agent::Delivery::with_gate(Arc::clone(&d.router().gate), move |message| {
+            route(&daemon, message);
+        }),
+        changed: d.changed(),
+        firings: Arc::clone(d.schedules()) as Arc<dyn agent::Firings>,
+    }
+}
+
+/// A no-turn schedule sends its text from its seat just as a final text would: the recipient can reply,
+/// but their automatic turn answer must not wake the seat.
+pub(super) fn scheduled_text(
+    d: &Daemon,
+    from: Address,
+    to: Address,
+    body: String,
+) -> io::Result<()> {
+    d.router().synchronized(|| {
+        let message = d.store().append(Draft {
+            from,
+            to,
+            body,
+            reply_to: None,
+            blocker: false,
+            notice: false,
+            final_text: true,
+            firing: None,
+            sent_at: None,
+        })?;
+        route(d, &message);
+        Ok(())
+    })
+}
+
+/// Starts the thread of a running agent and keeps its handle, if its harness can be messaged. `fresh`: the
+/// agent has just been started, so all of its output is new.
+pub(super) fn attach(d: &Arc<Daemon>, record: &Record, fresh: bool) {
+    // Status lists every running agent, messaged or not.
+    d.changed().bump();
+    let dialect = Harness::parse(&record.harness)
+        .ok()
+        .and_then(harness::dialect);
+    let Some(dialect) = dialect else { return };
+    // Under the gate no message is stored between the thread taking its place in the store and its handle
+    // being here to be offered the next one.
+    let _route = d
+        .router()
+        .gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut agents = d
+        .router()
+        .agents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let old = agents.remove(record.id.as_str());
+    let handle = agent::spawn_after(ctx(d), record, dialect, fresh, old);
+    agents.insert(record.id.to_string(), handle);
+}
+
+/// Ends the thread of an agent that has stopped, and tells every sender it still owed an answer. `stopped`: a
+/// person or a `manage` agent stopped it, as opposed to its exiting on its own.
+pub(super) fn detach(d: &Arc<Daemon>, id: &atm_core::id::AgentId, stopped: bool) {
+    let router = d.router();
+    let handle = {
+        let _gate = router.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        router
+            .agents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id.as_str())
+    };
+    agent::gone(&ctx(d), id, handle, stopped);
+    d.changed().bump();
+}
+
+/// Routes a message appended under the gate to a waiting sender or to its intended recipient.
+/// False means an agent recipient has no active delivery thread.
+fn route(d: &Daemon, message: &Message) -> bool {
+    let asked = message.reply_to.as_ref();
+    if let Some(asked) = asked.filter(|asked| answers(d, message, asked)) {
+        let original = d.store().original(*asked);
+        // A waiting send takes its place away under this lock, so the answer is in its channel before it
+        // leaves, or it finds no channel here. The place is taken away with the first answer, so a second
+        // answer to the same message is not handed to a command that has already returned.
+        let mut waiters = d
+            .router()
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let taken = waiters
+            .remove(&original)
+            .is_some_and(|waiter| waiter.send(message.clone()).is_ok());
+        if taken {
+            if let Address::Agent(id) = &message.to {
+                if let Some(handle) = d.router().agent(id) {
+                    handle.skip(message.number());
+                }
+            }
+            return true;
+        }
+    }
+    match &message.to {
+        Address::Agent(id) => d
+            .router()
+            .agent(id)
+            .is_some_and(|handle| handle.offer(message)),
+        // Stored, and nothing more: people read theirs with history.
+        Address::Person(_) | Address::Group(_) => true,
+    }
+}
+
+/// `message` answers `asked`: its sender was `asked`'s recipient.
+fn answers(d: &Daemon, message: &Message, asked: &MessageId) -> bool {
+    d.store()
+        .get(asked)
+        .is_some_and(|asked| asked.to == message.from)
+}
+
+/// A reply taken for a waiting command whose client has gone is for the sender's input after all. `route`
+/// told the sender's thread to skip it, and an offer of a skipped message is ignored, so it is restored.
+fn hand_back(d: &Daemon, reply: &Message) {
+    let _route = d
+        .router()
+        .gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Address::Agent(id) = &reply.to {
+        if let Some(handle) = d.router().agent(id) {
+            handle.restore(reply);
+        }
+    }
+}
+
+pub fn send(
+    d: &Arc<Daemon>,
+    caller: &Caller,
+    params: SendParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if params.sent_at.is_some() && !matches!(caller, Caller::Person(_)) {
+        return out.error(refused("only the owner can use --sent-at"));
+    }
+    if let Some(id) = &params.edits {
+        return match edit(d, caller, id, &params) {
+            Ok(message) => out.result(&Sent {
+                id: message.id,
+                to: message.to.to_string(),
+                waiting: false,
+            }),
+            Err(error) => out.error(error),
+        };
+    }
+    let from = match sender(d, caller, params.as_.as_deref()) {
+        Ok(from) => from,
+        Err(error) => return out.error(error),
+    };
+    let (to, earlier) = match recipient(d, &from, &params) {
+        Ok(found) => found,
+        Err(error) => return out.error(error),
+    };
+    let images = match images::read(&params.body, &params.images) {
+        Ok(images) => images,
+        Err(why) => return out.error(invalid_params(why)),
+    };
+    // `blocker` is urgency only: a person's message from a talk pane is urgent and does not wait.
+    let waiting = params.wait;
+    // A person can interrupt a wait. An agent's command must return before its harness gives up on it, and
+    // that is also what frees two agents that ask each other at the same moment.
+    let limit = matches!(from, Address::Agent(_)).then_some(d.config().limits.wait_limit);
+    let draft = Draft {
+        firing: None,
+        from,
+        to,
+        body: params.body,
+        reply_to: earlier.map(|earlier| earlier.id),
+        // Only what its sender typed: an answer to a blocker is urgent at delivery (`Message::urgent`).
+        blocker: params.blocker,
+        notice: false,
+        final_text: false,
+        sent_at: params.sent_at,
+    };
+    let posted = post(d, draft, waiting, &images);
+    let (message, waiter) = match posted {
+        Ok(posted) => posted,
+        Err(error) => return out.error(error),
+    };
+    let sent = Sent {
+        id: message.id,
+        to: message.to.to_string(),
+        waiting,
+    };
+    // `post` has already copied every attachment durably. Chat may unlink the source after this reply.
+    let written = out.result(&sent);
+    match waiter {
+        Some(waiter) => waiter.attend(written, limit, out),
+        None => written,
+    }
+}
+
+/// An edit is executed by the recipient's worker, not a client thread reading a stale status snapshot.
+pub(super) struct Edit {
+    pub id: MessageId,
+    pub from: Address,
+    pub body: String,
+    pub sent_at: Option<u64>,
+}
+
+fn edit(d: &Daemon, caller: &Caller, id: &str, params: &SendParams) -> Result<Message, WireError> {
+    if params.to.is_some() || params.reply_to.is_some() {
+        return Err(invalid_params(
+            "use --edits instead of a NAME or --reply-to",
+        ));
+    }
+    if params.as_.is_some() || params.wait {
+        return Err(invalid_params(
+            "an edit cannot use --as or wait for an answer",
+        ));
+    }
+    if !params.images.is_empty() {
+        return Err(refused("a message with pictures can't be edited"));
+    }
+    sendable(&params.body)?;
+    let edit = Edit {
+        id: id.parse().map_err(invalid_params)?,
+        from: caller.address(),
+        body: params.body.clone(),
+        sent_at: params.sent_at,
+    };
+    let answer = {
+        let _gate = d
+            .router()
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let agent = edit_target(d, &edit)?;
+        d.router()
+            .agent(&agent)
+            .and_then(|run| run.edit(edit))
+            .ok_or_else(|| refused(format!("{agent} is not accepting edits")))?
+    };
+    // The worker takes the same gate to commit the edit. Never wait for it while holding it.
+    answer
+        .recv()
+        .map_err(|_| refused("the recipient stopped before it could edit the message"))?
+}
+
+/// Checked again at the worker's routing cut, before any withdrawal or append.
+pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> {
+    let old = d
+        .store()
+        .get(&edit.id)
+        .ok_or_else(|| not_found(format!("no message '{}'", edit.id)))?;
+    if old.from != edit.from {
+        return Err(refused(format!("{} is not yours", edit.id)));
+    }
+    let Address::Agent(agent) = &old.to else {
+        return Err(refused(format!("{} was not sent to an agent", edit.id)));
+    };
+    if old.withdrawn {
+        return Err(refused(format!("{} is already withdrawn", edit.id)));
+    }
+    if !old.images.is_empty() {
+        return Err(refused(format!(
+            "{} has pictures and can't be edited",
+            edit.id
+        )));
+    }
+    if old.notice || old.final_text || old.firing.is_some() {
+        return Err(refused(format!(
+            "{} was sent automatically and can't be edited",
+            edit.id
+        )));
+    }
+    authorize_pair(d, &edit.from, &old.to)?;
+    Ok(agent.clone())
+}
+
+pub(super) fn already_taken(id: MessageId) -> WireError {
+    WireError::new(code::ALREADY_TAKEN, format!("{id} has already been taken"))
+}
+
+/// Stores a new message and hands it on, with its waiter in place before anything can answer it.
+fn post<'a>(
+    d: &'a Daemon,
+    draft: Draft,
+    waiting: bool,
+    images: &[images::Imported],
+) -> Result<(Message, Option<Waiter<'a>>), WireError> {
+    let _gate = d
+        .router()
+        .gate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
+    // either the message is stored and offered first, or the change is in force and the send is refused.
+    authorize_pair(d, &draft.from, &draft.to)?;
+    let message = d.store().append_images(draft, images).map_err(internal)?;
+    let waiter = waiting.then(|| Waiter::new(d, &message.id));
+    if !route(d, &message) {
+        // The recipient's thread has ended since `recipient` looked, so nothing else will answer.
+        let notice = Draft {
+            firing: None,
+            from: message.to.clone(),
+            to: message.from.clone(),
+            body: render::stopped(&message.to.to_string()),
+            reply_to: Some(message.id),
+            blocker: false,
+            notice: true,
+            final_text: false,
+            sent_at: None,
+        };
+        if let Some(notice) = d.store().append_unless_answered(notice).map_err(internal)? {
+            route(d, &notice);
+        }
+    }
+    Ok((message, waiter))
+}
+
+fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {
+    let Some(as_) = as_ else {
+        return Ok(caller.address());
+    };
+    if !matches!(caller, Caller::Person(_)) {
+        return Err(refused("only the owner can use --as"));
+    }
+    let address = as_.parse::<Address>().map_err(invalid_params)?;
+    let Address::Person(name) = &address else {
+        return Err(invalid_params("give a listed person as --as @NAME"));
+    };
+    if !d.people().is_listed(name) {
+        return Err(not_found(format!("no listed person '{address}'")));
+    }
+    Ok(address)
+}
+
+/// The address a send goes to and the message it points at, or why it cannot go.
+fn recipient(
+    d: &Daemon,
+    from: &Address,
+    params: &SendParams,
+) -> Result<(Address, Option<Message>), WireError> {
+    sendable(&params.body)?;
+    let (to, earlier) = match (&params.to, &params.reply_to) {
+        (Some(to), None) => (to.parse().map_err(invalid_params)?, None),
+        (None, Some(id)) => {
+            let earlier = pointed_at(d, from, id)?;
+            // For a firing the sides are the seat and the schedule's `for`, not its setter.
+            let to = earlier.other_side(from).clone();
+            (to, Some(earlier))
+        }
+        (Some(_), Some(_)) => return Err(invalid_params("give a NAME or --reply-to, not both")),
+        (None, None) => return Err(invalid_params("give a NAME or --reply-to")),
+    };
+    authorize_pair(d, from, &to)?;
+    match &to {
+        Address::Group(_) => return Err(refused("groups are not built yet")),
+        Address::Person(_) => (),
+        Address::Agent(id) => {
+            let record = d
+                .registry()
+                .get(&id.parse().map_err(invalid_params)?)
+                .map_err(internal)?;
+            let record = record.ok_or_else(|| not_found(format!("no agent '{to}' is running")))?;
+            let dialect = Harness::parse(&record.harness)
+                .ok()
+                .and_then(harness::dialect);
+            if dialect.is_none() {
+                return Err(refused(format!(
+                    "{to} runs on {}, which cannot be messaged yet",
+                    record.harness
+                )));
+            }
+            if d.router().agent(id).is_none() {
+                return Err(refused(format!("{to} is still starting; try again")));
+            }
+            // Old boxes have no mounted inbox. Refuse rather than deliver a path they cannot open.
+            if !params.images.is_empty() && !d.config().paths.image_inbox(&record.id).is_dir() {
+                return Err(invalid_params(format!(
+                    "{id} was started before images were supported; restart it to send it pictures"
+                )));
+            }
+        }
+    }
+    if &to == from {
+        return Err(refused("that is you"));
+    }
+    Ok((to, earlier))
+}
+
+/// The message `id`, if `from` may point at it: `from` sent it or received it, and, for an agent, the thread
+/// it ends is not full.
+fn pointed_at(d: &Daemon, from: &Address, id: &str) -> Result<Message, WireError> {
+    let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
+    let earlier = earlier.ok_or_else(|| not_found(format!("no message '{id}'")))?;
+    if !earlier.involves(from) {
+        return Err(refused(format!("{id} was neither sent by you nor to you")));
+    }
+    if matches!(from, Address::Agent(_)) && in_a_row(d, &earlier) >= THREAD_CAP {
+        return Err(refused(format!(
+            "the thread at {id} already has {THREAD_CAP} agent messages in a row; start a new message with \
+             atm send NAME"
+        )));
+    }
+    Ok(earlier)
+}
+
+/// How many agent messages in a row end at `last`: counted back through what each points at, up to the
+/// thread's first message, stopping at a message a person sent. Final texts and notices count.
+fn in_a_row(d: &Daemon, last: &Message) -> usize {
+    let mut count = 0;
+    let mut at = Some(last.clone());
+    while let Some(message) = at {
+        if !matches!(message.from, Address::Agent(_)) {
+            break;
+        }
+        count += 1;
+        // A message points only at an earlier one, so this ends; the number check keeps it so for any log.
+        at = message
+            .reply_to
+            .as_ref()
+            .and_then(|id| d.store().get(id))
+            .filter(|earlier| earlier.number() < message.number());
+    }
+    count
+}
+
+/// A message must not be empty and is at most `MAX_BODY` bytes.
+fn sendable(body: &str) -> Result<(), WireError> {
+    if body.is_empty() {
+        return Err(invalid_params("nothing to send"));
+    }
+    if body.len() > MAX_BODY {
+        return Err(invalid_params(format!(
+            "message too long: {} bytes, limit {MAX_BODY}",
+            body.len()
+        )));
+    }
+    Ok(())
+}
+
+/// People are addresses, not necessarily callers: `who` only authenticates the owner's login.
+fn is_person(d: &Daemon, name: &str) -> bool {
+    d.people().is_owner(name) || d.people().is_listed(name)
+}
+
+/// An explicit send involving a listed person must respect reach. The final check runs under the routing gate.
+/// Automatic answers to already accepted messages are kept even if reach has changed.
+fn authorize_pair(d: &Daemon, from: &Address, to: &Address) -> Result<(), WireError> {
+    if let Address::Person(name) = from {
+        if !d.people().is_owner(name) {
+            if !is_person(d, name) {
+                return Err(not_found(format!("no listed person '{from}'")));
+            }
+            if !matches!(to, Address::Agent(agent) if d.people().can_reach(name, agent)) {
+                return Err(refused(format!("{from} may not reach {to}")));
+            }
+        }
+    }
+    if let Address::Person(name) = to {
+        if !is_person(d, name) {
+            return Err(not_found(format!("no person '{to}'")));
+        }
+        if let Address::Agent(agent) = from {
+            if !d.people().is_owner(name) && !d.people().can_reach(name, agent) {
+                return Err(refused(format!("{from} may not reach {to}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A waiting send's place in `waiters`, under the id of the message it sent.
+struct Waiter<'a> {
+    d: &'a Daemon,
+    id: MessageId,
+    replies: mpsc::Receiver<Message>,
+}
+
+impl<'a> Waiter<'a> {
+    fn new(d: &'a Daemon, id: &MessageId) -> Waiter<'a> {
+        let (tx, replies) = mpsc::channel();
+        d.router()
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(*id, tx);
+        Waiter {
+            d,
+            id: *id,
+            replies,
+        }
+    }
+
+    /// Stops waiting, and looks once more: a reply handed over before this is returned, and one that comes
+    /// later finds no waiter and goes to the sender's input.
+    fn leave(&self) -> Option<Message> {
+        let mut waiters = self
+            .d
+            .router()
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        waiters.remove(&self.id);
+        self.replies.try_recv().ok()
+    }
+
+    /// Waits for the reply and writes the send's second line. `sent` is how writing its first line went. Every
+    /// way out leaves the reply with the client or in the sender's input.
+    fn attend(
+        self,
+        sent: io::Result<()>,
+        limit: Option<Duration>,
+        out: &mut Reply,
+    ) -> io::Result<()> {
+        if sent.is_err() {
+            self.abandon();
+            return sent;
+        }
+        let end = limit.map(|limit| Instant::now() + limit);
+        let reply = loop {
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            let wait = left.map_or(POLL, |left| left.min(POLL));
+            if let Ok(reply) = self.replies.recv_timeout(wait) {
+                break Some(reply);
+            }
+            if end.is_some_and(|end| Instant::now() >= end) {
+                break self.leave();
+            }
+            if out.hung_up() {
+                self.abandon();
+                return Ok(());
+            }
+        };
+        let written = out.result(&Answer {
+            reply: reply.clone(),
+        });
+        if let (Err(_), Some(reply)) = (&written, &reply) {
+            // The client went before it could be told.
+            hand_back(self.d, reply);
+        }
+        written
+    }
+
+    /// The client has gone: whatever reply is here already goes to the sender's input instead.
+    fn abandon(&self) {
+        if let Some(reply) = self.leave() {
+            hand_back(self.d, &reply);
+        }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.d
+            .router()
+            .waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+pub fn quiet(
+    d: &Arc<Daemon>,
+    from: Address,
+    params: QuietParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_millis().try_into().unwrap_or(u64::MAX));
+    let until = params.for_ms.map(|ms| now.saturating_add(ms));
+    let asked = match &from {
+        Address::Agent(id) => d
+            .router()
+            .agent(id)
+            .is_some_and(|handle| handle.quiet(until)),
+        Address::Person(_) | Address::Group(_) => false,
+    };
+    if asked {
+        out.result(&QuietResult { until })
+    } else {
+        out.error(refused("only a running agent can ask for quiet"))
+    }
+}

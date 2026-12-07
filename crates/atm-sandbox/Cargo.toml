@@ -1,0 +1,21 @@
+[package]
+name = "atm-sandbox"
+description = "Boxes an agent in bubblewrap: path checks, harness login mounts, grant subsets and the bwrap command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+atm-core = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

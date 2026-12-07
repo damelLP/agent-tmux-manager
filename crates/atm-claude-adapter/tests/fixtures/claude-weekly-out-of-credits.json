@@ -1,0 +1,8 @@
+{
+  "status": "rejected",
+  "resetsAt": 1794171600,
+  "rateLimitType": "seven_day",
+  "overageStatus": "rejected",
+  "overageDisabledReason": "out_of_credits",
+  "isUsingOverage": false
+}

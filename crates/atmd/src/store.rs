@@ -1,0 +1,722 @@
+//! The message store: one append-only file, `<root>/messages/log.jsonl`.
+
+use crate::images::{self, Imported};
+use crate::pulse::Pulse;
+use atm_core::address::Address;
+use atm_core::id::MessageId;
+use atm_core::message::{Draft, Message};
+use atm_core::paths::Paths;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Store {
+    state: Mutex<State>,
+    images: PathBuf,
+    /// Moved on by every message stored.
+    changed: Arc<Pulse>,
+}
+
+struct State {
+    log: File,
+    // None if a failed append could not be cut back safely.
+    good_len: Option<u64>,
+    messages: Vec<Message>,
+    /// Replacement IDs, in log order. Recovery can replay edits without cloning the whole log.
+    edits: Vec<MessageId>,
+}
+
+/// The most messages [`Store::read_after`] looks at under the lock, however far behind its reader is.
+const SCAN: usize = 1024;
+
+impl Store {
+    /// Opens the message log under the state root, trimming any torn final line.
+    pub fn open(dir: &Path) -> io::Result<Store> {
+        let paths = Paths::at(dir);
+        let folder = paths.messages();
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folder)?;
+        fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+        let images = paths.message_images();
+        match DirBuilder::new().mode(0o700).create(&images) {
+            Ok(()) => File::open(&folder)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&images)?.is_dir() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let path = paths.log();
+        let log = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)?;
+        log.set_permissions(Permissions::from_mode(0o600))?;
+        let (messages, good_len) = load(&log, &path)?;
+        let edits = messages
+            .iter()
+            .filter(|m| m.edits.is_some())
+            .map(|m| m.id)
+            .collect();
+        if good_len < log.metadata()?.len() {
+            log.set_len(good_len)?;
+            log.sync_data()?;
+        }
+        Ok(Store {
+            state: Mutex::new(State {
+                log,
+                good_len: Some(good_len),
+                messages,
+                edits,
+            }),
+            images,
+            changed: Arc::default(),
+        })
+    }
+
+    /// Moved on by every message stored.
+    pub fn changed(&self) -> Arc<Pulse> {
+        Arc::clone(&self.changed)
+    }
+
+    pub fn append(&self, draft: Draft) -> io::Result<Message> {
+        self.append_images(draft, &[])
+    }
+
+    pub(crate) fn append_images(&self, draft: Draft, images: &[Imported]) -> io::Result<Message> {
+        let message = self.append_locked(
+            &mut self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            draft,
+            images,
+            None,
+        )?;
+        self.changed.bump();
+        Ok(message)
+    }
+
+    /// Commits an edit in one log line. Only after the append succeeds is the old message marked
+    /// withdrawn in history. Loading the log derives the same mark from the replacement's `edits`.
+    pub(crate) fn append_edit(
+        &self,
+        id: MessageId,
+        body: String,
+        sent_at: Option<u64>,
+    ) -> io::Result<Message> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = index(id).ok_or_else(|| io::Error::other("message id out of range"))?;
+        let old = state
+            .messages
+            .get(index)
+            .filter(|m| !m.withdrawn)
+            .ok_or_else(|| io::Error::other("edit target is missing or withdrawn"))?;
+        let draft = Draft {
+            from: old.from.clone(),
+            to: old.to.clone(),
+            body,
+            reply_to: old.reply_to,
+            blocker: old.blocker,
+            notice: false,
+            final_text: false,
+            firing: None,
+            sent_at,
+        };
+        let message = self.append_locked(&mut state, draft, &[], Some(id))?;
+        state.messages[index].withdrawn = true;
+        state.edits.push(message.id);
+        drop(state);
+        self.changed.bump();
+        Ok(message)
+    }
+
+    /// The edits after a worker's checkpoint, for its recipient only and in log order.
+    pub(crate) fn edits_after(&self, mark: u64, to: &Address) -> Vec<(MessageId, MessageId)> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = state.edits.partition_point(|id| id.number() <= mark);
+        state.edits[start..]
+            .iter()
+            .filter_map(|id| {
+                let message = state.messages.get(index(*id)?)?;
+                if &message.to == to {
+                    message.edits.map(|old| (old, *id))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// A waiting `send` stays registered under the original ID, even when its text was edited.
+    pub(crate) fn original(&self, mut id: MessageId) -> MessageId {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(old) = index(id)
+            .and_then(|i| state.messages.get(i))
+            .and_then(|m| m.edits)
+        {
+            id = old;
+        }
+        id
+    }
+
+    /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
+    /// under the store's one lock.
+    pub fn append_unless_answered(&self, draft: Draft) -> io::Result<Option<Message>> {
+        let id = draft.reply_to.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an answer must name its original message",
+            )
+        })?;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if answered_by(&state.messages, id, &draft.from) {
+            return Ok(None);
+        }
+        let message = self.append_locked(&mut state, draft, &[], None)?;
+        drop(state);
+        self.changed.bump();
+        Ok(Some(message))
+    }
+
+    fn append_locked(
+        &self,
+        state: &mut State,
+        draft: Draft,
+        images: &[Imported],
+        edits: Option<MessageId>,
+    ) -> io::Result<Message> {
+        let good_len = state.good_len.ok_or_else(|| {
+            io::Error::other("message log needs to be reopened after a failed append")
+        })?;
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let at = u64::try_from(at.as_millis()).map_err(io::Error::other)?;
+        let message = Message {
+            id: MessageId::new(state.messages.len() as u64 + 1)
+                .ok_or_else(|| io::Error::other("message id exhausted"))?,
+            from: draft.from,
+            to: draft.to,
+            body: draft.body,
+            images: images.iter().map(|image| image.info.clone()).collect(),
+            reply_to: draft.reply_to,
+            edits,
+            withdrawn: false,
+            blocker: draft.blocker,
+            notice: draft.notice,
+            final_text: draft.final_text,
+            firing: draft.firing,
+            at,
+            sent_at: draft.sent_at.map(|sent_at| sent_at.min(at)),
+        };
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        // Make the files durable before their metadata reaches history or the worker. A crash before
+        // the append may leave unreferenced files; the next append with this id can replace them.
+        if let Err(error) = images::save(&self.images, message.id, images) {
+            images::discard(&self.images, message.id, images);
+            return Err(error);
+        }
+        if let Err(error) = state
+            .log
+            .write_all(&line)
+            .and_then(|()| state.log.sync_data())
+        {
+            if state
+                .log
+                .set_len(good_len)
+                .and_then(|()| state.log.sync_data())
+                .is_err()
+            {
+                state.good_len = None;
+            } else {
+                images::discard(&self.images, message.id, images);
+            }
+            return Err(error);
+        }
+        state.good_len = Some(good_len + line.len() as u64);
+        state.messages.push(message.clone());
+        Ok(message)
+    }
+
+    pub fn get(&self, id: &MessageId) -> Option<Message> {
+        let index = index(*id)?;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.messages.get(index).cloned()
+    }
+
+    /// Whether this message starts a schedule firing. The worker polls this without copying the body.
+    pub(crate) fn is_firing(&self, id: &MessageId) -> bool {
+        let Ok(index) = usize::try_from(id.number() - 1) else {
+            return false;
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .messages
+            .get(index)
+            .is_some_and(|m| m.firing.is_some())
+    }
+
+    /// A message from `who` has `reply_to == id`.
+    pub fn answered_by(&self, id: &MessageId, who: &Address) -> bool {
+        answered_by(
+            &self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .messages,
+            id,
+            who,
+        )
+    }
+
+    /// Messages numbered above `number`, oldest first.
+    pub fn after(&self, number: u64) -> Vec<Message> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = state.messages.partition_point(|m| m.number() <= number);
+        state.messages.iter().skip(start).cloned().collect()
+    }
+
+    /// Shows `visit` every message, oldest first, without copying them.
+    pub fn each(&self, visit: &mut dyn FnMut(&Message)) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.messages.iter().for_each(visit);
+    }
+
+    /// The latest `last` messages `keep` picks, oldest first, and the number of the newest message of all at that
+    /// moment: a follower reads on from there with [`Store::read_after`]. Only those are copied, and the store is
+    /// looked through from its end [`SCAN`] messages at a time, each under the lock alone: messages are only ever
+    /// added, so what was before the moment stays where it was, and a sender waits on no more than one batch.
+    pub fn select(&self, keep: &dyn Fn(&Message) -> bool, last: usize) -> (Vec<Message>, u64) {
+        let (mut end, newest) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                state.messages.len(),
+                state.messages.last().map_or(0, Message::number),
+            )
+        };
+        let mut kept = Vec::new();
+        while end > 0 && kept.len() < last {
+            let start = end.saturating_sub(SCAN);
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let batch = state.messages.get(start..end).unwrap_or_default();
+            for message in batch.iter().rev().filter(|m| keep(m)) {
+                if kept.len() == last {
+                    break;
+                }
+                kept.push(message.clone());
+            }
+            end = start;
+        }
+        kept.reverse();
+        (kept, newest)
+    }
+
+    /// For a follower: the messages after `cursor` that `keep` picks, oldest first, at most `max`, and the cursor to
+    /// read on from. It looks at no more than [`SCAN`] messages, so a reader far behind holds the lock briefly and
+    /// costs a sender nothing; it catches up a call at a time.
+    pub fn read_after(
+        &self,
+        cursor: u64,
+        keep: &dyn Fn(&Message) -> bool,
+        max: usize,
+    ) -> (Vec<Message>, u64) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = state.messages.partition_point(|m| m.number() <= cursor);
+        let mut kept = Vec::new();
+        let mut next = cursor;
+        for message in state.messages.iter().skip(start).take(SCAN) {
+            if kept.len() == max {
+                break;
+            }
+            next = message.number();
+            if keep(message) {
+                kept.push(message.clone());
+            }
+        }
+        (kept, next)
+    }
+
+    /// 0 when empty.
+    pub fn last_number(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .messages
+            .len() as u64
+    }
+}
+
+fn index(id: MessageId) -> Option<usize> {
+    usize::try_from(id.number() - 1).ok()
+}
+
+fn answered_by(messages: &[Message], id: &MessageId, who: &Address) -> bool {
+    messages
+        .iter()
+        .any(|m| !m.withdrawn && &m.from == who && m.reply_to.as_ref() == Some(id))
+}
+
+fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64)> {
+    let len = log.metadata()?.len();
+    let mut reader = BufReader::new(log);
+    let mut messages: Vec<Message> = Vec::new();
+    let mut good_len = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            break; // EOF, or a line whose newline was never written.
+        }
+        let end = good_len + read as u64;
+        let number = messages.len() + 1;
+        let bad_line = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: line {number}: {why}", path.display()),
+            )
+        };
+        let message = match serde_json::from_slice::<Message>(&line) {
+            Ok(message) => message,
+            // A torn final JSON value may be trimmed. A complete value with a bad id is corruption.
+            Err(error) if end == len && (error.is_syntax() || error.is_eof()) => break,
+            Err(error) => return Err(bad_line(&error.to_string())),
+        };
+        if message.number() != number as u64 {
+            return Err(bad_line(&format!(
+                "expected id m{number}, got {}",
+                message.id
+            )));
+        }
+        if let Some(id) = message.edits {
+            let original = index(id)
+                .and_then(|i| messages.get_mut(i))
+                .filter(|old| {
+                    !old.withdrawn
+                        && old.from == message.from
+                        && old.to == message.to
+                        && old.reply_to == message.reply_to
+                        && old.blocker == message.blocker
+                })
+                .ok_or_else(|| bad_line(&format!("invalid edit of {id}")))?;
+            original.withdrawn = true;
+        }
+        messages.push(message);
+        good_len = end;
+    }
+    Ok((messages, good_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> Draft {
+        Draft {
+            firing: None,
+            from: Address::Person("ada".into()),
+            to: Address::Agent("reviewer".into()),
+            body: "first line\nsecond line".into(),
+            reply_to: None,
+            blocker: true,
+            notice: false,
+            final_text: false,
+            sent_at: None,
+        }
+    }
+
+    fn add_bytes(path: &Path, bytes: &[u8]) {
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    #[test]
+    fn append_assigns_ids_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        let store = Store::open(tmp.path()).unwrap();
+        let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let saved = ["m1", "m2", "m3"].map(|id| {
+            let message = store.append(draft()).unwrap();
+            assert_eq!(message.id.to_string(), id);
+            assert_eq!(message.from, Address::Person("ada".into()));
+            assert_eq!(message.to, Address::Agent("reviewer".into()));
+            assert_eq!(message.body, "first line\nsecond line");
+            assert!(message.blocker);
+            assert!(u128::from(message.at) >= before.as_millis());
+            message
+        });
+        assert_eq!(
+            fs::read(paths.log())
+                .unwrap()
+                .split_inclusive(|b| *b == b'\n')
+                .count(),
+            3
+        );
+        drop(store);
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.after(0), saved);
+        assert_eq!(store.append(draft()).unwrap().id.to_string(), "m4");
+    }
+
+    #[test]
+    fn concurrent_replies_from_one_address_are_appended_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let original = store.append(draft()).unwrap();
+        let ready = std::sync::Barrier::new(8);
+        let replies = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|n| {
+                    let (store, ready, original) = (&store, &ready, &original);
+                    scope.spawn(move || {
+                        ready.wait();
+                        store
+                            .append_unless_answered(Draft {
+                                from: original.to.clone(),
+                                to: original.from.clone(),
+                                reply_to: Some(original.id),
+                                body: format!("reply {n}"),
+                                ..draft()
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id.to_string(), "m2");
+        let unrelated = store
+            .append_unless_answered(Draft {
+                from: Address::Agent("other".into()),
+                to: original.from,
+                reply_to: Some(original.id),
+                ..draft()
+            })
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert_eq!(reopened.after(1), [replies[0].clone(), unrelated]);
+    }
+
+    #[test]
+    fn store_files_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        Store::open(tmp.path()).unwrap();
+        assert_eq!(
+            fs::metadata(paths.messages()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(paths.log()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn torn_last_line_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        let store = Store::open(tmp.path()).unwrap();
+        let mut first = store.append(draft()).unwrap();
+        drop(store);
+        let good = fs::read(&path).unwrap();
+        first.id = "m2".parse().unwrap();
+        let complete_json = serde_json::to_vec(&first).unwrap();
+        for tail in [&b"{\"id\":\"m2"[..], b"{invalid}\n", &complete_json] {
+            add_bytes(&path, tail);
+            let recovered = Store::open(tmp.path()).unwrap();
+            assert_eq!(recovered.last_number(), 1);
+            assert_eq!(fs::read(&path).unwrap(), good);
+        }
+        let recovered = Store::open(tmp.path()).unwrap();
+        assert_eq!(recovered.append(draft()).unwrap().id.to_string(), "m2");
+        drop(recovered);
+        assert_eq!(Store::open(tmp.path()).unwrap().last_number(), 2);
+    }
+
+    #[test]
+    fn bad_middle_line_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        let store = Store::open(tmp.path()).unwrap();
+        store.append(draft()).unwrap();
+        let mut later = store.append(draft()).unwrap();
+        drop(store);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.truncate(bytes.iter().position(|b| *b == b'\n').unwrap() + 1);
+        later.id = "m3".parse().unwrap();
+        bytes.extend_from_slice(b"{invalid}\n");
+        serde_json::to_writer(&mut bytes, &later).unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+
+        let error = Store::open(tmp.path()).err().expect("bad middle line");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+        assert!(error.to_string().contains("line 2"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn parsed_last_line_with_invalid_id_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        let store = Store::open(tmp.path()).unwrap();
+        let mut invalid = serde_json::to_value(store.append(draft()).unwrap()).unwrap();
+        drop(store);
+        let good = fs::read(&path).unwrap();
+        for id in ["m1", "m3", "m02", "external"] {
+            invalid["id"] = id.into();
+            let mut bytes = good.clone();
+            serde_json::to_writer(&mut bytes, &invalid).unwrap();
+            bytes.push(b'\n');
+            fs::write(&path, &bytes).unwrap();
+
+            let error = Store::open(tmp.path()).err().expect(id);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(path.to_str().unwrap()));
+            assert!(error.to_string().contains("line 2"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn queries_use_message_ids_addresses_and_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.last_number(), 0);
+        let person = Address::Person("ada".into());
+        let reviewer = Address::Agent("reviewer".into());
+        store.append(draft()).unwrap();
+        store.append(draft()).unwrap();
+        let reply = store
+            .append(Draft {
+                from: reviewer.clone(),
+                to: person.clone(),
+                reply_to: Some("m1".parse().unwrap()),
+                ..draft()
+            })
+            .unwrap();
+        store.append(draft()).unwrap();
+        store.append(draft()).unwrap();
+
+        assert_eq!(store.last_number(), 5);
+        assert_eq!(store.get(&"m3".parse().unwrap()), Some(reply));
+        assert!("m03".parse::<MessageId>().is_err());
+        assert_eq!(store.get(&"m6".parse().unwrap()), None);
+        assert!(store.answered_by(&"m1".parse().unwrap(), &reviewer));
+        assert!(!store.answered_by(&"m1".parse().unwrap(), &person));
+        assert!(!store.answered_by(&"m2".parse().unwrap(), &reviewer));
+        assert_eq!(
+            store
+                .after(2)
+                .into_iter()
+                .map(|m| m.id.to_string())
+                .collect::<Vec<_>>(),
+            ["m3", "m4", "m5"]
+        );
+        assert!(store.after(5).is_empty());
+        assert_eq!(
+            store
+                .select(&|m| m.from == person, usize::MAX)
+                .0
+                .into_iter()
+                .map(|m| m.id.to_string())
+                .collect::<Vec<_>>(),
+            ["m1", "m2", "m4", "m5"]
+        );
+    }
+
+    #[test]
+    fn a_failed_edit_does_not_withdraw_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        let store = Store::open(tmp.path()).unwrap();
+        let old = store.append(draft()).unwrap();
+        store.state.lock().unwrap().log = File::open(path).unwrap();
+        assert!(store
+            .append_edit(old.id, "replacement".into(), None)
+            .is_err());
+        assert_eq!(store.last_number(), old.number());
+        assert_eq!(store.get(&old.id).unwrap(), old);
+        assert!(store.edits_after(0, &old.to).is_empty());
+        drop(store);
+        assert_eq!(Store::open(tmp.path()).unwrap().get(&old.id).unwrap(), old);
+    }
+
+    #[test]
+    fn failed_append_with_failed_cut_needs_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        let store = Store::open(tmp.path()).unwrap();
+        let first = store.append(draft()).unwrap();
+        {
+            let mut state = store.state.lock().unwrap();
+            let read_only = File::open(&path).unwrap();
+            let writable = std::mem::replace(&mut state.log, read_only);
+            drop(state);
+            assert!(store.append(draft()).is_err());
+            store.state.lock().unwrap().log = writable;
+        }
+        assert!(store.append(draft()).is_err());
+        assert_eq!(store.after(0), [first]);
+        drop(store);
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert_eq!(reopened.append(draft()).unwrap().id.to_string(), "m2");
+    }
+
+    #[test]
+    fn a_follower_reads_on_from_its_cursor_a_bounded_batch_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let even = |m: &Message| m.number().is_multiple_of(2);
+        assert_eq!(store.read_after(0, &even, 10), (vec![], 0));
+        for _ in 0..(SCAN * 2 + 10) {
+            store.append(draft()).unwrap();
+        }
+        let (picked, last) = store.select(&even, usize::MAX);
+        assert_eq!((picked.len(), last), (SCAN + 5, (SCAN * 2 + 10) as u64));
+        // The latest few only, across a batch's edge, oldest first; none at all for 0.
+        let end = (SCAN * 2 + 10) as u64;
+        let (picked, _) = store.select(&even, 8);
+        let want: Vec<u64> = (0..8).map(|k| end - 14 + 2 * k).collect();
+        assert_eq!(picked.iter().map(Message::number).collect::<Vec<_>>(), want);
+        let (picked, _) = store.select(&|m| m.number() <= 3, 2);
+        assert_eq!(
+            picked.iter().map(Message::number).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(store.select(&even, 0), (vec![], end));
+        let numbers = |read: &[Message]| read.iter().map(Message::number).collect::<Vec<_>>();
+        // At most `max`, and the cursor stops after the last one taken.
+        let (read, next) = store.read_after(0, &even, 3);
+        assert_eq!((numbers(&read), next), (vec![2, 4, 6], 6));
+        // No more than SCAN looked at: the cursor moves on even when nothing is picked.
+        let (read, next) = store.read_after(6, &|_| false, 10);
+        assert_eq!((read.len(), next), (0, 6 + SCAN as u64));
+        // Caught up.
+        let end = (SCAN * 2 + 10) as u64;
+        assert_eq!(store.read_after(end, &even, 10), (vec![], end));
+        store.append(draft()).unwrap();
+        let (read, next) = store.read_after(end, &|_| true, 10);
+        assert_eq!((numbers(&read), next), (vec![end + 1], end + 1));
+    }
+}

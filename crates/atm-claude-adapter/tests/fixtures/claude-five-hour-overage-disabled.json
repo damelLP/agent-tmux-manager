@@ -1,0 +1,8 @@
+{
+  "status": "rejected",
+  "resetsAt": 1795867800,
+  "rateLimitType": "five_hour",
+  "overageStatus": "rejected",
+  "overageDisabledReason": "org_level_disabled",
+  "isUsingOverage": false
+}

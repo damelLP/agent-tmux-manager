@@ -1,488 +1,1430 @@
-//! Claude Code adapter for ATM.
-//!
-//! Claude's hook event names, its hook and status-line payload shapes,
-//! and their translation into `atm_core`'s `LifecycleEvent` and
-//! `StatusLineData` live in this crate. The daemon (`atmd`) calls into
-//! the adapter at the connection boundary.
-//!
-//! `atm-core` and `atm-protocol` still name Claude. The Architecture
-//! section of the repository's AGENTS.md documents two exceptions,
-//! Claude's built-in harness metadata in `atm-core` and its `HookEvent`
-//! and `StatusUpdate` wire envelopes in `atm-protocol`, and names some
-//! of the older Claude-specific code still in `atm-core`, each to move
-//! out in its own approved refactor.
-//!
-//! ## Layers
-//!
-//! - [`event`] — `ClaudeEventType` enum (the 17 Claude hook event names
-//!   ATM registers)
-//! - [`wire`] — `RawHookEvent` struct (deserialized JSON Claude sends
-//!   on stdin to the hook script)
-//! - [`translate`] — translation from raw event to `LifecycleEvent`
-//! - [`status_line`] — `RawStatusLine` struct (the status-line JSON
-//!   Claude sends to the statusLine command) and its mapping to
-//!   `StatusLineData`
-//!
-//! ## Agent teams (captured 2026-10-04)
-//!
-//! Real team runs with every hook logged: `--teammate-mode tmux` on
-//! Claude Code 2.1.288, `-p --teammate-mode in-process` on 2.1.289.
-//! Re-check before relying on these after an upgrade.
-//!
-//! - **tmux mode.** Each teammate is its own `claude` process (argv0
-//!   `.../claude/versions/<version>`, comm `<version>`) with its own
-//!   session id. Its argv carries `--agent-id <name>@<team>`,
-//!   `--agent-name`, `--team-name`, `--agent-type` and
-//!   `--parent-session-id <lead's full session id>`; atmd reads the last
-//!   via `HarnessDefinition::parent_session_flag` to nest the teammate
-//!   under its lead.
-//! - Hooks from a tmux teammate's own session carry a top-level
-//!   `agent_type` but no `agent_id`.
-//! - `TeammateIdle` comes from the teammate's own session, with
-//!   `teammate_name` set to its own name and `team_name`, and no
-//!   `agent_id`. It therefore idles the session that sent it, never a
-//!   named child (routing by name made a `waiter@<teammate>`
-//!   placeholder).
-//! - The lead gets no `SubagentStart` for tmux teammates. Its `Stop`
-//!   lists them in `background_tasks` with `"type": "teammate"`. It did
-//!   get `SubagentStop`s with `agent_type: ""` and agent ids matching no
-//!   teammate. Like every child event, they leave the lead's status
-//!   alone. Until 2026-10-25 one that reached an idle lead turned it
-//!   working until its next hook (read from the code; when they arrive
-//!   was not captured).
-//! - **in-process mode.** No `TeammateIdle` fired. The named teammate
-//!   ran as a background subagent: `SubagentStart`/`SubagentStop` with
-//!   `agent_id`, its own hooks carry that `agent_id`, and the `Agent`
-//!   spawn response gives it as `agentId`. That build reported separately
-//!   named teams as deprecated.
-//! - Not captured: `TaskCreated`/`TaskCompleted`. Their `teammate_name`
-//!   routing is still checked only against schema strings.
-//!
-//! ## Captured payloads
-//!
-//! `tests/fixtures/claude_tui_session_2.1.310.jsonl` holds the hook
-//! payloads of one TUI session, one per line, as Claude wrote them to the
-//! hook's stdin. Captured: Claude Code 2.1.310, 2026-10-24, Claude's TUI
-//! in a private tmux server, inside a network namespace with only
-//! loopback, with an isolated HOME and CLAUDE_CONFIG_DIR, answered by a
-//! local fake Messages API (`ANTHROPIC_BASE_URL` and a fake
-//! `ANTHROPIC_API_KEY`; no model call). `atm setup` wrote the hooks and
-//! the statusLine, and a wrapper logged each stdin before the real
-//! `atm-hook` ran. The project and config paths were rewritten to
-//! `/home/user/project` and `/home/user/.claude`, and Claude's
-//! `/tmp/xxxxxxxxxxxx` task directory to `/tmp/xxxxxxxxxxx`. Two traps
-//! for the next capture:
-//!
-//! - Auto mode is the default permission mode in 2.1.310, so the run
-//!   switched to manual mode (payload `permission_mode: "default"`) to
-//!   get permission dialogs.
-//! - Claude writes background-agent output under the OS temp directory,
-//!   outside an isolated HOME. Set `TMPDIR` to keep it in the capture.
-//!
-//! The session ran a Bash call approved in the dialog, a failing Bash
-//! call (approved), and an Agent call whose subagent ran one Bash call,
-//! then `/compact`, `/clear` and `/exit`. A second process resumed the
-//! first session with `--resume` and exited. Both processes were launched
-//! with `--model claude-opus-5-5`, and `SessionStart` carried `model` for
-//! sources `startup` and `compact` only (unverified without `--model`).
-//! Claude sends no `pid` or `tmux_pane`; `atm-hook` adds them.
-//!
-//! The fixtures preserve the original hook stdin. Before forwarding,
-//! `atm-hook` removes only the top-level `last_assistant_message`, which
-//! [`RawHookEvent`] does not read. All other fields, including background
-//! tasks, scheduled work, child identity and nested same-name fields, stay.
-//! This prevents unused assistant text alone from making a terminal frame
-//! exceed atmd's 1 MiB line limit; it does not bound other payload fields
-//! or make the best-effort transport reliable.
-//!
-//! Synthetic: a sealed replay on 2026-11-16 enlarged the assistant text in
-//! a captured Claude Code 2.1.325 Stop to 1,100,000 characters. The original
-//! forwarder returned zero while private atmd rejected the oversized frame,
-//! leaving the row working. With the projection, the same replay published
-//! Idle with and without an injected pane. This is not a captured large Claude
-//! response or an attribution of a live busy-row incident. The regression tests in
-//! `tests/atm_hook_pid.rs` exercise the projection with and without a pane.
-//!
-//! For the events both captures have, every field the adapter reads is
-//! unchanged from 2.1.267, and this capture has only extra fields:
-//! `effort`, and on `SessionStart` `model`, `prompt_id` and, for
-//! `resume`, `seconds_since_last_response`, `context_tokens`,
-//! `prompt_cache_likely_expired` and `estimated_cache_write_usd`. The
-//! 2.1.267 capture's method is not recorded, so some of these may come
-//! from the method rather than the version. `PostToolUseFailure`,
-//! `PermissionRequest`, `Notification` and `PreCompact` are captured
-//! here for the first time, so their fields have no earlier capture to
-//! compare with.
-//!
-//! The same run's 14 status lines are in
-//! `tests/fixtures/claude_status_line_2.1.310.jsonl`, which
-//! [`status_line`]'s tests read. Beside them,
-//! `claude_status_line_blank_model_2.1.310.json` records a status-line
-//! quirk: Claude reports a whitespace model setting (`--model " "`,
-//! `ANTHROPIC_MODEL=" "`) as `"model": {"id": "", "display_name":
-//! "unknown model"}`; [`status_line`]'s docs describe it.
-//!
-//! `tests/fixtures/claude_subagent_run_2.1.267.jsonl` holds one Agent
-//! run that finished inside the Agent call. Captured: Claude Code
-//! 2.1.267, date and method not recorded; added in d433a4b on
-//! 2026-10-03, whose message calls it a scrubbed capture of a real
-//! subagent run.
-//!
-//! `tests/fixtures/claude_stop_failure_2.1.310.jsonl` holds three TUI
-//! sessions whose one turn ended on an API error, five hooks each:
-//! `SessionStart`, `UserPromptSubmit`, `StopFailure`, `Notification`
-//! (`idle_prompt`), and a `SessionEnd` (reason `other`) from tearing the
-//! capture down. Captured: Claude Code 2.1.310, 2026-10-25, by the
-//! method above but left in auto mode (`permission_mode: "auto"`), with
-//! the fake Messages API failing each turn: a 500
-//! (`error: "server_error"`), a 429 (`rate_limit`), and a stream cut
-//! after its first text delta (`unknown`). Paths were rewritten as
-//! above. The fake API's `127.0.0.1` port in `last_assistant_message` is
-//! verbatim.
-//!
-//! `tests/fixtures/claude_background_agent_dialog_2.1.310.jsonl` holds
-//! two TUI sessions, 14 hooks and then 20, whose permission dialog stayed
-//! open while background subagents started and stopped (see Background
-//! agents and dialogs below). Captured: Claude Code 2.1.310, 2026-10-25,
-//! by the method above in manual mode, with the fake Messages API holding
-//! a subagent's replies for seconds to keep it running. Each ends with a
-//! `SessionEnd` (reason `other`) from tearing the capture down. Paths
-//! were rewritten as above.
-//!
-//! ### Turn-boundary captures (2026-11-16)
-//!
-//! `tests/fixtures/claude_turn_boundaries_2.1.325.jsonl` contains four
-//! independent sessions, in hook-stdin order within each session:
-//! normal (lines 1–6), blocked Stop (7–13), asyncRewake (14–21), and
-//! manual `/compact` (22–32). Captured: Claude Code 2.1.325, 2026-11-16,
-//! sealed rig stub mode. The pinned real binary used a fake Messages API,
-//! a fake key and explicitly generated synthetic credentials, in an
-//! empty-root mount view with only loopback and no external route. Private
-//! HOME/config/project contained no personal settings, skills or plugins.
-//! Both connector opt-outs, empty strict MCP, empty setting sources,
-//! disabled CLAUDE.md loading and a fail-closed tool guard/session watcher
-//! stayed enabled. A pre-turn `mcp list` reported no configured servers.
-//!
-//! Only the compact capture omitted `--disable-slash-commands`, which
-//! otherwise disables `/compact` too. Its four actual API request bodies
-//! offered exactly Bash, Read, DeferredToolPlaceholder and Write; no skill,
-//! plugin or MCP server names/catalogs were offered. DeferredToolPlaceholder
-//! was the built-in inert deferred-loading sentinel ("never call this tool",
-//! empty input schema), not a connector. Skill/plugin/MCP names elsewhere
-//! in those bodies occurred only in classifier **deny** rules, not offers.
-//! All other flags/isolation stayed unchanged, and the rig's source pins
-//! matched before and after. Only exact synthetic printf commands could run.
-//!
-//! The driver preserved real hook stdin, then injected the actual private
-//! process/pane identity into a separate synchronous private-atmd delivery.
-//! Pong and registry replies recorded application, not just emission. This
-//! was not the production forwarder's best-effort transport. Fixture paths
-//! and session/prompt/tool/agent IDs are consistently pseudonymized; payload
-//! fields and synthetic stub output are otherwise preserved. SessionEnd
-//! records are teardown, not natural turn completion. Tests which reorder,
-//! omit or retarget captured frames are explicitly marked Synthetic.
-//!
-//! - A normal final Stop and a blocked Stop both carried
-//!   `stop_hook_active: false`. Blocking produced parent Pre/PostToolUse
-//!   with the **same prompt ID**, then Stop with `stop_hook_active: true`.
-//!   Current mapping idles at either Stop and reactivates at a parent tool
-//!   event. These flags cannot prove irrevocable closure. No obsolete
-//!   parent tool end arriving after an actually final Stop was captured.
-//! - A configured asyncRewake hook, socket-released to exit 2 after the
-//!   initial Stop/idle editor, produced a task-notification prompt with a
-//!   **new prompt ID**, then Stop (`stop_hook_active: true`). That real trace
-//!   had a terminal; tests withhold it synthetically, never claim silence
-//!   proves Idle. Interrupted/error wakes remain unverified on this version.
-//! - Manual compaction emitted PreCompact(manual), two compactor
-//!   SubagentStops, SessionStart(compact), then PostCompact(manual), with a
-//!   shared compaction prompt ID distinct from the preceding user turn.
-//!   Current mapping stays Working until SessionStart; PostCompact is
-//!   unrecognized. Missing SessionStart/all-completion and automatic or
-//!   active-parent compaction were not observed in this current-version run.
-//!
-//! The JSON payloads in the `wire.rs` tests, and those in the
-//! `status_line.rs` tests not marked `Captured:`, are hand-written (see
-//! `Synthetic:` there). Tests that build `RawHookEvent` structs check
-//! mapping logic and claim no capture. Claude-shaped JSON in other
-//! crates' tests is hand-written too unless marked `Captured:`: in
-//! atm-protocol (`message.rs`, `tests/proptest_roundtrip.rs`),
-//! in atmd (the registry actor's and handle's unit tests,
-//! `tests/registry_integration.rs`, `tests/robustness_tests.rs`,
-//! `tests/server_integration.rs`) and in the root
-//! `tests/e2e_with_tmux.rs`.
-//!
-//! ## API errors (captured 2026-10-25)
-//!
-//! A turn that ends on an API error sends `StopFailure` instead of
-//! `Stop`, and ATM ends the turn on it. A status line follows about
-//! 310 ms later and `Notification` (`idle_prompt`) 60 s later, as after
-//! `Stop`. Sealed TUI runs on Claude Code 2.1.310 against a fake
-//! Messages API, counting the turn's own requests:
-//!
-//! | Fake API reply | Requests | `StopFailure` after | `error` |
-//! |---|---|---|---|
-//! | 500 `api_error` | 11 | 178 s | `server_error` |
-//! | 529 `overloaded_error` | 3 | 1.9 s | `server_error` |
-//! | 400 `invalid_request_error` | 6, within 0.2 s | 0.35 s | `unknown` |
-//! | 429 `rate_limit_error` | 11 | 173 s | `rate_limit` |
-//! | Connection cut mid-stream | 2, then 1 without streaming | 3.7 s | `unknown` |
-//! | SSE `error` event mid-stream | 1, then 1 without streaming | 2.1 s | `unknown` |
-//!
-//! A 500 followed by a good reply ended with `Stop`. While Claude retries
-//! the row reads working, which matches the TUI's "Retrying in …" line.
-//! The payload carries `error` and `last_assistant_message` (the error
-//! text the TUI shows), and never had the schema's optional
-//! `error_details`.
-//!
-//! - Unlike `Stop`, `StopFailure` lists no `background_tasks` or
-//!   `session_crons` (neither its schema nor the captures has them). So
-//!   after a failed turn the parent shows no "N running" summary, and
-//!   children left working are not swept until a later quiet `Stop`.
-//! - In `claude -p` (9 runs, each a 400), `StopFailure`'s hook started
-//!   about 115 ms before `SessionEnd`'s, and no row was left after the
-//!   process exited. Claude doesn't await the hook, so the order is
-//!   observed, not guaranteed.
-//! - Read from the binary, not run: the hook's `error` values also
-//!   include `overloaded`, `authentication_failed`, `billing_error`,
-//!   `max_output_tokens` and others. A subagent's API error sends no
-//!   `StopFailure`. Claude also sends it for turns that end without an
-//!   API error: a prompt too long, a tool call or reply still malformed
-//!   or empty after a retry, and auto-compact thrashing.
-//! - Not checked: a `StopFailure` after which Claude goes on working,
-//!   such as a quota auto-resume after `rate_limit`. The row would read
-//!   idle until the next hook.
-//!
-//! ## Background agents and dialogs (captured 2026-10-25)
-//!
-//! Background subagents start and stop on their own schedule, so their
-//! `SubagentStart` and `SubagentStop` can reach the lead while it waits on
-//! a permission dialog. The lead sends no hook of its own while its
-//! dialog waits; a background agent's own hooks carry its `agent_id` and
-//! go to its row. So a child's own hook events leave the lead's status
-//! alone (a subagent's dialog is the exception, below): until 2026-10-25
-//! they set it working, and the row lost its needs input until the user
-//! answered. Sealed TUI runs on Claude Code 2.1.310 in manual
-//! mode, with `atm list` polled every 200 ms:
-//!
-//! - A background agent that finished 15 s into the dialog sent its
-//!   `SubagentStop` then. The task notification's `UserPromptSubmit`
-//!   came only after the answer, in the same turn as the approved call.
-//! - Subagents get the `Agent` tool. A background agent that spawned a
-//!   nested agent during the dialog sent a `SubagentStart` then; when the
-//!   nested agent finished, Claude restarted its spawner with the task
-//!   notification, a new `SubagentStart` under the spawner's old id.
-//! - The lead's own calls can't do it: given `[gated Bash, Agent]` in one
-//!   message, Claude started the agent 71 ms after the dialog's answer.
-//! - Stopping a background agent from the task list (`x`) sent no
-//!   `SubagentStop`, only the task notification's `UserPromptSubmit` and
-//!   a quiet `Stop`. That `Stop` swept the child because it still read
-//!   working; the sweep skips a child waiting on input, so a child stopped
-//!   while it waits keeps its row. Captured: Claude Code 2.1.312,
-//!   2026-10-29, a sealed TUI: a background agent stopped with ctrl+x ctrl+k
-//!   twice during its permission dialog sent no `SubagentStop`, and its row
-//!   still read needs input 12 s later. A natural `SubagentStop` at
-//!   an idle lead was followed by that `UserPromptSubmit` 53 ms later, so
-//!   no captured case needed a child event to mark the lead working.
-//!
-//! Seen with Claude Code 2.1.330, 2026-11-23, three sealed TUI runs with a
-//! fake Messages API and `atm setup`'s hooks (its screens are fixtures; see
-//! `screen` and the fixture README):
-//!
-//! - While a background `Agent` call's own request was held open, the
-//!   lead's row read idle after its `Stop` and the helper's row read
-//!   working, as on 2.1.310 and 2.1.317. A prompt submitted then, by atm or
-//!   by hand, sent a `UserPromptSubmit` on the lead's session with the
-//!   prompt unchanged, and the helper kept running.
-//! - When the helper's request was released, its result started a lead turn
-//!   that had ended within 0.6 s (fake API). For about 30 to 40 s after it
-//!   the footer carried `/tasks to see subagents`.
-//! - With `ANTHROPIC_BASE_URL` at a gateway, auto mode cannot run its
-//!   server-side check: the first tool call raised "Auto mode can't check
-//!   actions in this session" (Enter stays in auto mode), then a permission
-//!   dialog for the `Agent` call whose default choice is No. The footer
-//!   kept reading `⏵⏵ auto mode on`.
-//! - A user shell command (`! sleep`, then ctrl+b) counts in the footer as
-//!   `1 shell`; with a running helper beside it the pill read
-//!   `2 background tasks`.
-//! - `/clear` while a helper's request was held changed the lead's session
-//!   and left the helper running: the list kept its row, and the registry
-//!   kept no row for it. When it finished, its result started a turn in the
-//!   new session. So atm holds a clear while the list shows a helper.
-//! - Two `Agent` calls in one turn gave two child rows, both working beside
-//!   an idle lead, and the turn ended on `✻ Waiting for 2 background agents
-//!   to finish`.
-//! - With no background shell, the footer after the last helper ended read
-//!   `(shift+tab to cycle) · /tasks to see subagents` for about 30 s.
-//!
-//! Seen with Claude Code 2.1.331, 2026-11-23, one sealed TUI run of the same
-//! rig: the list with no pill, its draft and selection frames read as on
-//! 2.1.330, and a message was delivered beside the helper. The frames differ
-//! only in one colour reset, which lands on the blank row under the editor.
-//!
-//! Seen with Claude Code 2.1.317, 2026-11-03 to 11-05, sealed TUI runs
-//! with a fake Messages API and `atm setup`'s hooks (#150, not kept as
-//! fixtures):
-//!
-//! - `Agent` calls run in the background by default.
-//! - A subagent's permission dialog sends `PermissionRequest` with its
-//!   `agent_id` (its row needs input). If the dialog is still open about
-//!   6 s later, Claude sends `Notification` (`permission_prompt`) with no
-//!   `agent_id`, so the lead's row needs input too. Answering the dialog
-//!   doesn't clear the lead's row; its next own event does.
-//! - Approving a dialog sends no hook: the row reads needs input until the
-//!   tool's `PostToolUse`. (`sleep` alone ran without a dialog.)
-//! - Two dialogs pending at once are queued ("1 of 2", "2 of 2"); the
-//!   second's `PermissionRequest` arrives when it is raised, not shown.
-//! - The stopped-agent case above (ctrl+x ctrl+k twice) still leaves its
-//!   row reading needs input.
-//!
-//! ## Typing into the TUI (captured 2026-10-29)
-//!
-//! Not hooks, but facts `atm send` relies on (#116). Captured: Claude Code
-//! 2.1.312, 2026-10-29, a sealed TUI driven through tmux 3.8 with every
-//! hook logged.
-//!
-//! - **ctrl+s is a one-slot stash toggle.** On a draft it stashes the
-//!   draft, replacing an earlier stash; on an empty input it restores the
-//!   stash. A stashed draft returns after the next submit, `/clear`
-//!   included. Pressed before an injected `/clear` on an empty input, it
-//!   restored an earlier draft, and `DRAFT-B/clear` reached the model as a
-//!   prompt, so `atm send` never presses it.
-//! - A leading space escapes a command: ` /clear` was submitted as a prompt
-//!   and no `SessionEnd` fired.
-//!
-//! ## Known gaps (Claude Code 2.1.310)
-//!
-//! - **A nested subagent's row sits directly under the lead.** Its
-//!   `SubagentStart` carries only `agent_id` and `agent_type`, nothing
-//!   naming the subagent that spawned it, so atmd nests it under the
-//!   lead, beside its spawner. A fix can't just nest it under the
-//!   spawner: the spawner's `SubagentStop` came before the nested
-//!   agent's, and removing a session removes its children, so the running
-//!   nested agent's row would go with it.
-//! - **`claude --bare` runs the statusLine but no hooks, so ATM can't
-//!   see its turns.** A sealed TUI run with `--bare` sent status lines at
-//!   startup, after a permission-mode change and after a turn, and no
-//!   hook events. Status lines leave a row's status alone, because Claude
-//!   also sends one about 300 ms after every `Stop` (317, 307 and 307 ms
-//!   in the capture), and after `/compact`, `/clear` and a
-//!   permission-mode change at the idle prompt. So a `--bare` row stays
-//!   idle while Claude works. It was wrong when every status line set
-//!   Working too: the row then stayed working at the idle prompt. In the
-//!   same kind of run, `disableAllHooks: true`, a managed
-//!   `allowManagedHooksOnly: true` and `--safe-mode` each stopped both
-//!   the hooks and the statusLine, so ATM hears nothing from those
-//!   sessions.
-//! - **The row reads idle for one model response after an auto-compact
-//!   or a blocked `Stop`.** Both were checked in sealed TUI runs with
-//!   replies streamed over 8 s:
-//!   - A user's own `Stop` hook that returns `decision: block` makes
-//!     Claude continue. ATM's `Stop` has already set Idle, and neither a
-//!     hook nor a status line marks the continuation. The next hook is
-//!     its first `PreToolUse`, or a second `Stop` with
-//!     `stop_hook_active: true`.
-//!   - An auto-compact at the start of a turn fires `UserPromptSubmit`,
-//!     `PreCompact` (trigger `auto`), a `SubagentStop`, then
-//!     `SessionStart` (source `compact`), which sets Idle while Claude
-//!     goes on to answer. `SessionStart` has the same fields after a
-//!     manual `/compact`, where Idle is right; only `PreCompact` carries
-//!     the trigger.
-//!
-//!   In both cases the row stays idle until the response's first
-//!   `PreToolUse`, or its `Stop`. `atm list` in those runs:
-//!
-//!   | Build | 3 s into the response | After the turn |
-//!   |---|---|---|
-//!   | Status lines set Working (before #81) | `working` | `working` (~60 s) |
-//!   | Status lines leave status alone | `idle` | `idle` |
-//!
-//!   The fix needs core lifecycle state; see the #79 follow-up.
-//! - **The Agent tool runs subagents in the background by default.**
-//!   `PostToolUse` for `Agent` follows `SubagentStart` at once, with
-//!   `tool_response` `{"isAsync": true, "status": "async_launched",
-//!   "agentId": ..}`. The lead's `Stop` then fires while the subagent
-//!   runs, listing it in `background_tasks` with `"status": "running"`,
-//!   so the parent's busy `Stop` keeps the child. After `SubagentStop`,
-//!   Claude submits a `UserPromptSubmit` whose `prompt` is a
-//!   `<task-notification>` block, then a quiet `Stop`. A row that already
-//!   has a first prompt keeps it. A row with none, such as one found by
-//!   discovery after atmd restarts during a background run, would take
-//!   that block as its first prompt (read from the code, unverified).
-//!   `SubagentStop` lists its own subagent as still running; only `Stop`
-//!   is read for background work.
-//! - **`/compact` fires `PreCompact` (trigger `manual`), a
-//!   `SubagentStop` with `agent_type: ""` and no `SubagentStart`, then
-//!   `SessionStart` (source `compact`), and no `Stop`.** The
-//!   `SubagentStop` is the compaction's own agent. It may be one source
-//!   of the unmatched `SubagentStop`s in the agent-teams notes above
-//!   (unverified for teams).
-//! - **A status line also follows `SessionEnd`** (`/clear` and `/exit`),
-//!   8 to 30 ms later in the captures, still carrying the ended session's
-//!   id. atmd drops status lines with that id from the same pid for 10 s
-//!   after the `SessionEnd`. Before that, the late line re-created the
-//!   ended session's row. `claude --resume <id>` runs in a new process,
-//!   so its status lines count at once. An in-process `/resume` back to
-//!   the cleared session sends `SessionEnd` (reason `resume`), then
-//!   `SessionStart` (source `resume`) for the old id in the same pid, and
-//!   a redraw status line ~50 ms later; that `SessionStart` lifts the
-//!   drop, so the redraw line counts (sealed TUI run, 2.1.310). atm-hook
-//!   sends each call from its own process, so `SessionStart(new)` can
-//!   reach atmd before `SessionEnd(old)`. A `SessionStart` with a new id
-//!   ends the session the pid's row held, so the late `SessionEnd(old)`
-//!   keeps the new session's row (sealed TUI run, 2.1.310, with the
-//!   `SessionEnd` delivered 0.5 s late).
-//! - **A user's interrupt fires no hook.** In sealed TUI runs, pressing
-//!   Esc while Claude streamed a reply, and denying a permission dialog
-//!   in manual mode (Esc or "No"), sent no hook at all: no `Stop`, no
-//!   `PostToolUseFailure`, no `PermissionDenied`, and no `idle_prompt`
-//!   within 75 s. Only a status line came, within about 0.3 s, and status
-//!   lines leave a row's status alone (see above). So the row stays
-//!   working, or needs input after a denied dialog, until the next
-//!   prompt. A fix needs a signal Claude doesn't send today. An Esc
-//!   while a tool runs was not tried (`PostToolUseFailure` has an
-//!   `is_interrupt` field).
-//! - **ATM registers 17 of the 33 hook events that 2.1.310 declares**
-//!   (read from the event list in its binary). The others are
-//!   `PostToolBatch`, `UserPromptExpansion`, `PostCompact`,
-//!   `PreModelSwitch`, `PostModelSwitch`, `PermissionDenied`,
-//!   `Elicitation`, `ElicitationResult`, `ConfigChange`,
-//!   `WorktreeCreate`, `WorktreeRemove`, `InstructionsLoaded`,
-//!   `CwdChanged`, `FileChanged`, `DirectoryAdded` and `MessageDisplay`.
-//!   Per Claude's changelog (not run), `StopFailure` arrived in 2.1.78
-//!   and `TaskCreated` in 2.1.84, and before 2.1.101 an unknown hook
-//!   name made Claude ignore the whole settings.json. So ATM's hooks need
-//!   Claude Code 2.1.84 or later, as they did before `StopFailure`.
-//!   Those that looked as if they could change a row's state were
-//!   captured on 2026-10-25 and left unregistered:
-//!   - `PermissionDenied` fires only when the auto-mode classifier
-//!     denies a tool call, not when the user denies a dialog. The run
-//!     sent `PreToolUse`, `PermissionDenied`, no `PostToolUse*`, then
-//!     the model's next reply and its `Stop`. The row stays working and
-//!     shows the denied tool until the next hook.
-//!   - A session-only model switch (the `meta+p` picker, then `s`)
-//!     fires `PreModelSwitch` and `PostModelSwitch` (source `picker`).
-//!     The status line about 300 ms later carries the new model, which
-//!     updates the row.
-//!   - After `/compact`, `PostCompact` (trigger `manual`) comes 23 ms
-//!     after `SessionStart` (source `compact`) has set the row idle, so
-//!     it adds no row effect **when that SessionStart arrives**. This is
-//!     not evidence against its value when SessionStart is missing; the
-//!     2.1.325 characterization above withholds that start synthetically.
-//!     It also carries `compact_summary`, the conversation summary,
-//!     which atm-hook would send to atmd.
-//! - **`PermissionRequest` comes about 6 s before `Notification`
-//!   (`permission_prompt`) for the same dialog.** Both map to needs
-//!   input. The `Notification` carries no tool, so the row's label
-//!   changes from `Bash: <command>` to `Permission` when it lands
-//!   (`atm list` showed `Permission` after it; the 6 s before were not
-//!   checked). `PermissionRequest` has no `tool_use_id`.
+//! claude: the long-lived headless command line.
 
-pub mod event;
-pub mod screen;
-pub mod status_line;
-pub mod translate;
-pub mod wire;
+use atm_core::harness::{
+    self, AckMode, Commands, Dialect, Event, InterruptDialect, Setting, Steps, ToolBodyDialect,
+    UsageScope,
+};
+use atm_core::step::StepKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
 
-pub use event::ClaudeEventType;
-pub use status_line::{RawContextWindow, RawCost, RawModel, RawStatusLine, RawWorkspace};
-pub use wire::RawHookEvent;
+mod usage;
+use usage::Usage;
+
+/// The long-lived headless command line: program first, `extra` last.
+pub fn argv(model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Vec<String> {
+    // Captured: claude 2.1.334, 2026-12-02. Stays up before any input and between turns;
+    // a prompt given as an argument is ignored in this mode.
+    // Captured: claude 2.1.336, 2026-12-03. Under `-p` claude starts in Manual mode and denies edits, commands
+    // and MCP tools that `--allowedTools` does not name. Every agent runs in a box, and the box decides what it
+    // may touch *(owner, 3 Dec)*, so claude skips its own checks. `--dangerously-skip-permissions` rather than
+    // `--permission-mode bypassPermissions`: the same flag as agy's, so one search finds both.
+    // Captured: claude 2.1.336, 2026-12-03. Thinking blocks carry text only with `--thinking-display summarized`,
+    // which `claude --help` does not list; without it they are "" and the trace would show no reasoning.
+    let base = [
+        "claude",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--dangerously-skip-permissions",
+        "--thinking-display",
+        "summarized",
+    ];
+    let model_args = model.map(|m| ["--model".into(), m.into()]);
+    // Captured: claude 2.1.337, 2026-12-05. `--help` lists `--effort`; a stream-json session started
+    // with `--effort high` returned a successful `initialize` response.
+    let effort_args = effort.map(|e| ["--effort".into(), e.into()]);
+    base.iter()
+        .map(|s| s.to_string())
+        .chain(model_args.into_iter().flatten())
+        .chain(effort_args.into_iter().flatten())
+        .chain(extra.iter().cloned())
+        .collect()
+}
+
+/// Extend the stock system prompt with the seat's soul (Claude Code 2.1.337 `--help`).
+pub fn soul_args(soul: &str) -> [String; 2] {
+    ["--append-system-prompt".into(), soul.into()]
+}
+
+/// CLI flags for a seat's isolated MCP config and optional skill plugin folder.
+pub fn seat_args(mcp_config: &Path, plugin_dir: Option<&Path>) -> Vec<String> {
+    // Captured: claude 2.1.335, 2026-12-03. `--mcp-config <file>` with `--strict-mcp-config`
+    // loads only that file and drops personal plugin servers and claude.ai account connectors.
+    // `--mcp-config` is variadic and swallows a following bare word, so `--strict-mcp-config`
+    // goes immediately after `<file>`. `--plugin-dir <dir>` loads `<dir>/skills/<name>/SKILL.md`
+    // (following symlinks) and is omitted when the seat has no skills.
+    let mut args = vec![
+        "--mcp-config".to_owned(),
+        mcp_config.to_string_lossy().into_owned(),
+        "--strict-mcp-config".to_owned(),
+    ];
+    if let Some(dir) = plugin_dir {
+        args.push("--plugin-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// An agent without a seat: [`seat_args`] with no MCPs and no skills, naming no file.
+pub fn bare_args() -> Vec<String> {
+    // Captured: claude 2.1.336, 2026-12-03. `--mcp-config` loads "JSON files or strings" (`claude --help`):
+    // the empty config inline, so atmd writes and mounts nothing from its state folder for it.
+    vec![
+        "--mcp-config".to_owned(),
+        r#"{"mcpServers":{}}"#.to_owned(),
+        "--strict-mcp-config".to_owned(),
+    ]
+}
+
+/// What claude's stream-json lines mean to atmd.
+// Captured: claude 2.1.334, 2026-12-02. An input line with a `uuid` gets `command_lifecycle`
+// lines naming it (`queued` on receipt, `started` when taken, `completed` after the result);
+// a turn ends with one `result` line. The same input line works whether or not a turn is running.
+// Captured: claude 2.1.336, 2026-12-04. Each content block is an `assistant` line of its own: `thinking`,
+// `text`, or `tool_use` (`id`, `name`, `input`). A tool's result is a `tool_result` block (`tool_use_id`,
+// `content`, `is_error`) in the next `user` line, which also carries the interrupt's
+// "[Request interrupted by user for tool use]" text; a `user` line is never a text step.
+#[derive(Default)]
+pub struct Claude {
+    steps: Steps,
+    /// The context window of `model`, from the last `result`.
+    window: Option<u64>,
+    /// The tokens the latest model call was sent, and its model.
+    used: Option<u64>,
+    model: Option<String>,
+    /// The last context reported, so an unchanged one is not reported again.
+    shown: Option<(u64, u64)>,
+    /// Candidate from the last top-level assistant message. Only the terminal result can confirm it.
+    plan_limit: Option<PlanLimit>,
+    /// The model the last `system/init` named, so a change of model mid-run is seen.
+    init_model: Option<String>,
+    usage: Usage,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlanLimit {
+    session: String,
+    reset_at_ms: Option<u64>,
+    #[serde(default)]
+    scope: UsageScope,
+}
+
+fn named_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty() && !model.starts_with('<')).then_some(model)
+}
+
+// Stream-json schema, Claude Code 2.1.337 (not a live limit capture). The same api_error
+// covers account-wide windows, model windows and spend caps.
+impl PlanLimit {
+    fn from_assistant(v: &Value, current_model: Option<&str>) -> Option<Self> {
+        let info = &v["api_error_params"]["rate_limit_info"];
+        if v["is_api_error_message"] != true
+            || v["api_error"] != "usage_limit_reached"
+            || info["status"] != "rejected"
+        {
+            return None;
+        }
+        let window = info["rateLimitType"].as_str()?;
+        let overage_unused = info["isUsingOverage"] == false;
+        let reason = info["overageDisabledReason"].as_str();
+        // In the captured refusals, denied overage is not the active limit: Claude explicitly
+        // says it isn't using overage. Still veto separate spend-cap or policy evidence.
+        if info["isUsingOverage"] == true
+            || (info["overageStatus"] == "rejected" && !overage_unused)
+            || info["dailyCapPaused"] == true
+            || !info["memberSpendLimit"].is_null()
+            || !info["limitScope"].is_null()
+            || !info["errorCode"].is_null()
+            || !(info["overageDisabledReason"].is_null()
+                || reason == Some("overage_not_provisioned")
+                || overage_unused
+                    && matches!(reason, Some("out_of_credits" | "org_level_disabled")))
+        {
+            return None;
+        }
+        let scope = match window {
+            "five_hour" | "seven_day" => UsageScope::Login,
+            "seven_day_overage_included" if overage_unused => UsageScope::Login,
+            window
+                if ["five_hour_", "seven_day_"].iter().any(|prefix| {
+                    window.strip_prefix(prefix).is_some_and(|suffix| {
+                        !suffix.is_empty() && !suffix.split('_').any(|part| part == "overage")
+                    })
+                }) =>
+            {
+                UsageScope::Model(
+                    [&info["model"], &v["model"], &v["message"]["model"]]
+                        .into_iter()
+                        .filter_map(Value::as_str)
+                        .find_map(named_model)
+                        .or(current_model)
+                        .map(str::to_owned),
+                )
+            }
+            _ => return None,
+        };
+        Some(Self {
+            session: v["session_id"].as_str()?.to_owned(),
+            scope,
+            reset_at_ms: info["resetsAt"]
+                .as_u64()
+                .and_then(|seconds| seconds.checked_mul(1000)),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Saved(
+    Steps,
+    Option<u64>,
+    Option<String>,
+    #[serde(default)] Option<PlanLimit>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<Usage>,
+);
+
+// Captured: claude 2.1.336, 2026-12-04. The input key that names what each built-in tool works on, most telling
+// first: Bash `command`, Read/Edit/Write `file_path`, NotebookEdit `notebook_path`, Grep/Glob `pattern` (then
+// `path`), WebFetch `url`, WebSearch `query`, Task `description`, Skill `skill`.
+const MAIN: [&str; 9] = [
+    "command",
+    "file_path",
+    "notebook_path",
+    "pattern",
+    "path",
+    "url",
+    "query",
+    "description",
+    "skill",
+];
+
+/// A tool result's body: its text, or its text blocks joined.
+fn body(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        _ => content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The content blocks of a line of `kind` (`assistant` or `user`).
+fn blocks<'a>(v: &'a Value, kind: &str) -> impl Iterator<Item = &'a Value> {
+    (v["type"] == kind)
+        .then(|| v["message"]["content"].as_array())
+        .flatten()
+        .into_iter()
+        .flatten()
+}
+
+impl Dialect for Claude {
+    fn ack_mode(&mut self) -> AckMode<'_> {
+        AckMode::Receipts
+    }
+
+    fn interrupter(&self) -> Option<&dyn InterruptDialect> {
+        Some(self)
+    }
+
+    fn tool_bodies(&self) -> Option<&dyn ToolBodyDialect> {
+        Some(self)
+    }
+
+    fn line(&self, marker: &str, text: &str, _busy: bool) -> String {
+        let line = json!({
+            "type": "user",
+            "uuid": marker,
+            "message": { "role": "user", "content": text },
+        });
+        format!("{line}\n")
+    }
+
+    fn read(&mut self, line: &str) -> Vec<Event> {
+        // Most lines are none of these; skip parsing them.
+        if ![
+            "command_lifecycle",
+            "\"result\"",
+            "assistant",
+            "tool_result",
+            "control_response",
+            "conversation_reset",
+            "\"init\"",
+        ]
+        .iter()
+        .any(|word| line.contains(word))
+        {
+            return Vec::new();
+        }
+        let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let event = match v["type"].as_str() {
+            Some("assistant") => {
+                self.usage.assistant(&v);
+                if v["parent_tool_use_id"].is_null() {
+                    self.plan_limit = PlanLimit::from_assistant(&v, self.current_model());
+                }
+                return self.said(&v);
+            }
+            // Captured: claude 2.1.336, 2026-12-04: the interrupt's answer, listing what it cancelled:
+            // {"type":"control_response","response":{"subtype":"success","request_id":M,"response":{"still_queued":
+            // [],"cancelled":[...]}}}. Refused, claude 2.1.336's own code (not captured): {"subtype":"error",
+            // "request_id":M,"error":"..."}. What is `still_queued` it kept, and runs next.
+            Some("control_response") => {
+                let response = &v["response"];
+                let markers = |list: &str| {
+                    response["response"][list]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                let withdrawn = markers("cancelled")
+                    .into_iter()
+                    .map(|marker| Event::Withdrawn { marker });
+                let kept = markers("still_queued")
+                    .into_iter()
+                    .map(|marker| Event::Kept { marker });
+                let answer = response["request_id"]
+                    .as_str()
+                    .map(|marker| Event::Interrupt {
+                        marker: marker.to_owned(),
+                        error: (response["subtype"] != "success").then(|| {
+                            response["error"]
+                                .as_str()
+                                .unwrap_or("claude refused the interrupt")
+                                .to_owned()
+                        }),
+                    });
+                return withdrawn.chain(kept).chain(answer).collect();
+            }
+            Some("user") => return self.results(&v),
+            // Captured: claude 2.1.337, 2026-12-05. `/clear` sent as a message: {"type":"conversation_reset",
+            // "trigger":"clear","new_conversation_id":...} mid-turn, a new `session_id` on the next `system/init`, then
+            // a `result` (success, empty text). The process stays up and the model forgets the conversation.
+            Some("conversation_reset") => {
+                self.usage = Usage::default();
+                Event::Reset
+            }
+            // Captured: claude 2.1.337, 2026-12-05. Every turn begins with a `system/init` naming the model in full
+            // (`claude-haiku-5-5`); after `/model sonnet` the next one names `claude-sonnet-5-5`. The first one seen
+            // is the model the agent started on, as atm named it; only a change is news.
+            Some("system") if v["subtype"] == "init" => {
+                let Some(model) = v["model"].as_str().and_then(named_model) else {
+                    return Vec::new();
+                };
+                let before = self.init_model.replace(model.to_owned());
+                match before {
+                    Some(before) if before != model => Event::Setting(Setting::Model(model.into())),
+                    _ => return Vec::new(),
+                }
+            }
+            Some("command_lifecycle") => {
+                let marker = v["command_uuid"].as_str().map(str::to_string);
+                match (v["state"].as_str(), marker) {
+                    (Some("queued"), Some(marker)) => Event::Received { marker },
+                    (Some("started"), Some(marker)) => {
+                        self.plan_limit = None;
+                        Event::Taken { marker }
+                    }
+                    // Captured: claude 2.1.336, 2026-12-04 (capture-interrupt-slip.md, second run): each input an
+                    // interrupt drops gets `cancelled`, besides the control_response's list; so may one already
+                    // taken, once its turn has ended, which matches nothing written and is passed over.
+                    (Some("cancelled"), Some(marker)) => Event::Withdrawn { marker },
+                    _ => return Vec::new(),
+                }
+            }
+            Some("result") if v["parent_tool_use_id"].is_null() => {
+                let plan_limit = self.plan_limit.take();
+                let usage = self.usage.result(&v, self.init_model.as_deref());
+                if let Some(window) = self
+                    .model
+                    .as_deref()
+                    .and_then(|model| v["modelUsage"][model]["contextWindow"].as_u64())
+                {
+                    self.window = Some(window);
+                }
+                let subtype = v["subtype"].as_str().unwrap_or_default();
+                let failed = v["is_error"].as_bool() == Some(true) || subtype != "success";
+                // Captured: claude 2.1.336, 2026-12-03. An interrupted turn's `result` is `error_during_execution`,
+                // as other failures are; its `terminal_reason` says it was aborted: `aborted_tools` mid-tool,
+                // `aborted_streaming` mid-text.
+                let aborted = v["terminal_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("aborted"));
+                if let Some(limit) = plan_limit.filter(|l| {
+                    v["is_error"] == true
+                        && !aborted
+                        && v["api_error"] == "usage_limit_reached"
+                        && v["session_id"] == l.session
+                }) {
+                    let end = Event::UsageLimit {
+                        scope: limit.scope,
+                        reset_at_ms: limit.reset_at_ms,
+                    };
+                    return self
+                        .context()
+                        .into_iter()
+                        .chain(usage)
+                        .chain([end])
+                        .collect();
+                }
+                let answered = Event::Answered {
+                    text: v["result"].as_str().unwrap_or_default().to_string(),
+                    error: failed.then(|| {
+                        if aborted {
+                            harness::ABORTED.to_string()
+                        } else {
+                            subtype.to_string()
+                        }
+                    }),
+                };
+                return self
+                    .context()
+                    .into_iter()
+                    .chain(usage)
+                    .chain([answered])
+                    .collect();
+            }
+            _ => return Vec::new(),
+        };
+        vec![event]
+    }
+
+    // Captured: claude 2.1.337, 2026-12-05 (claude-headless-probe). Headless claude runs `/clear`, `/compact [note]`,
+    // `/model [name]` and `/effort [level]` itself when a message is the bare text; other built-ins answer too.
+    fn commands(&self) -> Commands {
+        Commands::All
+    }
+
+    fn current_model(&self) -> Option<&str> {
+        self.init_model.as_deref().and_then(named_model)
+    }
+
+    // Captured: claude 2.1.337, 2026-12-05. `/effort low` answers "Set effort level to low (this session only): ...",
+    // and `/effort bogus` "Unknown option: bogus. ...", both as a `result` with subtype success. The effort is named
+    // nowhere else (not in `system/init`), so only this wording tells; if it changes, the effort shown stays as it was.
+    fn setting(&self, command: &str, reply: &str) -> Option<Setting> {
+        let level = command.strip_prefix("/effort ")?.trim();
+        (!level.contains(char::is_whitespace) && reply.starts_with("Set effort level to "))
+            .then(|| Setting::Effort(level.to_owned()))
+    }
+
+    fn joined_mid_run(&mut self) {
+        self.usage = Usage::unknown_baseline();
+    }
+
+    fn save(&self) -> Value {
+        json!([
+            self.steps,
+            self.window,
+            self.model,
+            self.plan_limit,
+            self.init_model,
+            self.usage
+        ])
+    }
+
+    fn restore(&mut self, saved: &Value) {
+        let state = harness::snapshot(saved);
+        if state.is_array() {
+            if let Ok(Saved(steps, window, model, limit, init_model, usage)) =
+                serde_json::from_value(state.into_owned())
+            {
+                (self.steps, self.window, self.model, self.plan_limit) =
+                    (steps, window, model, limit);
+                self.init_model = init_model;
+                self.usage = usage.unwrap_or_else(Usage::unknown_baseline);
+            }
+        } else if let Ok(steps) = serde_json::from_value(state.into_owned()) {
+            // Saved before context.
+            self.steps = steps;
+            self.plan_limit = None;
+            self.usage = Usage::unknown_baseline();
+        }
+    }
+}
+
+impl InterruptDialect for Claude {
+    fn interrupt(&self, marker: &str) -> String {
+        // Captured: claude 2.1.336, 2026-12-04. Answered by a `control_response` naming `request_id`. Mid-tool it kills
+        // the tool, and the turn's `result` is `error_during_execution` (`terminal_reason` `aborted_tools`, or
+        // `aborted_streaming` mid-text); claude stays up and the next prompt has the context. When idle, claude
+        // answers `success` and does nothing.
+        // Captured: claude 2.1.336, 2026-12-04. A plain interrupt leaves the messages claude has queued and not taken
+        // (`still_queued` in its answer), and claude starts the first of them at once. With `cancel_queued: true`
+        // (system/init `capabilities` has `interrupt_cancel_queued_v1`) they are cancelled with the turn and listed
+        // in the answer's `cancelled`.
+        let line = json!({
+            "type": "control_request",
+            "request_id": marker,
+            "request": { "subtype": "interrupt", "cancel_queued": true },
+        });
+        format!("{line}\n")
+    }
+}
+
+impl ToolBodyDialect for Claude {
+    fn body(&self, line: &str, nth: usize) -> Option<String> {
+        let v: Value = serde_json::from_str(line).ok()?;
+        let result = blocks(&v, "user")
+            .filter(|block| block["type"] == "tool_result")
+            .nth(nth)?;
+        Some(body(&result["content"]))
+    }
+}
+
+impl Claude {
+    /// How full the context is, when known and not yet reported.
+    // Captured: claude 2.1.336, 2026-12-04. Each `assistant` line's `message.usage` holds what that model call was
+    // sent: `input_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`. Its `output_tokens` is a
+    // partial streaming count, so it is left out. The window is only in the turn's `result`:
+    // `modelUsage.<model>.contextWindow`, keyed by the `message.model` of the assistant lines. A subagent's lines
+    // (`parent_tool_use_id` set) are its own context, not the agent's (not captured).
+    fn context(&mut self) -> Option<Event> {
+        let now = (self.used?, self.window?);
+        if self.shown == Some(now) {
+            return None;
+        }
+        self.shown = Some(now);
+        Some(Event::Context {
+            used: now.0,
+            window: now.1,
+        })
+    }
+
+    /// The steps in an `assistant` line, then how full the context is.
+    fn said(&mut self, v: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        for block in blocks(v, "assistant") {
+            let text = |key: &str| {
+                block[key]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            };
+            let event = match block["type"].as_str() {
+                Some("thinking") => text("thinking").map(|text| StepKind::Thinking { text }),
+                Some("text") => text("text").map(|text| StepKind::Text { text }),
+                Some("tool_use") => {
+                    let id = block["id"].as_str().unwrap_or_default();
+                    let tool = block["name"].as_str().unwrap_or_default().to_owned();
+                    events.push(self.steps.call(
+                        id,
+                        tool,
+                        harness::tool_label(&block["input"], &MAIN),
+                    ));
+                    None
+                }
+                _ => None,
+            };
+            events.extend(event.map(|kind| self.steps.step(kind)));
+        }
+        let usage = &v["message"]["usage"];
+        if v["parent_tool_use_id"].is_null() && usage.is_object() {
+            let sent = [
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ];
+            self.used = Some(sent.iter().filter_map(|key| usage[key].as_u64()).sum());
+            self.model = v["message"]["model"].as_str().map(str::to_owned);
+            events.extend(self.context());
+        }
+        events
+    }
+
+    /// The tool results in a `user` line.
+    fn results(&mut self, v: &Value) -> Vec<Event> {
+        blocks(v, "user")
+            .filter(|block| block["type"] == "tool_result")
+            .map(|block| {
+                let id = block["tool_use_id"].as_str().unwrap_or_default();
+                let ok = block["is_error"].as_bool() != Some(true);
+                let size = body(&block["content"]).len() as u64;
+                self.steps.result(id, ok, size)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atm_core::harness::TurnUsage;
+
+    fn turn_reports(claude: &mut Claude, lines: &str) -> Vec<TurnUsage> {
+        let mut reports = Vec::new();
+        for line in lines.lines() {
+            let events = claude.read(line);
+            for (index, event) in events.iter().enumerate() {
+                if let Event::TurnUsage(usage) = event {
+                    assert!(matches!(
+                        events.get(index + 1),
+                        Some(Event::Answered { .. })
+                    ));
+                    reports.push(usage.clone());
+                }
+            }
+            // A daemon restart can occur in the middle of the stream, even between blocks of one call.
+            let mut restored = Claude::default();
+            restored.restore(&claude.save());
+            *claude = restored;
+        }
+        reports
+    }
+
+    #[test]
+    fn per_turn_tokens_and_cumulative_cost_with_an_agent_tool() {
+        // Claude 2.1.337, 2026-12-07. Session, message and task IDs are aliases; text/settings elided.
+        let reports = turn_reports(
+            &mut Claude::default(),
+            include_str!("../tests/fixtures/turn-usage.jsonl"),
+        );
+        assert_eq!(reports.len(), 3);
+        assert_eq!(
+            (reports[0].calls, reports[0].input, reports[0].output),
+            (Some(1), Some(2), Some(3))
+        );
+        assert_eq!(
+            (
+                reports[1].calls,
+                reports[1].cache_read,
+                reports[1].cache_write
+            ),
+            (Some(1), Some(15_292), Some(9_184))
+        );
+        assert_eq!(reports[0].sub_tokens, None);
+        assert_eq!(reports[1].sub_tokens, None);
+        let delegated = &reports[2];
+        assert_eq!(
+            delegated.calls,
+            Some(2),
+            "two assistant blocks of call3 count once"
+        );
+        assert_eq!(delegated.sub_tokens, Some(15_270));
+        assert_eq!(delegated.input, Some(4));
+        assert_eq!(delegated.cache_read, Some(44_311));
+        assert_eq!(delegated.cache_write, Some(5_289));
+        assert_eq!(delegated.output, Some(252));
+        assert_eq!(delegated.context, Some(25_060));
+        assert_eq!(delegated.model.as_deref(), Some("claude-haiku-5-5"));
+        for (report, cost) in reports.iter().zip([0.00166154, 0.00199142, 0.003537135]) {
+            assert!((report.cost.unwrap() - cost).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn background_subagent_tokens_follow_the_cost_across_turns() {
+        let reports = turn_reports(
+            &mut Claude::default(),
+            include_str!("../tests/fixtures/background-usage.jsonl"),
+        );
+        assert_eq!(reports.len(), 2);
+        assert_eq!(
+            (reports[0].calls, reports[0].sub_tokens),
+            (Some(2), Some(13_785))
+        );
+        assert_eq!(
+            (reports[1].calls, reports[1].sub_tokens),
+            (Some(1), Some(33_391))
+        );
+        assert!((reports[1].cost.unwrap() - 0.001216145).abs() < 1e-12);
+    }
+
+    #[test]
+    fn clear_resets_the_cost_without_reporting_usage_of_its_own() {
+        let reports = turn_reports(
+            &mut Claude::default(),
+            include_str!("../tests/fixtures/clear-usage.jsonl"),
+        );
+        assert_eq!(reports.len(), 3, "only the model turns report usage");
+        for (report, cost) in reports.iter().zip([0.0001993, 0.00024646, 0.00208115]) {
+            assert!((report.cost.unwrap() - cost).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn a_missing_cost_breaks_the_baseline_and_nested_results_do_not_change_it() {
+        let mut claude = Claude::default();
+        let result = |cost: Option<f64>| {
+            json!({"type":"result","subtype":"success","session_id":"s1","total_cost_usd":cost})
+                .to_string()
+        };
+        assert_eq!(
+            turn_reports(&mut claude, &result(Some(1.0)))[0].cost,
+            Some(1.0)
+        );
+        assert!(claude
+            .read(r#"{"type":"result","parent_tool_use_id":"tool1","total_cost_usd":50}"#)
+            .is_empty());
+        assert_eq!(
+            turn_reports(&mut claude, &result(Some(2.0)))[0].cost,
+            Some(1.0)
+        );
+        assert!(turn_reports(&mut claude, &result(None)).is_empty());
+        assert!(turn_reports(&mut claude, &result(Some(4.0))).is_empty());
+        assert_eq!(
+            turn_reports(&mut claude, &result(Some(5.0)))[0].cost,
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn a_daemon_joining_after_an_unknown_prefix_does_not_charge_it() {
+        let mut claude = Claude::default();
+        claude.joined_mid_run();
+        let reports = turn_reports(
+            &mut claude,
+            include_str!("../tests/fixtures/turn-usage.jsonl"),
+        );
+        assert_eq!(reports[0].cost, None);
+        assert!((reports[1].cost.unwrap() - 0.00199142).abs() < 1e-12);
+    }
+
+    #[test]
+    fn argv_claude() {
+        let base = [
+            "claude",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--dangerously-skip-permissions",
+            "--thinking-display",
+            "summarized",
+        ];
+        assert_eq!(argv(None, None, &[]), base);
+        let full = argv(Some("opus"), Some("high"), &["--x".to_string()]);
+        assert_eq!(full[..base.len()], base);
+        assert_eq!(
+            full[base.len()..],
+            ["--model", "opus", "--effort", "high", "--x"]
+        );
+    }
+
+    #[test]
+    fn seat_args_puts_strict_flag_after_mcp_config_and_adds_plugin_dir_only_when_present() {
+        let mcp = Path::new("/state/agents/r1/seat-runtime/mcp.json");
+        let plugin = Path::new("/state/agents/r1/seat-runtime/claude-plugin");
+
+        assert_eq!(
+            seat_args(mcp, None),
+            [
+                "--mcp-config",
+                "/state/agents/r1/seat-runtime/mcp.json",
+                "--strict-mcp-config",
+            ]
+        );
+        assert_eq!(
+            seat_args(mcp, Some(plugin)),
+            [
+                "--mcp-config",
+                "/state/agents/r1/seat-runtime/mcp.json",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                "/state/agents/r1/seat-runtime/claude-plugin",
+            ]
+        );
+    }
+
+    fn read_all(lines: &[&str]) -> Vec<Event> {
+        let mut claude = Claude::default();
+        lines.iter().flat_map(|l| claude.read(l)).collect()
+    }
+
+    // Captured: claude 2.1.334, 2026-12-02 (run A, other fields trimmed).
+    #[test]
+    fn queued_then_started_then_result() {
+        let events = read_all(&[
+            r#"{"type":"command_lifecycle","command_uuid":"u1","state":"queued"}"#,
+            r#"{"type":"command_lifecycle","command_uuid":"u1","state":"started"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"4\nFIRST DONE","user_message_uuids":["u1"]}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Received {
+                    marker: "u1".into()
+                },
+                Event::Taken {
+                    marker: "u1".into()
+                },
+                Event::Answered {
+                    text: "4\nFIRST DONE".into(),
+                    error: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_input_cancelled_at_an_interrupt_is_withdrawn() {
+        let events = read_all(&[
+            r#"{"type":"command_lifecycle","command_uuid":"u2","state":"queued"}"#,
+            r#"{"type":"command_lifecycle","command_uuid":"u2","state":"cancelled"}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Received {
+                    marker: "u2".into()
+                },
+                Event::Withdrawn {
+                    marker: "u2".into()
+                },
+            ]
+        );
+    }
+
+    // Captured: claude 2.1.337, 2026-12-05, other fields trimmed.
+    #[test]
+    fn a_clear_resets_the_conversation() {
+        let events = read_all(&[
+            r#"{"type":"conversation_reset","trigger":"clear","new_conversation_id":"c2"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Reset,
+                Event::Answered {
+                    text: String::new(),
+                    error: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_model_is_the_one_the_next_init_names() {
+        let init =
+            |model: &str| format!(r#"{{"type":"system","subtype":"init","model":"{model}"}}"#);
+        let mut claude = Claude::default();
+        assert_eq!(claude.read(&init("claude-haiku-5-5")), []);
+        assert_eq!(claude.read(&init("claude-haiku-5-5")), []);
+        let saved = claude.save();
+        let mut claude = Claude::default();
+        claude.restore(&saved);
+        assert_eq!(
+            claude.read(&init("claude-sonnet-5-5")),
+            [Event::Setting(Setting::Model("claude-sonnet-5-5".into()))]
+        );
+        assert_eq!(claude.read(&init("claude-sonnet-5-5")), []);
+    }
+
+    #[test]
+    fn an_effort_changes_only_when_claude_confirms_it() {
+        let claude = Claude::default();
+        let set = |command, reply| claude.setting(command, reply);
+        assert_eq!(
+            set(
+                "/effort low",
+                "Set effort level to low (this session only): Quick"
+            ),
+            Some(Setting::Effort("low".into()))
+        );
+        assert_eq!(
+            set("/effort bogus", "Unknown option: bogus. Options: low"),
+            None
+        );
+        assert_eq!(set("/effort", "Usage: /effort <low|medium>"), None);
+        assert_eq!(
+            set("/effort ultracode on", "Set effort level to ultracode"),
+            None
+        );
+        assert_eq!(set("/model sonnet", "Set effort level to x"), None);
+    }
+
+    #[test]
+    fn a_failed_turn() {
+        let events = read_all(&[
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["u1"]}"#,
+        ]);
+        assert_eq!(
+            events,
+            [Event::Answered {
+                text: String::new(),
+                error: Some("error_during_execution".into())
+            }]
+        );
+    }
+
+    // Synthetic stream-json fixtures using the 2.1.337 SDK schema, not a live exhausted login.
+    // `usage_limit_reached` covers spend caps as well as plan windows: the typed result alone is insufficient.
+    const LIMIT_RESULT: &str = r#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"api_error":"usage_limit_reached"}"#;
+    const LIMIT_INIT: &str =
+        r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-4-8"}"#;
+
+    fn limit_assistant(info: Value) -> Value {
+        json!({"type":"assistant","session_id":"s","parent_tool_use_id":null,"is_api_error_message":true,
+            "api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":info}})
+    }
+
+    #[test]
+    fn terminal_plan_limit_is_not_an_http_rate_limit() {
+        let refusal = limit_assistant(
+            json!({"status":"rejected","rateLimitType":"five_hour","resetsAt":1800000000u64}),
+        );
+        let mut cli = Claude::default();
+        assert!(cli.read(&refusal.to_string()).is_empty()); // Not yet a turn end.
+        let mut restored = Claude::default();
+        let mut saved = cli.save();
+        saved[3].as_object_mut().unwrap().remove("scope"); // Before scoped limits existed.
+        restored.restore(&saved);
+        assert_eq!(
+            restored.read(LIMIT_RESULT),
+            [Event::UsageLimit {
+                scope: UsageScope::Login,
+                reset_at_ms: Some(1_800_000_000_000),
+            }]
+        );
+        let ordinary = Claude::default().read(LIMIT_RESULT);
+        assert!(matches!(
+            &ordinary[..],
+            [Event::Answered { error: Some(_), .. }]
+        ));
+        assert_eq!(
+            restored.read(LIMIT_RESULT),
+            ordinary,
+            "no stale reset on a later turn"
+        );
+        for reset in [Value::Null, json!(u64::MAX)] {
+            let msg = limit_assistant(
+                json!({"status":"rejected","rateLimitType":"seven_day","resetsAt":reset}),
+            );
+            assert_eq!(
+                read_all(&[&msg.to_string(), LIMIT_RESULT]),
+                [Event::UsageLimit {
+                    scope: UsageScope::Login,
+                    reset_at_ms: None
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_login_windows_when_overage_is_unavailable() {
+        // Sanitized rate_limit_info from Claude 2.1.319–2.1.337 assistant transcripts'
+        // apiErrorParams, wrapped in the SDK stream-json envelope. Not stream captures.
+        let read = |info| read_all(&[LIMIT_INIT, &limit_assistant(info).to_string(), LIMIT_RESULT]);
+        let ordinary = Claude::default().read(LIMIT_RESULT);
+        for (fixture, reset) in [
+            (
+                include_str!("../tests/fixtures/claude-weekly-overage-exhausted.json"),
+                1_795_986_000_000,
+            ),
+            (
+                include_str!("../tests/fixtures/claude-five-hour-overage-disabled.json"),
+                1_795_867_800_000,
+            ),
+            (
+                include_str!("../tests/fixtures/claude-weekly-out-of-credits.json"),
+                1_794_171_600_000,
+            ),
+        ] {
+            let info: Value = serde_json::from_str(fixture).unwrap();
+            let exhausted = [Event::UsageLimit {
+                scope: UsageScope::Login,
+                reset_at_ms: Some(reset),
+            }];
+            assert_eq!(read(info.clone()), exhausted, "{info}");
+            let mut partial = info.clone();
+            for key in ["overageStatus", "overageDisabledReason"] {
+                partial.as_object_mut().unwrap().remove(key);
+                assert_eq!(read(partial.clone()), exhausted);
+            }
+            for (key, value) in [
+                ("isUsingOverage", json!(true)),
+                ("isUsingOverage", Value::Null),
+                ("dailyCapPaused", json!(true)),
+                ("memberSpendLimit", json!({})),
+                ("limitScope", json!("organization")),
+                ("errorCode", json!("spend_cap")),
+                ("overageDisabledReason", json!("org_level_disabled_until")),
+                ("rateLimitType", json!("overage")),
+            ] {
+                let mut ambiguous = info.clone();
+                ambiguous[key] = value;
+                assert_eq!(read(ambiguous), ordinary, "{key} with {info}");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_plan_limit_can_apply_to_one_model() {
+        let mut msg =
+            limit_assistant(json!({"status":"rejected","rateLimitType":"seven_day_opus"}));
+        msg["message"] = json!({"model":"<synthetic>"});
+        let mut cli = Claude::default();
+        let initial =
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-haiku-5-5"}"#;
+        assert!(cli.read(initial).is_empty());
+        // After /model, the next init names the new model. The refusal must not use the launch model.
+        assert_eq!(
+            cli.read(LIMIT_INIT),
+            [Event::Setting(Setting::Model("claude-opus-4-8".into()))]
+        );
+        assert!(cli
+            .read(r#"{"type":"system","subtype":"init","session_id":"s"}"#)
+            .is_empty());
+        assert!(cli.read(&msg.to_string()).is_empty()); // Wait for the terminal result.
+        let mut restored = Claude::default();
+        restored.restore(&cli.save());
+        assert_eq!(
+            restored.read(LIMIT_RESULT),
+            [Event::UsageLimit {
+                scope: UsageScope::Model(Some("claude-opus-4-8".into())),
+                reset_at_ms: None,
+            }]
+        );
+        assert_eq!(
+            read_all(&[&msg.to_string(), LIMIT_RESULT]),
+            [Event::UsageLimit {
+                scope: UsageScope::Model(None),
+                reset_at_ms: None,
+            }],
+            "a synthetic model is not a usable model name"
+        );
+
+        let mut msg = limit_assistant(
+            json!({"status":"rejected","rateLimitType":"seven_day_new_model","resetsAt":1800000000u64,
+                "overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false}),
+        );
+        msg["message"] = json!({"model":"claude-new-model"});
+        assert_eq!(
+            read_all(&[LIMIT_INIT, &msg.to_string(), LIMIT_RESULT]),
+            [Event::UsageLimit {
+                scope: UsageScope::Model(Some("claude-new-model".into())),
+                reset_at_ms: Some(1_800_000_000_000),
+            }]
+        );
+    }
+
+    #[test]
+    fn terminal_plan_limit_requires_matching_top_level_plan_evidence() {
+        let ordinary = Claude::default().read(LIMIT_RESULT);
+        for info in [
+            json!({"status":"allowed_warning","rateLimitType":"five_hour"}),
+            json!({"status":"rejected","rateLimitType":"overage"}),
+            json!({"status":"rejected","rateLimitType":"five_hour_overage_included","isUsingOverage":false}),
+            json!({"status":"rejected","rateLimitType":"seven_day_opus_overage","isUsingOverage":false}),
+            json!({"status":"rejected","rateLimitType":"five_hour","dailyCapPaused":true}),
+            json!({"status":"rejected","rateLimitType":"seven_day","memberSpendLimit":{}}),
+            json!({"status":"rejected","rateLimitType":"seven_day","overageDisabledReason":"org_level_disabled"}),
+            json!({"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected"}),
+            json!({"status":"rejected","rateLimitType":"seven_day_overage_included"}),
+            json!({"status":"rejected","rateLimitType":"unknown"}),
+            json!({"status":"rejected"}),
+        ] {
+            assert_eq!(
+                read_all(&[
+                    LIMIT_INIT,
+                    &limit_assistant(info.clone()).to_string(),
+                    LIMIT_RESULT
+                ]),
+                ordinary,
+                "{info}"
+            );
+        }
+        for (key, value) in [
+            ("isUsingOverage", json!(true)),
+            ("overageStatus", json!("rejected")),
+            ("dailyCapPaused", json!(true)),
+            ("memberSpendLimit", json!({})),
+            ("limitScope", json!("organization")),
+            ("errorCode", json!("spend_cap")),
+            ("overageDisabledReason", json!("org_level_disabled_until")),
+        ] {
+            let mut info = json!({"status":"rejected","rateLimitType":"seven_day_opus"});
+            info[key] = value;
+            assert_eq!(
+                read_all(&[LIMIT_INIT, &limit_assistant(info).to_string(), LIMIT_RESULT]),
+                ordinary,
+                "{key} must still guard a model window"
+            );
+        }
+        let info = json!({"status":"rejected","rateLimitType":"seven_day"});
+        let msg = limit_assistant(info.clone());
+        for changed in [
+            json!({"parent_tool_use_id":"subtool"}),
+            json!({"session_id":"other"}),
+            json!({"type":"rate_limit_event","rate_limit_info":info}),
+            json!({"type":"user"}),
+            json!({"is_api_error_message":false}),
+        ] {
+            let mut unrelated = msg.clone();
+            unrelated
+                .as_object_mut()
+                .unwrap()
+                .extend(changed.as_object().unwrap().clone());
+            assert_eq!(read_all(&[&unrelated.to_string(), LIMIT_RESULT]), ordinary);
+        }
+        let mut cli = Claude::default();
+        for result in [
+            r#"{"type":"result","session_id":"s","subtype":"success","is_error":false,"result":"usage_limit_reached"}"#,
+            r#"{"type":"result","session_id":"s","is_error":true,"api_error_status":429}"#,
+            r#"{"type":"result","session_id":"s","is_error":true,"api_error":"overloaded"}"#,
+            r#"{"type":"result","session_id":"s","api_error":"usage_limit_reached"}"#,
+            r#"{"type":"result","session_id":"s","subtype":"error_during_execution","terminal_reason":"aborted_tools","is_error":true,"api_error":"usage_limit_reached"}"#,
+        ] {
+            cli.read(&msg.to_string());
+            assert_eq!(cli.read(result), Claude::default().read(result));
+            assert_eq!(cli.read(LIMIT_RESULT), ordinary);
+        }
+        cli.read(&msg.to_string());
+        cli.read(TEXT); // recovered before the terminal result: the old refusal no longer describes it
+        assert_eq!(cli.read(LIMIT_RESULT), ordinary);
+        cli.read(&msg.to_string());
+        cli.read(r#"{"type":"command_lifecycle","command_uuid":"new","state":"started"}"#);
+        assert_eq!(
+            cli.read(LIMIT_RESULT),
+            ordinary,
+            "lost result between prompts"
+        );
+    }
+
+    #[test]
+    fn completed_and_other_lines_are_ignored() {
+        let events = read_all(&[
+            r#"{"type":"command_lifecycle","command_uuid":"u1","state":"completed"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","tools":[]}"#,
+            // Passes the `"result"` prefilter, so the type check is what ignores it.
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"result"}}}"#,
+            "Error: something went wrong on stderr",
+            "",
+        ]);
+        assert_eq!(events, []);
+    }
+
+    #[test]
+    fn an_interrupt_withdraws_what_it_cancelled() {
+        let events = read_all(&[
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"int-1","response":{"still_queued":[],"cancelled":["u2","u3"]}}}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Withdrawn {
+                    marker: "u2".into()
+                },
+                Event::Withdrawn {
+                    marker: "u3".into()
+                },
+                Event::Interrupt {
+                    marker: "int-1".into(),
+                    error: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_answered_or_refused() {
+        let events = read_all(&[
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"int-1","response":{"still_queued":[]}}}"#,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"int-2","error":"no"}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"int-3","response":{"still_queued":["u-7"],"cancelled":["u-6"]}}}"#,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Interrupt {
+                    marker: "int-1".into(),
+                    error: None
+                },
+                Event::Interrupt {
+                    marker: "int-2".into(),
+                    error: Some("no".into())
+                },
+                Event::Withdrawn {
+                    marker: "u-6".into()
+                },
+                Event::Kept {
+                    marker: "u-7".into()
+                },
+                Event::Interrupt {
+                    marker: "int-3".into(),
+                    error: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn line_shape() {
+        let text = "say \"hi\"\nthen\tstop\\";
+        let line = Claude::default().line("u-42", text, true);
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["uuid"], "u-42");
+        assert_eq!(v["message"]["role"], "user");
+        assert_eq!(v["message"]["content"], text);
+    }
+
+    fn step(kind: StepKind) -> Event {
+        Event::Step(kind)
+    }
+
+    // Captured: claude 2.1.336, 2026-12-04, `--model haiku --thinking-display summarized` (fields not read are
+    // trimmed).
+    const THINKING: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"I'm going to run the bash command the user asked for."}]}}"#;
+    const CALL: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01PR","name":"Bash","input":{"command":"python3 -c \"print(6*7)\"","description":"Run python3 one-liner printing 6*7"}}]}}"#;
+    const RESULT: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01PR","content":"42","is_error":false}]},"tool_use_result":{"stdout":"42","stderr":"","interrupted":false}}"#;
+    const TEXT: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The output is `42`."}]}}"#;
+    const SLOW_CALL: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_015p","name":"Bash","input":{"command":"python3 -c \"import time; time.sleep(60); print(42)\""}}]}}"#;
+    const STOPPED: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_015p","content":"The user doesn't want to proceed with this tool use.","is_error":true}]}}"#;
+    const INTERRUPTED: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+    const ABORTED: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools"}"#;
+
+    #[test]
+    fn a_turn_with_thinking_and_a_tool() {
+        let events = read_all(&[THINKING, CALL, RESULT, TEXT]);
+        assert_eq!(
+            events,
+            [
+                step(StepKind::Thinking {
+                    text: "I'm going to run the bash command the user asked for.".into()
+                }),
+                step(StepKind::ToolCall {
+                    tool: "Bash".into(),
+                    label: "python3 -c \"print(6*7)\"".into()
+                }),
+                step(StepKind::ToolResult {
+                    call: Some(2),
+                    ok: true,
+                    size: 2
+                }),
+                step(StepKind::Text {
+                    text: "The output is `42`.".into()
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupted_tool() {
+        let mut claude = Claude::default();
+        let line = claude.interrupter().unwrap().interrupt("int-1");
+        assert!(line.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"type":"control_request","request_id":"int-1",
+                   "request":{"subtype":"interrupt","cancel_queued":true}})
+        );
+        let events: Vec<_> = [SLOW_CALL, STOPPED, INTERRUPTED, ABORTED]
+            .iter()
+            .flat_map(|l| claude.read(l))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                step(StepKind::ToolCall {
+                    tool: "Bash".into(),
+                    label: "python3 -c \"import time; time.sleep(60); print(42)\"".into()
+                }),
+                step(StepKind::ToolResult {
+                    call: Some(1),
+                    ok: false,
+                    size: 52
+                }),
+                Event::Answered {
+                    text: String::new(),
+                    error: Some(harness::ABORTED.into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_thinking_is_no_step() {
+        // Captured: claude 2.1.336, 2026-12-03: without `--thinking-display summarized`.
+        let empty = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"x"}]}}"#;
+        assert_eq!(read_all(&[empty]), []);
+    }
+
+    #[test]
+    fn labels_by_tool() {
+        let cases = [
+            (
+                json!({"file_path": "/a/b.rs", "old_string": "x"}),
+                "/a/b.rs",
+            ),
+            (json!({"pattern": "fn main", "path": "src"}), "fn main"),
+            (
+                json!({"url": "https://example.com", "prompt": "p"}),
+                "https://example.com",
+            ),
+            (
+                json!({"api_key": "private", "auth_token": "private", "other": "unrecognized"}),
+                "",
+            ),
+            (
+                json!({"command": "cargo test \\\n  --workspace"}),
+                "cargo test \\",
+            ),
+            (json!({}), ""),
+        ];
+        for (input, want) in cases {
+            assert_eq!(harness::tool_label(&input, &MAIN), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn results_are_matched_by_id_and_bodies_read_back() {
+        let both = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"one"},{"type":"image"},{"type":"text","text":"two"}]},{"type":"tool_result","tool_use_id":"a","content":"aa","is_error":true}]}}"#;
+        let calls = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"x"}},{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"y"}}]}}"#;
+        let mut claude = Claude::default();
+        assert_eq!(claude.read(calls).len(), 2);
+        assert_eq!(
+            claude.read(both),
+            [
+                step(StepKind::ToolResult {
+                    call: Some(2),
+                    ok: true,
+                    size: 7
+                }),
+                step(StepKind::ToolResult {
+                    call: Some(1),
+                    ok: false,
+                    size: 2
+                }),
+            ]
+        );
+        assert_eq!(claude.body(both, 0).as_deref(), Some("one\ntwo"));
+        assert_eq!(claude.body(both, 1).as_deref(), Some("aa"));
+        assert_eq!(claude.body(both, 2), None);
+        assert_eq!(claude.body(RESULT, 0).as_deref(), Some("42"));
+        assert_eq!(claude.body(CALL, 0), None);
+    }
+
+    #[test]
+    fn save_and_restore_keep_open_calls() {
+        let mut original = Claude::default();
+        original.read(THINKING);
+        original.read(CALL);
+        let saved = original.save();
+        assert!(saved.is_array());
+        for state in [json!(saved.to_string()), saved] {
+            let mut restored = Claude::default();
+            restored.restore(&state);
+            assert_eq!(
+                restored.read(RESULT),
+                [step(StepKind::ToolResult {
+                    call: Some(2),
+                    ok: true,
+                    size: 2
+                })]
+            );
+        }
+        let mut fresh = Claude::default();
+        fresh.restore(&json!(""));
+        assert_eq!(fresh.save(), Claude::default().save());
+    }
+
+    // Captured: claude 2.1.336, 2026-12-04, haiku (usage and result trimmed): two model calls in turn one, then
+    // the first of turn two.
+    const USED_1A: &str = r#"{"type":"assistant","message":{"id":"msg_A","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"Run it."}],"usage":{"input_tokens":2,"cache_creation_input_tokens":17798,"cache_read_input_tokens":12064,"output_tokens":2}},"parent_tool_use_id":null}"#;
+    const USED_1B: &str = r#"{"type":"assistant","message":{"id":"msg_A","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":17798,"cache_read_input_tokens":12064,"output_tokens":2}},"parent_tool_use_id":null}"#;
+    const USED_2: &str = r#"{"type":"assistant","message":{"id":"msg_B","model":"claude-haiku-5-5","content":[{"type":"text","text":"42"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":5450,"cache_read_input_tokens":29862,"output_tokens":2}},"parent_tool_use_id":null}"#;
+    const DONE_1: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"42","usage":{"input_tokens":4,"cache_creation_input_tokens":23248,"cache_read_input_tokens":41926,"output_tokens":207},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":207,"cacheReadInputTokens":41926,"cacheCreationInputTokens":23248,"contextWindow":1000000,"maxOutputTokens":128000}}}"#;
+    const USED_3: &str = r#"{"type":"assistant","message":{"id":"msg_C","model":"claude-haiku-5-5","content":[{"type":"text","text":"PELICAN"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":129,"cache_read_input_tokens":35312,"output_tokens":4}},"parent_tool_use_id":null}"#;
+
+    fn context(used: u64) -> Event {
+        Event::Context {
+            used,
+            window: 1_000_000,
+        }
+    }
+
+    #[test]
+    fn context_from_the_latest_call_once_the_window_is_known() {
+        let mut claude = Claude::default();
+        // No window before the first result: steps only.
+        assert_eq!(claude.read(USED_1A).len(), 1);
+        assert_eq!(claude.read(USED_1B).len(), 1);
+        assert_eq!(claude.read(USED_2).len(), 1);
+        assert_eq!(
+            claude.read(DONE_1),
+            [
+                context(35_314),
+                Event::TurnUsage(TurnUsage {
+                    model: Some("claude-haiku-5-5".into()),
+                    calls: Some(2),
+                    input: Some(4),
+                    cache_read: Some(41_926),
+                    cache_write: Some(23_248),
+                    output: Some(207),
+                    context: Some(35_314),
+                    ..TurnUsage::default()
+                }),
+                Event::Answered {
+                    text: "42".into(),
+                    error: None
+                }
+            ]
+        );
+        // Then each new call reports, after its steps; a repeat of the same usage does not.
+        assert_eq!(
+            claude.read(USED_3),
+            [
+                step(StepKind::Text {
+                    text: "PELICAN".into()
+                }),
+                context(35_443)
+            ]
+        );
+        assert_eq!(claude.read(USED_3).len(), 1);
+        // The window survives a restart; the usage comes back with the next call.
+        let mut restored = Claude::default();
+        restored.restore(&claude.save());
+        assert_eq!(restored.read(USED_2)[1], context(35_314));
+        // The preceding version's three-element snapshot had no pending limit evidence.
+        let mut from_three = Claude::default();
+        from_three.restore(&json!([Steps::default(), 1000000, "claude-haiku-5-5"]));
+        assert_eq!(from_three.read(USED_2)[1], context(35_314));
+        assert!(matches!(
+            &from_three.read(LIMIT_RESULT)[..],
+            [Event::TurnUsage(_), Event::Answered { .. }]
+        ));
+        // So does a save from before context.
+        let mut older = Claude::default();
+        older.restore(&json!(r#"{"last":3,"calls":[["t9",2]]}"#));
+        assert_eq!(
+            older.read(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"x"}]}}"#),
+            [step(StepKind::ToolResult {
+                call: Some(2),
+                ok: true,
+                size: 1
+            })]
+        );
+    }
+
+    #[test]
+    fn a_subagent_call_is_not_the_agents_context() {
+        let mut claude = Claude::default();
+        claude.read(USED_2);
+        claude.read(DONE_1);
+        let sub = USED_3.replace(
+            r#""parent_tool_use_id":null"#,
+            r#""parent_tool_use_id":"toolu_x""#,
+        );
+        assert_eq!(claude.read(&sub).len(), 1);
+    }
+}

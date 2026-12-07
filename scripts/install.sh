@@ -1,129 +1,57 @@
-#!/bin/bash
-# ATM Installer
-# Downloads and installs atm binaries and configures Claude Code hooks.
-#
-# Usage: curl -sSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | sh
+#!/usr/bin/env bash
+# Install the latest ATM release for x86_64 Linux (glibc).
+set -euo pipefail
 
-set -e
+repo=damelLP/agent-tmux-manager
+target=x86_64-unknown-linux-gnu
 
-REPO="damelLP/agent-tmux-manager"
-INSTALL_DIR="${ATM_INSTALL_DIR:-$HOME/.local/bin}"
+error() { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
 
-# Colors (if terminal supports them)
-if [ -t 1 ]; then
-    RED='\033[0;31m'
-    GREEN='\033[0;32m'
-    YELLOW='\033[0;33m'
-    NC='\033[0m' # No Color
-else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    NC=''
+os=$(uname -s)
+arch=$(uname -m)
+if [[ "$os/$arch" != Linux/x86_64 ]]; then
+    error "Unsupported platform: $os/$arch. Prebuilt ATM binaries require x86_64 Linux (glibc)."
 fi
+for tool in curl tar; do
+    command -v "$tool" >/dev/null || error "$tool is required to download and unpack ATM."
+done
 
-info() { echo -e "${GREEN}==>${NC} $1"; }
-warn() { echo -e "${YELLOW}warning:${NC} $1"; }
-error() { echo -e "${RED}error:${NC} $1" >&2; exit 1; }
+install_dir=${ATM_INSTALL_DIR:-$HOME/.local/bin}
+[[ "$install_dir" = /* ]] || install_dir="$PWD/$install_dir"
 
-# Detect platform
-detect_platform() {
-    local arch os target
+tag=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" |
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') ||
+    error 'Could not fetch the latest ATM release from GitHub.'
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || error 'Could not determine the latest ATM version.'
 
-    arch=$(uname -m)
-    os=$(uname -s | tr '[:upper:]' '[:lower:]')
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+printf 'Downloading ATM %s for %s...\n' "$tag" "$target"
+curl -fsSL -o "$scratch/atm.tar.gz" "https://github.com/$repo/releases/download/$tag/atm-$target.tar.gz" ||
+    error "Could not download the $target archive for ATM $tag."
 
-    case "$arch" in
-        x86_64)        arch="x86_64" ;;
-        arm64|aarch64) arch="aarch64" ;;
-        *) error "Unsupported architecture: $arch" ;;
-    esac
+dir="atm-${tag#v}"
+bins=("$dir/atm" "$dir/atmd" "$dir/atm-launcher")
+tar -xzf "$scratch/atm.tar.gz" -C "$scratch" -- "${bins[@]}" ||
+    error "Could not unpack the expected binaries from ATM $tag."
+files=()
+for bin in "${bins[@]}"; do
+    [[ -f "$scratch/$bin" && ! -L "$scratch/$bin" ]] || error "Invalid binary in release archive: $bin"
+    files+=("$scratch/$bin")
+done
 
-    case "$os" in
-        linux)  target="${arch}-unknown-linux-gnu" ;;
-        darwin) target="${arch}-apple-darwin" ;;
-        *) error "Unsupported OS: $os" ;;
-    esac
+mkdir -p -- "$install_dir"
+install -m755 -- "${files[@]}" "$install_dir/"
+printf 'Installed atm, atmd and atm-launcher in %s\n' "$install_dir"
 
-    echo "$target"
-}
-
-# Get latest release version
-get_latest_version() {
-    curl -sSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | grep -o '"tag_name": *"[^"]*"' \
-        | cut -d'"' -f4
-}
-
-# Main installation
-main() {
-    info "Detecting platform..."
-    local target
-    target=$(detect_platform)
-    info "Platform: $target"
-
-    info "Fetching latest version..."
-    local version
-    version=$(get_latest_version)
-    if [ -z "$version" ]; then
-        error "Could not determine latest version. Check your internet connection."
-    fi
-    info "Version: $version"
-
-    # Download URL
-    local url="https://github.com/${REPO}/releases/download/${version}/atm-${target}.tar.gz"
-
-    # Create temp directory
-    local tmpdir
-    tmpdir=$(mktemp -d)
-    trap "rm -rf '$tmpdir'" EXIT
-
-    info "Downloading $url..."
-    if ! curl -sSL "$url" -o "$tmpdir/atm.tar.gz"; then
-        error "Download failed. Version $version may not have binaries for $target."
-    fi
-
-    info "Extracting..."
-    tar -xzf "$tmpdir/atm.tar.gz" -C "$tmpdir"
-
-    info "Installing to $INSTALL_DIR..."
-    mkdir -p "$INSTALL_DIR"
-
-    # Find extracted directory (atm-vX.X.X/)
-    local extracted_dir
-    extracted_dir=$(find "$tmpdir" -maxdepth 1 -type d -name 'atm-*' | head -1)
-    if [ -z "$extracted_dir" ]; then
-        error "Could not find extracted files"
-    fi
-
-    cp "$extracted_dir/atm" "$INSTALL_DIR/"
-    cp "$extracted_dir/atmd" "$INSTALL_DIR/"
-    cp "$extracted_dir/atm-hook" "$INSTALL_DIR/"
-    chmod +x "$INSTALL_DIR/atm" "$INSTALL_DIR/atmd" "$INSTALL_DIR/atm-hook"
-
-    info "Binaries installed!"
-
-    # Check if INSTALL_DIR is in PATH
-    if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
-        warn "$INSTALL_DIR is not in your PATH"
-        echo ""
-        echo "Add this to your shell profile (~/.bashrc, ~/.zshrc, etc.):"
-        printf '  export PATH=%q:"$PATH"\n' "$INSTALL_DIR"
-        echo ""
-    fi
-
-    info "Configuring Claude Code hooks..."
-    if "$INSTALL_DIR/atm" setup; then
-        echo ""
-        info "Installation complete!"
-    else
-        warn "Hook configuration failed. Run 'atm setup' manually."
-    fi
-
-    echo ""
-    echo "Quick start:"
-    echo "  atmd start -d   # Start daemon in background"
-    echo "  atm             # Launch TUI"
-}
-
-main "$@"
+command -v bwrap >/dev/null || warn 'Install bubblewrap (bwrap) to run sandboxed agents.'
+command -v tmux >/dev/null || warn 'Install tmux for agent sessions and atm chat.'
+case ":$PATH:" in
+    *":$install_dir:"*) ;;
+    *)
+        warn "$install_dir is not in your PATH. Add this to your shell profile:"
+        printf '  export PATH=%q:%s\n' "$install_dir" "\"\$PATH\""
+        ;;
+esac
+printf '\nStart the daemon: atmd\nIn another terminal: atm help\n'

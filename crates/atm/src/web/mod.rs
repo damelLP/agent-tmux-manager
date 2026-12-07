@@ -1,0 +1,314 @@
+//! `atm web`: synchronous loopback HTTP, with the daemon reached only on its Unix socket.
+
+mod assets;
+mod config;
+mod daemon;
+mod events;
+mod pairing;
+mod private;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use atm_core::{
+    id::{AgentId, MessageId},
+    paths::Paths,
+};
+use atm_protocol::{SeenParams, StopParams};
+use config::{Config, Policy};
+use daemon::{Daemon, Fault};
+use events::Feed;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::json;
+use std::{
+    fs,
+    io::{self, Read},
+    net::{Ipv4Addr, TcpListener},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const SMALL: usize = 4096;
+const CALL: Duration = Duration::from_secs(10);
+const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
+pub const DEDICATED_HOST: &str = "Serve only atm web on its tailnet name. Cookies also go to other paths and ports on the same name.";
+static STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn pair(paths: &Paths) -> Result<String, String> {
+    let state = private::state_dir(paths).map_err(|e| e.to_string())?;
+    pairing::from_dir(&state)?
+        .issue()
+        .map_err(|e| e.to_string())
+}
+
+pub fn unpair(paths: &Paths) -> Result<(), String> {
+    let state = private::state_dir(paths).map_err(|e| e.to_string())?;
+    pairing::from_dir(&state)?
+        .clear()
+        .map_err(|e| e.to_string())
+}
+
+pub fn run(paths: &Paths) -> Result<(), String> {
+    let state = private::state_dir(paths).map_err(|e| e.to_string())?;
+    let pairing = pairing::from_dir(&state)?;
+    let config = Config::load(paths)?;
+    config.policy(config.port)?;
+    install_signals().map_err(|e| e.to_string())?;
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let lease = private::file(&state.join("server.lock"), true).map_err(|e| e.to_string())?;
+    lease
+        .try_lock()
+        .map_err(|e| format!("atm web is already running, or its lock cannot be taken: {e}"))?;
+    let uploads = state.join("uploads");
+    private::directory(&uploads).map_err(|e| e.to_string())?;
+    for file in fs::read_dir(&uploads).map_err(|e| e.to_string())? {
+        let file = file.map_err(|e| e.to_string())?;
+        if file.file_name().as_encoded_bytes().starts_with(b"upload-") {
+            fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    let policy = config.policy(port)?;
+    eprintln!("atm web: {DEDICATED_HOST}");
+    if !policy.checks_login() {
+        eprintln!("atm web: no public address or login configured; browser pairing is unavailable");
+    }
+    let app = App {
+        policy,
+        daemon: Daemon {
+            socket: paths.socket(),
+            uploads,
+        },
+        pairing,
+        pair_gate: Mutex::new(()),
+        stream_slots: transport::Slots::streams(),
+    };
+    eprintln!("atm web: listening on http://127.0.0.1:{port}");
+    transport::serve(listener, move |request, slot| app.handle(request, slot))
+}
+
+fn install_signals() -> io::Result<()> {
+    extern "C" fn stop(_: libc::c_int) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the process-wide handler sets only a lock-free atomic flag. Install before serving.
+        if unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) } == libc::SIG_ERR
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+struct App {
+    policy: Policy,
+    daemon: Daemon,
+    pairing: pairing::Pairing,
+    pair_gate: Mutex<()>,
+    stream_slots: transport::Slots,
+}
+
+impl App {
+    fn handle(&self, mut request: Request, request_slot: transport::Slot) {
+        let result = self.route(&mut request);
+        match result {
+            Ok(Reply::Body(body)) => {
+                let _ = request.respond(body);
+            }
+            Ok(Reply::Events(feed, cookie)) => {
+                let Some(_stream_slot) = self.stream_slots.take() else {
+                    let _ = request.respond(json_response(
+                        503,
+                        json!({"error": "too many open event streams"}),
+                    ));
+                    return;
+                };
+                // The stream now occupies only a stream slot, not a regular request slot.
+                drop(request_slot);
+                let _ = events::serve(request, &self.daemon, feed, || {
+                    self.pairing.valid(cookie.as_deref())
+                });
+            }
+            Err(Fault(status, message)) => {
+                let _ = request.respond(json_response(status, json!({"error": message})));
+            }
+        }
+    }
+
+    fn route(&self, request: &mut Request) -> Result<Reply, Fault> {
+        let host = header(request, "Host")?;
+        let allowed = self.policy.allows(
+            host,
+            header(request, "Origin")?,
+            request.method() == &Method::Post,
+            header(request, "Tailscale-User-Login")?,
+        );
+        if !allowed {
+            return Err(Fault(403, "request is not from this site and login".into()));
+        }
+        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let asset = assets::get(path);
+        let wanted = match path {
+            _ if asset.is_some() => Method::Get,
+            "/api/session" | "/api/status" => Method::Get,
+            "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
+            _ if path.starts_with("/api/history/") || path.starts_with("/api/pictures/") => {
+                Method::Get
+            }
+            _ => return Err(Fault(404, "not found".into())),
+        };
+        if request.method() != &wanted {
+            return Err(Fault(405, "method not allowed".into()));
+        }
+        if let Some((mime, bytes)) = asset {
+            return Ok(Reply::Body(response(200, mime, bytes.to_vec())));
+        }
+        let cookie = header(request, "Cookie")?.map(str::to_owned);
+        if path == "/api/session" {
+            return Ok(Reply::Body(json_response(
+                200,
+                self.pairing.valid(cookie.as_deref()),
+            )));
+        }
+        if path == "/api/pair" {
+            if !self.policy.is_public(host) {
+                return Err(Fault(403, "pairing needs the public HTTPS address".into()));
+            }
+            #[derive(serde::Deserialize)]
+            struct Pair {
+                code: Option<String>,
+            }
+            // None of the gate failures above (including method and JSON) touch the code or misses.
+            let input: Pair = json_body(request, SMALL)?;
+            // Check immediately. Hold the rate gate during the delay, but not the state-file lock.
+            // Concurrent requests are busy refusals; they do not check or consume another try.
+            let _attempt = self
+                .pair_gate
+                .try_lock()
+                .map_err(|_| Fault(503, "pairing is busy; try again".into()))?;
+            let Some(cookie) = self
+                .pairing
+                .exchange(input.code.as_deref())
+                .map_err(|_| Fault::internal())?
+            else {
+                thread::sleep(BAD_CODE_DELAY);
+                return Err(Fault(401, pairing::BAD_CODE.into()));
+            };
+            let reply = json_response(200, true).with_header(http_header("Set-Cookie", &cookie));
+            return Ok(Reply::Body(reply));
+        }
+        if !self.pairing.valid(cookie.as_deref()) {
+            return Err(Fault(401, "device not paired".into()));
+        }
+        if path == "/api/status" {
+            return Ok(Reply::Events(Feed::Status, cookie));
+        }
+        if let Some(agent) = path.strip_prefix("/api/history/") {
+            let last = match query {
+                "" => 50,
+                query => query
+                    .strip_prefix("last=")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| Fault::bad("invalid history size"))?,
+            };
+            let agent: AgentId = agent.parse().map_err(|_| Fault::bad("invalid agent id"))?;
+            return Ok(Reply::Events(Feed::History(agent, last), cookie));
+        }
+        if let Some(path) = path.strip_prefix("/api/pictures/") {
+            let (id, number) = path
+                .split_once('/')
+                .ok_or_else(|| Fault::bad("expected a message and picture number"))?;
+            let id: MessageId = id.parse().map_err(|_| Fault::bad("invalid message id"))?;
+            let number = number
+                .parse()
+                .map_err(|_| Fault::bad("invalid picture number"))?;
+            let (mime, bytes) = self.daemon.picture(id, number)?;
+            return Ok(Reply::Body(response(200, mime, bytes)));
+        }
+        let value = match path {
+            "/api/send" => self.daemon.send(json_body(request, daemon::SEND_LIMIT)?)?,
+            "/api/seen" => self.daemon.action(
+                "seen",
+                json!(json_body::<SeenParams>(request, SMALL)?),
+                CALL,
+            )?,
+            "/api/stop" => self.daemon.action(
+                "stop",
+                json!(json_body::<StopParams>(request, SMALL)?),
+                crate::stop::WAIT,
+            )?,
+            _ => unreachable!("known route"),
+        };
+        Ok(Reply::Body(json_response(200, value)))
+    }
+}
+
+type Body = Response<io::Cursor<Vec<u8>>>;
+
+enum Reply {
+    Body(Body),
+    Events(Feed, Option<String>),
+}
+
+fn header<'a>(request: &'a Request, name: &'static str) -> Result<Option<&'a str>, Fault> {
+    let mut headers = request.headers().iter().filter(|h| h.field.equiv(name));
+    let first = headers.next().map(|h| h.value.as_str());
+    if headers.next().is_some() {
+        return Err(Fault::bad(format!("multiple {name} headers")));
+    }
+    Ok(first)
+}
+
+fn json_body<T: DeserializeOwned>(request: &mut Request, limit: usize) -> Result<T, Fault> {
+    if !header(request, "Content-Type")?
+        .and_then(|h| h.split(';').next())
+        .is_some_and(|h| h.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return Err(Fault(415, "expected application/json".into()));
+    }
+    let too_big = || Fault(413, "request is too large".into());
+    if request.body_length().is_some_and(|length| length > limit) {
+        return Err(too_big());
+    }
+    let mut data = Vec::new();
+    request
+        .as_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| Fault::bad("cannot read request body"))?;
+    if data.len() > limit {
+        return Err(too_big());
+    }
+    serde_json::from_slice(&data).map_err(|_| Fault::bad("invalid JSON body"))
+}
+
+fn http_header(key: &str, value: &str) -> Header {
+    Header::from_bytes(key, value).expect("valid response header")
+}
+
+fn response(status: u16, mime: &str, body: Vec<u8>) -> Body {
+    Response::from_data(body)
+        .with_status_code(StatusCode(status))
+        .with_header(http_header("Content-Type", mime))
+        .with_header(http_header("Cache-Control", "no-store"))
+        .with_header(http_header("Referrer-Policy", "no-referrer"))
+        .with_header(http_header("X-Content-Type-Options", "nosniff"))
+        .with_header(http_header("Content-Security-Policy", CSP))
+}
+
+fn json_response(status: u16, value: impl Serialize) -> Body {
+    response(
+        status,
+        "application/json",
+        serde_json::to_vec(&value).expect("JSON response"),
+    )
+}

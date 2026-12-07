@@ -1,5 +1,6 @@
 [package]
 name = "atm-codex-adapter"
+description = "How atm starts codex: its command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,18 +9,8 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "OpenAI Codex CLI adapter for ATM — translates Codex raw hook events into vendor-neutral LifecycleEvent and reads token usage from Codex rollout transcripts"
-readme = "../../README.md"
+publish.workspace = true
 
 [dependencies]
 atm-core = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-proptest = { workspace = true }
-atm-claude-adapter = { workspace = true }
-tempfile = { workspace = true }
-
-[lints]
-workspace = true

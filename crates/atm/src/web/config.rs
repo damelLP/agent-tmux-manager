@@ -1,0 +1,142 @@
+//! The two origins the browser may use, and the optional login named by Tailscale Serve.
+
+use atm_core::paths::Paths;
+use serde::Deserialize;
+use std::fs;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    pub port: u16,
+    public_url: Option<String>,
+    login: Option<String>,
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self, String> {
+        let path = paths.config();
+        let input =
+            fs::read_to_string(&path).map_err(|e| format!("[web] in {}: {e}", path.display()))?;
+        let mut config: toml::Table =
+            toml::from_str(&input).map_err(|e| format!("[web]: {}", e.message()))?;
+        config
+            .remove("web")
+            .ok_or("set port under [web] in config.toml")?
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("[web]: {}", e.message()))
+    }
+
+    pub fn policy(&self, port: u16) -> Result<Policy, String> {
+        let login = self
+            .login
+            .as_deref()
+            .map(|s| {
+                if s.is_empty() || !s.bytes().all(|c| c.is_ascii_graphic()) {
+                    return Err("[web].login must be a nonempty login without spaces");
+                }
+                Ok(s.to_owned())
+            })
+            .transpose()?;
+        let public = self.public_url.as_deref().map(Origin::public).transpose()?;
+        if public.is_some() && login.is_none() {
+            return Err("[web].public_url needs a login; no login is for local testing".into());
+        }
+        Ok(Policy {
+            local: Origin::new("http", "127.0.0.1", port),
+            public,
+            login,
+        })
+    }
+}
+
+struct Origin {
+    host: String,
+    url: String,
+}
+
+impl Origin {
+    fn new(scheme: &str, name: &str, port: u16) -> Self {
+        let host = if (scheme, port) == ("http", 80) || (scheme, port) == ("https", 443) {
+            name.to_owned()
+        } else {
+            format!("{name}:{port}")
+        };
+        Self {
+            url: format!("{scheme}://{host}"),
+            host,
+        }
+    }
+
+    fn public(input: &str) -> Result<Self, &'static str> {
+        const BAD: &str =
+            "[web].public_url must be an HTTPS origin (no path, credentials, query or fragment)";
+        let host = input.strip_prefix("https://").ok_or(BAD)?;
+        let host = host.strip_suffix('/').unwrap_or(host);
+        let (name, port) = match host.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (
+                name,
+                port.parse::<u16>().ok().filter(|p| *p != 0).ok_or(BAD)?,
+            ),
+            None => (host, 443),
+            _ => return Err(BAD),
+        };
+        if name.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return Err(BAD);
+        }
+        if name.eq_ignore_ascii_case("localhost") {
+            return Err("[web].public_url must use a dedicated name, not localhost");
+        }
+        if name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err("[web].public_url must not use the loopback IP address");
+        }
+        Ok(Self::new("https", name, port))
+    }
+}
+
+pub(super) struct Policy {
+    local: Origin,
+    public: Option<Origin>,
+    login: Option<String>,
+}
+
+impl Policy {
+    pub fn checks_login(&self) -> bool {
+        self.login.is_some()
+    }
+
+    pub fn is_public(&self, host: Option<&str>) -> bool {
+        self.public
+            .as_ref()
+            .is_some_and(|public| host.is_some_and(|host| host.eq_ignore_ascii_case(&public.host)))
+    }
+
+    pub fn allows(
+        &self,
+        host: Option<&str>,
+        origin: Option<&str>,
+        post: bool,
+        login: Option<&str>,
+    ) -> bool {
+        self.login
+            .as_deref()
+            .is_none_or(|expected| login == Some(expected))
+            && host.is_some_and(|host| {
+                std::iter::once(&self.local)
+                    .chain(self.public.iter())
+                    .any(|own| {
+                        host.eq_ignore_ascii_case(&own.host)
+                            && origin.map_or(!post, |src| src.eq_ignore_ascii_case(&own.url))
+                    })
+            })
+    }
+}

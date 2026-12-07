@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Scripted Claude or Pi for the daemon's integration tests."""
+
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+
+# Captured: claude 2.1.334, 2 Dec 2026
+# Captured: pi 1.6.1, 2 Dec 2026
+# Tool steps and interrupts, in the real order (s2a's fixtures in the adapters' tests):
+# Captured: claude 2.1.336, 2026-12-04
+# Captured: pi 1.6.1, 2026-12-04
+
+
+def emit(kind, **fields):
+    print(json.dumps({"type": kind, **fields}), flush=True)
+
+
+def log(key, value):
+    if path := os.environ.get("FAKE_LOG"):
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{key}: {value}\n")
+
+
+def content(text):
+    return [{"type": "text", "text": text}]
+
+
+def lifecycle(marker, state):
+    if marker is not None:
+        emit("command_lifecycle", command_uuid=marker, state=state)
+
+
+def pi_end(reason, blocks):
+    emit("turn_end", message={"role": "assistant", "stopReason": reason, "content": blocks})
+
+
+def run_command(command, text):
+    marker = re.search(r"\[(m[0-9]+)", text)
+    env = os.environ.copy()
+    env.update(ATM=env.get("FAKE_ATM", ""), ID=marker[1] if marker else "")
+    done = subprocess.run(
+        ["/bin/sh", "-c", command], env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, text=True, errors="replace",
+    )
+    stdout = done.stdout.rstrip("\n")
+    log("ran", f"{command} -> {done.returncode}: {stdout}")
+
+
+class FailedTurn(Exception):
+    pass
+
+
+class Interrupted(Exception):
+    pass
+
+
+def tool_call(pi, n, name, label):
+    """A tool call, as the harness reports it."""
+    call_id = f"toolu_{n}"
+    if pi:
+        args = {"command": label} if name == "bash" else {"path": label}
+        emit("tool_execution_start", toolCallId=call_id, toolName=name, args=args)
+    else:
+        tool_input = {"command": label} if name == "Bash" else {"file_path": label}
+        emit("assistant", message={"role": "assistant", "content": [
+            {"type": "tool_use", "id": call_id, "name": name, "input": tool_input}]})
+
+
+def tool_result(pi, n, name, body, failed):
+    """Call n's result."""
+    call_id = f"toolu_{n}"
+    if pi:
+        emit("tool_execution_end", toolCallId=call_id, toolName=name, isError=failed,
+             result={"content": content(body)})
+    else:
+        emit("user", message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": body, "is_error": failed}]})
+
+
+# What each harness says of a tool it stopped for an interrupt, as a failed result.
+STOPPED = {True: "Command aborted", False: "The user doesn't want to proceed with this tool use."}
+
+
+class Fake:
+    def __init__(self, pi):
+        self.pi = pi
+        self.changed = threading.Condition()
+        self.pending = deque()
+        self.busy = False
+        self.deaf = False
+        self.eof = False
+        self.drained = False
+        # Set by an interrupt while a turn runs: its `work` ends at once.
+        self.stop = threading.Event()
+        self.tools = 0
+        # pi answers an abort only after the turn it ended: the abort's id, until then.
+        self.abort = None
+        # Turns ended, which the context pi reports grows with.
+        self.ended = 0
+        # pi: how long after a turn's turn_end its agent_end and agent_settled come (`settle MS`).
+        self.settle = 0
+        # pi: between agent_start and agent_settled.
+        self.running = False
+        # `lagging`: the interrupt's lines wait until the next turn has begun, as when the harness starts a message
+        # it holds before it reads them. `refuse`: the interrupt is refused. `mute`: the next interrupt is read
+        # and never answered (pi's abort ends it). `keep`: the next interrupt drops nothing queued (claude lists it
+        # as still queued; pi refuses clear_queue), and it runs next.
+        self.lagging = False
+        self.deferred = []
+        self.refuse = False
+        self.mute = False
+        self.keep = False
+        # `drop`: the next interrupt drops what is queued without saying so (claude: no cancelled list; pi: no
+        # clear_queue response), as when that answer is lost.
+        self.drop = False
+
+    def receive(self):
+        partial = b""
+        with self.changed:
+            while not self.eof:
+                self.changed.wait_for(lambda: not self.deaf)
+                # Reading only when ready lets the turn pause stdin even between input lines.
+                while select.select([0], [], [], 0)[0]:
+                    chunk = os.read(0, 4096)
+                    if not chunk:
+                        self.eof = True
+                        break
+                    *lines, partial = (partial + chunk).split(b"\n")
+                    for line in lines:
+                        try:
+                            value = json.loads(line)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if isinstance(value, dict):
+                            self.accept(value)
+                self.drained = True
+                self.changed.notify_all()
+                if not self.eof:
+                    self.changed.wait(0.01)
+
+    def accept(self, value):
+        kind = value.get("type")
+        log("in", f"{kind} {'busy' if self.busy else 'idle'}")
+        if self.pi and kind == "get_session_stats":
+            used = 1500 * self.ended
+            emit("response", command="get_session_stats", success=True, data={
+                "contextUsage": {"tokens": used, "contextWindow": 10000, "percent": used / 100}})
+            return
+        # Answered at once; a turn running ends, an idle harness does nothing. What is queued and not taken runs
+        # next, unless cancel_queued drops it.
+        request = value.get("request", {})
+        interrupt = kind in ("clear_queue", "abort") if self.pi else kind == "control_request"
+        if interrupt and self.lagging:
+            self.deferred.append(value)
+            return
+        if interrupt and self.mute:
+            self.mute = self.pi and kind == "clear_queue"
+            return
+        if not self.pi and interrupt and self.refuse:
+            emit("control_response", response={
+                "subtype": "error", "request_id": value.get("request_id"), "error": "refused by the fake"})
+            return
+        if self.pi and kind == "abort" and self.refuse:
+            emit("response", id=value.get("id"), command="abort", success=False, error="refused by the fake")
+            return
+        if not self.pi and kind == "control_request" and request.get("subtype") == "interrupt":
+            queued = [marker for marker, _ in self.pending]
+            answer = {"still_queued": queued}
+            if self.drop:
+                self.drop = False
+                self.pending.clear()
+                answer = {}
+            elif request.get("cancel_queued") is True and not self.keep:
+                self.pending.clear()
+                answer = {"still_queued": [], "cancelled": queued}
+            emit("control_response", response={
+                "subtype": "success", "request_id": value.get("request_id"), "response": answer})
+            self.keep = False
+            if self.busy:
+                self.stop.set()
+            return
+        if self.pi and kind == "clear_queue" and self.drop:
+            self.drop = False
+            self.pending.clear()
+            return
+        if self.pi and kind == "clear_queue" and self.keep:
+            self.keep = False
+            emit("response", id=value.get("id"), command="clear_queue", success=False, error="kept by the fake")
+            return
+        if self.pi and kind == "clear_queue":
+            steering = [text for _, text in self.pending]
+            self.pending.clear()
+            emit("response", id=value.get("id"), command="clear_queue", success=True,
+                 data={"steering": steering, "followUp": []})
+            return
+        if self.pi and kind == "abort":
+            if self.busy:
+                self.abort = value.get("id")
+                self.stop.set()
+            else:
+                emit("response", id=value.get("id"), command="abort", success=True)
+            return
+        if not self.pi:
+            if kind == "user":
+                marker = value.get("uuid")
+                self.pending.append((marker, value["message"]["content"]))
+                self.busy = True
+                lifecycle(marker, "queued")
+        elif kind in ("prompt", "steer"):
+            marker, text = value["id"], value["message"]
+            if kind == "prompt" and self.busy and value.get("streamingBehavior") != "steer":
+                emit("response", id=marker, success=False, error="already busy")
+                return
+            # A pi that refuses every line whose text holds the marker file's contents.
+            if os.path.exists("refuse-lines") and open("refuse-lines").read().strip() in text:
+                emit("response", id=marker, command=kind, success=False, error="refused by the fake")
+                return
+            start = kind == "prompt" and not self.busy
+            if start:
+                self.pending.appendleft((marker, text))
+                self.busy = True
+            else:
+                self.pending.append((marker, text))
+            emit("response", id=marker, command=kind, success=True,
+                 data={"disposition": "started" if start else "queued"})
+
+    def sync_reader(self):
+        # In particular, bytes that piled up while deaf must be read before taking this gap.
+        if not self.eof:
+            self.drained = False
+            self.changed.notify_all()
+            self.changed.wait_for(lambda: self.drained)
+
+    def play(self, marker, text, taken):
+        lines = text.splitlines() or [""]
+        log("got", lines[0])
+        # The whole prompt on one line: the brief, a firing's line.
+        log("text", text.replace("\n", "\\n"))
+        if self.pi:
+            emit("message_end", message={"role": "user", "content": content(text)})
+        else:
+            lifecycle(marker, "started")
+        slot = [marker, ""]
+        taken.append(slot)
+        self.mute = False
+        if self.deferred:
+            self.lagging = False
+            deferred, self.deferred = self.deferred, []
+            for value in deferred:
+                self.accept(value)
+
+        # The script is the last line of the body, before the check data if this is a checked firing.
+        # atmd marks every body line "> " (render.rs), a raw test line has no mark.
+        end = next((i for i, line in enumerate(lines) if line.startswith("[check ")), len(lines))
+        script = lines[end - 1].removeprefix("> ")
+        log("script", script)
+        if script.partition(" ")[0] not in ("work", "run", "deaf", "think", "say", "fail", "die", "tool", "slow", "later", "settle", "lagging", "refuse", "mute", "keep", "drop"):
+            script = "say echo: " + script
+        while script:
+            step, separator, rest = script.partition(" ; ")
+            verb, _, arg = step.partition(" ")
+            if verb == "say":
+                slot[1] = arg + separator + rest
+                return
+            if verb == "fail":
+                raise FailedTurn(arg)
+            if verb in ("lagging", "refuse", "mute", "keep", "drop"):
+                setattr(self, verb, True)
+                script = rest
+                continue
+            if verb == "settle":
+                self.settle = int(arg) / 1000
+                script = rest
+                continue
+            if verb == "later":
+                # later MS: MS after this, a turn with no prompt starts, as claude starts one when a background
+                # task it ran ends (capture-interaction.md): a 3 s Bash call, then an answer.
+                threading.Timer(int(arg) / 1000, self.unprompted).start()
+                script = rest
+                continue
+            if verb == "die":
+                os._exit(0)
+            if verb in ("tool", "slow"):
+                # tool NAME LABEL: a call and its result. slow MS NAME LABEL: the result comes after MS, or
+                # fails at once for an interrupt.
+                ms, _, call = arg.partition(" ") if verb == "slow" else ("0", "", arg)
+                name, _, label = call.partition(" ")
+                self.tools += 1
+                tool_call(self.pi, self.tools, name, label)
+                self.changed.release()
+                try:
+                    self.stop.wait(int(ms) / 1000)
+                finally:
+                    self.changed.acquire()
+                if self.stop.is_set():
+                    tool_result(self.pi, self.tools, name, STOPPED[self.pi], True)
+                    raise Interrupted()
+                tool_result(self.pi, self.tools, name, f"{name} {label}: result {self.tools}", False)
+                script = rest
+                continue
+            if verb in ("run", "work", "think", "deaf"):
+                self.deaf = verb == "deaf"
+                self.changed.release()
+                try:
+                    if verb == "run":
+                        run_command(arg, text)
+                    elif verb == "work":
+                        self.stop.wait(int(arg) / 1000)
+                    else:
+                        time.sleep(int(arg) / 1000)
+                finally:
+                    self.changed.acquire()
+                    self.deaf = False
+                if self.stop.is_set():
+                    raise Interrupted()
+                if verb != "think":
+                    self.sync_reader()
+                    if self.pi:
+                        pi_end("toolUse", [])
+                    while self.pending:
+                        self.play(*self.pending.popleft(), taken)
+            script = rest
+
+    def unprompted(self):
+        with self.changed:
+            # It takes in, after its tool, what was queued meanwhile, as claude does at a tool's end.
+            self.pending.append((None, "slow 3000 Bash background-task ; work 10 ; say background done"))
+            self.busy = True
+            self.changed.notify_all()
+
+    def finish(self, taken, error):
+        self.ended += 1
+        answer = "\n".join(text for _, text in taken[1:] + taken[:1] if text)
+        if self.pi:
+            self.sync_reader()
+            if error is None:
+                pi_end("stop", content(answer))
+            else:
+                pi_end(error, [])
+            if not self.pending:
+                # Input read meanwhile finds pi still busy.
+                self.changed.release()
+                try:
+                    time.sleep(self.settle)
+                finally:
+                    self.changed.acquire()
+                self.settle = 0
+                emit("agent_end", willRetry=False, messages=[])
+                emit("agent_settled", aborted=error == "aborted")
+                self.running = False
+            if self.abort is not None:
+                emit("response", id=self.abort, command="abort", success=True)
+                self.abort = None
+        else:
+            markers = [marker for marker, _ in taken if marker is not None]
+            if error is None:
+                usage = {}
+                if os.getenv("FAKE_CLAUDE_CONTEXT") == "1":
+                    # Report usage without adding a step to the scripted turn.
+                    emit("assistant", message={"model": "test-model", "content": [],
+                                               "usage": {"input_tokens": 151500}})
+                    usage["modelUsage"] = {"test-model": {"contextWindow": 1000000}}
+                emit("result", subtype="success", is_error=False, result=answer, user_message_uuids=markers,
+                     **usage)
+            elif error == "error_during_execution":
+                emit("user", message={"role": "user", "content": content("[Request interrupted by user for tool use]")})
+                emit("result", subtype=error, is_error=True, terminal_reason="aborted_tools",
+                     user_message_uuids=markers)
+            else:
+                emit("result", subtype=error, is_error=True, user_message_uuids=markers)
+            for marker in markers:
+                lifecycle(marker, "completed")
+        self.busy = bool(self.pending)
+        if self.deferred and not self.busy:
+            # `lagging` with nothing to run next: the interrupt is read once the harness is idle.
+            self.lagging = False
+            deferred, self.deferred = self.deferred, []
+            for value in deferred:
+                self.accept(value)
+
+    def run(self):
+        log("pid", os.getpid())
+        # A harness that dies just after it starts: past atm start's settle check, before it is given anything.
+        if os.path.exists("exit-after-start"):
+            threading.Timer(0.6, lambda: os._exit(0)).start()
+        threading.Thread(target=self.receive, daemon=True).start()
+        with self.changed:
+            while True:
+                self.changed.wait_for(lambda: self.busy or self.eof)
+                if not self.busy:
+                    return
+                taken = []
+                error = None
+                self.stop.clear()
+                if self.pi and not self.running:
+                    emit("agent_start")
+                    self.running = True
+                try:
+                    self.play(*self.pending.popleft(), taken)
+                except FailedTurn as failure:
+                    error = str(failure)
+                except Interrupted:
+                    error = "aborted" if self.pi else "error_during_execution"
+                self.finish(taken, error)
+
+
+Fake(pi=os.path.basename(sys.argv[0]) == "pi").run()

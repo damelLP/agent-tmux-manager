@@ -1,0 +1,217 @@
+//! Read the message store and the running-agent registry.
+
+use super::{invalid_params, Daemon, Reply};
+use crate::{images, seats::SeatStore};
+use atm_core::address::Address;
+use atm_core::id::SeatName;
+use atm_core::limits::MAX_LINE;
+use atm_core::message::Message;
+use atm_core::registry::Record;
+use atm_core::seat::{ListEntry, SeatConfig};
+use atm_protocol::{
+    code, HistoryImageLine, HistoryImageParams, HistoryLine, HistoryParams, ListParams, ListResult,
+    WireError,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::collections::HashSet;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const DEFAULT_LAST: usize = 50;
+const FOLLOW_POLL: Duration = Duration::from_millis(250);
+/// The most messages a follower takes from the store at once.
+const BATCH: usize = 64;
+
+pub fn history(
+    d: &Arc<Daemon>,
+    from: Address,
+    params: HistoryParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if params.with.len() > 2 {
+        return out.error(invalid_params("history takes at most two addresses"));
+    }
+    let with: Vec<Address> = match params.with.iter().map(|s| s.parse()).collect() {
+        Ok(with) => with,
+        Err(error) => return out.error(invalid_params(error)),
+    };
+    if with.len() == 2 && !matches!(from, Address::Person(_)) {
+        return out.error(WireError::new(
+            code::REFUSED,
+            "you can only read your own conversations",
+        ));
+    }
+    let keep = |m: &Message| {
+        can_read(&from, m)
+            && match with.as_slice() {
+                [] => true,
+                [other] => m.between(&from, other),
+                // More than two was refused above.
+                [a, b, ..] => m.between(a, b),
+            }
+    };
+
+    if params.follow {
+        // Bounded like every follower: one that stops reading is dropped, and nothing waits on it.
+        out.follow(d.config().limits.follow_write)?;
+    }
+    // A follower reads on from the newest message at the snapshot, even when --last 0 shows none of it.
+    let (backlog, cursor) = d.store().select(&keep, params.last.unwrap_or(DEFAULT_LAST));
+    for message in backlog {
+        out.result(&HistoryLine::Message(message))?;
+    }
+    if params.follow {
+        follow(d, cursor, keep, out)
+    } else {
+        out.result(&HistoryLine::End(true))
+    }
+}
+
+fn can_read(from: &Address, message: &Message) -> bool {
+    matches!(from, Address::Person(_)) || message.involves(from)
+}
+
+/// Read a picture from the message archive, never from a path supplied by the caller.
+pub(super) fn image(
+    d: &Daemon,
+    from: Address,
+    params: HistoryImageParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if !matches!(from, Address::Person(_)) {
+        return out.error(super::refused("only a person can read message pictures"));
+    }
+    if params.number == 0 {
+        return out.error(invalid_params("picture numbers must be positive"));
+    }
+    let Some(message) = d.store().get(&params.id).filter(|m| can_read(&from, m)) else {
+        return out.error(super::not_found(format!("no message {}", params.id)));
+    };
+    let Some(image) = message.images.iter().find(|i| i.number == params.number) else {
+        return out.error(super::not_found(format!(
+            "{} has no picture #{}",
+            params.id, params.number
+        )));
+    };
+    // A chunk takes less than half a wire line after encoding. Leave room for the JSON envelope
+    // even if a client sends an unusually long request ID.
+    const CHUNK: usize = MAX_LINE / 4;
+    if serde_json::to_vec(&out.id)?.len() > MAX_LINE / 2 {
+        return out.error(invalid_params("long request id"));
+    }
+    let data = match images::load(&d.config().paths.message_images(), message.id, image) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return out.error(super::not_found("stored picture is missing"));
+        }
+        Err(_) => return out.error(super::internal("cannot read stored picture")),
+    };
+    out.result(&HistoryImageLine::Image {
+        media_type: image.media_type.clone(),
+        bytes: image.bytes,
+    })?;
+    for chunk in data.chunks(CHUNK) {
+        out.result(&HistoryImageLine::Chunk(STANDARD.encode(chunk)))?;
+    }
+    Ok(())
+}
+
+/// Sends what is stored after `cursor` and `keep` picks, as it comes. Nothing is queued for a follower: a store
+/// append only moves the pulse, and the follower reads from the store itself, so one that is slow only falls behind,
+/// at no cost to a sender, and one that stops reading is dropped by the write timeout.
+fn follow(
+    d: &Daemon,
+    mut cursor: u64,
+    keep: impl Fn(&Message) -> bool,
+    out: &mut Reply,
+) -> io::Result<()> {
+    let changed = d.store().changed();
+    let mut probe_at = Instant::now() + FOLLOW_POLL;
+    loop {
+        // Read before the store is: a message stored after this moves the pulse past it, so the wait below ends.
+        let seen = changed.count();
+        let (messages, next) = d.store().read_after(cursor, &keep, BATCH);
+        let caught_up = next == cursor;
+        cursor = next;
+        for message in messages {
+            out.result(&HistoryLine::Message(message))?;
+            probe_at = Instant::now() + FOLLOW_POLL;
+        }
+        let now = Instant::now();
+        // Unrelated traffic must not postpone the hang-up check.
+        if now >= probe_at {
+            if out.hung_up() {
+                return Ok(());
+            }
+            probe_at = now + FOLLOW_POLL;
+        }
+        if caught_up {
+            changed.wait(seen, probe_at.saturating_duration_since(now));
+        }
+    }
+}
+
+pub fn list(
+    d: &Arc<Daemon>,
+    _from: Address,
+    params: ListParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    let entries = entries(d, params.all);
+    let ids = entries.iter().map(|entry| entry.id.clone()).collect();
+    out.result(&ListResult { ids, entries })
+}
+
+/// The seat attached to this run and its current settings. Older records can
+/// refer to their seat by agent ID alone.
+pub(super) fn seat_config(seats: &SeatStore, record: &Record) -> Option<(SeatName, SeatConfig)> {
+    let name = record.seat.clone().or_else(|| {
+        let fallback = SeatName::from(&record.id);
+        seats.exists(&fallback).then_some(fallback)
+    })?;
+    let config = seats.load_config(&name).unwrap_or_default();
+    Some((name, config))
+}
+
+/// The running agents, each with its seat's summary, and with `all` the seats not running; sorted by id.
+pub fn entries(d: &Daemon, all: bool) -> Vec<ListEntry> {
+    let seats = SeatStore::new(d.config().paths.clone());
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for record in d.registry().all().into_iter().flatten() {
+        let (seat, summary) = match seat_config(&seats, &record) {
+            Some((name, config)) => {
+                seen.insert(name.to_string());
+                (true, config.summary)
+            }
+            None => (false, String::new()),
+        };
+        seen.insert(record.id.to_string());
+        entries.push(ListEntry {
+            id: record.id.to_string(),
+            running: true,
+            seat,
+            summary,
+        });
+    }
+    if all {
+        for name in seats.list_names().unwrap_or_default() {
+            if seen.contains(name.as_str()) {
+                continue;
+            }
+            let summary = seats
+                .load_config(&name)
+                .map(|cfg| cfg.summary)
+                .unwrap_or_default();
+            entries.push(ListEntry {
+                id: name.to_string(),
+                running: false,
+                seat: true,
+                summary,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}

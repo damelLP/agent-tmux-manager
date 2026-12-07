@@ -1,0 +1,273 @@
+//! The daemon's streams a part follows, each on its own thread: status, one conversation, one trace. A stream that
+//! breaks is opened again after a pause; the part is told to start over first, because the daemon sends the
+//! backlog again on every connection. One-shot requests also run off the drawing thread.
+
+use crate::client::{self, CallError};
+use atm_core::message::Message;
+use atm_protocol::{
+    HistoryLine, HistoryParams, StatusLine, StatusParams, StopParams, StopResult, TraceLine,
+    TraceParams,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+/// How long a stream waits before opening again.
+const RETRY: Duration = Duration::from_secs(1);
+/// How often a stream's thread looks to see whether it is still wanted.
+const CHECK: Duration = Duration::from_millis(250);
+/// How long a one-shot request waits.
+const CALL_WAIT: Duration = Duration::from_secs(10);
+/// How long an interrupt waits: atmd waits up to 10 seconds for the agent's worker, then 10 for the turn to end.
+const INTERRUPT_WAIT: Duration = Duration::from_secs(25);
+
+/// What the threads tell the drawing thread.
+#[derive(Debug)]
+pub enum Update {
+    Status(StatusLine),
+    /// The status stream broke; the text says why.
+    Lost(String),
+    /// A stream (re)opened: drop what it sent before. Carries the agent it is for.
+    Reset(Stream),
+    Message(String, Message),
+    Trace(String, TraceLine),
+    /// Earlier turns of an agent's trace, read back on request for the trace's generation.
+    Earlier(String, u64, Vec<TraceLine>),
+    /// One tool result's body: agent, step, the trace's generation it was asked for, the body.
+    Body(String, u64, u64, String),
+    /// The outcome of an action, for the part's last line.
+    Said(Result<String, String>),
+    /// One answer from a confirmed stop batch.
+    AgentStopped(Result<StopResult, String>),
+    /// Completion of the pending send for this agent, with its status or error for the last row.
+    Sent(String, Result<String, String>),
+    /// The clipboard's picture, read for the draft to this agent; or why there is none.
+    Picture(String, Result<super::picture::Picture, String>),
+    /// The recorder finished or reached its limit; the job is turning it into text.
+    Transcribing(u64),
+    /// A good interim transcription. Ignore it once its job is no longer recording.
+    DictationPreview(u64, String),
+    /// The job finished; the ID protects the draft from a cancelled job's late result.
+    Dictated(u64, Result<String, String>),
+    /// atmd did not mark a conversation seen (with, up to, why): the talk pane asks again.
+    NotSeen(String, String, String),
+    /// A line a `:` command printed (run number, line, from its error output).
+    Output(u64, String, bool),
+    /// A `:` command ended: `Err` says how, when not well.
+    Ran(u64, Result<(), String>),
+}
+
+/// What a trace part shows, for a request to name: the times its trace started over, and the run it is of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub generation: u64,
+    pub run: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stream {
+    Status,
+    /// A conversation: its latest messages, this many, then what comes.
+    History(String, usize),
+    Trace(String),
+}
+
+/// A followed stream; dropping it stops its thread.
+pub struct Feed {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Feed {
+    pub fn start(socket: PathBuf, stream: Stream, tx: Sender<Update>) -> Feed {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let _ = thread::Builder::new()
+            .name("feed".into())
+            .spawn(move || follow(&socket, &stream, &tx, &flag));
+        Feed { stop }
+    }
+}
+
+fn follow(socket: &Path, stream: &Stream, tx: &Sender<Update>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        let outcome = once(socket, stream, tx, stop);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let (Stream::Status, Err(why)) = (stream, outcome) {
+            if tx.send(Update::Lost(why)).is_err() {
+                return;
+            }
+        }
+        let mut waited = Duration::ZERO;
+        while waited < RETRY && !stop.load(Ordering::Relaxed) {
+            thread::sleep(CHECK);
+            waited += CHECK;
+        }
+    }
+}
+
+/// One connection, until it ends. `Err`: why it ended, to show.
+fn once(
+    socket: &Path,
+    stream: &Stream,
+    tx: &Sender<Update>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let (method, params) = match stream {
+        Stream::Status => ("status", json(&StatusParams { follow: true })),
+        Stream::History(id, last) => (
+            "history",
+            json(&HistoryParams {
+                with: vec![id.clone()],
+                last: Some(*last),
+                follow: true,
+            }),
+        ),
+        Stream::Trace(id) => (
+            "trace",
+            json(&TraceParams {
+                id: id.clone(),
+                follow: true,
+                turns: 3,
+                before: None,
+                run: None,
+            }),
+        ),
+    };
+    let mut lines = client::open(socket, method, params, CALL_WAIT).map_err(|e| e.to_string())?;
+    // A feed dropped while it connected must not clear what its replacement has sent.
+    if stop.load(Ordering::Relaxed) || tx.send(Update::Reset(stream.clone())).is_err() {
+        return Ok(());
+    }
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let value = match lines.next(Some(CHECK)) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Err("atmd closed the connection".into()),
+            Err(CallError::Timeout) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let update = match stream {
+            Stream::Status => parse::<StatusLine>(value).map(Update::Status),
+            Stream::History(id, _) => match parse::<HistoryLine>(value)? {
+                HistoryLine::Message(m) => Ok(Update::Message(id.clone(), m)),
+                HistoryLine::End(_) => return Ok(()),
+            },
+            Stream::Trace(id) => parse::<TraceLine>(value).map(|l| Update::Trace(id.clone(), l)),
+        }?;
+        if tx.send(update).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn json(value: &impl Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or_default()
+}
+
+fn parse<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(value)
+        .map_err(|e| format!("atmd sent a line this atm does not understand: {e}"))
+}
+
+/// Runs one request off the drawing thread; `done` turns its reply into an update, or none.
+pub fn call<T: DeserializeOwned>(
+    socket: PathBuf,
+    method: &'static str,
+    params: serde_json::Value,
+    tx: Sender<Update>,
+    done: impl FnOnce(Result<T, String>) -> Option<Update> + Send + 'static,
+) {
+    let _ = try_call(socket, method, params, tx, done);
+}
+
+/// As `call`, but reports a failure to start the request before its completion callback can run.
+pub fn try_call<T: DeserializeOwned>(
+    socket: PathBuf,
+    method: &'static str,
+    params: serde_json::Value,
+    tx: Sender<Update>,
+    done: impl FnOnce(Result<T, String>) -> Option<Update> + Send + 'static,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("call".into())
+        .spawn(move || {
+            let wait = if method == "interrupt" {
+                INTERRUPT_WAIT
+            } else {
+                CALL_WAIT
+            };
+            let reply = client::call(&socket, method, params, wait)
+                .map_err(|e| e.to_string())
+                .and_then(parse::<T>);
+            if let Some(update) = done(reply) {
+                let _ = tx.send(update);
+            }
+        })
+        .map(drop)
+}
+
+/// Carry out the individual stops in confirmation order. Finish the lead's stop before asking
+/// for the next one, so the lead does not start a turn about a member going away.
+pub fn stop_agents(socket: PathBuf, ids: Vec<String>, tx: Sender<Update>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("stop agents".into())
+        .spawn(move || {
+            for id in ids {
+                let result =
+                    client::call(&socket, "stop", json(&StopParams { id }), crate::stop::WAIT)
+                        .map_err(|e| e.to_string())
+                        .and_then(parse::<StopResult>);
+                if tx.send(Update::AgentStopped(result)).is_err() {
+                    break;
+                }
+            }
+        })
+        .map(drop)
+}
+
+/// Reads earlier turns of a trace (all lines up to `end`) off the drawing thread.
+pub fn earlier(socket: PathBuf, id: String, before: u64, shown: Shown, tx: Sender<Update>) {
+    let _ = thread::Builder::new()
+        .name("earlier".into())
+        .spawn(move || {
+            let params = json(&TraceParams {
+                id: id.clone(),
+                follow: false,
+                turns: 1,
+                before: Some(before),
+                run: shown.run,
+            });
+            let mut got = Vec::new();
+            let outcome =
+                client::open(&socket, "trace", params, CALL_WAIT).and_then(|mut lines| {
+                    while let Some(value) = lines.next(Some(CALL_WAIT))? {
+                        match serde_json::from_value::<TraceLine>(value) {
+                            Ok(TraceLine::End(_)) | Err(_) => break,
+                            Ok(TraceLine::Run(_)) => (),
+                            Ok(line) => got.push(line),
+                        }
+                    }
+                    Ok(())
+                });
+            let update = match outcome {
+                Ok(()) => Update::Earlier(id, shown.generation, got),
+                Err(e) => Update::Said(Err(e.to_string())),
+            };
+            let _ = tx.send(update);
+        });
+}

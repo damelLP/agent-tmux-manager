@@ -1,0 +1,510 @@
+import { pictureViewer } from './viewer.js';
+
+const $ = (selector, at = document) => at.querySelector(selector);
+const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
+const narrow = () => matchMedia('(max-width: 760px)').matches;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clock = ms => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+const iconPaths = {
+  back: '<path d="M15 5l-7 7 7 7"/>', fwd: '<path d="M9 5l7 7-7 7"/>', plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  send: '<path d="M12 19.5V5M5.5 11.5L12 5l6.5 6.5"/>',
+  more: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></g>',
+};
+const icon = (name, weight = 2.2, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
+$('[data-do="picture"]').innerHTML = icon('plus');
+$('[data-do="send"]').innerHTML = icon('send', 3);
+
+const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: narrow() ? 'agents' : 'talk', picked: null,
+  conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
+const PAGE = 50;
+const FIRST_STATUS_GRACE = 2000;
+const convo = (id = S.agent) => {
+  if (!id) return null;
+  if (!S.conversations.has(id)) S.conversations.set(id, { messages: new Map(), page: PAGE, count: 0, text: '', picture: null, reply: null,
+    shown: new Map(), displayed: new Set(), endSince: null, seen: null, sending: false });
+  return S.conversations.get(id);
+};
+const messages = () => {
+  const items = [...(convo()?.messages.values() ?? [])];
+  const replaced = new Set(items.map(m => m.edits));
+  return items.filter(m => !m.withdrawn && !replaced.has(m.id)).sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
+};
+const agent = (id = S.agent) => S.known.get(id);
+const inTalk = () => !!S.agent && (!narrow() || S.screen === 'talk');
+const liveAgent = () => S.agents.some(a => a.id === S.agent);
+const atEnd = () => msgs.scrollHeight - msgs.clientHeight - msgs.scrollTop < 8;
+const atTail = () => { msgs.scrollTop = msgs.scrollHeight; };
+const byMsg = id => [...msgs.querySelectorAll('.msg')].find(el => el.dataset.msg === id);
+const toast = text => {
+  const t = $('#toast'); t.textContent = text; t.classList.add('on');
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('on'), 2600);
+};
+
+// Each attempt keeps its own deadline: even a comment heartbeat is activity, and a phone need not
+// tell fetch that its old connection is gone. Stopping a feed never stops its replacement.
+function follow(path, receive, lost) {
+  let done = false, attempt;
+  (async () => {
+    while (!done) {
+      attempt = new AbortController();
+      const signal = attempt.signal;
+      let timer;
+      const activity = () => { clearTimeout(timer); timer = setTimeout(() => attempt.abort(), 40000); };
+      activity();
+      try {
+        const response = await fetch(path, { signal, cache: 'no-store' });
+        if (response.status === 401) { showPairing(); return; }
+        if (!response.ok) throw Error('Cannot follow atmd');
+        const reader = response.body.getReader(), decoder = new TextDecoder();
+        let partial = '';
+        while (!done) {
+          const next = await reader.read();
+          if (next.done) break;
+          activity();
+          partial += decoder.decode(next.value, { stream: true });
+          let end;
+          while (!done && (end = partial.indexOf('\n\n')) !== -1) {
+            const [type, data] = partial.slice(0, end).split('\n');
+            partial = partial.slice(end + 2);
+            if (type.startsWith('event: ') && data?.startsWith('data: ')) receive(type.slice(7), JSON.parse(data.slice(6)));
+          }
+        }
+      } catch (_) { /* retry unless the owner changed streams */ }
+      finally { clearTimeout(timer); attempt.abort(); }
+      if (!done) { lost(); await new Promise(resolve => setTimeout(resolve, 1000)); }
+    }
+  })();
+  return () => { done = true; attempt?.abort(); };
+}
+
+let unfollowStatus, unfollowHistory, watchId, firstStatusTimer;
+function startStatus() {
+  unfollowStatus?.();
+  clearTimeout(firstStatusTimer);
+  // A slow first connection is worth showing; a quick one should not flash the offline bar.
+  // The action gate still stays closed until the daemon sends its first status.
+  firstStatusTimer = setTimeout(() => {
+    if (!S.paired || S.wasConnected) return;
+    S.link = 'lost'; drawStatus();
+  }, FIRST_STATUS_GRACE);
+  unfollowStatus = follow('/api/status', (type, snapshot) => {
+    if (type === 'connection') { if (!snapshot.connected) connected(false); return; }
+    if (type !== 'status') return;
+    const previous = agent()?.untaken.join();
+    S.me = snapshot.me; S.agents = snapshot.agents; S.groups = snapshot.groups;
+    S.pictureLimit = snapshot.picture_limit; S.uploadLimit = snapshot.upload_limit;
+    for (const a of S.agents) S.known.set(a.id, a);
+    $('#counts').textContent = `${snapshot.working} working${snapshot.blocked ? ` · ${snapshot.blocked} needs you` : ''}`;
+    connected(true);
+    if (!S.agent && S.agents.length) {
+      S.agent = S.agents[0].id;
+      if (openOnLoad && S.known.has(openOnLoad)) { const id = openOnLoad; openOnLoad = null; return go(id); }
+      setBox();
+    }
+    drawAgents(); drawTalkHead(); drawStatus();
+    if (previous !== agent()?.untaken.join()) queueMessages();
+    watchConversation();
+  }, () => connected(false));
+}
+function watchConversation(force = false) {
+  const id = inTalk() && S.paired ? S.agent : null;
+  if (watchId === id && !force) return;
+  watchId = id;
+  unfollowHistory?.();
+  unfollowHistory = null;
+  if (!id) return;
+  const c = convo(id); c.count = 0;
+  unfollowHistory = follow(`/api/history/${encodeURIComponent(id)}?last=${c.page}`, (type, message) => {
+    if (type !== 'message') return;
+    c.count++;
+    c.messages.set(message.id, message);
+    queueMessages();
+  }, () => {});
+}
+function connected(now) {
+  if (now === S.connected) return;
+  if (now) clearTimeout(firstStatusTimer);
+  clearTimeout(connected.timer);
+  S.connected = now;
+  S.link = now ? (S.wasConnected ? 'back' : 'on') : 'lost';
+  if (!now) S.lastLive = Date.now();
+  if (now) S.wasConnected = true;
+  if (S.link === 'back') connected.timer = setTimeout(() => { S.link = 'on'; drawStatus(); }, 2500);
+  drawStatus();
+}
+
+// Only leaving the agents list pushes an agent step; moving among agents replaces it. Pictures
+// add a single extra step. A stale entry from another visit always resolves to the list.
+const visit = crypto.randomUUID?.() ?? String(Date.now());
+const entry = () => history.state?.visit === visit ? history.state : { d: 0 };
+const where = (d, id = null, pic = null) => ({ visit, d, id, pic });
+const agentHash = id => '#/' + encodeURIComponent(id);
+let openOnLoad = (() => { try { return decodeURIComponent(location.hash.slice(2)) || null; } catch (_) { return null; } })();
+history.replaceState(where(0), '', '#/');
+function go(id) {
+  const loc = agentHash(id), next = where(1, id);
+  if (entry().d) history.replaceState(next, '', loc); else history.pushState(next, '', loc);
+  route();
+}
+function route() {
+  const st = entry();
+  const open = st.d > 0 && S.known.has(st.id);
+  const screen = open ? 'talk' : 'agents';
+  const change = screen !== S.screen;
+  if (change) {
+    clearTimeout(route.timer);
+    app.dataset.move = open ? 'fwd' : 'back';
+    route.timer = setTimeout(() => { delete app.dataset.move; }, 240);
+  }
+  if (!open && st.d === 0 && location.hash !== '#/') history.replaceState(where(0), '', '#/');
+  const different = open && S.agent !== st.id;
+  if (different || change) resetSight();
+  if (different) { S.agent = st.id; S.picked = null; setBox(); }
+  S.screen = screen;
+  if (narrow() && change) { S.focus = open ? 'talk' : 'agents'; if (!open) box.blur(); }
+  S.viewer = open && st.d === 2 ? st.pic : null;
+  if (change || different) { S.menu = false; S.sheet = null; }
+  drawFocus(); drawAgents(); drawTalkHead(); drawStatus(); drawSheet();
+  grow(); drawMessages(different || (open && change)); updateViewer();
+  watchConversation();
+}
+addEventListener('popstate', route);
+function pickAgent(id) { S.focus = 'talk'; go(id); if (!narrow()) box.focus({ preventScroll: true }); }
+function drawFocus() {
+  app.dataset.screen = S.screen;
+  $('.agents').classList.toggle('focused', S.focus === 'agents');
+  $('.talk').classList.toggle('focused', S.focus === 'talk');
+}
+
+const workAge = since => {
+  const sec = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m` : `${Math.floor(sec / 3600)}h`;
+};
+function drawAgents() {
+  const top = rows.scrollTop;
+  rows.innerHTML = S.groups.map(g => `${g.title ? `<div class="group${g.needs ? ' needs' : ''}"><span>${esc(g.title)}</span></div>` : ''}${g.ids.map(id => {
+    const a = agent(id), meta = [a.model, a.context == null ? '' : `${a.context}%`].filter(Boolean).join(' ');
+    const work = a.state === 'working' ? `${workAge(a.since)} · ${a.step || 'working'}` : a.state === 'blocked' ? `${a.since ? `${workAge(a.since)} · ` : ''}blocked on you` : '';
+    return `<button type="button" class="agent ${id === S.agent ? 'on' : ''} ${a.unseen ? 'unread' : ''}" data-agent="${esc(id)}">
+      <span class="dot ${esc(a.state)}"></span><span class="name">${esc(id)}${a.unseen ? `<span class="badge">${esc(a.unseen)}</span>` : ''}</span>
+      <span class="meta">${esc(meta)}</span>${work ? `<span class="work ${esc(a.state)}">${esc(work)}</span>` : ''}</button>`;
+  }).join('')}`).join('') || (S.wasConnected ? '<p class="empty">No agents running.</p>' : '');
+  rows.scrollTop = top;
+}
+function drawTalkHead() {
+  $('#talk-head').innerHTML = `<button type="button" class="icon back" data-do="back" title="Agents" aria-label="Agents">${icon('back')}</button>
+    <h1>${esc(S.agent || 'Conversation')}</h1><span class="sub">${esc(agent()?.summary)}</span>
+    ${S.agent ? `<button type="button" class="icon" data-do="menu" title="More" aria-label="More">${icon('more')}</button>` : ''}`;
+  $('.talk .menu')?.remove();
+  if (S.menu) {
+    $('#talk-head').insertAdjacentHTML('afterend', `<div class="menu"><button type="button" class="danger" data-do="stop">Stop ${esc(S.agent)}…</button></div>`);
+  }
+  $('#composer').hidden = !S.agent;
+}
+function drawStatus() {
+  const lost = S.link === 'lost';
+  app.classList.toggle('lost', lost);
+  const bar = $('#linkbar'), a = agent();
+  bar.className = S.link === 'on' ? '' : S.link;
+  bar.textContent = lost ? `Not connected, trying again${S.lastLive ? ` · as of ${clock(S.lastLive)}` : ''}` : S.link === 'back' ? 'Connected again' : '';
+  const label = lost ? 'not connected · what you write is kept as a draft' : !S.connected || !a ? '' : !liveAgent() ? 'stopped' :
+    a.state === 'working' ? `working ${workAge(a.since)} · ${a.step || 'working'}` : a.state === 'blocked' ? `waiting for your answer${a.since ? ` · ${workAge(a.since)}` : ''}` : 'idle';
+  $('#status').innerHTML = label ? `<span class="dot ${S.connected && liveAgent() ? esc(a.state) : 'idle'}"></span>${esc(label)}` : '';
+  $('[data-do="send"]').disabled = !!convo()?.sending;
+}
+
+function attachments(m) {
+  return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
+    url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
+}
+function drawMessages(toEnd = false) {
+  const end = toEnd || atEnd(), view = msgs.getBoundingClientRect();
+  const anchor = !end && [...msgs.querySelectorAll('.msg')].find(el => el.getBoundingClientRect().bottom > view.top);
+  const saved = anchor && { id: anchor.dataset.msg, top: anchor.getBoundingClientRect().top };
+  const c = convo(), all = messages();
+  let lastDay;
+  // Keep thumbnails already fetched by this viewport. The template is inert until it is inserted,
+  // so replacing the surrounding rows does not download every private picture again.
+  const existing = new Map([...msgs.querySelectorAll('[data-pic]')].map(el => [el.dataset.pic, $('img', el)]));
+  const layout = document.createElement('template');
+  layout.innerHTML = all.map(m => {
+    const stamp = m.sent_at || m.at, date = day(stamp), quote = c.messages.get(m.reply_to);
+    const dayline = date === lastDay ? '' : `<div class="day">${esc(date)}</div>`;
+    lastDay = date;
+    const mine = m.from === S.me, picked = m.id === S.picked;
+    const unseen = mine && agent()?.untaken.includes(m.id);
+    // m.html comes only from the server's Markdown renderer. Escape every other daemon-supplied value.
+    return `${dayline}<div class="msg ${mine ? 'mine' : ''} ${picked ? 'picked' : ''}" data-msg="${esc(m.id)}">
+      ${m.reply_to ? `<div class="quote">↳ ${quote ? `${esc(quote.from)}: ${esc(quote.preview)}` : `reply to ${esc(m.reply_to)}`}</div>` : ''}
+      <div class="head"><span class="who">${esc(m.from)}</span><span class="when">${esc(clock(stamp))}</span>${unseen ? '<span class="unseen">not yet seen</span>' : ''}<span class="mid">${esc(m.id)}</span></div>
+      <div class="body">${m.html}${attachments(m).map(p => `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`).join('')}</div>
+      ${picked ? '<div class="acts"><button type="button" data-do="reply">Reply<kbd>r</kbd></button><button type="button" data-do="copy">Copy<kbd>y</kbd></button></div>' : ''}</div>`;
+  }).join('') || `<p class="empty">${S.agent ? 'No messages yet.' : 'Choose an agent.'}</p>`;
+  for (const el of layout.content.querySelectorAll('[data-pic]')) {
+    const image = existing.get(el.dataset.pic);
+    if (image) el.replaceChildren(image);
+  }
+  msgs.replaceChildren(layout.content);
+  if (end) atTail();
+  else if (saved) { const same = byMsg(saved.id); if (same) msgs.scrollTop += same.getBoundingClientRect().top - saved.top; }
+  drawMessages.top = msgs.scrollTop;
+}
+function queueMessages() {
+  if (queueMessages.pending) return;
+  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updateViewer(); });
+}
+function reveal(picked = byMsg(S.picked)) {
+  if (!picked) return;
+  const item = picked.getBoundingClientRect(), view = msgs.getBoundingClientRect(), actions = $('.acts', picked)?.getBoundingClientRect();
+  if (actions && actions.bottom > view.bottom) msgs.scrollTop += actions.bottom - view.bottom + 4;
+  else if (item.top < view.top && item.bottom <= view.bottom) msgs.scrollTop -= Math.min(view.top - item.top + 4, Math.max(0, view.bottom - item.bottom));
+}
+msgs.addEventListener('scroll', () => {
+  const before = drawMessages.top;
+  drawMessages.top = msgs.scrollTop;
+  const c = convo();
+  if (c && inTalk() && S.connected && before > msgs.scrollTop && msgs.scrollTop < 24 && c.count >= c.page) {
+    c.page += PAGE;
+    watchConversation(true);
+  }
+});
+
+function grow() {
+  if (!box.offsetParent) return;
+  const pinned = atEnd();
+  box.style.height = 'auto'; box.style.height = `${Math.min(box.scrollHeight, innerHeight * 0.4)}px`;
+  if (pinned) atTail();
+}
+function setBox() {
+  box.value = convo()?.text ?? '';
+  box.placeholder = S.agent ? `Write to ${S.agent}` : '';
+  drawExtras(); grow();
+}
+function drawExtras() {
+  const c = convo(), quoted = c?.messages.get(c.reply), pinned = atEnd();
+  const extra = (text, action, title) => `<div class="replying"><span>${esc(text)}</span><button type="button" class="icon" data-do="${action}" title="${title}" aria-label="${title}">${icon('x', 2.2, 18)}</button></div>`;
+  $('#composer-extra').innerHTML = (c?.reply ? extra(quoted ? `↳ replying to ${quoted.from}: ${quoted.preview}` : `↳ replying to ${c.reply}`, 'noreply', 'Not a reply') : '') +
+    (c?.picture ? extra(`＋ ${c.picture.name}`, 'nopicture', 'Remove picture') : '');
+  if (pinned) atTail();
+}
+box.addEventListener('input', () => { if (convo()) convo().text = box.value; grow(); });
+box.addEventListener('focus', () => { S.focus = 'talk'; S.menu = false; drawFocus(); drawTalkHead(); });
+$('#file').addEventListener('change', e => {
+  const file = e.target.files[0]; e.target.value = '';
+  if (file && convo()) { convo().picture = file; drawExtras(); }
+});
+function readPicture(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(Error('Cannot read picture'));
+    reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+    reader.readAsDataURL(file);
+  });
+}
+async function request(path, body) {
+  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (response.status === 401 && path !== '/api/pair') showPairing();
+  const value = await response.json();
+  if (!response.ok) throw Error(value.error || 'Request refused');
+  return value;
+}
+async function send() {
+  const c = convo(), id = S.agent;
+  if (!c || c.sending || (!c.text.trim() && !c.picture)) return;
+  if (!S.connected) return toast('Not connected: kept as a draft, nothing was sent');
+  c.sending = true; drawStatus();
+  const { text, picture, reply } = c;
+  try {
+    // Avoid copying an arbitrarily large file into browser memory. The daemon still reads
+    // ordinary oversize uploads and supplies its own refusal.
+    if (picture && picture.size > S.uploadLimit) throw Error(`The web upload is too large (${S.pictureLimit / 1024 ** 2} MB picture limit)`);
+    const data = picture ? await readPicture(picture) : null;
+    if (!S.connected) throw Error('Not connected: kept as a draft, nothing was sent');
+    await request('/api/send', { ...(reply ? { reply_to: reply } : { to: id }), body: text.trim(), picture: data });
+    if (c.text === text && c.picture === picture && c.reply === reply) {
+      c.text = ''; c.picture = null; c.reply = null;
+      if (S.agent === id) { S.picked = null; setBox(); drawMessages(true); }
+    }
+  } catch (error) { toast(error.message); }
+  finally { c.sending = false; drawStatus(); }
+}
+
+function allPictures() { return messages().flatMap(attachments); }
+function updateViewer() {
+  const pics = allPictures(), i = pics.findIndex(p => p.key === S.viewer);
+  viewer.show(pics[i], i, pics.length);
+}
+function openPicture(key) {
+  if (!entry().d) history.pushState(where(1, S.agent), '', agentHash(S.agent));
+  resetSight(); history.pushState(where(2, S.agent, key), '', agentHash(S.agent)); route();
+}
+function closePicture() { if (S.viewer) { S.viewer = null; updateViewer(); history.back(); } }
+function turnPicture(by) {
+  const pics = allPictures(), i = pics.findIndex(p => p.key === S.viewer), next = pics[i + by];
+  if (!next) return false;
+  history.replaceState(where(2, S.agent, next.key), '', agentHash(S.agent)); route();
+  return true;
+}
+const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: turnPicture });
+
+function drawSheet() {
+  const stop = S.sheet?.kind === 'stop' ? S.sheet.id : null;
+  $('#sheet').innerHTML = stop ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Stop ${esc(stop)}?</h2>
+    <p>The agent stops now. Its conversation stays.</p><div class="btns"><button type="button" data-do="close">Cancel</button><button type="button" class="danger" data-do="stopped">Stop</button></div></section></div>`
+    : S.sheet?.kind === 'help' ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Keys</h2><dl>
+      <dt>h l</dt><dd>move between agents and conversation</dd><dt>j k</dt><dd>next and previous agent or message</dd>
+      <dt>i Enter</dt><dd>write; Enter sends from the desktop box</dd><dt>Esc</dt><dd>leave the box, let go of a message, close this</dd>
+      <dt>r y</dt><dd>reply to or copy the picked message</dd><dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
+      </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
+}
+function pick(id) { S.focus = 'talk'; S.picked = id; S.menu = false; drawFocus(); drawTalkHead(); drawMessages(); reveal(); }
+function step(by) {
+  if (S.focus === 'agents') {
+    const i = S.agents.findIndex(a => a.id === S.agent), next = S.agents[Math.max(0, Math.min(S.agents.length - 1, i + by))];
+    if (next) { go(next.id); rows.querySelector('.agent.on')?.scrollIntoView({ block: 'nearest' }); }
+  } else {
+    const all = messages().filter(m => !m.notice), i = all.findIndex(m => m.id === S.picked);
+    const next = all[i < 0 ? all.length - 1 : Math.max(0, Math.min(all.length - 1, i + by))];
+    if (next) pick(next.id);
+  }
+}
+const actions = {
+  back() { if (entry().d) history.back(); },
+  help() { resetSight(); S.sheet = { kind: 'help' }; drawSheet(); },
+  close() { S.sheet = null; drawSheet(); },
+  menu() { S.menu = !S.menu; drawTalkHead(); },
+  stop() {
+    S.menu = false; drawTalkHead();
+    if (!S.connected) return toast('Not connected: nothing can be stopped from here');
+    if (!liveAgent()) return;
+    resetSight(); S.sheet = { kind: 'stop', id: S.agent }; drawSheet();
+  },
+  async stopped() {
+    const id = S.sheet?.id; actions.close();
+    if (!id || !S.connected) return toast('Not connected: nothing can be stopped from here');
+    try { await request('/api/stop', { id }); toast(`${id} stopped`); }
+    catch (error) { toast(error.message); }
+  },
+  picture() { $('#file').click(); },
+  nopicture() { if (convo()) { convo().picture = null; drawExtras(); } },
+  send,
+  reply() { if (S.picked && convo()) { convo().reply = S.picked; pick(null); drawExtras(); box.focus({ preventScroll: true }); } },
+  noreply() { if (convo()) { convo().reply = null; drawExtras(); } },
+  async copy() {
+    const picked = convo()?.messages.get(S.picked);
+    if (!picked) return;
+    try { await navigator.clipboard.writeText(picked.body); toast(`Copied ${picked.id}`); pick(null); }
+    catch (_) { toast('Could not copy'); }
+  },
+};
+app.addEventListener('click', e => {
+  const act = e.target.closest('[data-do]');
+  if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do](); }
+  const a = e.target.closest('[data-agent]');
+  if (a) return pickAgent(a.dataset.agent);
+  const pic = e.target.closest('[data-pic]');
+  if (pic) return openPicture(pic.dataset.pic);
+  if (e.target.closest('a')) return;
+  const m = e.target.closest('[data-msg]');
+  if (m && !String(getSelection()) && !convo()?.messages.get(m.dataset.msg)?.notice) return pick(S.picked === m.dataset.msg ? null : m.dataset.msg);
+  const pane = e.target.closest('.pane');
+  if (pane && e.target !== box) { S.focus = pane.classList.contains('agents') ? 'agents' : 'talk'; S.menu = false; drawFocus(); drawTalkHead(); }
+});
+app.addEventListener('mousedown', e => {
+  if (e.target.closest('.composer button') || (narrow() && document.activeElement === box && e.target.closest('.msg') && !e.target.closest('a'))) e.preventDefault();
+});
+addEventListener('keydown', e => {
+  if (!S.paired || e.isComposing) return;
+  const k = e.key, typing = e.target === box;
+  if (S.viewer) {
+    if (k === 'Escape') closePicture(); else if (k === 'ArrowLeft') viewer.go(-1); else if (k === 'ArrowRight') viewer.go(1);
+    return;
+  }
+  if (k === 'Escape') {
+    if (S.sheet || S.menu) { S.sheet = null; S.menu = false; drawSheet(); drawTalkHead(); }
+    else if (typing) box.blur();
+    else if (S.picked || convo()?.reply) { pick(null); actions.noreply(); }
+    return;
+  }
+  if (typing) { if (k === 'Enter' && !e.shiftKey && !narrow()) { e.preventDefault(); send(); } return; }
+  if (e.ctrlKey || e.metaKey || e.altKey || S.sheet) return;
+  if (k === 'j' || k === 'k') step(k === 'j' ? 1 : -1);
+  else if (k === 'h' || k === 'l') { S.focus = k === 'h' ? 'agents' : 'talk'; drawFocus(); }
+  else if ((k === 'i' || k === 'Enter') && S.agent && (k === 'i' || e.target.tagName !== 'BUTTON')) {
+    e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
+  } else if (k === 'r') actions.reply();
+  else if (k === 'y') actions.copy();
+  else if (k === '?') actions.help();
+});
+addEventListener('resize', () => { if (narrow() !== route.narrow) { route.narrow = narrow(); route(); } });
+window.visualViewport?.addEventListener('resize', () => {
+  if (visualViewport.scale !== 1) return;
+  const overlay = innerHeight - visualViewport.height > 80;
+  document.body.style.height = overlay ? visualViewport.height + 'px' : '';
+  if (overlay) scrollTo(0, 0);
+  if (document.activeElement === box) { if (S.picked) reveal(); else atTail(); }
+});
+
+// Mark only the unseen suffix that was actually on screen. Being scrolled to the end alone is
+// not enough when some unseen messages are still above the viewport or before the loaded page.
+function resetSight() {
+  const c = convo();
+  if (c) { c.shown.clear(); c.endSince = null; }
+}
+function seen() {
+  const c = convo(), a = agent();
+  if (!c) return;
+  if (document.hidden || !inTalk() || !S.paired || S.sheet || S.viewer) return resetSight();
+  const view = msgs.getBoundingClientRect(), now = performance.now(), current = new Map();
+  for (const item of msgs.querySelectorAll('.msg')) {
+    const r = item.getBoundingClientRect(), id = item.dataset.msg;
+    if (r.bottom > view.top && r.top < view.bottom) {
+      const since = c.shown.get(id) ?? now;
+      current.set(id, since); if (now - since >= 2000) c.displayed.add(id);
+    }
+  }
+  c.shown = current;
+  if (!S.connected || !atEnd()) { c.endSince = null; return; }
+  const all = messages(), newest = all.at(-1)?.id, unseen = a?.unseen || 0;
+  if (!newest || !unseen || c.seen === newest) return;
+  if (c.endSince?.id !== newest) { c.endSince = { id: newest, at: now }; return; }
+  if (now - c.endSince.at < 2000) return;
+  const owed = all.filter(m => m.from === S.agent && !m.firing).slice(-unseen);
+  if (owed.length !== unseen || owed.some(m => !c.displayed.has(m.id))) return;
+  c.seen = newest;
+  request('/api/seen', { with: S.agent, up_to: newest }).catch(() => { c.seen = null; c.endSince = null; });
+}
+setInterval(seen, 250);
+document.addEventListener('visibilitychange', () => { if (document.hidden) resetSight(); });
+setInterval(() => { if (S.paired && !document.hidden) drawStatus(); }, 1000);
+
+function showPairing(message = '') {
+  S.paired = false; connected(false);
+  clearTimeout(firstStatusTimer);
+  S.link = 'on'; S.wasConnected = false; S.lastLive = null;
+  unfollowStatus?.(); unfollowStatus = null; watchConversation();
+  stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
+  S.viewer = null; updateViewer();
+}
+async function session() {
+  const response = await fetch('/api/session', { cache: 'no-store' });
+  if (!response.ok) throw Error('This browser cannot access atm.');
+  if (!await response.json()) { showPairing(); return false; }
+  if (!S.paired) {
+    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus();
+  }
+  return true;
+}
+$('#pair-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const button = $('button', e.target), input = $('#code');
+  button.disabled = true;
+  try {
+    await request('/api/pair', { code: input.value });
+    input.value = '';
+    if (!await session()) throw Error('This browser did not keep the Secure cookie.');
+  } catch (error) { $('#pair-status').textContent = error.message; }
+  finally { button.disabled = false; }
+});
+session().catch(error => showPairing(error.message));

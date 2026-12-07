@@ -1,0 +1,32 @@
+[package]
+name = "atm-wa"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+clap = { version = "4", features = ["derive"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+opus = "0.4" # Already built by whatsapp-rust/voip; decode speech-server Ogg/Opus.
+qrcode = { version = "=0.15.0", default-features = false }
+# Match the SDK lock: rtc-dtls 0.21.1 cannot import rcgen 0.14.11's default P-384 key.
+rcgen = { version = "=0.14.10", default-features = false }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "sync", "time"] }
+toml = "0.9"
+toml_edit = "0.23"
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "1df7c833812034ff88df7f0b2571a3960c9b0df4", features = ["voip"] }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+bytes = "1"
+# Use the production provider features selected by whatsapp-rust.
+rtc-dtls = { version = "=0.21.1", default-features = false }
+tokio = { version = "1", features = ["test-util"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "1df7c833812034ff88df7f0b2571a3960c9b0df4", features = ["test-support"] }

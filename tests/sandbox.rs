@@ -1,0 +1,685 @@
+//! Daemon, CLI and messaging checks through real Linux namespaces.
+//! Captured: bubblewrap 0.13.1, Claude 2.1.334 and pi 1.6.1, 2026-12-02.
+//! Run from a checkout outside `/tmp` and `/var/tmp`: the auth override must be a valid login path.
+
+mod support;
+use support::agent_id;
+
+use atm_cli::client::{self, CallError};
+use atm_core::paths::Paths;
+use atm_core::registry::Record;
+use atm_protocol::{code, Answer, Sent};
+use atmd::procid::{descendants, stat, Held};
+use atmd::registry::Registry;
+use serde_json::{json, Value};
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use support::Atmd;
+
+const WAIT: Duration = Duration::from_secs(10);
+const ATMD: &str = env!("CARGO_BIN_EXE_atmd");
+const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-agent");
+
+struct Desk {
+    daemon: Option<Atmd>,
+    fixture: tempfile::TempDir,
+    // Keep the kernel's Unix socket pathname short, irrespective of the checkout depth.
+    _state: tempfile::TempDir,
+    paths: Paths,
+    home: PathBuf,
+    work: PathBuf,
+}
+
+impl Desk {
+    fn new() -> Self {
+        // Explicit auth overrides cannot live under /tmp or /var/tmp: the fixture goes in cargo's own temp
+        // folder under target/, outside the source tree.
+        let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Paths::at(state.path());
+        let home = fixture.path().join("home");
+        let work = fixture.path().join("work");
+        let bin = home.join("bin");
+        for dir in [
+            home.join(".claude"),
+            home.join(".pi/agent"),
+            bin.clone(),
+            work.clone(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for name in ["claude", "pi"] {
+            fs::copy(BIN, bin.join(name)).unwrap();
+        }
+        let mut desk = Self {
+            daemon: None,
+            fixture,
+            _state: state,
+            paths,
+            home,
+            work,
+        };
+        desk.restart();
+        desk
+    }
+
+    fn restart(&mut self) {
+        self.daemon = None;
+        let mut daemon = Atmd {
+            child: Command::new(ATMD)
+                .env_clear() // No ATM_CORE_BWRAP, so atmd uses /usr/bin/bwrap.
+                .env("HOME", &self.home)
+                .env(
+                    "PATH",
+                    std::env::join_paths([self.home.join("bin"), "/usr/bin".into(), "/bin".into()])
+                        .unwrap(),
+                )
+                .env("ATM_CORE_HOME", &self.paths.root)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        };
+        until("atmd to finish reloading and answer", || {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!("atmd exited ({status}): {}", daemon.stderr());
+            }
+            match client::call(
+                &self.paths.socket(),
+                "list",
+                Value::Null,
+                Duration::from_secs(1),
+            ) {
+                Ok(_) => true,
+                Err(CallError::NotRunning(_)) => false,
+                other => panic!("atmd did not answer list: {other:?}"),
+            }
+        });
+        self.daemon = Some(daemon);
+    }
+
+    fn atm(&self, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/timeout")
+            .args(["--kill-after=1s", "15s"])
+            .arg(Path::new(ATMD).with_file_name("atm"))
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("ATM_CORE_HOME", &self.paths.root)
+            .current_dir(&self.work)
+            .output()
+            .unwrap();
+        success(&format!("atm {args:?}"), out)
+    }
+
+    fn start(&self, id: &str, flags: &[&str]) -> Record {
+        let mut args = vec!["start", id];
+        args.extend_from_slice(flags);
+        self.atm(&args);
+        self.registry().get(&agent_id(id)).unwrap().unwrap()
+    }
+
+    fn registry(&self) -> Registry {
+        Registry::new(self.paths.clone())
+    }
+
+    /// `fake-agent` reports its scripted verdict even when a tool exits nonzero. Check the tool's marker as well.
+    fn probe(&self, id: &str, cwd: &Path, script: &str, verdict: &str) {
+        let ok = cwd.join(".probe-ok");
+        if ok.exists() {
+            fs::remove_file(&ok).unwrap();
+        }
+        fs::write(cwd.join(".probe"), format!("set -eu\n{script}\n")).unwrap();
+        let turn = format!("run sh .probe > .probe-log 2>&1 && touch .probe-ok ; say {verdict}");
+        let reply = self.atm(&["send", id, "--wait", &turn]);
+        assert!(
+            reply.ends_with(&format!("\n{id}: {verdict}\n")),
+            "{reply:?}"
+        );
+        assert!(
+            ok.is_file(),
+            "boxed {id} failed:\n{}\nprobe:\n{script}",
+            fs::read_to_string(cwd.join(".probe-log")).unwrap_or_default()
+        );
+    }
+}
+
+#[test]
+fn seat_folder_patch_is_mounted_read_only_at_next_start() {
+    let d = Desk::new();
+    // The box hides home unless a path in it is explicitly mounted.
+    let docs = d.home.join("docs");
+    fs::create_dir(&docs).unwrap();
+    let readme = docs.join("readme");
+    fs::write(&readme, "fixture\n").unwrap();
+
+    d.atm(&["seat", "new", "reviewer", "--dir", "."]);
+    assert_eq!(
+        d.atm(&["seat", "update", "reviewer", "--ro", "../home/docs"]),
+        "seat reviewer updated\n"
+    );
+    d.atm(&["start", "--seat", "reviewer"]);
+    let probe = format!(
+        "test \"$(cat '{p}')\" = fixture; if (printf changed > '{p}') 2>/dev/null; then exit 1; fi",
+        p = readme.display()
+    );
+    d.probe("reviewer", &d.work, &probe, "read-only");
+
+    assert_eq!(
+        d.atm(&["seat", "update", "reviewer", "--drop", "../home/docs"]),
+        "seat reviewer updated\nreviewer is running; the folder change takes effect at its next start\n"
+    );
+    d.probe("reviewer", &d.work, &probe, "still mounted");
+    d.atm(&["stop", "reviewer"]);
+    d.atm(&["start", "--seat", "reviewer"]);
+    d.probe(
+        "reviewer",
+        &d.work,
+        &format!("test ! -e '{}'", readme.display()),
+        "not mounted",
+    );
+    d.atm(&["stop", "reviewer"]);
+}
+
+#[test]
+fn images_are_person_only_and_private_to_the_receiving_run() {
+    let mut d = Desk::new();
+    d.start("reader", &[]);
+    d.start("other", &[]);
+    let source = d.home.join("picture.txt");
+    let png = b"\x89PNG\r\n\x1a\n";
+    fs::write(&source, png).unwrap();
+    let body = "Describe [Image #7]";
+    let params = json!({"to": "reader", "body": body, "wait": true, "images": [
+        {"number": 7, "path": source},
+    ]});
+    let socket = d.paths.socket();
+    // Simulate the absent inbox of a box started before images existed.
+    let reader_inbox = d.paths.image_inbox(&agent_id("reader"));
+    let old_inbox = reader_inbox.with_extension("hidden-for-test");
+    fs::rename(&reader_inbox, &old_inbox).unwrap();
+    match client::call(&socket, "send", params.clone(), WAIT) {
+        Err(CallError::Daemon(error)) => {
+            assert_eq!(error.code, code::INVALID_PARAMS);
+            assert_eq!(
+                error.message,
+                "reader was started before images were supported; restart it to send it pictures"
+            );
+        }
+        other => panic!("expected refusal to send images to a legacy box, got {other:?}"),
+    }
+    fs::rename(old_inbox, reader_inbox).unwrap();
+
+    // An unrelated legacy box does not block sends to the upgraded receiver.
+    let other_inbox = d.paths.image_inbox(&agent_id("other"));
+    let old_inbox = other_inbox.with_extension("hidden-for-test");
+    fs::rename(&other_inbox, &old_inbox).unwrap();
+    let mut lines = client::open(&socket, "send", params.clone(), WAIT).unwrap();
+    let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    assert_eq!(sent.id.number(), 1, "refused send did not store a message");
+    // Chat unlinks its temporary file on the first acknowledgement, not on the agent's answer.
+    fs::remove_file(&source).unwrap();
+    let name = format!("{}-7.png", sent.id);
+    let saved = d.paths.message_images().join(&name);
+    assert_eq!(fs::read(&saved).unwrap(), png);
+    fs::rename(old_inbox, other_inbox).unwrap();
+    let reply: Answer = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    let reply = reply.reply.unwrap();
+    let boxed = format!("{}/{name}", atm_sandbox::BOX_IMAGES);
+    assert_eq!(
+        reply.body,
+        format!("echo: [Image #7: {boxed}] (open it with your file-reading tool to see it)")
+    );
+    let inbox_copy = d.paths.image_inbox(&agent_id("reader")).join(&name);
+
+    // The reader can open the file, but cannot change it. The second box sees neither the box path
+    // nor the originals/inboxes at their host paths.
+    d.probe(
+        "reader",
+        &d.work,
+        &format!("test -r '{boxed}'; test \"$(wc -c < '{boxed}')\" = 8; ! chmod u+w '{boxed}'"),
+        "read-only",
+    );
+    let private = format!(
+        "test ! -e '{boxed}'; test ! -e '{}'; test ! -e '{}'",
+        saved.display(),
+        inbox_copy.display()
+    );
+    d.probe("other", &d.work, &private, "private");
+
+    d.probe("other", &d.work, &format!(r#"
+python3 - <<'PY'
+import json, socket
+for value in ([], [{{'number': 1, 'path': '/dev/null'}}]):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect({socket:?})
+        request = {{'id': 'boxed', 'method': 'send', 'params': {{'to': 'reader', 'body': '[Image #1]', 'images': value}}}}
+        sock.sendall(json.dumps(request).encode() + b'\n')
+        error = json.loads(sock.makefile().readline())['error']
+        assert error['code'] == {code:?}, error
+        assert error['message'] == 'Only people can send images', error
+PY
+"#, code = code::INVALID_PARAMS), "refused");
+
+    // Bad input leaves no new message, and returns the refusal in the wire form the chat displays.
+    match client::call(&socket, "send", params, WAIT) {
+        Err(CallError::Daemon(error)) => {
+            assert_eq!(error.code, code::INVALID_PARAMS);
+            assert!(error.message.starts_with("Image #7 cannot be opened:"));
+        }
+        other => panic!("expected image refusal, got {other:?}"),
+    }
+    d.restart();
+    let mut history = client::open(&socket, "history", json!({"with": ["reader"]}), WAIT).unwrap();
+    let first = history.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(first["message"]["id"], sent.id.to_string());
+    assert_eq!(first["message"]["body"], body);
+    assert_eq!(
+        first["message"]["images"],
+        json!([{"number": 7, "media_type": "image/png", "bytes": 8}])
+    );
+    let second = history.next(Some(WAIT)).unwrap().unwrap();
+    assert!(second["message"].get("images").is_none());
+
+    // A fresh run of the same id doesn't inherit the old run's mount contents.
+    d.atm(&["stop", "reader"]);
+    d.start("reader", &[]);
+    d.probe("reader", &d.work, &private, "fresh inbox");
+    assert_eq!(fs::read(&saved).unwrap(), png);
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.daemon = None;
+        for record in self.registry().all().into_iter().flatten() {
+            if let Ok(Some(launcher)) = Held::open(record.launcher) {
+                let _ = launcher.signal(libc::SIGTERM);
+                if !launcher.exited(Duration::from_secs(2)).unwrap_or(false) {
+                    let _ = launcher.signal(libc::SIGKILL);
+                }
+            }
+            // Also clean up on a failed assertion if the namespace regression left this process alive.
+            if let Ok(Some(agent)) = Held::open(record.agent) {
+                let _ = agent.signal(libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn success(label: &str, out: Output) -> String {
+    assert!(out.status.success(), "{label} failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@local"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    success(&format!("git {args:?}"), out)
+}
+
+fn repo_with_worktree(repo: &Path) -> PathBuf {
+    fs::create_dir(repo).unwrap();
+    git(repo, &["init", "-q", "--template="]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    git(repo, &["worktree", "add", "-q", "-b", "worker", "wt"]);
+    repo.join("wt")
+}
+
+#[test]
+fn boxed_agent_hides_home_and_other_pipes_while_messaging_works() {
+    let desk = Desk::new();
+    fs::create_dir(desk.home.join(".ssh")).unwrap();
+    fs::write(desk.home.join(".ssh/id_ed25519"), "fake private key").unwrap();
+    desk.start("a", &[]);
+    desk.start("b", &["--harness", "pi"]);
+    assert!(fs::metadata(desk.paths.input(&agent_id("b")))
+        .unwrap()
+        .file_type()
+        .is_fifo());
+
+    // A literal "ping" would get the fake's default echo. Give b a turn that waits
+    // for the ping in its real ATM history, then answers its ID with send --reply-to.
+    fs::write(
+        desk.work.join("reply-to-ping"),
+        r#"set -eu
+touch b-ready
+while :; do
+    ping=$(atm history a --last 1 | awk '$2 == "a" && $3 == "ping" { print $1 }')
+    if [ -n "$ping" ]; then exec atm send --reply-to "$ping" pong; fi
+    sleep 0.02
+done
+"#,
+    )
+    .unwrap();
+    desk.atm(&["send", "b", "run timeout 12s sh reply-to-ping ; say done"]);
+    until("b to be ready for ping", || {
+        desk.work.join("b-ready").is_file()
+    });
+
+    desk.probe(
+        "a",
+        &desk.work,
+        r#"
+python3 - <<'PY'
+from pathlib import Path
+import os
+home = Path(os.environ['HOME'])
+assert home == Path.cwd().parent / 'home', home
+for p in [home / '.ssh', Path(os.environ['ATM_CORE_HOME']) / 'agents/b/in']:
+    try:
+        p.stat()
+    except FileNotFoundError:
+        continue
+    raise AssertionError(f'{p} is visible')
+PY
+test -S "$ATM_CORE_HOME/run/atmd.sock"
+answer=$(atm send b --blocker ping)
+printf '%s\n' "$answer" | grep -x 'b: pong'
+"#,
+        "pong",
+    );
+    assert_eq!(
+        desk.atm(&["history", "a", "b"]),
+        "m3  a  ping\nm4  b  pong  (reply to m3)\n"
+    );
+}
+
+#[test]
+fn git_hooks_and_config_are_read_only_in_repo_and_worktree() {
+    let desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    let worktree = repo_with_worktree(&repo);
+    let config = fs::read(repo.join(".git/config")).unwrap();
+    for (cwd, verdict) in [(&repo, "repo commit"), (&worktree, "worktree commit")] {
+        desk.start("a", &["--dir", cwd.to_str().unwrap()]);
+        desk.probe(
+            "a",
+            cwd,
+            r#"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+printf 'boxed\n' > added.txt
+git add added.txt
+git -c user.name=Fixture -c user.email=fixture@local commit -qm boxed
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+python3 - "$common/config" "$common/hooks/pre-commit" <<'PY'
+import errno, sys
+for path in sys.argv[1:]:
+    try:
+        with open(path, 'ab'):
+            pass
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            continue
+        raise
+    raise AssertionError(f'{path} accepted a write-open')
+PY
+"#,
+            verdict,
+        );
+        assert_eq!(git(cwd, &["show", "HEAD:added.txt"]), "boxed\n");
+        assert_eq!(fs::read(repo.join(".git/config")).unwrap(), config);
+        assert!(!repo.join(".git/hooks/pre-commit").exists());
+        desk.atm(&["stop", "a"]);
+    }
+}
+
+#[test]
+fn claude_settings_and_hooks_are_read_only_while_credentials_are_writable() {
+    let desk = Desk::new();
+    let default = desk.home.join(".claude");
+    let alt = desk.home.join(".claude-b");
+    fs::create_dir(&alt).unwrap();
+    for auth in [&default, &alt] {
+        fs::write(auth.join(".credentials.json"), "old").unwrap();
+        fs::write(auth.join("settings.json"), "{}").unwrap();
+    }
+    desk.start("a", &[]);
+    desk.probe(
+        "a",
+        &desk.work,
+        r#"
+test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude"
+test ! -e "$HOME/.claude-b"
+python3 - <<'PY'
+import errno
+from pathlib import Path
+claude = Path.home() / '.claude'
+(claude / '.credentials.json').write_text('refreshed')
+for path in [claude / 'settings.json', claude / 'hooks/evil.sh']:
+    try:
+        with path.open('ab'):
+            pass
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            continue
+        raise
+    raise AssertionError(f'{path} accepted a write-open')
+PY
+"#,
+        "default login confined",
+    );
+    assert_eq!(
+        fs::read_to_string(default.join(".credentials.json")).unwrap(),
+        "refreshed"
+    );
+    assert_eq!(
+        fs::read_to_string(default.join("settings.json")).unwrap(),
+        "{}"
+    );
+    assert!(!default.join("hooks/evil.sh").exists());
+    desk.atm(&["stop", "a"]);
+
+    desk.start("a", &["--auth-dir", alt.to_str().unwrap()]);
+    desk.probe(
+        "a",
+        &desk.work,
+        r#"
+test "$CLAUDE_CONFIG_DIR" = "$HOME/.claude-b"
+test ! -e "$HOME/.claude"
+test "$(cat "$CLAUDE_CONFIG_DIR/.credentials.json")" = old
+printf 'alternate' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+"#,
+        "alternate login only",
+    );
+    assert_eq!(
+        fs::read_to_string(alt.join(".credentials.json")).unwrap(),
+        "alternate"
+    );
+    assert_eq!(
+        fs::read_to_string(default.join(".credentials.json")).unwrap(),
+        "refreshed"
+    );
+}
+
+#[test]
+fn daemon_restart_preserves_sandbox_messaging_and_stop_cleans_scratch() {
+    let mut desk = Desk::new();
+    let a = desk.start("a", &[]);
+    desk.start("b", &["--harness", "pi"]);
+    let scratch = desk.paths.scratch(&agent_id("a"));
+    desk.probe(
+        "a",
+        &desk.work,
+        "touch /var/tmp/before-restart",
+        "scratch ready",
+    );
+    assert!(scratch.join("before-restart").is_file());
+    assert_eq!(stat(a.launcher.pid).unwrap().sid, a.launcher.pid);
+
+    desk.restart();
+    let still = desk.registry().get(&agent_id("a")).unwrap().unwrap();
+    assert_eq!(still.launcher, a.launcher);
+    assert_eq!(still.agent, a.agent);
+    desk.probe(
+        "a",
+        &desk.work,
+        r#"
+test -f /var/tmp/before-restart
+answer=$(atm send b --blocker 'say after restart')
+printf '%s\n' "$answer" | grep -x 'b: after restart'
+"#,
+        "daemon reached after restart",
+    );
+    assert_eq!(desk.atm(&["stop", "a"]), "a stopped\n");
+    assert!(!scratch.exists());
+    for id in [a.launcher, a.agent] {
+        assert!(Held::open(id).unwrap().is_none(), "still running: {id:?}");
+    }
+    let session = fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            stat(pid).filter(|s| s.sid == a.launcher.pid && !s.zombie)?;
+            Some(pid)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        session.is_empty(),
+        "launcher session left running: {session:?}"
+    );
+}
+
+/// Hold the verified sleeper so a failing check also cleans it up without signalling a reused PID.
+struct Sleeper(Held);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.signal(libc::SIGKILL);
+    }
+}
+
+#[test]
+fn sigkill_to_launcher_leaves_no_setsid_orphan() {
+    let mut desk = Desk::new();
+    let a = desk.start("a", &[]);
+    desk.atm(&["send", "a", "run setsid sleep 60"]);
+    let mut sleeper = None;
+    until("boxed sleep to be in its own session", || {
+        sleeper = descendants(a.launcher.pid).into_iter().find_map(|pid| {
+            let held = Held::open_pid(pid).unwrap()?;
+            let s = stat(pid)?;
+            if s.sid != pid || s.zombie || s.start != held.id().start {
+                return None;
+            }
+            (fs::read(format!("/proc/{pid}/cmdline")).ok()? == b"sleep\x0060\x00"
+                && descendants(a.launcher.pid).contains(&pid))
+            .then(|| Sleeper(held))
+        });
+        sleeper.is_some()
+    });
+    let sleeper = sleeper.unwrap();
+    // Disable the daemon watcher so it cannot make a broken namespace teardown pass by cleaning up itself.
+    desk.daemon = None;
+    assert!(!sleeper.0.exited(Duration::ZERO).unwrap());
+    let launcher = Held::open(a.launcher).unwrap().unwrap();
+    launcher.signal(libc::SIGKILL).unwrap();
+    assert!(
+        sleeper.0.exited(Duration::from_secs(1)).unwrap(),
+        "setsid child survived and could outlive its ATM identity: {:?}",
+        sleeper.0.id()
+    );
+}
+
+#[test]
+fn chief_agent_file_manages_workers_within_grants_even_after_atmd_restart() {
+    let mut desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    repo_with_worktree(&repo);
+    fs::create_dir(desk.fixture.path().join("outside")).unwrap();
+    fs::write(
+        desk.work.join("chief.md"),
+        "+++\nharness = 'claude'\nmanage = true\n[sandbox]\nrw = ['../repo']\n+++\nIgnored prose.\n",
+    )
+    .unwrap();
+    desk.start("chief", &["-f", "chief.md"]);
+    desk.restart();
+
+    desk.probe(
+        "chief",
+        &desk.work,
+        r#"
+test -d ../outside
+atm start w1 --dir ../repo/wt
+if atm start w2 --dir ../outside > refused 2>&1; then
+    echo 'out-of-grant worker started'
+    exit 1
+fi
+grep -F 'privilege escalation refused' refused || { cat refused; exit 1; }
+"#,
+        "managed start checked",
+    );
+    let worker = desk.registry().get(&agent_id("w1")).unwrap().unwrap();
+    assert_eq!(worker.dir, repo.join("wt"));
+    assert!(desk.registry().get(&agent_id("w2")).unwrap().is_none());
+    desk.probe("chief", &desk.work, "atm stop w1", "managed stop checked");
+    assert!(desk.registry().get(&agent_id("w1")).unwrap().is_none());
+    assert!(Held::open(worker.launcher).unwrap().is_none());
+}
+
+#[test]
+fn offline_agent_cannot_reach_loopback_tcp_but_can_message() {
+    let desk = Desk::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(
+        desk.work.join("offline.toml"),
+        "harness = 'pi'\n[sandbox]\noffline = true\n",
+    )
+    .unwrap();
+    desk.start("online", &["--harness", "pi"]);
+    desk.start("offline", &["-f", "offline.toml"]);
+
+    let connect = |offline| {
+        format!(
+            r#"
+python3 - <<'PY'
+import errno, socket
+try:
+    with socket.create_connection(('127.0.0.1', {port}), timeout=2):
+        if {offline}:
+            raise AssertionError('offline box reached host TCP listener')
+except OSError as exc:
+    if not {offline} or exc.errno not in (errno.ECONNREFUSED, errno.ENETUNREACH):
+        raise
+PY
+"#,
+            offline = if offline { "True" } else { "False" }
+        )
+    };
+    desk.probe(
+        "online",
+        &desk.work,
+        &connect(false),
+        "host listener reached",
+    );
+    listener.set_nonblocking(true).unwrap();
+    listener
+        .accept()
+        .expect("online control should reach the host listener");
+    desk.probe(
+        "offline",
+        &desk.work,
+        &connect(true),
+        "offline but answering",
+    );
+}

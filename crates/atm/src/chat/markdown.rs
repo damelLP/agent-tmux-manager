@@ -1,0 +1,1024 @@
+//! A line-oriented Markdown subset for chat. Emphasis doesn't cross a newline. A table is drawn in columns. Web
+//! links are blue and underlined, and come back with their place in the rows; code is never a link.
+
+use super::app::{BLUE, BOLD, DIM};
+use super::copy::Join;
+use super::links::{self, Link};
+use super::text::{clean, width, wrap, wrap_body};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use std::collections::HashMap;
+
+mod web;
+pub(crate) use web::html;
+
+const ITALIC: Style = Style::new().add_modifier(Modifier::ITALIC);
+const CODE: Style = Style::new().fg(Color::Cyan);
+/// Blue and underlined, all of it: code in a link's text takes the link's colour.
+const LINK: Style = BLUE.add_modifier(Modifier::UNDERLINED);
+
+/// A character as shown: its style, and which of the message's links it is part of.
+type Shown = (char, Style, Option<usize>);
+/// A stretch of a link in a line's wrapped rows: row, column, columns, and which of the message's links.
+type Stretch = (usize, usize, usize, usize);
+
+enum Block<'a> {
+    Text(&'a str, Style),
+    Quote(&'a str),
+    Code(&'a str),
+    Rule,
+    /// A table's lines as typed: its header, its line of dashes, then its rows.
+    Table(Vec<&'a str>),
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+/// Classifies lines and leaves out the fences. A fence closes only with the same marker and at least as many marks.
+/// A table is a line with a `|`, a line of dashes with as many cells, and the lines with a `|` that follow.
+fn blocks(body: &str) -> Vec<Block<'_>> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut out = Vec::new();
+    let mut fence = None;
+    let mut at = 0;
+    while let Some(&line) = lines.get(at) {
+        at += 1;
+        let text = line.trim_start_matches(' ');
+        let marker = text
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|c| matches!(c, b'`' | b'~'));
+        let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
+        if let Some((open, count)) = fence {
+            if marker == Some(open) && marks >= count && text[marks..].trim().is_empty() {
+                fence = None;
+            } else {
+                out.push(Block::Code(line));
+            }
+            continue;
+        }
+        if marks >= 3 && (marker != Some(b'`') || !text[marks..].contains('`')) {
+            fence = marker.map(|c| (c, marks));
+            continue;
+        }
+        let dashes = lines.get(at).and_then(|next| aligns(next));
+        if line.contains('|') && dashes.is_some_and(|d| d.len() == cells(line).len()) {
+            let rows = lines[at + 1..].iter().take_while(|row| row.contains('|'));
+            let end = at + 1 + rows.count();
+            out.push(Block::Table(lines[at - 1..end].to_vec()));
+            at = end;
+            continue;
+        }
+        if is_rule(text) {
+            out.push(Block::Rule);
+            continue;
+        }
+        let hashes = text.bytes().take_while(|c| *c == b'#').count();
+        out.push(
+            if (1..=6).contains(&hashes) && text[hashes..].starts_with(' ') {
+                Block::Text(text[hashes..].trim_start_matches(' '), BOLD)
+            } else if let Some(quote) = text.strip_prefix('>') {
+                Block::Quote(quote.strip_prefix(' ').unwrap_or(quote))
+            } else {
+                Block::Text(line, Style::new())
+            },
+        );
+    }
+    out
+}
+
+/// A table line's cells: split at each `|` (`\|` is a `|` inside a cell), less the pipes at its two ends.
+fn cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let mut cells = vec![String::new()];
+    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
+    while let Some(c) = chars.next() {
+        let cell = cells.last_mut().expect("never empty");
+        match c {
+            '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
+            '|' => cells.push(String::new()),
+            c => cell.push(c),
+        }
+    }
+    // After the closing pipe there is no cell.
+    if cells.len() > 1 && cells.last().is_some_and(|last| last.trim().is_empty()) {
+        cells.pop();
+    }
+    cells.iter().map(|cell| cell.trim().to_owned()).collect()
+}
+
+/// How a table's line of dashes aligns each column, if `line` is one: every cell is dashes, with a colon at an
+/// end to align that way.
+fn aligns(line: &str) -> Option<Vec<Align>> {
+    if !line.contains('-') {
+        return None;
+    }
+    cells(line)
+        .iter()
+        .map(|cell| {
+            let dashes = cell.trim_matches(':');
+            let align = match (cell.starts_with(':'), cell.ends_with(':')) {
+                (true, true) => Align::Centre,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            };
+            (!dashes.is_empty() && dashes.chars().all(|c| c == '-')).then_some(align)
+        })
+        .collect()
+}
+
+/// A table in at most `max` columns: its columns lined up two spaces apart, the header bold over a rule, and
+/// cells wrapped when it is too wide (the widest columns give way first). Also each stretch of a link in it.
+/// `None` when `max` has no room for a column each: the table then stays as typed.
+fn table(
+    lines: &[&str],
+    max: usize,
+    targets: &mut Vec<String>,
+) -> Option<(Vec<Vec<Span<'static>>>, Vec<Stretch>)> {
+    const GAP: usize = 2;
+    let aligns = aligns(lines.get(1)?)?;
+    let columns = aligns.len();
+    let room = max
+        .checked_sub(GAP * (columns - 1))
+        .filter(|room| *room >= columns)?;
+    // Each row's cells as styled characters: a row short of cells has empty ones, and cells beyond the header's
+    // are left out.
+    let rows: Vec<Vec<Vec<Shown>>> = std::iter::once(&lines[0])
+        .chain(&lines[2..])
+        .enumerate()
+        .map(|(row, line)| {
+            let base = if row == 0 { BOLD } else { Style::new() };
+            let mut cells = cells(line);
+            cells.resize(columns, String::new());
+            cells
+                .iter()
+                .map(|cell| styled(cell, base, targets))
+                .collect()
+        })
+        .collect();
+    let mut widths: Vec<usize> = (0..columns)
+        .map(|c| rows.iter().map(|row| width(&plain(&row[c]))).max())
+        .map(|widest| widest.unwrap_or(0).max(1))
+        .collect();
+    let mut cap = widths.iter().copied().max().unwrap_or(1);
+    while widths.iter().map(|w| (*w).min(cap)).sum::<usize>() > room {
+        cap -= 1;
+    }
+    widths.iter_mut().for_each(|w| *w = (*w).min(cap));
+    // Where each column starts.
+    let starts: Vec<usize> = (0..columns)
+        .map(|c| widths[..c].iter().sum::<usize>() + GAP * c)
+        .collect();
+    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut parts = Vec::new();
+    for (n, row) in rows.iter().enumerate() {
+        let wrapped: Vec<_> = (0..columns)
+            .map(|c| restyle(wrap(&plain(&row[c]), widths[c]), &row[c]))
+            .collect();
+        let first = out.len();
+        let height = wrapped
+            .iter()
+            .map(|(cell, _)| cell.len())
+            .max()
+            .unwrap_or(1);
+        // The columns to the left of a cell's text in its row `k`: what its alignment leaves there.
+        let indent = |c: usize, k: usize| {
+            let cell: &[Span] = wrapped[c].0.get(k).map_or(&[], Vec::as_slice);
+            let spare = widths[c] - cell.iter().map(|span| width(&span.content)).sum::<usize>();
+            match aligns[c] {
+                Align::Left => 0,
+                Align::Centre => spare / 2,
+                Align::Right => spare,
+            }
+        };
+        for k in 0..height {
+            let mut line = Vec::new();
+            let mut used = 0;
+            for (c, (cell, _)) in wrapped.iter().enumerate() {
+                let Some(spans) = cell.get(k).filter(|spans| !spans.is_empty()) else {
+                    continue;
+                };
+                // Spaces up to where this cell's text starts; a row's last cell is not padded.
+                let from = starts[c] + indent(c, k);
+                line.push(Span::raw(" ".repeat(from - used)));
+                line.extend(spans.iter().cloned());
+                used = from + spans.iter().map(|span| width(&span.content)).sum::<usize>();
+            }
+            out.push(line);
+        }
+        for (c, (_, links)) in wrapped.iter().enumerate() {
+            for &(k, col, width_, link) in links {
+                parts.push((first + k, starts[c] + indent(c, k) + col, width_, link));
+            }
+        }
+        if n == 0 {
+            let mut rule = Vec::new();
+            for (c, width_) in widths.iter().enumerate() {
+                if c > 0 {
+                    rule.push(Span::raw(" ".repeat(GAP)));
+                }
+                rule.push(Span::styled("─".repeat(*width_), DIM));
+            }
+            out.push(rule);
+        }
+    }
+    Some((out, parts))
+}
+
+/// `body` as wrapped rows of styled spans, and where its links are in them.
+#[cfg(test)]
+pub fn rows(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>) {
+    let (rows, links, _) = rows_cut(body, max);
+    (rows, links)
+}
+
+/// What of a row is text to copy: how many of its first columns are not (a quote's bar, the indent a wrap
+/// added), and how it joins the row above. `None` for a row with no text of the message's (a rule).
+pub type Kept = Option<(usize, Join)>;
+
+/// `rows`, and for each row what of it is text to copy.
+pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, Vec<Kept>) {
+    if max == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut targets = Vec::new();
+    let mut links = Vec::new();
+    let cleaned = clean(body);
+    // A table with no room for its columns is shown as typed, line by line.
+    let mut blocks = std::collections::VecDeque::from(blocks(&cleaned));
+    while let Some(block) = blocks.pop_front() {
+        let (text, base, prefix) = match block {
+            Block::Rule => {
+                out.push(vec![Span::styled("─".repeat(max), DIM)]);
+                kept.push(None);
+                continue;
+            }
+            Block::Code(line) => {
+                // A line of code too long for the pane is broken anywhere: copied, it is one line again.
+                for (n, row) in chunks(line, max).into_iter().enumerate() {
+                    out.push(vec![Span::styled(row, CODE)]);
+                    kept.push(Some((0, if n == 0 { Join::Line } else { Join::Tight })));
+                }
+                continue;
+            }
+            Block::Table(lines) => {
+                match table(&lines, max, &mut targets) {
+                    Some((rows, parts)) => {
+                        links.extend(parts.into_iter().map(|(row, col, width_, link)| Link {
+                            row: out.len() + row,
+                            col,
+                            width: width_,
+                            target: targets[link].clone(),
+                        }));
+                        // A table is copied as it is drawn, less the rule under its header.
+                        for row in rows {
+                            let rule = row
+                                .iter()
+                                .all(|span| span.content.chars().all(|c| c == '─' || c == ' '));
+                            kept.push((!rule).then_some((0, Join::Line)));
+                            out.push(row);
+                        }
+                    }
+                    None => {
+                        for line in lines.into_iter().rev() {
+                            blocks.push_front(Block::Text(line, Style::new()));
+                        }
+                    }
+                }
+                continue;
+            }
+            Block::Quote(text) => (text, ITALIC, if max >= 4 { "│ " } else { "" }),
+            Block::Text(text, style) => (text, style, ""),
+        };
+        let chars = styled(text, base, &mut targets);
+        let wrapped = wrap_body(&plain(&chars), max - width(prefix));
+        kept.extend(
+            joins(&wrapped, &chars)
+                .into_iter()
+                .map(|(skip, join)| Some((width(prefix) + skip, join))),
+        );
+        let (rows, parts) = restyle(wrapped, &chars);
+        links.extend(parts.into_iter().map(|(row, col, width_, link)| Link {
+            row: out.len() + row,
+            col: width(prefix) + col,
+            width: width_,
+            target: targets[link].clone(),
+        }));
+        for mut row in rows {
+            if !prefix.is_empty() {
+                row.insert(0, Span::styled(prefix, DIM));
+            }
+            out.push(row);
+        }
+    }
+    (out, links, kept)
+}
+
+/// For each of a line's wrapped `rows`: the columns of indent the wrap put before it, and how it joins the row
+/// above. A row after the first continues the line: at a space the wrap dropped, or inside a word.
+fn joins(rows: &[String], chars: &[Shown]) -> Vec<(usize, Join)> {
+    let mut at = 0;
+    rows.iter()
+        .enumerate()
+        .map(|(n, row)| {
+            let text = row.trim_start_matches(' ');
+            let mut spaces = 0;
+            let mut first = true;
+            for c in text.chars().filter(|c| *c != ' ') {
+                // As `restyle` reads them: the rows' characters are the line's in order, less dropped spaces.
+                while chars.get(at).is_some_and(|(next, ..)| *next == ' ') {
+                    at += 1;
+                    spaces += usize::from(first);
+                }
+                first = false;
+                if chars.get(at).is_some_and(|(next, ..)| *next == c) {
+                    at += 1;
+                }
+            }
+            match n {
+                0 => (0, Join::Line),
+                _ if spaces > 0 => (row.len() - text.len(), Join::Space),
+                _ => (row.len() - text.len(), Join::Tight),
+            }
+        })
+        .collect()
+}
+
+/// The first nonempty rendered line, without decoration, for one-line reply previews.
+pub fn preview(body: &str) -> String {
+    blocks(&clean(body))
+        .into_iter()
+        .find_map(|line| {
+            let text = match line {
+                Block::Text(text, _) | Block::Quote(text) => {
+                    plain(&styled(text, Style::new(), &mut Vec::new()))
+                }
+                Block::Code(text) => text.to_owned(),
+                Block::Rule => return None,
+                // A table by its header.
+                Block::Table(lines) => plain(&styled(
+                    &cells(lines[0]).join(" "),
+                    Style::new(),
+                    &mut Vec::new(),
+                )),
+            };
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// A line of three or more `-`, `*` or `_` and nothing else.
+fn is_rule(text: &str) -> bool {
+    let text = text.trim_end();
+    let mut chars = text.chars().filter(|c| *c != ' ');
+    match chars.next() {
+        Some(first @ ('-' | '*' | '_')) => {
+            text.chars().filter(|c| *c == first).count() >= 3 && chars.all(|c| c == first)
+        }
+        _ => false,
+    }
+}
+
+/// `text` in rows of at most `max` columns, broken wherever a row ends.
+fn chunks(text: &str, max: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let w = width(c.encode_utf8(&mut [0; 4]));
+        if used + w > max && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("never empty").push(c);
+        used += w;
+    }
+    rows
+}
+
+fn plain(chars: &[Shown]) -> String {
+    chars.iter().map(|(c, ..)| *c).collect()
+}
+
+/// One inline token. `text` points at its visible contents (without escapes or code ticks).
+struct Token<'a> {
+    text: &'a [char],
+    style: Style,
+    /// Nearest possible closing emphasis token, if this run can open one.
+    close: Option<usize>,
+    /// The link it is part of, as a place in the message's targets.
+    link: Option<usize>,
+}
+
+/// Parse escapes, literal code and links first, then pair emphasis runs. Indexing the closers avoids repeatedly
+/// scanning the same line when many unmatched marks appear in a message. Each link's target is added to `targets`.
+fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
+    // Most lines have no inline syntax.
+    if !text.contains(['\\', '`', '*', '_']) && !text.contains("http") {
+        return text.chars().map(|c| (c, base, None)).collect();
+    }
+    let chars: Vec<_> = text.chars().collect();
+    let found = if text.contains("http") {
+        links::find(&chars)
+    } else {
+        HashMap::new()
+    };
+    let mut ticks = HashMap::new();
+    if text.contains('`') {
+        // The next run of the same length can close inline code. Backslashes inside code are literal.
+        let mut next = HashMap::new();
+        let mut end = chars.len();
+        while end > 0 {
+            if chars[end - 1] == '`' {
+                let count = chars[..end].iter().rev().take_while(|c| **c == '`').count();
+                if let Some(close) = next.insert(count, end - count) {
+                    ticks.insert(end - count, close);
+                }
+                end -= count;
+            } else {
+                end -= 1;
+            }
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut emphasis = Vec::new();
+    let mut at = 0;
+    // The markdown link whose text is being read: its target's place, where its text ends, where the line goes on.
+    let mut inside: Option<(usize, usize, usize)> = None;
+    while let Some(&c) = chars.get(at) {
+        match inside {
+            Some((_, end, next)) if at >= end => {
+                (at, inside) = (next, None);
+                continue;
+            }
+            None => {
+                // Code comes first: a link that starts inside it is never reached.
+                if let Some(link) = found.get(&at) {
+                    targets.push(link.target.clone());
+                    let link_at = targets.len() - 1;
+                    if link.literal {
+                        tokens.push(Token {
+                            text: &chars[link.shown.clone()],
+                            style: Style::new(),
+                            close: None,
+                            link: Some(link_at),
+                        });
+                        at = link.next;
+                    } else {
+                        inside = Some((link_at, link.shown.end, link.next));
+                        at = link.shown.start;
+                    }
+                    continue;
+                }
+            }
+            Some(_) => {}
+        }
+        // A run of marks or a code span ends with the link's text.
+        let limit = inside.map_or(chars.len(), |(_, end, _)| end);
+        let (start, end, next, style) = match c {
+            '\\' if chars
+                .get(at + 1)
+                .is_some_and(|c| matches!(c, '\\' | '`' | '*' | '_' | '#' | '>' | '-' | '~')) =>
+            {
+                (at + 1, at + 2, at + 2, Style::new())
+            }
+            '`' | '*' | '_' => {
+                let len = chars[at..limit].iter().take_while(|n| **n == c).count();
+                if let Some(&close) = ticks.get(&at).filter(|close| **close + len <= limit) {
+                    (at + len, close, close + len, CODE)
+                } else {
+                    if matches!(c, '*' | '_') && len <= 3 {
+                        let before = at.checked_sub(1).map(|i| chars[i]);
+                        let after = chars.get(at + len).copied();
+                        let opens = after.is_some_and(|c| !c.is_whitespace())
+                            && (c == '*' || !before.is_some_and(char::is_alphanumeric));
+                        let closes = before.is_some_and(|c| !c.is_whitespace())
+                            && (c == '*' || !after.is_some_and(char::is_alphanumeric));
+                        let kind = len - 1 + if c == '_' { 3 } else { 0 };
+                        emphasis.push((tokens.len(), kind, opens, closes));
+                    }
+                    (at, at + len, at + len, Style::new())
+                }
+            }
+            _ => (at, at + 1, at + 1, Style::new()),
+        };
+        tokens.push(Token {
+            text: &chars[start..end],
+            style,
+            close: None,
+            link: inside.map(|(link, ..)| link),
+        });
+        at = next;
+    }
+    let mut nearest = [None; 6];
+    for (i, kind, opens, closes) in emphasis.into_iter().rev() {
+        if opens {
+            tokens[i].close = nearest[kind].filter(|&j| j > i + 1);
+        }
+        if closes {
+            nearest[kind] = Some(i);
+        }
+    }
+    let mut out = Vec::new();
+    let mut scopes = Vec::new();
+    let mut style = base;
+    for (i, token) in tokens.into_iter().enumerate() {
+        if scopes.last().is_some_and(|&(end, _)| i == end) {
+            let (_, enclosing) = scopes.pop().expect("closing delimiter has an opener");
+            style = enclosing;
+        } else if let Some(end) = token
+            .close
+            .filter(|&end| scopes.last().is_none_or(|&(outer, _)| end < outer))
+        {
+            scopes.push((end, style));
+            if token.text.len() >= 2 {
+                style = style.patch(BOLD);
+            }
+            if token.text.len() != 2 {
+                style = style.patch(ITALIC);
+            }
+        } else {
+            let style = style.patch(token.style);
+            let style = if token.link.is_some() {
+                style.patch(LINK)
+            } else {
+                style
+            };
+            out.extend(token.text.iter().map(|&ch| (ch, style, token.link)));
+        }
+    }
+    out
+}
+
+/// The wrapped `rows` of a line with each character's style put back, and each stretch of a link in them.
+/// Wrapping only drops spaces and adds indents, so the rows' characters are the line's in order.
+fn restyle(rows: Vec<String>, chars: &[Shown]) -> (Vec<Vec<Span<'static>>>, Vec<Stretch>) {
+    let mut at = 0;
+    let mut parts = Vec::new();
+    let rows = rows
+        .into_iter()
+        .enumerate()
+        .map(|(n, row)| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut text = String::new();
+            let mut text_style = Style::new();
+            let mut indent = true;
+            let mut col = 0;
+            // The link being crossed, and the column it began at in this row.
+            let mut crossing: Option<(usize, usize)> = None;
+            for c in row.chars() {
+                if c != ' ' {
+                    indent = false;
+                    // Past the spaces the wrap dropped, and the line's own indent.
+                    while chars.get(at).is_some_and(|(next, ..)| *next == ' ') {
+                        at += 1;
+                    }
+                }
+                let (style, link) = match chars.get(at) {
+                    Some((next, style, link)) if *next == c && !indent => {
+                        at += 1;
+                        (*style, *link)
+                    }
+                    // The row's indent: the line's own, or one the wrap added.
+                    _ => (Style::new(), None),
+                };
+                if style != text_style && !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), text_style));
+                }
+                text_style = style;
+                text.push(c);
+                if link != crossing.map(|(link, _)| link) {
+                    if let Some((link, from)) = crossing {
+                        parts.push((n, from, col - from, link));
+                    }
+                    crossing = link.map(|link| (link, col));
+                }
+                col += width(c.encode_utf8(&mut [0; 4]));
+            }
+            if !text.is_empty() {
+                spans.push(Span::styled(text, text_style));
+            }
+            if let Some((link, from)) = crossing {
+                parts.push((n, from, col - from, link));
+            }
+            spans
+        })
+        .collect();
+    (rows, parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows as text, with `[u]`, `[b]`, `[i]`, `[c]`, `[d]` before each span that is a link, bold, italic, code or
+    /// dim.
+    fn shown(body: &str, max: usize) -> Vec<String> {
+        rows(body, max)
+            .0
+            .into_iter()
+            .map(|row| {
+                row.iter()
+                    .map(|span| {
+                        let s = span.style;
+                        let mut tag = String::new();
+                        if s.add_modifier.contains(Modifier::UNDERLINED) {
+                            tag.push('u');
+                        }
+                        if s.add_modifier.contains(Modifier::BOLD) {
+                            tag.push('b');
+                        }
+                        if s.add_modifier.contains(Modifier::ITALIC) {
+                            tag.push('i');
+                        }
+                        if s.fg == Some(Color::Cyan) {
+                            tag.push('c');
+                        }
+                        if s.fg == DIM.fg {
+                            tag.push('d');
+                        }
+                        match tag.as_str() {
+                            "" => span.content.to_string(),
+                            tag => format!("[{tag}]{}[/]", span.content),
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marks_become_styles_and_are_left_out() {
+        assert_eq!(
+            shown(
+                "### Two checks\nthe **bold** and *slanted* and `code` words",
+                60
+            ),
+            [
+                "[b]Two checks[/]",
+                "the [b]bold[/] and [i]slanted[/] and [c]code[/] words"
+            ]
+        );
+        assert_eq!(
+            shown("***both*** and __bold__ and _slanted_", 60),
+            ["[bi]both[/] and [b]bold[/] and [i]slanted[/]"]
+        );
+        // Bold with code and italics inside it.
+        assert_eq!(
+            shown("**`claude`**: bare *(and future `codex`)*", 60),
+            ["[bc]claude[/]: bare [i](and future [/][ic]codex[/][i])[/]"]
+        );
+    }
+
+    /// Rows as plain text.
+    fn plain_rows(body: &str, max: usize) -> Vec<String> {
+        rows(body, max)
+            .0
+            .iter()
+            .map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+            .collect()
+    }
+
+    const MONITORS: &str = "\
+| | Your Samsung | Dell 32 Plus |
+|---|---|---|
+| Size | 31.5\", 4K | 31.5\", 4K |
+| Refresh rate | 60Hz | **120Hz** |
+| Ports | HDMI | 2× HDMI 2.1, DisplayPort 1.2 |";
+
+    #[test]
+    fn a_table_is_drawn_in_columns_with_a_bold_header_over_a_rule() {
+        assert_eq!(
+            plain_rows(MONITORS, 80),
+            [
+                "              Your Samsung  Dell 32 Plus",
+                "────────────  ────────────  ────────────────────────────",
+                "Size          31.5\", 4K     31.5\", 4K",
+                "Refresh rate  60Hz          120Hz",
+                "Ports         HDMI          2× HDMI 2.1, DisplayPort 1.2",
+            ]
+        );
+        let styled = shown(MONITORS, 80);
+        assert_eq!(
+            styled[0],
+            "              [b]Your Samsung[/]  [b]Dell 32 Plus[/]"
+        );
+        assert!(styled[1].starts_with("[d]────────────[/]  [d]─"));
+        assert_eq!(styled[3], "Refresh rate  60Hz          [b]120Hz[/]");
+        // Text around it is as before, and so is a line with pipes that is no table.
+        assert_eq!(
+            plain_rows("before\n\na | b\n-|-\n1 | 2\nafter\n\nx | y | z", 40),
+            [
+                "before",
+                "",
+                "a  b",
+                "─  ─",
+                "1  2",
+                "after",
+                "",
+                "x | y | z"
+            ]
+        );
+        // The line of dashes must have a cell for each of the header's.
+        assert_eq!(
+            plain_rows("a | b\n---\nc | d", 40),
+            ["a | b", "─".repeat(40).as_str(), "c | d"]
+        );
+        // Inside a code fence a table is code.
+        assert_eq!(
+            shown("```\na | b\n-|-\n```", 40),
+            ["[c]a | b[/]", "[c]-|-[/]"]
+        );
+    }
+
+    #[test]
+    fn a_table_too_wide_wraps_in_its_widest_columns_first() {
+        let rows = plain_rows(MONITORS, 40);
+        assert_eq!(
+            rows,
+            [
+                "              Your Samsung  Dell 32 Plus",
+                "────────────  ────────────  ────────────",
+                "Size          31.5\", 4K     31.5\", 4K",
+                "Refresh rate  60Hz          120Hz",
+                "Ports         HDMI          2× HDMI 2.1,",
+                "                            DisplayPort",
+                "                            1.2",
+            ]
+        );
+        for max in [1, 5, 8, 12, 20, 33, 40, 200] {
+            for row in plain_rows(MONITORS, max) {
+                assert!(width(&row) <= max, "{max}: '{row}'");
+            }
+        }
+        // No room for a column each: as typed, wrapped like any text.
+        assert_eq!(plain_rows("a|b|c|d\n-|-|-|-\n1|2|3|4", 9)[0], "a|b|c|d");
+    }
+
+    #[test]
+    fn a_table_aligns_pads_and_keeps_its_links() {
+        assert_eq!(
+            plain_rows(
+                "| n | name | note |\n|--:|:-:|:--|\n| 1 | ab | x |\n| 100 | abcdef |",
+                40
+            ),
+            [
+                "  n   name   note",
+                "───  ──────  ────",
+                "  1    ab    x",
+                "100  abcdef"
+            ],
+            "right, centre, left; a row short of cells has empty ones"
+        );
+        assert_eq!(
+            plain_rows(r"| a \| b | c |", 40)[0],
+            r"| a \| b | c |",
+            "one line is no table"
+        );
+        assert_eq!(
+            plain_rows("| a \\| b | c |\n|---|---|\n| 1 | 2 | 3 |", 40),
+            ["a | b  c", "─────  ─", "1      2"],
+            "an escaped pipe is a pipe in its cell; cells beyond the header's are left out"
+        );
+        let (rows, links) = rows(
+            "| site | what |\n|---|---|\n| [docs](https://example.com/docs) | read |",
+            40,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            (
+                links[0].row,
+                links[0].col,
+                links[0].width,
+                links[0].target.as_str()
+            ),
+            (2, 0, 4, "https://example.com/docs")
+        );
+        let (_, links) = super::rows(
+            "| what | site |\n|---|--:|\n| read | https://example.com/a |",
+            40,
+        );
+        assert_eq!((links[0].row, links[0].col, links[0].width), (2, 6, 21));
+        assert_eq!(preview("| **a** | b |\n|---|---|\n| 1 | 2 |"), "a b");
+    }
+
+    #[test]
+    fn what_is_not_a_mark_stays() {
+        for same in [
+            "a snake_case_name and 2 * 3 * 4",
+            "* a bullet with a star",
+            "an open *star and an open `tick",
+            "files *.rs and *.toml",
+            "a | table | row",
+        ] {
+            assert_eq!(shown(same, 60), [same]);
+        }
+        assert_eq!(
+            shown(r"a \*star\* and a \`tick\`", 60),
+            ["a *star* and a `tick`"]
+        );
+        // Marks inside code are code.
+        assert_eq!(shown("`a **b** _c_`", 60), ["[c]a **b** _c_[/]"]);
+    }
+
+    #[test]
+    fn lists_hang_and_keep_their_styles_over_a_break() {
+        assert_eq!(
+            shown(
+                "- **Typed items:** `SendParams` carry content\n  - nested *one*",
+                22
+            ),
+            [
+                "- [b]Typed items:[/]",
+                "  [c]SendParams[/] carry",
+                "  content",
+                "  - nested [i]one[/]"
+            ]
+        );
+        assert_eq!(
+            shown("1. **one two three four five**", 12),
+            ["1. [b]one two[/]", "   [b]three[/]", "   [b]four five[/]"]
+        );
+    }
+
+    #[test]
+    fn inline_and_fenced_code_use_cyan_without_changing_the_background() {
+        for (source, expected) in [
+            ("Use `inline` here", "inline"),
+            ("```sh\n    block\n```", "    block"),
+        ] {
+            let drawn = rows(source, 60).0;
+            let code = drawn
+                .iter()
+                .flatten()
+                .find(|span| span.content == expected)
+                .unwrap();
+            assert_eq!(code.style.fg, Some(Color::Cyan));
+            assert_eq!(code.style.bg, None);
+            assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
+        }
+    }
+
+    #[test]
+    fn code_blocks_quotes_and_rules() {
+        assert_eq!(
+            shown(
+                "before\n```rust\nlet x = **1**;\n    indented\n```\nafter",
+                60
+            ),
+            [
+                "before",
+                "[c]let x = **1**;[/]",
+                "[c]    indented[/]",
+                "after"
+            ]
+        );
+        // A long line of code breaks where the row ends.
+        assert_eq!(
+            shown("```\nabcdefghij\n```", 4),
+            ["[c]abcd[/]", "[c]efgh[/]", "[c]ij[/]"]
+        );
+        assert_eq!(shown("> said *before*", 60), ["[d]│ [/][i]said before[/]"]);
+        assert_eq!(shown("---", 5), ["[d]─────[/]"]);
+        assert_eq!(shown("a\n\nb", 10), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn a_quoted_line_has_no_marks() {
+        assert_eq!(
+            preview("\n### Two **quick** checks\nnot this"),
+            "Two quick checks"
+        );
+        assert_eq!(preview("  > plain `code`"), "plain code");
+        assert_eq!(preview("```sh\necho **literal**\n```"), "echo **literal**");
+    }
+
+    #[test]
+    fn no_row_is_wider_than_asked() {
+        let body = "### A heading that is long enough to wrap twice over\n- **bold** `code` *it* and more words\n\
+                    > a quoted line that is long\n```\nsome code that is long\n```\n日本語の文章です";
+        for max in 1..40 {
+            for row in rows(body, max).0 {
+                let text: String = row.iter().map(|s| s.content.as_ref()).collect();
+                assert!(width(&text) <= max.max(2), "{max}: {text}");
+            }
+        }
+    }
+
+    /// The text under each link of `body` at `max` columns, with its row and target.
+    fn linked(body: &str, max: usize) -> Vec<(usize, String, String)> {
+        let (rows, links) = rows(body, max);
+        links
+            .into_iter()
+            .map(|link| {
+                let row: String = rows[link.row].iter().map(|s| s.content.as_ref()).collect();
+                let mut col = 0;
+                let mut under = String::new();
+                for c in row.chars() {
+                    if (link.col..link.col + link.width).contains(&col) {
+                        under.push(c);
+                    }
+                    col += width(c.encode_utf8(&mut [0; 4]));
+                }
+                (link.row, under, link.target)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn links_are_underlined_and_say_where_they_are() {
+        let body = "The plan is in [the pull request](https://example.com/pull/12). See also\n\
+                    > https://example.com/numbers for the *numbers*.";
+        assert_eq!(
+            shown(body, 60),
+            [
+                "The plan is in [u]the pull request[/]. See also",
+                "[d]│ [/][ui]https://example.com/numbers[/][i] for the numbers.[/]"
+            ]
+        );
+        // A link has a colour of its own, apart from code's.
+        let (drawn, _) = rows("a [link](https://example.com) and `code`", 60);
+        let colour = |text: &str| {
+            let span = drawn[0].iter().find(|span| span.content == text).unwrap();
+            span.style.fg
+        };
+        assert_eq!(colour("link"), BLUE.fg);
+        assert_eq!(colour("code"), CODE.fg);
+        assert_ne!(BLUE.fg, CODE.fg);
+        assert_eq!(
+            linked(body, 60),
+            [
+                (
+                    0,
+                    "the pull request".into(),
+                    "https://example.com/pull/12".into()
+                ),
+                (
+                    1,
+                    "https://example.com/numbers".into(),
+                    "https://example.com/numbers".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_link_is_one_link_on_each_of_its_rows() {
+        let address = "https://example.com/a-long-path/that-wraps";
+        assert_eq!(
+            linked(&format!("- see {address} now"), 22),
+            [
+                (1, "https://example.com/".into(), address.into()),
+                (2, "a-long-path/that-wra".into(), address.into()),
+                (3, "ps".into(), address.into()),
+            ]
+        );
+        // A markdown link's text breaks at its spaces; the space it breaks at is in neither part.
+        let target = "https://example.com/pull/12";
+        assert_eq!(
+            linked(&format!("[the pull request]({target})"), 9),
+            [
+                (0, "the pull".into(), target.into()),
+                (1, "request".into(), target.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_in_an_address_are_its_own_and_code_is_never_a_link() {
+        // Without the link these stars and underscores would be read as emphasis and left out.
+        let address = "https://example.com/*a*/_b_/c";
+        assert_eq!(
+            shown(&format!("**at {address}**"), 60),
+            [format!("[b]at [/][ub]{address}[/]")]
+        );
+        assert_eq!(linked(address, 60), [(0, address.into(), address.into())]);
+        // A markdown link's text is read for marks.
+        assert_eq!(
+            shown(
+                "[the **plan** in `code`](https://example.com/p) and *more*",
+                60
+            ),
+            ["[u]the [/][ub]plan[/][u] in code[/] and [i]more[/]"]
+        );
+        assert_eq!(
+            shown("[a `tick](https://example.com) and `code`", 60),
+            ["[u]a `tick[/] and [c]code[/]"]
+        );
+        for code in [
+            "`https://example.com/a`",
+            "```\ncurl https://example.com/a\n```",
+            "`[a](https://example.com)`",
+        ] {
+            assert_eq!(linked(code, 60), [], "{code}");
+        }
+    }
+}

@@ -1,0 +1,485 @@
+//! Channel config, output and process identity. Only the daemon holding the state lock writes these files.
+
+use crate::{fs_atomic, procid::Held};
+use atm_core::{id::ValidId, paths::Paths, procid::ProcId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+pub(super) const STOP_GRACE: Duration = Duration::from_secs(10);
+const LOG_KEEP: usize = 1024 * 1024;
+const TAIL_BYTES: usize = 16 * 1024;
+const RECORD_SUFFIX: &str = ".pid.json";
+pub const CHILD_ARG: &str = "--channel-child";
+
+type Specs = BTreeMap<ValidId, Spec>;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Spec {
+    name: ValidId,
+    pub(super) command: PathBuf,
+    #[serde(default)]
+    pub(super) args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    #[serde(default)]
+    channel: Vec<Spec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyConfig {
+    #[serde(default)]
+    channel: Vec<Spec>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    boot: String,
+    process: ProcId,
+}
+
+pub(super) struct Files {
+    pub(super) paths: Paths,
+    home: PathBuf,
+}
+
+/// A session keeper, not the bridge executable itself. The keeper does not exit until its tree is gone.
+pub(super) struct Process {
+    child: Child,
+    held: Option<Held>,
+}
+
+impl Process {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(super) fn stop(&mut self) -> io::Result<()> {
+        if let Some(held) = &self.held {
+            return held.signal(libc::SIGTERM);
+        }
+        // A pidfd could not be opened, or the keeper was too short-lived to need one.
+        if self.child.try_wait()?.is_none() {
+            // SAFETY: only we reap this child (atmd sets SIGCHLD to SIG_DFL); its pid is still ours.
+            if unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Files {
+    pub(super) fn new(paths: Paths, home: PathBuf) -> Self {
+        Self { paths, home }
+    }
+
+    pub(super) fn legacy_config_path(&self) -> PathBuf {
+        self.paths.root.join("channels.toml")
+    }
+
+    pub(super) fn read_config(&self, config: &Path) -> io::Result<Specs> {
+        let legacy = self.legacy_config_path();
+        let mut specs = read_specs(config, false)?;
+        for (name, spec) in read_specs(&legacy, true)? {
+            if specs.insert(name.clone(), spec).is_some() {
+                return Err(io::Error::other(format!(
+                    "duplicate channel '{name}' in {} and {}",
+                    config.display(),
+                    legacy.display()
+                )));
+            }
+        }
+        Ok(specs)
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.paths.root.join("channels")
+    }
+
+    fn check_dir(&self, create: bool) -> io::Result<()> {
+        let dir = self.dir();
+        if create {
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(at(&dir, "expected a directory"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn log(&self, name: &ValidId) -> PathBuf {
+        self.dir().join(format!("{name}.log"))
+    }
+
+    fn log_open(&self, name: &ValidId, options: &mut OpenOptions) -> io::Result<File> {
+        let log = self.log(name);
+        let file = options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&log)?;
+        if !file.metadata()?.is_file() {
+            return Err(at(&log, "expected a regular file"));
+        }
+        Ok(file)
+    }
+
+    fn trim_log(&self, name: &ValidId) -> io::Result<()> {
+        let mut file = self.log_open(
+            name,
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        )?;
+        if file.metadata()?.len() > LOG_KEEP as u64 {
+            let kept = tail_bytes(&mut file, LOG_KEEP)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&kept)?;
+            file.set_len(kept.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn tail(&self, name: &ValidId, count: usize) -> io::Result<Vec<String>> {
+        self.check_dir(false)
+            .and_then(|()| {
+                let mut file = self.log_open(name, OpenOptions::new().read(true))?;
+                let bytes = tail_bytes(&mut file, TAIL_BYTES)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let mut lines: Vec<_> = text.lines().rev().take(count).map(str::to_owned).collect();
+                lines.reverse();
+                Ok(lines)
+            })
+            .or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    Ok(Vec::new())
+                } else {
+                    Err(e)
+                }
+            })
+    }
+
+    pub(super) fn report(&self, name: &ValidId, error: io::Error) {
+        let line = format!("atmd: channel {name}: {error}");
+        // Log it where show/list can explain why the channel is not running. If its log is the
+        // problem, report to the daemon's stderr instead.
+        if self
+            .check_dir(false)
+            .and_then(|()| {
+                let mut log = self.log_open(name, OpenOptions::new().append(true).create(true))?;
+                writeln!(log, "{line}")
+            })
+            .is_err()
+        {
+            eprintln!("{line}");
+        }
+    }
+
+    fn record(&self, name: &ValidId) -> PathBuf {
+        self.dir().join(format!("{name}{RECORD_SUFFIX}"))
+    }
+
+    pub(super) fn forget(&self, name: &ValidId) -> io::Result<()> {
+        let path = self.record(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(at(&path, e)),
+        }
+    }
+
+    fn previous(&self, name: &ValidId, boot: &str) -> io::Result<Option<Held>> {
+        let path = self.record(name);
+        let record: Record = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| at(&path, e))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(at(&path, e)),
+        };
+        if record.boot == boot {
+            Held::open(record.process)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Recover all records, even for channels removed from the config. Ask all keepers to stop
+    /// together; they do the TERM, grace and KILL of their trees. A record we cannot recover stays
+    /// in place and fences out new starts.
+    pub(super) fn recover(&self) -> io::Result<()> {
+        match self.check_dir(false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        let boot = boot_id()?;
+        let mut pending = Vec::new();
+        for entry in fs::read_dir(self.dir())? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(name) = file
+                .to_str()
+                .and_then(|n| n.strip_suffix(RECORD_SUFFIX))
+                .and_then(|n| n.parse::<ValidId>().ok())
+            else {
+                continue;
+            };
+            let result = match self.previous(&name, &boot) {
+                Ok(Some(held)) => {
+                    if let Err(e) = held.signal(libc::SIGTERM) {
+                        self.report(&name, e);
+                    }
+                    pending.push((name, held));
+                    continue;
+                }
+                Ok(None) => self.forget(&name),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                self.report(&name, e);
+            }
+        }
+        // Do not kill the keeper: it must remain alive until even the last adopted child is gone.
+        let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+        for (name, held) in pending {
+            let result = match held.exited(deadline.saturating_duration_since(Instant::now())) {
+                Ok(true) => self.forget(&name),
+                Ok(false) => Err(io::Error::other("previous channel tree has not stopped")),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                self.report(&name, e);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn(&self, spec: &Spec) -> io::Result<Process> {
+        let name = &spec.name;
+        self.check_dir(true)?;
+        let boot = boot_id()?;
+        if self.previous(name, &boot)?.is_some() {
+            return Err(io::Error::other(
+                "previous channel process is still running",
+            ));
+        }
+        self.trim_log(name)?;
+        let log = self.log_open(name, OpenOptions::new().append(true))?;
+        // The helper stays as the bridge's session keeper so it can drain children even after atmd dies.
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .arg(CHILD_ARG)
+            .arg(&spec.command)
+            .args(&spec.args)
+            .current_dir(&self.home)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        for (key, _) in std::env::vars_os() {
+            if key.as_bytes().starts_with(b"ATM_") {
+                command.env_remove(key);
+            }
+        }
+        // Preserve daemon selection, not the inherited string (a relative override would be
+        // wrong in the bridge's cwd). A daemon using HOME's default state sets no override.
+        if std::env::var_os("ATM_CORE_HOME").is_some_and(|root| !root.is_empty()) {
+            command.env("ATM_CORE_HOME", &self.paths.root);
+        }
+        if std::env::var_os("HOME").is_some_and(|home| Path::new(&home).is_relative()) {
+            command.env("HOME", &self.home);
+        }
+        let mut process = Process {
+            child: command.spawn()?,
+            held: None,
+        };
+        drop(command);
+        // If atmd dies between spawn and committing this record, recovery cannot find the keeper.
+        // Keep the window small by recording it immediately after spawn.
+        let saved = (|| {
+            process.held = Held::open_pid(process.child.id())?;
+            if let Some(held) = &process.held {
+                let record = Record {
+                    boot,
+                    process: held.id(),
+                };
+                fs_atomic::write_private(&self.record(name), &serde_json::to_vec(&record)?)?;
+            } else if process.child.try_wait()?.is_none() {
+                return Err(io::Error::other("cannot identify the channel keeper"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            // Drain the keeper's tree before allowing another attempt, even when the record failed.
+            let _ = process.stop();
+            let _ = process.child.wait();
+            return Err(error);
+        }
+        Ok(process)
+    }
+}
+
+fn read_specs(path: &Path, strict_top_level: bool) -> io::Result<Specs> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Specs::new()),
+        Err(e) => return Err(at(path, e)),
+    };
+    let parse_error = |e| at(path, e);
+    let channels = if strict_top_level {
+        toml::from_str::<LegacyConfig>(&contents)
+            .map_err(parse_error)?
+            .channel
+    } else {
+        toml::from_str::<Config>(&contents)
+            .map_err(parse_error)?
+            .channel
+    };
+    let mut specs = Specs::new();
+    for spec in channels {
+        let name = spec.name.clone();
+        if !spec.command.is_absolute() {
+            return Err(at(path, format!("{name}: command must be absolute")));
+        }
+        if spec.command.as_os_str().as_bytes().contains(&0)
+            || spec.args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(at(
+                path,
+                format!("{name}: command and args cannot contain NUL"),
+            ));
+        }
+        if specs.insert(name.clone(), spec).is_some() {
+            return Err(at(path, format!("duplicate channel '{name}'")));
+        }
+    }
+    Ok(specs)
+}
+
+fn at(path: &Path, message: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{}: {message}", path.display()))
+}
+
+fn boot_id() -> io::Result<String> {
+    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+        .trim()
+        .to_owned())
+}
+
+fn tail_bytes(file: &mut File, limit: usize) -> io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(limit as u64)))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELAY: &str = "[[channel]]\nname = 'relay'\ncommand = '/bin/sh'\nargs = ['-c', 'exit']\n";
+    const OTHER: &str = "[[channel]]\nname = 'other'\ncommand = '/bin/sh'\n";
+
+    fn load(config: Option<&str>, legacy: Option<&str>) -> io::Result<Specs> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, contents) in [("config.toml", config), ("channels.toml", legacy)] {
+            if let Some(contents) = contents {
+                fs::write(dir.path().join(name), contents).unwrap();
+            }
+        }
+        let paths = Paths::at(dir.path());
+        let config = paths.config();
+        Files::new(paths, dir.path().into()).read_config(&config)
+    }
+
+    #[test]
+    fn both_files_are_optional() {
+        assert!(load(None, None).unwrap().is_empty());
+        let shared = load(Some(RELAY), None).unwrap();
+        assert_eq!(shared.len(), 1);
+        let relay = &shared[&"relay".parse::<ValidId>().unwrap()];
+        assert_eq!(relay.command, Path::new("/bin/sh"));
+        assert_eq!(relay.args, ["-c", "exit"]);
+        assert_eq!(load(None, Some(RELAY)).unwrap(), shared);
+    }
+
+    #[test]
+    fn loads_channels_from_both_files() {
+        let channels = load(Some(RELAY), Some(OTHER)).unwrap();
+        let names: Vec<_> = channels.keys().map(ToString::to_string).collect();
+        assert_eq!(names, ["other", "relay"]);
+    }
+
+    #[test]
+    fn duplicate_channel_across_files_names_both() {
+        let error = load(Some(RELAY), Some(RELAY)).unwrap_err().to_string();
+        for part in [
+            "duplicate channel 'relay'",
+            "/config.toml",
+            "/channels.toml",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_shared_config_ignores_other_top_level_keys() {
+        let other_keys = "future = true\n[transcribe]\ncommand = 'example'\n[other]\nkey = 42\n";
+        assert!(load(Some(other_keys), None).unwrap().is_empty());
+        assert_eq!(
+            load(Some(&format!("{other_keys}{RELAY}")), None).unwrap(),
+            load(Some(RELAY), None).unwrap()
+        );
+        let error = load(None, Some(other_keys)).unwrap_err().to_string();
+        assert!(
+            error.contains("/channels.toml:") && error.contains("unknown field"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn invalid_entries_name_their_file() {
+        let cases = [
+            (format!("{RELAY}unknown = true\n"), "unknown field"),
+            (
+                RELAY.replace("/bin/sh", "relative"),
+                "command must be absolute",
+            ),
+            (
+                RELAY.replace("'/bin/sh'", r#""/bin/sh\u0000""#),
+                "cannot contain NUL",
+            ),
+            (
+                RELAY.replace("'exit'", r#""exit\u0000""#),
+                "cannot contain NUL",
+            ),
+            (format!("{RELAY}{RELAY}"), "duplicate channel 'relay'"),
+        ];
+        for (contents, reason) in &cases {
+            for (config, legacy, file) in [
+                (Some(contents.as_str()), None, "/config.toml:"),
+                (None, Some(contents.as_str()), "/channels.toml:"),
+            ] {
+                let error = load(config, legacy).unwrap_err().to_string();
+                assert!(error.contains(file) && error.contains(reason), "{error}");
+            }
+        }
+    }
+}

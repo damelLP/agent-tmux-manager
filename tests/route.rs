@@ -1,0 +1,764 @@
+//! send (with and without `reply_to`), quiet and waiting, through a real `atmd` and the scripted fake agent. The test is the person.
+
+mod support;
+use support::agent_id;
+
+use atm_cli::client::{self, CallError, Lines};
+use atm_core::address::Address;
+use atm_core::limits::MAX_BODY;
+use atm_core::message::Message;
+use atm_protocol::{code, Answer, Sent};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+use support::{sent_time, Atmd, Sandbox};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+/// One `atmd` on a temp state folder, with the scripted fake as `claude` and `pi`.
+struct Desk {
+    sb: Sandbox,
+    atmd: Option<Atmd>,
+}
+
+impl Desk {
+    fn new(env: &[(&str, &str)]) -> Desk {
+        let sb = Sandbox::scripted();
+        let atmd = Some(sb.atmd(env));
+        Desk { sb, atmd }
+    }
+
+    /// Kills `atmd` and starts it again on the same state folder. The agents keep running.
+    fn restart(&mut self) {
+        self.atmd = None;
+        self.atmd = Some(self.sb.atmd(&[]));
+    }
+
+    fn atm(&self, args: &[&str]) {
+        let output = self.sb.atm(args);
+        assert!(
+            output.status.success(),
+            "atm {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn start(&self, id: &str) {
+        self.atm(&["start", id, "--harness", "claude"]);
+    }
+
+    /// Sends without waiting.
+    fn post(&self, to: &str, body: &str) -> Sent {
+        let sent = self.sb.call("send", json!({"to": to, "body": body}));
+        let sent: Sent = serde_json::from_value(sent.unwrap()).unwrap();
+        assert!(!sent.waiting);
+        sent
+    }
+
+    /// Sends and keeps the connection, on which the answer comes.
+    fn open(&self, to: &str, body: &str, blocker: bool) -> (Sent, Lines) {
+        let params = json!({"to": to, "body": body, "blocker": blocker, "wait": true});
+        let mut lines = client::open(&self.sb.paths.socket(), "send", params, WAIT).unwrap();
+        let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+        assert!(sent.waiting);
+        (sent, lines)
+    }
+
+    /// Sends, waits, and returns the message and its answer.
+    fn ask(&self, to: &str, body: &str) -> (Sent, Message) {
+        let (sent, mut lines) = self.open(to, body, false);
+        (sent, answer(&mut lines))
+    }
+
+    fn refusal(&self, method: &str, params: Value) -> (String, String) {
+        match self.sb.call(method, params) {
+            Err(CallError::Daemon(error)) => (error.code, error.message),
+            other => panic!("expected a refusal of {method}, got {other:?}"),
+        }
+    }
+
+    /// Every stored message, read from the log as `atmd` left it.
+    fn stored(&self) -> Vec<Message> {
+        fs::read_to_string(self.sb.paths.log())
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn replies_to(&self, id: &atm_core::id::MessageId) -> Vec<Message> {
+        let mut all = self.stored();
+        all.retain(|m| m.reply_to.as_ref() == Some(id));
+        all
+    }
+
+    /// The one message `from` sent that is not a reply: what an agent's `atm send` stored.
+    fn sent_by(&self, from: &str) -> Message {
+        let from = Address::Agent(from.into());
+        let mut all = self.stored();
+        all.retain(|m| m.from == from && m.reply_to.is_none());
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.sb.log).unwrap_or_default()
+    }
+
+    /// The first line each agent was shown for each message it took.
+    fn got(&self) -> Vec<String> {
+        self.sb.logged("got")
+    }
+}
+
+/// The second line of a waiting send, which must carry a reply.
+fn answer(lines: &mut Lines) -> Message {
+    let answer: Answer = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    answer.reply.expect("an answer, not `no answer yet`")
+}
+
+/// The first line an agent is shown when a reply starts a turn.
+fn reply_line(reply: &Message, from: impl std::fmt::Display) -> String {
+    let atm = Path::new(env!("CARGO_BIN_EXE_atmd")).with_file_name("atm");
+    format!(
+        "[{} from {from}, {}, in reply to your {}. What you say at the end of this turn is sent to nobody; to \
+         tell someone, run: {} send NAME \"text\"]",
+        reply.id,
+        sent_time(reply.at),
+        reply.reply_to.unwrap(),
+        atm.display()
+    )
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The person running this test, as `id` names them.
+fn me() -> Address {
+    let id = Command::new("id").arg("-un").output().unwrap();
+    assert!(id.status.success());
+    Address::Person(String::from_utf8(id.stdout).unwrap().trim().to_owned())
+}
+
+fn agent(id: &str) -> Address {
+    Address::Agent(id.into())
+}
+
+#[test]
+fn send_stores_and_answers() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, reply) = desk.ask("a", "say hello");
+    assert_eq!((sent.id, sent.to.as_str()), ("m1".parse().unwrap(), "a"));
+    assert_eq!(reply.body, "hello");
+    assert_eq!(reply.reply_to, Some("m1".parse().unwrap()));
+
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].id, "m1".parse().unwrap());
+    assert_eq!((&stored[0].from, &stored[0].to), (&me(), &agent("a")));
+    assert_eq!(stored[0].body, "say hello");
+    assert!(!stored[0].blocker && !stored[0].notice && stored[0].reply_to.is_none());
+    assert_eq!(stored[1], reply);
+    assert_eq!((&reply.from, &reply.to), (&agent("a"), &me()));
+}
+
+#[test]
+fn send_refusals() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let bin = desk.sb.dir.path().join("bin");
+    let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
+    fs::copy(plain, bin.join("codex")).unwrap();
+    desk.atm(&["start", "c", "--harness", "codex"]);
+    // A record `atmd` has not been told about: what `atm start` leaves before it has finished.
+    support::launch_scripted(&desk.sb, "x", "claude");
+    let me = me().to_string();
+    let long = "x".repeat(MAX_BODY + 1);
+    let nobody = "@nobody-has-this-login";
+
+    for (to, body, code, message) in [
+        // The body is checked before the address.
+        (
+            "bad id!",
+            "",
+            code::INVALID_PARAMS,
+            "nothing to send".to_owned(),
+        ),
+        (
+            "bad id!",
+            long.as_str(),
+            code::INVALID_PARAMS,
+            "message too long: 262145 bytes, limit 262144".to_owned(),
+        ),
+        (
+            "bad id!",
+            "hi",
+            code::INVALID_PARAMS,
+            "bad address 'bad id!'".to_owned(),
+        ),
+        (
+            "#ci",
+            "hi",
+            code::REFUSED,
+            "groups are not built yet".to_owned(),
+        ),
+        (
+            nobody,
+            "hi",
+            code::NOT_FOUND,
+            format!("no person '{nobody}'"),
+        ),
+        (
+            "ghost",
+            "hi",
+            code::NOT_FOUND,
+            "no agent 'ghost' is running".to_owned(),
+        ),
+        (
+            "c",
+            "hi",
+            code::REFUSED,
+            "c runs on codex, which cannot be messaged yet".to_owned(),
+        ),
+        (
+            "x",
+            "hi",
+            code::REFUSED,
+            "x is still starting; try again".to_owned(),
+        ),
+        (me.as_str(), "hi", code::REFUSED, "that is you".to_owned()),
+    ] {
+        let params = json!({"to": to, "body": body, "blocker": true});
+        assert_eq!(
+            desk.refusal("send", params),
+            (code.to_owned(), message),
+            "to {to:?}"
+        );
+    }
+    assert_eq!(desk.stored(), []);
+
+    // An agent cannot send to itself either: its command is refused and says why.
+    let (_, reply) = desk.ask("a", "run $ATM send a hi 2>&1 ; say done");
+    assert_eq!(reply.body, "done");
+    assert!(
+        desk.log().contains("-> 1: atm: that is you"),
+        "{}",
+        desk.log()
+    );
+    assert_eq!(desk.stored().len(), 2);
+}
+
+#[test]
+fn an_agents_blocker_is_answered_on_the_same_command() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let (_, reply) = desk.ask("a", "run $ATM send b --blocker say B knows ; say done");
+    assert_eq!(reply.body, "done");
+    let asked = desk.sent_by("a");
+    assert!(asked.blocker);
+    let log = desk.log();
+    assert!(
+        log.contains(&format!("-> 0: {} sent to b\nb: B knows\n", asked.id)),
+        "{log}"
+    );
+}
+
+#[test]
+fn reply_reaches_the_waiting_command_and_only_it() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    desk.ask("a", "run $ATM send b --blocker say B knows ; say done");
+    let asked = desk.sent_by("a");
+    let replies = desk.replies_to(&asked.id);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].body, "B knows");
+    assert!(
+        !replies[0].blocker,
+        "an answer to a blocker is urgent at delivery, not stored as one"
+    );
+
+    // Had the reply also been put in `a`'s input, it would start a turn ahead of this message.
+    let (_, after) = desk.ask("a", "say after");
+    assert_eq!(after.body, "after");
+    let got = desk.got();
+    assert!(
+        !got.iter().any(|line| line.contains("in reply to")),
+        "{got:?}"
+    );
+    assert_eq!(got.len(), 3, "{got:?}");
+}
+
+#[test]
+fn wait_limit_then_the_reply_arrives_as_a_message() {
+    let desk = Desk::new(&[("ATM_CORE_WAIT_LIMIT_MS", "300")]);
+    desk.start("a");
+    desk.start("b");
+    // The two quoted words reach `b` as `work 800 ; say B late`; `a`'s own script must not split there.
+    let (_, reply) = desk.ask(
+        "a",
+        r#"run $ATM send b --wait "work 800 ;" "say B late" ; say done"#,
+    );
+    assert_eq!(reply.body, "done");
+    let asked = desk.sent_by("a");
+    let log = desk.log();
+    let told = format!(
+        "-> 0: {id} sent to b\nno answer yet to {id}; the reply will arrive as a message\n",
+        id = asked.id
+    );
+    assert!(log.contains(&told), "{log}");
+
+    until("b's reply", || !desk.replies_to(&asked.id).is_empty());
+    let late = desk.replies_to(&asked.id).remove(0);
+    assert_eq!(late.body, "B late");
+    let shown = reply_line(&late, "b");
+    until("the reply in a's input", || desk.got().contains(&shown));
+}
+
+#[test]
+fn a_persons_wait_has_no_limit() {
+    let desk = Desk::new(&[("ATM_CORE_WAIT_LIMIT_MS", "100")]);
+    desk.start("a");
+    let (_, reply) = desk.ask("a", "work 700 ; say slow");
+    assert_eq!(reply.body, "slow");
+}
+
+#[test]
+fn mutual_blockers_both_return() {
+    let desk = Desk::new(&[("ATM_CORE_WAIT_LIMIT_MS", "500")]);
+    desk.start("a");
+    desk.start("b");
+    let (_, mut from_a) = desk.open(
+        "a",
+        "run $ATM send b --blocker say b hears a ; say a done",
+        false,
+    );
+    let (_, mut from_b) = desk.open(
+        "b",
+        "run $ATM send a --blocker say a hears b ; say b done",
+        false,
+    );
+    // Each blocker is seen only when the other's command returns, which the limit makes happen.
+    assert_eq!(answer(&mut from_a).body, "a hears b\na done");
+    assert_eq!(answer(&mut from_b).body, "b hears a\nb done");
+    let log = desk.log();
+    assert_eq!(log.matches("no answer yet to ").count(), 2, "{log}");
+
+    // Each blocker then gets a turn of its own, and its answer goes back as a message that answers nobody.
+    for (asker, text) in [("a", "b hears a"), ("b", "a hears b")] {
+        let asked = desk.sent_by(asker);
+        until("the blocker's own answer", || {
+            !desk.replies_to(&asked.id).is_empty()
+        });
+        let replies = desk.replies_to(&asked.id);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].body, text);
+        let shown = reply_line(&replies[0], &replies[0].from);
+        until("the answer in the asker's input", || {
+            desk.got().contains(&shown)
+        });
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(desk.stored().len(), 8, "{:?}", desk.stored());
+}
+
+#[test]
+fn a_client_that_hangs_up_does_not_lose_the_reply() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let script = r#"run timeout 0.2 $ATM send b --blocker "work 600 ;" "say B late" ; say late"#;
+    let (_, reply) = desk.ask("a", script);
+    assert_eq!(reply.body, "late");
+    let asked = desk.sent_by("a");
+    until("b's reply", || !desk.replies_to(&asked.id).is_empty());
+    let late = desk.replies_to(&asked.id).remove(0);
+    assert_eq!(late.body, "B late");
+    let shown = reply_line(&late, "b");
+    until("the reply in a's input", || desk.got().contains(&shown));
+    thread::sleep(Duration::from_millis(300));
+    let got = desk.got();
+    assert_eq!(
+        got.iter().filter(|line| **line == shown).count(),
+        1,
+        "{got:?}"
+    );
+    assert_eq!(desk.replies_to(&asked.id).len(), 1);
+}
+
+#[test]
+fn a_reply_taken_for_a_client_that_has_gone_reaches_the_input() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    // The command dies at 300 ms, and `atmd` next looks for a hang-up at 500 ms. The reply comes in between:
+    // it is handed to the waiting command, whose client is no longer there to be told.
+    let script = r#"run timeout 0.3 $ATM send b --blocker "work 350 ;" "say B late" ; say late"#;
+    let (_, reply) = desk.ask("a", script);
+    assert_eq!(reply.body, "late");
+    let asked = desk.sent_by("a");
+    until("b's reply", || !desk.replies_to(&asked.id).is_empty());
+    let late = desk.replies_to(&asked.id).remove(0);
+    assert_eq!(late.body, "B late");
+    let shown = reply_line(&late, "b");
+    until("the reply in a's input", || desk.got().contains(&shown));
+    thread::sleep(Duration::from_millis(300));
+    let got = desk.got();
+    assert_eq!(
+        got.iter().filter(|line| **line == shown).count(),
+        1,
+        "{got:?}"
+    );
+    assert!(!desk.log().contains("b: B late"), "{}", desk.log());
+}
+
+#[test]
+fn reply_to_refusals_and_the_old_method() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    assert_eq!(
+        desk.refusal("reply", json!({"to": "m9", "body": "hi"})),
+        (code::UNKNOWN_METHOD.to_owned(), "unknown method".to_owned())
+    );
+    for (params, code, message) in [
+        (
+            json!({"reply_to": "m9", "body": "hi"}),
+            code::NOT_FOUND,
+            "no message 'm9'",
+        ),
+        (
+            json!({"to": "a", "reply_to": "m9", "body": "hi"}),
+            code::INVALID_PARAMS,
+            "give a NAME or --reply-to, not both",
+        ),
+        (
+            json!({"body": "hi"}),
+            code::INVALID_PARAMS,
+            "give a NAME or --reply-to",
+        ),
+    ] {
+        assert_eq!(
+            desk.refusal("send", params.clone()),
+            (code.to_owned(), message.to_owned()),
+            "{params}"
+        );
+    }
+
+    // A message between two agents is neither sent by the person nor to it.
+    let (_, reply) = desk.ask("a", "run $ATM send b say hi ; say done");
+    assert_eq!(reply.body, "done");
+    let between = desk.sent_by("a");
+    // b's final text goes to a; it lands before anything is counted.
+    until("b's final text", || desk.replies_to(&between.id).len() == 1);
+    assert_eq!(
+        desk.refusal("send", json!({"reply_to": between.id, "body": "hi"})),
+        (
+            code::REFUSED.to_owned(),
+            format!("{} was neither sent by you nor to you", between.id)
+        )
+    );
+
+    let me = me();
+    let (_, reply) = desk.ask("a", &format!("run $ATM send {me} which way? ; say done"));
+    assert_eq!(reply.body, "done");
+    let asked = desk
+        .stored()
+        .into_iter()
+        .rfind(|m| m.to == me && m.reply_to.is_none());
+    let asked = asked.unwrap();
+    assert_eq!(
+        (&asked.from, asked.body.as_str()),
+        (&agent("a"), "which way?")
+    );
+    for (body, message) in [
+        ("", "nothing to send".to_owned()),
+        (
+            "x".repeat(MAX_BODY + 1).as_str(),
+            "message too long: 262145 bytes, limit 262144".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            desk.refusal("send", json!({"reply_to": asked.id, "body": body})),
+            (code::INVALID_PARAMS.to_owned(), message)
+        );
+    }
+
+    // Two messages pointing at the same id are both stored, and each is a typed message that gets an answer.
+    let before = desk.stored().len();
+    let mut sent = Vec::new();
+    for body in ["left", "right"] {
+        let one = desk
+            .sb
+            .call("send", json!({"reply_to": asked.id, "body": body}));
+        let one: Sent = serde_json::from_value(one.unwrap()).unwrap();
+        assert_eq!((one.to.as_str(), one.waiting), ("a", false));
+        sent.push(one);
+    }
+    let replies = desk.replies_to(&asked.id);
+    assert_eq!(replies.len(), 2);
+    for (reply, (one, body)) in replies.iter().zip(sent.iter().zip(["left", "right"])) {
+        assert_eq!(reply.id, one.id);
+        assert_eq!((&reply.from, &reply.to), (&me, &agent("a")));
+        assert_eq!(reply.body, body);
+        assert!(!reply.blocker && !reply.notice && !reply.final_text);
+        let shown = format!(
+            "[{} from {me}, {}, in reply to your {}]",
+            one.id,
+            sent_time(reply.at),
+            asked.id
+        );
+        until("the answer in a's input", || desk.got().contains(&shown));
+        until("a's final text back", || {
+            desk.replies_to(&one.id).len() == 1
+        });
+        let back = desk.replies_to(&one.id).remove(0);
+        assert_eq!(back.body, format!("echo: {body}"));
+        assert!(back.final_text && !back.notice);
+    }
+    assert_eq!(desk.stored().len(), before + 4);
+}
+
+#[test]
+fn an_agents_send_reply_to_answers_a_slipped_blocker() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
+    until("a's turn", || desk.got().len() == 1);
+    // `$ID` is the message the fake is playing: here the blocker slipped into its turn.
+    let (blocker, mut slipped) = desk.open(
+        "a",
+        "run $ATM send --reply-to $ID 'go left' ; say side",
+        true,
+    );
+    let reply = answer(&mut slipped);
+    assert_eq!(reply.body, "go left");
+    assert!(!reply.blocker && !reply.notice && !reply.final_text);
+    assert_eq!(answer(&mut first).body, "side\ndone");
+
+    // The blocker was answered with `send --reply-to`, so it gets no turn of its own.
+    let (_, after) = desk.ask("a", "say after");
+    assert_eq!(after.body, "after");
+    assert_eq!(desk.replies_to(&blocker.id), [reply]);
+    assert_eq!(desk.got().len(), 3, "{:?}", desk.got());
+}
+
+#[test]
+fn a_persons_urgent_message_slips_in_without_waiting() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
+    until("a's turn", || desk.got().len() == 1);
+    // As from a talk pane: a blocker's urgency, and the command does not wait.
+    let sent = desk
+        .sb
+        .call(
+            "send",
+            json!({"to": "a", "body": "say side", "blocker": true}),
+        )
+        .unwrap();
+    let sent: Sent = serde_json::from_value(sent).unwrap();
+    assert!(!sent.waiting);
+    // Taken at the turn's next gap, as any blocker.
+    assert_eq!(answer(&mut first).body, "side\ndone");
+    // Not answered in that turn, so it gets a turn of its own, whose final text answers it.
+    until("an answer to the urgent message", || {
+        desk.replies_to(&sent.id).iter().any(|m| m.body == "side")
+    });
+}
+
+#[test]
+fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    // b's script, written so a's shell passes it on whole: `\$` keeps b's variables for b, and the fake splits a
+    // script at " ; ", so b's separators come from printf.
+    let twice = r#""run \$ATM send --reply-to \$ID one $(printf '\073') run \$ATM send --reply-to \$ID two $(printf '\073') say said""#;
+    let (_, reply) = desk.ask(
+        "a",
+        &format!("run $ATM send b --blocker {twice} ; say done"),
+    );
+    assert_eq!(reply.body, "done");
+    let asked = desk.sent_by("a");
+    let log = desk.log();
+    assert!(
+        log.contains(&format!("-> 0: {} sent to b\nb: one\n", asked.id)),
+        "{log}"
+    );
+    // The second answer reaches a's input as a message.
+    let answers = desk.replies_to(&asked.id);
+    assert_eq!(
+        answers.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    let shown = format!(
+        "[{} from b, {}, in reply to your {}]",
+        answers[1].id,
+        sent_time(answers[1].at),
+        asked.id
+    );
+    until("the second answer in a's input", || {
+        desk.got().contains(&shown)
+    });
+}
+
+#[test]
+fn quiet_is_only_for_agents() {
+    let desk = Desk::new(&[]);
+    let refused = (
+        code::REFUSED.to_owned(),
+        "only a running agent can ask for quiet".to_owned(),
+    );
+    assert_eq!(desk.refusal("quiet", json!({"for_ms": 1000})), refused);
+    assert_eq!(desk.refusal("quiet", json!({})), refused);
+}
+
+#[test]
+fn quiet_holds_a_blocker_end_to_end() {
+    let timeout = Duration::from_millis(400);
+    let desk = Desk::new(&[("ATM_CORE_BLOCKER_TIMEOUT_MS", "400")]);
+    desk.start("a");
+    let (_, mut first) = desk.open("a", "run $ATM quiet 1h ; work 1500 ; say done", false);
+    until("a to ask for quiet", || {
+        desk.log()
+            .contains("-> 0: quiet for 1h, or until this turn ends\n")
+    });
+    let asked = Instant::now();
+    let (blocker, mut slipped) = desk.open("a", "say side", true);
+    // The fake reports a line `queued` when it reads it, while its `work` is still running.
+    let suffix = format!("-{:012x}", blocker.id.number());
+    let output = desk.sb.paths.output(&agent_id("a"));
+    until("the blocker to be written", || {
+        fs::read_to_string(&output).unwrap().lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                event["state"] == "queued"
+                    && event["command_uuid"]
+                        .as_str()
+                        .is_some_and(|marker| marker.ends_with(&suffix))
+            })
+        })
+    });
+    let held = asked.elapsed();
+    assert!(held >= timeout - Duration::from_millis(20), "{held:?}");
+    assert_eq!(answer(&mut first).body, "side\ndone");
+    assert_eq!(answer(&mut slipped).body, "side");
+}
+
+#[test]
+fn stopping_an_agent_tells_waiting_senders() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, mut lines) = desk.open("a", "work 5000 ; say never", false);
+    until("a's turn", || desk.got().len() == 1);
+    desk.atm(&["stop", "a"]);
+    let notice = answer(&mut lines);
+    assert!(notice.notice);
+    assert_eq!(notice.body, "a stopped before answering");
+    assert_eq!(notice.reply_to, Some(sent.id));
+    assert_eq!((&notice.from, &notice.to), (&agent("a"), &me()));
+    assert_eq!(desk.stored().len(), 2);
+}
+
+#[test]
+fn an_agent_that_dies_tells_waiting_senders() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, mut lines) = desk.open("a", "die", true);
+    let notice = answer(&mut lines);
+    // Stored as nobody typed --blocker; urgent at delivery because it answers one.
+    assert!(notice.notice && !notice.blocker);
+    assert_eq!(notice.body, "a stopped before answering");
+    assert_eq!(notice.reply_to, Some(sent.id));
+    until("a's record to go", || {
+        !desk.sb.paths.record(&agent_id("a")).exists()
+    });
+    assert_eq!(
+        desk.refusal("send", json!({"to": "a", "body": "hi"})),
+        (
+            code::NOT_FOUND.to_owned(),
+            "no agent 'a' is running".to_owned()
+        )
+    );
+}
+
+#[test]
+fn messages_do_not_reach_the_next_run_with_the_same_id() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let running = desk.post("a", "work 5000 ; say never");
+    until("a's turn", || desk.got().len() == 1);
+    let waiting = desk.post("a", "say waiting");
+    desk.atm(&["stop", "a"]);
+    for id in [&running.id, &waiting.id] {
+        let replies = desk.replies_to(id);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(replies[0].notice);
+        assert_eq!(replies[0].body, "a stopped before answering");
+    }
+
+    desk.start("a");
+    let (fresh, reply) = desk.ask("a", "say fresh");
+    assert_eq!(reply.body, "fresh");
+    // One line for the turn the first run took and one for this: nothing for the message that was waiting.
+    assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
+    assert_eq!(desk.stored().len(), 6);
+    assert_eq!(desk.replies_to(&fresh.id), [reply]);
+    assert_eq!(desk.replies_to(&waiting.id).len(), 1);
+}
+
+#[test]
+fn restart_mid_turn_keeps_everything() {
+    let mut desk = Desk::new(&[]);
+    desk.start("a");
+    let sent = desk.post("a", "work 1500 ; say late");
+    until("a's turn", || desk.got().len() == 1);
+    desk.restart();
+    let queued = desk.post("a", "say queued");
+    until("the answers", || desk.stored().len() == 4);
+    thread::sleep(Duration::from_millis(1200));
+
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    for (id, body) in [(&sent.id, "late"), (&queued.id, "queued")] {
+        let replies = desk.replies_to(id);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0].body, body);
+        assert!(!replies[0].notice);
+    }
+    assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
+    let (_, reply) = desk.ask("a", "say still here");
+    assert_eq!(reply.body, "still here");
+}
+
+#[test]
+fn codex_cannot_be_messaged() {
+    let desk = Desk::new(&[]);
+    let bin = desk.sb.dir.path().join("bin");
+    let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
+    fs::copy(plain, bin.join("codex")).unwrap();
+    desk.atm(&["start", "c", "--harness", "codex"]);
+    assert_eq!(
+        desk.refusal("send", json!({"to": "c", "body": "hi", "wait": true})),
+        (
+            code::REFUSED.to_owned(),
+            "c runs on codex, which cannot be messaged yet".to_owned()
+        )
+    );
+    assert_eq!(desk.stored(), []);
+    // It starts and stops as before, with no delivery state of its own.
+    assert!(!desk.sb.paths.delivery(&agent_id("c")).exists());
+    desk.atm(&["stop", "c"]);
+    assert!(!desk.sb.paths.record(&agent_id("c")).exists());
+}

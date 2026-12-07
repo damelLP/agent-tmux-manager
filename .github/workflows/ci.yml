@@ -5,76 +5,40 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: fmt + clippy + test
-    runs-on: ubuntu-26.04
-
+  atm:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install Node 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      # `node --check` never strips a .ts file's types and passes anything
-      # after its first import, so strip them first, then parse the result.
-      # `shell: bash` adds pipefail, so a failed strip fails the step.
-      - name: Syntax-check pi-atm
-        shell: bash
-        run: |
-          node --disable-warning=ExperimentalWarning -e 'process.stdout.write(require("node:module").stripTypeScriptTypes(require("node:fs").readFileSync(process.argv[1], "utf8")))' extensions/pi-atm/extensions/pi-atm.ts \
-            | node --check --input-type=module -
-
-      - name: Test pi-atm event frames and lifecycle
-        run: node --disable-warning=ExperimentalWarning --test tests/pi_event_frames.mjs tests/pi_turn_lifecycle.mjs
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bubblewrap, tmux and neovim
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap tmux neovim
+      # Ubuntu 24.04 blocks unprivileged user namespaces by default; the sandbox needs them.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Install hook transport
-        run: command -v socat >/dev/null || (sudo apt-get update && sudo apt-get install -y socat)
-
-      - name: cargo test
-        run: cargo test --workspace
-
-  msrv:
-    name: MSRV check
-    runs-on: ubuntu-26.04
-
+  atm-wa:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/channels/atm-wa
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      # Must match rust-version in Cargo.toml's [workspace.package].
-      - name: Install Rust 1.88
-        uses: dtolnay/rust-toolchain@1.88
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: cargo check
-        run: cargo check --workspace --all-targets --locked
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/channels/atm-wa
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked

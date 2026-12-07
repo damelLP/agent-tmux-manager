@@ -1,0 +1,287 @@
+//! Message storage, delivery and scheduler callbacks shared by workers and routing.
+use super::{load, Handle};
+use crate::{pulse::Pulse, store::Store, track::Facts};
+use atm_core::{
+    address::Address,
+    id::MessageId,
+    message::{Draft, Message},
+    paths::Paths,
+    render::{self, FiringNow},
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+#[derive(Clone)]
+pub struct Ctx {
+    /// Only daemon workers coordinate process replacement. Standalone delivery has no supervisor.
+    pub daemon: std::sync::Weak<crate::daemon::Daemon>,
+    pub paths: Paths,
+    pub store: Arc<Store>,
+    /// Full path of this daemon's `atm`.
+    pub atm: PathBuf,
+    pub timeout: Duration,
+    pub delivery: Delivery,
+    /// Moved on whenever what the thread shows changes.
+    pub changed: Arc<Pulse>,
+    /// The scheduler: it decides what a firing's turn end means.
+    pub firings: Arc<dyn Firings>,
+}
+
+impl Ctx {
+    /// Only the Unix owner can give the harness a bare slash command. Relayed text goes through the
+    /// normal message renderer, including after a restart or removal.
+    pub(super) fn command<'a>(&self, message: &'a Message) -> Option<&'a str> {
+        let command = message.command()?;
+        let Address::Person(name) = &message.from else {
+            return None;
+        };
+        self.daemon
+            .upgrade()
+            .is_none_or(|d| d.people().is_owner(name))
+            .then_some(command)
+    }
+}
+
+/// Couples the routing gate with its delivery callback so workers publish a stored message
+/// in the same critical section that appends it.
+#[derive(Clone)]
+pub struct Delivery {
+    gate: Arc<Mutex<()>>,
+    publish: Arc<dyn Fn(&Message) + Send + Sync>,
+}
+
+impl Delivery {
+    pub fn new(publish: impl Fn(&Message) + Send + Sync + 'static) -> Self {
+        Self::with_gate(Arc::default(), publish)
+    }
+
+    pub(in crate::daemon) fn with_gate(
+        gate: Arc<Mutex<()>>,
+        publish: impl Fn(&Message) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            gate,
+            publish: Arc::new(publish),
+        }
+    }
+
+    /// Runs an operation at one routing cut, including recovery snapshots taken by a worker.
+    pub fn synchronized<R>(&self, operation: impl FnOnce() -> R) -> R {
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        operation()
+    }
+
+    fn post(&self, append: impl FnOnce() -> io::Result<Option<Message>>) -> io::Result<()> {
+        self.synchronized(|| {
+            if let Some(message) = append()? {
+                (self.publish)(&message);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// What the end of a firing's turn sends (scheduling design goals 2 and 9).
+#[derive(Debug, PartialEq, Eq)]
+pub enum FiringEnd {
+    /// What any turn's end sends: the final text, to the schedule's `for`.
+    AsUsual,
+    /// Nothing here: the firing is tried again, or the notice its end owes is the scheduler's to store.
+    Nothing,
+}
+
+/// A notice about a firing, from the seat it woke: to its `for`, answering the firing when it was stored.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FiringNotice {
+    pub to: Address,
+    pub reply_to: Option<MessageId>,
+    pub body: String,
+}
+
+/// The scheduler, as an agent's thread sees it.
+pub trait Firings: Send + Sync {
+    /// Firing `message` is still to be given to the agent: false once its schedule ended it (an end read again
+    /// after a restart), moved on to another try, was removed or paused.
+    fn wanted(&self, message: &Message) -> bool;
+    /// A firing started a turn.
+    fn taken(&self, message: &Message);
+    /// A firing's turn ended. `by` interrupted it; an `error` or an empty text is a failed try.
+    fn ended(
+        &self,
+        message: &Message,
+        text: &str,
+        error: Option<&str>,
+        by: Option<&Address>,
+        cost: Option<f64>,
+    ) -> FiringEnd;
+    /// The run of `seat` has gone holding the firings `held`: `stopped`, someone stopped it; otherwise it exited
+    /// on its own. The notices this owes are the scheduler's to store.
+    fn gone(&self, seat: &str, stopped: bool, held: &[MessageId]);
+    /// What a firing's line says that is worked out as it is written.
+    fn now(&self, message: &Message) -> Option<FiringNow>;
+    /// A seat's live schedules, one line each, for its brief.
+    fn lines(&self, seat: &str) -> Vec<String>;
+}
+
+/// No scheduler: a firing's turn ends as any other.
+pub struct NoFirings;
+
+impl Firings for NoFirings {
+    fn wanted(&self, _: &Message) -> bool {
+        true
+    }
+    fn taken(&self, _: &Message) {}
+    fn ended(
+        &self,
+        _: &Message,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&Address>,
+        _: Option<f64>,
+    ) -> FiringEnd {
+        FiringEnd::AsUsual
+    }
+    fn gone(&self, _: &str, _: bool, _: &[MessageId]) {}
+    fn now(&self, _: &Message) -> Option<FiringNow> {
+        None
+    }
+    fn lines(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub(super) struct Inbox<'a> {
+    pub(super) ctx: &'a Ctx,
+    pub(super) me: &'a Address,
+}
+
+impl Facts for Inbox<'_> {
+    fn message(&self, id: &MessageId) -> Option<Message> {
+        self.ctx.store.get(id)
+    }
+    fn answered(&self, id: &MessageId) -> bool {
+        self.ctx.store.answered_by(id, self.me)
+    }
+    fn wanted(&self, message: &Message) -> bool {
+        self.ctx.firings.wanted(message)
+    }
+    fn is_command(&self, message: &Message) -> bool {
+        self.ctx.command(message).is_some()
+    }
+}
+
+/// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. It goes
+/// to `id`'s sender, or for a firing to the schedule's `for`.
+pub(in crate::daemon) fn respond(
+    ctx: &Ctx,
+    me: &Address,
+    id: &MessageId,
+    body: String,
+    notice: bool,
+) -> io::Result<()> {
+    if let Some(m) = ctx.store.get(id).filter(|m| !m.withdrawn) {
+        // Rule C: output can be replayed after a reply reached the store but before we saved the cursor.
+        // Never a blocker: nobody typed --blocker. It is delivered urgently if `m` was one (`Message::urgent`).
+        // Finish the accepted turn even if its sender was removed mid-turn. The answer belongs in history;
+        // the bridge, not atmd, decides whether it can still forward it.
+        ctx.delivery.post(|| {
+            ctx.store.append_unless_answered(Draft {
+                firing: None,
+                from: me.clone(),
+                to: m.answer_to().clone(),
+                body,
+                reply_to: Some(m.id),
+                blocker: false,
+                notice,
+                final_text: !notice,
+                sent_at: None,
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// `stopped`: someone stopped the agent; otherwise it exited on its own. A firing it held is the scheduler's to
+/// settle: retried after an exit, ended after a stop (scheduling design goal 7).
+pub fn gone(ctx: &Ctx, id: &atm_core::id::AgentId, handle: Option<Handle>, stopped: bool) {
+    if let Some(handle) = handle {
+        handle.halt_worker(true);
+    }
+    if let Err(error) = finish_gone(ctx, id, stopped) {
+        eprintln!("{id}: could not finish delivery cleanup: {error}");
+    }
+}
+
+fn finish_gone(ctx: &Ctx, id: &atm_core::id::AgentId, stopped: bool) -> io::Result<()> {
+    let path = ctx.paths.delivery(id);
+    let _ = fs::remove_file(path.with_file_name("turns"));
+    let mut firings = Vec::new();
+    let owed = answer_owed(ctx, id, &path, &mut firings);
+    // Asked whatever happened above, even with no saved state: a stop ends the seat's firings, held by this run
+    // or not, so atmd does not start the seat again for them.
+    ctx.firings.gone(id, stopped, &firings);
+    owed?;
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Tells the senders of what the gone run of `id` owed that it stopped, and collects the firings it held.
+fn answer_owed(ctx: &Ctx, id: &str, path: &Path, firings: &mut Vec<MessageId>) -> io::Result<()> {
+    let me = &Address::Agent(id.into());
+    let Some(saved) = load(path)? else {
+        return Ok(());
+    };
+    let facts = Inbox { ctx, me };
+    let unseen = ctx
+        .store
+        .after(saved.tracker.mark())
+        .into_iter()
+        .filter(|m| &m.to == me && m.wants_answer() && m.firing.is_none())
+        .map(|m| m.id);
+    for owed in saved.tracker.owed(&facts).into_iter().chain(unseen) {
+        if ctx.store.get(&owed).is_some_and(|m| m.firing.is_some()) {
+            firings.push(owed);
+        } else {
+            respond(ctx, me, &owed, render::stopped(id), true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stores `notice` about a firing from `me`, and hands it on. Never the "already answered" rule of a final text: a
+/// reply the seat sent in mid-turn does not stand for a failed, stopped or interrupted firing.
+pub(in crate::daemon) fn tell_owed(
+    ctx: &Ctx,
+    me: &Address,
+    notice: FiringNotice,
+) -> io::Result<()> {
+    ctx.delivery.post(|| {
+        ctx.store
+            .append(Draft {
+                from: me.clone(),
+                to: notice.to,
+                body: notice.body,
+                reply_to: notice.reply_to,
+                blocker: false,
+                notice: true,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            })
+            .map(Some)
+    })
+}
+
+/// Stores a notice about a firing from `me`, and hands it on: as the answer to the firing when it points at one.
+pub(in crate::daemon) fn tell(ctx: &Ctx, me: &Address, notice: FiringNotice) -> io::Result<()> {
+    if let Some(id) = &notice.reply_to {
+        return respond(ctx, me, id, notice.body, true);
+    }
+    tell_owed(ctx, me, notice)
+}

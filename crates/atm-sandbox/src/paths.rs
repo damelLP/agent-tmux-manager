@@ -1,0 +1,484 @@
+//! `~/` expansion, canonicalization, forbidden-root checks and symlink target chains (Task s2).
+
+use crate::SandboxError;
+use atm_core::paths::expand_tilde;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_SYMLINK_HOPS: usize = 16;
+
+/// Host folders a login folder may never be, sit inside, or contain.
+const SENSITIVE: [&str; 9] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gh",
+    ".kube",
+    ".cargo",
+    ".rustup",
+    ".nvm",
+    ".local/state",
+];
+
+/// What a checked folder will be mounted as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mountable {
+    /// `dir`, an `ro` / `rw` grant, or a worktree's common git dir: no `~/.*` folder at all.
+    Grant,
+    /// A harness `auth_dir`: a `~/.*` folder is fine unless it is, holds or sits in a [`SENSITIVE`] one.
+    Login,
+    /// A binary's package folder, read-only: as `Login`, but a folder under `/tmp` is fine (wrappers may live there).
+    Package,
+}
+
+/// Expands `~`, canonicalizes an existing directory and refuses forbidden roots for a grant.
+///
+/// Refuses `/`, any folder that is or holds `host_home`, any folder that is, holds or sits under `state_root`,
+/// any `<host_home>/.*` dot path, `/var/tmp` and anything under it, and `/tmp` and anything under it.
+///
+/// **Test exception:** when `host_home` itself lives strictly inside `/tmp` (e.g. `tempfile::tempdir()`
+/// test harnesses), subpaths strictly under `/tmp` that are outside `state_root`, `host_home`, and
+/// `host_home/.*` are allowed so temporary test workspaces work; `/tmp` itself, `/var/tmp`, and
+/// `state_root` remain refused.
+pub fn check_grant_dir(
+    raw: &Path,
+    host_home: &Path,
+    state_root: &Path,
+) -> Result<PathBuf, SandboxError> {
+    check_dir(raw, host_home, state_root, Mountable::Grant)
+}
+
+/// Expands `~`, canonicalizes an existing directory and refuses it as a login folder (`auth_dir`): it must be absolute
+/// (or start with `~/`) and may not be, hold or sit under the home folder root, `<state>` or a sensitive dot-folder,
+/// or lie in a shared temp folder (no test exception).
+pub fn check_login_dir(
+    raw: &Path,
+    host_home: &Path,
+    state_root: &Path,
+) -> Result<PathBuf, SandboxError> {
+    if !expand_tilde(raw, host_home).is_absolute() {
+        return Err(forbidden(raw, "auth_dir must be absolute or start with ~/"));
+    }
+    check_dir(raw, host_home, state_root, Mountable::Login)
+}
+
+fn check_dir(
+    raw: &Path,
+    host_home: &Path,
+    state_root: &Path,
+    usage: Mountable,
+) -> Result<PathBuf, SandboxError> {
+    let expanded = expand_tilde(raw, host_home);
+    let canonical = fs::canonicalize(&expanded).map_err(|e| missing_dir(&expanded, e))?;
+    let meta = fs::metadata(&canonical).map_err(|e| missing_dir(&canonical, e))?;
+    if !meta.is_dir() {
+        return Err(missing_dir(&canonical, "not a directory"));
+    }
+    match forbidden_root(&canonical, host_home, state_root, usage) {
+        Some(why) => Err(forbidden(&canonical, why)),
+        None => Ok(canonical),
+    }
+}
+
+/// Why `canonical` may not be mounted as `usage`, if it may not.
+fn forbidden_root(
+    canonical: &Path,
+    host_home: &Path,
+    state_root: &Path,
+    usage: Mountable,
+) -> Option<String> {
+    if canonical == Path::new("/") {
+        return Some("filesystem root '/' cannot be mounted".into());
+    }
+
+    let canonical_home = fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
+    if [host_home, &canonical_home]
+        .iter()
+        .any(|home| home.starts_with(canonical))
+    {
+        return Some("the home folder or a folder holding it cannot be mounted".into());
+    }
+
+    let states = [
+        Some(expand_tilde(state_root, host_home)),
+        Some(expand_tilde(state_root, &canonical_home)),
+        fs::canonicalize(state_root).ok(),
+    ];
+    if states
+        .iter()
+        .flatten()
+        .any(|state| state.starts_with(canonical) || canonical.starts_with(state))
+    {
+        return Some(
+            "the atm state folder, or a folder in or holding it, cannot be mounted".into(),
+        );
+    }
+
+    if is_same_or_under(canonical, Path::new("/var/tmp")) {
+        return Some("/var/tmp cannot be mounted".into());
+    }
+
+    let tmp_root = Path::new("/tmp");
+    if is_same_or_under(canonical, tmp_root) {
+        let is_tmp_root =
+            canonical == tmp_root || fs::canonicalize(tmp_root).is_ok_and(|c| canonical == c);
+        // Test exception: allow tempdir workspaces under `/tmp` only when `host_home` itself lives
+        // strictly inside `/tmp` (still refusing `/tmp` itself and `state_root` checked above).
+        let allow_tmp_subpaths = usage == Mountable::Package
+            || usage == Mountable::Grant && is_strictly_under(&canonical_home, tmp_root);
+        if is_tmp_root || !allow_tmp_subpaths {
+            return Some("/tmp cannot be mounted".into());
+        }
+    }
+
+    match usage {
+        Mountable::Grant => {
+            let rel = canonical.strip_prefix(&canonical_home).ok()?;
+            match rel.components().next() {
+                Some(Component::Normal(first)) if first.as_bytes().starts_with(b".") => {
+                    Some("dot-directories inside home cannot be mounted".into())
+                }
+                _ => None,
+            }
+        }
+        Mountable::Login | Mountable::Package => {
+            let sensitive = SENSITIVE.iter().find(|name| {
+                [host_home, &canonical_home].iter().any(|home| {
+                    let s = home.join(name);
+                    s.starts_with(canonical) || canonical.starts_with(&s)
+                })
+            })?;
+            Some(format!("sensitive folder ~/{sensitive}"))
+        }
+    }
+}
+
+fn missing_dir(path: &Path, why: impl ToString) -> SandboxError {
+    SandboxError::MissingDir {
+        path: path.to_path_buf(),
+        why: why.to_string(),
+    }
+}
+
+fn missing_bin(path: &Path, why: impl ToString) -> SandboxError {
+    SandboxError::MissingBinary {
+        path: path.to_path_buf(),
+        why: why.to_string(),
+    }
+}
+
+fn forbidden(path: &Path, why: impl Into<String>) -> SandboxError {
+    SandboxError::ForbiddenPath {
+        path: path.to_path_buf(),
+        why: why.into(),
+    }
+}
+
+fn is_same_or_under(canonical_path: &Path, root: &Path) -> bool {
+    canonical_path.starts_with(root)
+        || fs::canonicalize(root).is_ok_and(|c| canonical_path.starts_with(&c))
+}
+
+fn is_strictly_under(path: &Path, root: &Path) -> bool {
+    (path != root && path.starts_with(root))
+        || fs::canonicalize(root).is_ok_and(|c| path != c && path.starts_with(&c))
+}
+
+/// A binary's or config file's symlink hops and where they end.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LinkChain {
+    /// Each `(link, value)`: the first link as given, later ones in their canonical folder. The box
+    /// gets each one as that same link (`--symlink <value> <link>`), so a program that follows its own links (node's
+    /// `realpath`) lands where it does on the host.
+    pub hops: Vec<(PathBuf, PathBuf)>,
+    /// The canonical file the last hop leads to.
+    pub target: PathBuf,
+}
+
+/// Follows `path` hop by hop, at most [`MAX_SYMLINK_HOPS`].
+///
+/// Captured: bwrap 0.13.1, 2026-12-02 — `--ro-bind <link> <link>` makes the link a plain file in the box, so pi's
+/// `~/.local/bin/pi -> .../node_modules/.../cli.js` ran with its own path and could not find its modules; `--symlink`
+/// creates the missing folders above the link.
+pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
+    let mut hops = Vec::new();
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let meta = fs::symlink_metadata(&current).map_err(|e| missing_bin(path, e))?;
+        if !meta.file_type().is_symlink() {
+            let target = fs::canonicalize(&current).map_err(|e| missing_bin(path, e))?;
+            return Ok(LinkChain { hops, target });
+        }
+        let value = fs::read_link(&current).map_err(|e| missing_bin(path, e))?;
+        let joined = current.parent().unwrap_or(Path::new("")).join(&value);
+        // Where the kernel goes next, with no `..` or link above it: whether a hop sits in a folder the box already
+        // has is decided on this path.
+        let next = match (joined.parent(), joined.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                fs::canonicalize(parent).map_or_else(|_| joined.clone(), |p| p.join(name))
+            }
+            _ => joined,
+        };
+        hops.push((current, value));
+        current = next;
+    }
+    Err(missing_bin(
+        path,
+        format!("exceeded {MAX_SYMLINK_HOPS} symlink hops"),
+    ))
+}
+
+/// The folder a binary needs beside it (chief m691039): the one holding the topmost `node_modules` in `target`, else
+/// `target`'s own folder.
+/// Captured: pi 1.6.1 and codex installed by npm under nvm, 2026-12-02 — each loads modules relative to its script.
+pub(crate) fn package_dir(target: &Path) -> PathBuf {
+    let mut above = PathBuf::new();
+    for part in target.components() {
+        if part.as_os_str() == "node_modules" {
+            return above;
+        }
+        above.push(part);
+    }
+    target.parent().unwrap_or(target).to_path_buf()
+}
+
+/// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
+/// a folder that is or holds home, that is, holds or sits in `<state>`, or that is, holds or sits in a sensitive
+/// dot-folder (`~/.cargo` holds cargo's credentials and everything else the owner installed; `atm` itself is mounted
+/// there as one file, never by its folder).
+pub(crate) fn check_package_dir(
+    canonical: &Path,
+    host_home: &Path,
+    state_root: &Path,
+) -> Result<(), SandboxError> {
+    match forbidden_root(canonical, host_home, state_root, Mountable::Package) {
+        Some(why) => Err(forbidden(
+            canonical,
+            format!("binary package folder: {why}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn grant_refuses_root_home_dotdirs_tmp_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join(".gnupg")).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(home.join("projects/repo/.worktrees/s2")).unwrap();
+        fs::create_dir_all(state.join("agents")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("plain-file"), b"hi").unwrap();
+
+        let gnupg_link = work.join("work-to-gnupg");
+        symlink(home.join(".gnupg"), &gnupg_link).unwrap();
+        let state_link = work.join("work-to-state");
+        symlink(state.join("agents"), &state_link).unwrap();
+
+        for forbidden in [
+            PathBuf::from("/"),
+            home.clone(),
+            PathBuf::from("~"),
+            home.join(".ssh"),
+            PathBuf::from("~/.ssh"),
+            home.join(".local/bin"),
+            gnupg_link,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            state.clone(),
+            state.join("agents"),
+            state_link,
+            tmp.path().to_path_buf(),
+        ] {
+            let err = check_grant_dir(&forbidden, &home, &state).unwrap_err();
+            assert!(
+                matches!(err, SandboxError::ForbiddenPath { .. }),
+                "expected ForbiddenPath for {}, got {err:?}",
+                forbidden.display()
+            );
+        }
+
+        // Outside the test exception (host_home not under /tmp), /tmp subpaths are refused too.
+        let real_style_home = Path::new("/home/atm-nonexistent-test-user");
+        let err = check_grant_dir(&work, real_style_home, &state).unwrap_err();
+        assert!(
+            matches!(err, SandboxError::ForbiddenPath { .. }),
+            "expected ForbiddenPath for /tmp subpath with non-/tmp home, got {err:?}"
+        );
+
+        // Missing path and regular file both fail with MissingDir.
+        assert!(matches!(
+            check_grant_dir(&work.join("does-not-exist"), &home, &state),
+            Err(SandboxError::MissingDir { .. })
+        ));
+        assert!(matches!(
+            check_grant_dir(&work.join("plain-file"), &home, &state),
+            Err(SandboxError::MissingDir { .. })
+        ));
+
+        // Valid grants succeed and return canonical paths.
+        assert_eq!(
+            check_grant_dir(Path::new("~/projects/repo"), &home, &state).unwrap(),
+            fs::canonicalize(home.join("projects/repo")).unwrap()
+        );
+        assert_eq!(
+            check_grant_dir(&home.join("projects/repo/.worktrees/s2"), &home, &state).unwrap(),
+            fs::canonicalize(home.join("projects/repo/.worktrees/s2")).unwrap()
+        );
+        assert_eq!(
+            check_grant_dir(&work, &home, &state).unwrap(),
+            fs::canonicalize(&work).unwrap()
+        );
+    }
+
+    #[test]
+    fn link_chain_lists_every_hop_and_the_canonical_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let real_file = root.join("real_file");
+        fs::write(&real_file, b"content").unwrap();
+        let b = root.join("b");
+        let a = root.join("a");
+        symlink(&real_file, &b).unwrap();
+        symlink(&b, &a).unwrap();
+
+        let chain = |hops: Vec<(PathBuf, PathBuf)>| LinkChain {
+            hops,
+            target: real_file.clone(),
+        };
+        assert_eq!(
+            link_chain(&a).unwrap(),
+            chain(vec![(a.clone(), b.clone()), (b.clone(), real_file.clone())])
+        );
+        // Not a link: no hops.
+        assert_eq!(link_chain(&real_file).unwrap(), chain(Vec::new()));
+
+        // Relative values are kept as written; the next hop is found below the canonical folder.
+        let sub1 = root.join("sub1");
+        let sub2 = root.join("sub2");
+        fs::create_dir_all(&sub1).unwrap();
+        fs::create_dir_all(&sub2).unwrap();
+        let rel_b = sub2.join("mid");
+        let rel_a = sub1.join("entry");
+        symlink("../real_file", &rel_b).unwrap();
+        symlink("../sub2/mid", &rel_a).unwrap();
+        assert_eq!(
+            link_chain(&rel_a).unwrap(),
+            chain(vec![
+                (rel_a, "../sub2/mid".into()),
+                (rel_b, "../real_file".into()),
+            ])
+        );
+
+        // Missing file and dangling symlink return MissingBinary.
+        assert!(matches!(
+            link_chain(&root.join("missing")),
+            Err(SandboxError::MissingBinary { .. })
+        ));
+        let dangling = root.join("dangling");
+        symlink(root.join("nope"), &dangling).unwrap();
+        assert!(matches!(
+            link_chain(&dangling),
+            Err(SandboxError::MissingBinary { .. })
+        ));
+
+        // Symlink loop is rejected.
+        let loop1 = root.join("loop1");
+        let loop2 = root.join("loop2");
+        symlink(&loop2, &loop1).unwrap();
+        symlink(&loop1, &loop2).unwrap();
+        assert!(matches!(
+            link_chain(&loop1),
+            Err(SandboxError::MissingBinary { .. })
+        ));
+
+        // Exactly 16 hops succeeds; 17 hops is rejected.
+        let chain_dir = root.join("chain");
+        fs::create_dir_all(&chain_dir).unwrap();
+        let mut prev = real_file.clone();
+        for i in (1..=16).rev() {
+            let link = chain_dir.join(format!("l{i}"));
+            symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        let found = link_chain(&prev).unwrap();
+        assert_eq!((found.hops.len(), found.target), (16, real_file));
+        let hop17 = chain_dir.join("l0");
+        symlink(&prev, &hop17).unwrap();
+        assert!(matches!(
+            link_chain(&hop17),
+            Err(SandboxError::MissingBinary { .. })
+        ));
+    }
+
+    #[test]
+    fn package_dir_is_above_the_topmost_node_modules_else_the_parent() {
+        for (target, package) in [
+            (
+                "/h/.local/share/pi-versions/1.6.1/node_modules/@e/pi/dist/bundle/cli.js",
+                "/h/.local/share/pi-versions/1.6.1",
+            ),
+            (
+                "/h/.nvm/versions/node/v24/lib/node_modules/a/node_modules/b/cli.js",
+                "/h/.nvm/versions/node/v24/lib",
+            ),
+            (
+                "/h/.local/share/claude/versions/2.1.334",
+                "/h/.local/share/claude/versions",
+            ),
+        ] {
+            assert_eq!(package_dir(Path::new(target)), Path::new(package));
+        }
+    }
+
+    #[test]
+    fn check_package_dir_refuses_home_state_tmp_and_sensitive_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let state = home.join(".local/state/atm-core");
+        let ok = [
+            home.join(".local/share/pi-versions/1.6.1"),
+            home.join("git/new-atm/target/debug"),
+            root.join("bin"),
+        ];
+        for dir in &ok {
+            assert!(
+                check_package_dir(dir, &home, &state).is_ok(),
+                "{}",
+                dir.display()
+            );
+        }
+        let refused = [
+            PathBuf::from("/"),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp/x"),
+            root.clone(),
+            home.clone(),
+            state.join("run"),
+            home.join(".cargo/bin"),
+            home.join(".ssh"),
+        ];
+        for dir in &refused {
+            assert!(
+                matches!(
+                    check_package_dir(dir, &home, &state),
+                    Err(SandboxError::ForbiddenPath { .. })
+                ),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+}

@@ -1,0 +1,4 @@
+Gemini Models	Weekly Limit Remaining	98%	2026-12-12T22:07:22Z
+Gemini Models	Five Hour Limit Remaining	99%	2026-12-07T15:05:12Z
+Claude and GPT models	Weekly Limit Remaining	100%	1970-01-01T00:00:00Z
+Claude and GPT models	Five Hour Limit Remaining	100%	1970-01-01T00:00:00Z

@@ -1,0 +1,288 @@
+//! Boxes one agent in `bwrap`: validates paths, prepares the harness login mount and scratch folder, and returns the
+//! `bwrap` command line plus the canonical grants. Shares policy types with `atm-core`.
+
+use atm_core::id::{AgentId, SeatName};
+pub use atm_core::sandbox::{EffectiveGrants, HarnessKind, SandboxConfig};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+mod bwrap;
+mod git;
+mod grants;
+mod harness;
+mod paths;
+pub use bwrap::BOX_IMAGES;
+pub use grants::check_login_grants;
+pub use harness::default_auth_dir;
+pub use paths::{check_grant_dir, check_login_dir};
+
+/// Resolve the whole authorization list without preparing or mounting unused accounts.
+pub fn login_list(
+    cfg: &SandboxConfig,
+    home: &Path,
+    state: &Path,
+) -> Result<Option<Vec<PathBuf>>, SandboxError> {
+    let Some(list) = &cfg.logins else {
+        return Ok(None);
+    };
+    if list.is_empty() || cfg.auth_dir.is_some() {
+        return Err(SandboxError::BadLogins(
+            "use a nonempty login list or auth_dir, not both",
+        ));
+    }
+    let mut dirs = Vec::new();
+    for raw in list {
+        let dir = check_login_dir(raw, home, state)?;
+        if dirs
+            .iter()
+            .any(|p: &PathBuf| p.starts_with(&dir) || dir.starts_with(p))
+        {
+            return Err(SandboxError::BadLogins(
+                "duplicate or overlapping login folders",
+            ));
+        }
+        dirs.push(dir);
+    }
+    Ok(Some(dirs))
+}
+
+/// A seat's files mounted into its agent's box.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatMounts {
+    /// seat.toml, responsibilities.md, assigned skill dirs, seat-runtime.
+    pub ro_paths: Vec<PathBuf>,
+    /// seats/<name>/notes, seats/<name>/skills, seats/<name>/soul.md.
+    pub rw_paths: Vec<PathBuf>,
+    /// Hide the owner's personal skills, plugins, extensions, rules, instruction files and MCP files from the seat:
+    /// empty read-only folders or empty-form files, inside auth_dir and (for agy) in `~/.gemini/config/`.
+    pub mask_harness_personal: bool,
+    /// Config root for the Pi memory plugin under this seat's notes. An env default, not a mount.
+    pub pi_memory_home: Option<PathBuf>,
+    /// `(source, destination)`: a seat's generated file or skill folder (a `ro_paths`-style source under `<state>`)
+    /// mounted read-only at an absolute place under home in the box, such as the harness's MCP file. It wins over a
+    /// mask around it or the empty-form file it replaces (chief note for i8, 3 Dec).
+    pub overlays: Vec<(PathBuf, PathBuf)>,
+}
+
+pub struct SandboxSpec {
+    /// `/usr/bin/bwrap` (or a test stand-in).
+    pub bwrap_program: PathBuf,
+    /// Canonical host `$HOME`.
+    pub host_home: PathBuf,
+    /// `<state>`: never mounted; `<state>/run` is mounted read-only at `<state>/run`.
+    pub state_root: PathBuf,
+    /// `<state>/run` (must exist).
+    pub state_run: PathBuf,
+    /// `<state>/agents/<id>/scratch`.
+    pub scratch_dir: PathBuf,
+    /// This run's image inbox, a direct child of `<state>/messages/images`.
+    pub image_inbox: Option<PathBuf>,
+    /// Full path to this daemon's `atm` binary.
+    pub atm_bin: PathBuf,
+    pub harness: HarnessKind,
+    /// Resolved path to the harness binary on the host.
+    pub harness_bin: PathBuf,
+    /// Working directory.
+    pub dir: PathBuf,
+    /// Runs INSIDE `bwrap` before `harness_argv`.
+    pub wrapper: Vec<String>,
+    /// Program + flags from the adapter.
+    pub harness_argv: Vec<String>,
+    pub manage: bool,
+    pub config: SandboxConfig,
+    /// Run identity for trace attribution, not part of the configured environment grants.
+    pub agent: Option<(AgentId, Option<SeatName>)>,
+    /// The seat's mounts; for a throwaway, only `mask_harness_personal`, or `None` when it sees the owner's personal
+    /// setup.
+    pub seat: Option<SeatMounts>,
+}
+
+/// A seat's plain-command box. Only the seat's own notes and skills are mounted from state.
+pub struct CheckSpec {
+    /// The daemon's bubblewrap binary.
+    pub bwrap_program: PathBuf,
+    /// Canonical host `$HOME`.
+    pub host_home: PathBuf,
+    pub state_root: PathBuf,
+    pub seat: SeatName,
+    pub dir: PathBuf,
+    pub config: SandboxConfig,
+    /// Other login roots known to the daemon, in addition to the seat's configured logins and
+    /// the harness defaults. Checks never mount their contents, even if a seat has folder grants.
+    pub known_logins: Vec<PathBuf>,
+    /// A single command string passed verbatim to `/bin/sh -c`.
+    pub command: String,
+}
+
+pub struct PreparedSandbox {
+    /// `bwrap_program` first, ready for the launcher's `Spec.argv`.
+    pub argv: Vec<String>,
+    /// Canonical working directory.
+    pub dir: PathBuf,
+    pub grants: EffectiveGrants,
+    /// The descriptors `argv` names in `--bind-fd` / `--ro-bind-fd` (mounted objects) and `--ro-bind-data` (pipes
+    /// holding a file's text, read once), close-on-exec and numbered 3 or above. Whoever runs `argv` clears
+    /// close-on-exec on them in the child it runs `argv` in, and closes its own copies once `bwrap` has started; `bwrap`
+    /// closes its copies before it runs the box. So a prepared box runs once.
+    pub fds: Vec<OwnedFd>,
+}
+
+/// A start checked without writing anything on the host: its grants can be bounded before [`Resolved::prepare`] makes
+/// placeholders in host folders.
+pub struct Resolved<'a> {
+    spec: &'a SandboxSpec,
+    checked: bwrap::Checked,
+}
+
+impl Resolved<'_> {
+    /// The canonical grants the box will get.
+    pub fn grants(&self) -> &EffectiveGrants {
+        &self.checked.grants
+    }
+
+    /// Carry actual exclusions through narrowed grants; removing a login from a child's
+    /// list must not expose it via the read-only root or another bind.
+    pub fn with_login_masks(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        for p in dirs {
+            if !self.checked.grants.hidden_logins.contains(&p) {
+                self.checked.grants.hidden_logins.push(p);
+            }
+        }
+        self
+    }
+
+    /// Makes the placeholders and scratch folder, opens the mount descriptors and builds the `bwrap` command line.
+    pub fn prepare(self) -> Result<PreparedSandbox, SandboxError> {
+        bwrap::prepare(&bwrap::BoxSpec::from(self.spec), self.checked)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SandboxError {
+    #[error("invalid sandbox logins: {0}")]
+    BadLogins(&'static str),
+    #[error("missing folder {path}: {why}")]
+    MissingDir { path: PathBuf, why: String },
+    #[error("missing binary {path}: {why}")]
+    MissingBinary { path: PathBuf, why: String },
+    #[error("forbidden mount path {path}: {why}")]
+    ForbiddenPath { path: PathBuf, why: String },
+    #[error("invalid git identity '{0}': expected 'Name <email>'")]
+    BadGitIdentity(String),
+    #[error("reserved environment variable '{0}' cannot be set in [sandbox].env")]
+    ReservedEnv(String),
+    #[error("privilege escalation refused: {0}")]
+    Escalation(String),
+    #[error("sandbox setup failed for {path}: {why}")]
+    Io { path: PathBuf, why: String },
+    /// A path-free diagnosis attached at a check-specific validation step.
+    #[error("{0}")]
+    CheckSetup(&'static str),
+}
+
+/// A check setup failure that can be sent to the seat. Unlike an agent's setup error, it
+/// deliberately omits paths and values: some login masks come from other seats.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CheckSetupError(&'static str);
+
+impl From<SandboxError> for CheckSetupError {
+    fn from(err: SandboxError) -> Self {
+        Self(match err {
+            SandboxError::BadLogins(reason) | SandboxError::CheckSetup(reason) => reason,
+            SandboxError::MissingDir { .. } => "a required folder is missing or inaccessible",
+            SandboxError::MissingBinary { .. } => {
+                "a required executable is missing or inaccessible"
+            }
+            SandboxError::ForbiddenPath { .. } => "a path is not allowed in the check box",
+            SandboxError::BadGitIdentity(_) => "the seat's Git identity is invalid",
+            SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
+            SandboxError::Escalation(_) => "the check box would exceed the seat's grants",
+            SandboxError::Io { .. } => "could not prepare the check box's mounts or scratch folder",
+        })
+    }
+}
+
+/// Checks and canonicalizes paths and works out the grants, writing nothing.
+pub fn resolve(spec: &SandboxSpec) -> Result<Resolved<'_>, SandboxError> {
+    Ok(Resolved {
+        spec,
+        checked: bwrap::resolve(&bwrap::BoxSpec::from(spec))?,
+    })
+}
+
+/// [`resolve`], then [`Resolved::prepare`]: for a start no manager bounds.
+pub fn prepare(spec: &SandboxSpec) -> Result<PreparedSandbox, SandboxError> {
+    resolve(spec)?.prepare()
+}
+
+/// Prepares a check with no harness, credentials, or daemon socket. Run it with stdin closed
+/// and stdout/stderr piped; mount descriptor inheritance is the same as for [`prepare`].
+pub fn prepare_check(spec: &CheckSpec) -> Result<PreparedSandbox, CheckSetupError> {
+    let spec = bwrap::BoxSpec::from(spec);
+    bwrap::prepare(&spec, bwrap::resolve(&spec)?).map_err(Into::into)
+}
+
+/// Refuses a child start that would get more than its managing parent already has.
+pub fn check_subgrant(
+    parent: &EffectiveGrants,
+    child: &EffectiveGrants,
+) -> Result<(), SandboxError> {
+    grants::check_subgrant(parent, child)
+}
+
+/// Whether the target's capabilities fit the caller's, irrespective of the operation's manage requirement.
+pub fn check_bounds(parent: &EffectiveGrants, child: &EffectiveGrants) -> Result<(), SandboxError> {
+    grants::check_bounds(parent, child)
+}
+
+/// Removes an agent's scratch folder; a folder that is already gone is fine.
+pub fn clean_scratch(scratch_dir: &Path) -> std::io::Result<()> {
+    bwrap::clean_scratch(scratch_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn sandbox_config_defaults_and_round_trip() {
+        let config: SandboxConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config, SandboxConfig::default());
+        assert!(config.ro.is_empty() && config.rw.is_empty() && config.env.is_empty());
+        assert!(!config.offline);
+        assert_eq!(config.auth_dir, None);
+        assert_eq!(config.git, None);
+        assert!(!config.personal);
+
+        let full = SandboxConfig {
+            ro: vec!["/ro".into()],
+            rw: vec!["~/rw".into()],
+            auth_dir: Some("~/.claude".into()),
+            logins: None,
+            offline: true,
+            git: Some("Chief <chief@local>".into()),
+            env: BTreeMap::from([("K".into(), "V".into())]),
+            personal: true,
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<SandboxConfig>(&json).unwrap(), full);
+
+        assert!(serde_json::from_str::<SandboxConfig>(r#"{"rww": []}"#).is_err());
+    }
+
+    #[test]
+    fn harness_kind_serde() {
+        for (kind, name) in [
+            (HarnessKind::Claude, "claude"),
+            (HarnessKind::Pi, "pi"),
+            (HarnessKind::Codex, "codex"),
+            (HarnessKind::Agy, "agy"),
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<HarnessKind>(&json).unwrap(), kind);
+        }
+    }
+}

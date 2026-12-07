@@ -11,551 +11,297 @@ on:
   workflow_dispatch:
     inputs:
       publish_crates:
-        description: 'Publish to crates.io. Dispatch stops before any upload if tag v<version> already points at another commit.'
-        required: true
+        description: Publish missing crates to crates.io from main without creating a GitHub Release.
         type: boolean
         default: false
-
-      # Per-crate checkboxes (select/deselect)
-      publish_atm_core:
-        description: 'Publish crate: atm-core'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_org:
-        description: 'Publish crate: atm-org'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_comms:
-        description: 'Publish crate: atm-comms'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_external_channels:
-        description: 'Publish crate: atm-external-channels'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_protocol:
-        description: 'Publish crate: atm-protocol'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_tmux:
-        description: 'Publish crate: atm-tmux'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_claude_adapter:
-        description: 'Publish crate: atm-claude-adapter'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_pi_adapter:
-        description: 'Publish crate: atm-pi-adapter'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_codex_adapter:
-        description: 'Publish crate: atm-codex-adapter'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_tui:
-        description: 'Publish crate: atm-tui'
-        required: false
-        type: boolean
-        default: true
-      publish_atm_chat:
-        description: 'Publish crate: atm-chat'
-        required: false
-        type: boolean
-        default: true
-      publish_atmd:
-        description: 'Publish crate: atmd'
-        required: false
-        type: boolean
-        default: true
-      publish_atm:
-        description: 'Publish crate: atm (root)'
-        required: false
-        type: boolean
-        default: true
-
-      include_deps:
-        description: "(ignored) Include workspace dependencies — currently a no-op in this simple workflow"
-        required: false
-        type: boolean
-        default: true
       dry_run:
-        description: 'Verify packages without uploading (true/false). Default false.'
-        required: false
+        description: Build the binaries and verify crate packages without publishing. Overrides publish_crates.
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.99.1'
+  TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   prepare:
     name: Prepare release metadata
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      tag_exists: ${{ steps.meta.outputs.tag_exists }}
       should_release: ${{ steps.meta.outputs.should_release }}
       is_main: ${{ steps.meta.outputs.is_main }}
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          fetch-depth: 0
-
+          persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Determine release version
         id: meta
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |-
+          GH_TOKEN: ${{ github.token }}
+        run: |
           set -euo pipefail
-          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "atm") | .version')"
-          if [ -z "$version" ] || [ "$version" = "null" ]; then
-            echo "::error::Could not determine atm package version"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "atm") | .version')
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" = tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo version $version ($tag)"
             exit 1
           fi
-
-          tag="v$version"
-          tag_exists=false
-          release_exists=false
-          should_release=false
-
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            tag_exists=true
-          fi
-
-          release_url="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/releases/tags/$tag"
-          if curl -fsSL \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "$release_url" >/dev/null 2>&1; then
-            release_exists=true
-          fi
-
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            if [ "${GITHUB_REF_NAME}" != "$tag" ]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo version $version ($tag)"
-              exit 1
-            fi
-            if [ "$release_exists" = "true" ]; then
-              echo "Release $tag already exists; skipping release creation."
-            else
-              should_release=true
-            fi
-          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_NAME}" = "main" ]; then
-            if [ "$release_exists" = "true" ]; then
-              echo "Release $tag already exists; skipping release creation."
-            else
-              should_release=true
-            fi
-          fi
-
-          # Actions expressions compare strings case-insensitively.
           is_main=false
-          if [ "$GITHUB_REF" = refs/heads/main ]; then
+          if [[ "$GITHUB_REF" = refs/heads/main ]]; then
             is_main=true
           fi
-          echo "is_main=$is_main" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "tag_exists=$tag_exists" >> "$GITHUB_OUTPUT"
-          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
-          echo "Version: $version"
-          echo "Tag: $tag"
-          echo "Tag exists: $tag_exists"
-          echo "Release exists: $release_exists"
-          echo "Should release: $should_release"
+          should_release=false
+          if [[ "$GITHUB_EVENT_NAME" = push && ( "$is_main" = true || "$GITHUB_REF_TYPE" = tag ) ]]; then
+            status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+            case "$status" in
+              404) should_release=true ;;
+              200) echo "Release $tag already exists; skipping." ;;
+              *) echo "::error::Could not check for release $tag (HTTP $status)"; exit 1 ;;
+            esac
+          fi
+          printf '%s\n' "version=$version" "tag=$tag" "is_main=$is_main" \
+            "should_release=$should_release" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build Linux x86_64 binaries
     needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            cross: true
-
-    runs-on: ${{ matrix.os }}
-
+    if: >-
+      needs.prepare.outputs.should_release == 'true' ||
+      (github.event_name == 'workflow_dispatch' && needs.prepare.outputs.is_main == 'true' &&
+        (inputs.publish_crates || inputs.dry_run))
+    # Build against glibc 2.35 on Ubuntu 22.04 instead of the newer glibc on ubuntu-latest.
+    runs-on: ubuntu-22.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
-
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add "$TARGET"
       - name: Build
-        run: |-
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
-
+        run: cargo build --locked --release -p atm --bins --target "$TARGET"
+      - name: Verify crate packages (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: cargo package --workspace --exclude atm-standin --locked
       - name: Package
-        run: |-
-          VERSION="${{ needs.prepare.outputs.version }}"
-          DIRNAME="atm-$VERSION"
-          mkdir "$DIRNAME"
-          cp target/${{ matrix.target }}/release/atm "$DIRNAME/"
-          cp target/${{ matrix.target }}/release/atmd "$DIRNAME/"
-          cp crates/atm/scripts/atm-hook "$DIRNAME/"
-          chmod +x "$DIRNAME"/*
-          tar -czvf "atm-${{ matrix.target }}.tar.gz" "$DIRNAME"
-
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="atm-$VERSION"
+          mkdir "$dir"
+          install -m755 "target/$TARGET/release/atm" "target/$TARGET/release/atmd" \
+            "target/$TARGET/release/atm-launcher" "$dir/"
+          install -m644 LICENSE "$dir/"
+          tar -czf "atm-$TARGET.tar.gz" "$dir"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: atm-${{ matrix.target }}
-          path: atm-${{ matrix.target }}.tar.gz
-
-  publish_preflight:
-    name: Preflight crate publication
-    needs: prepare
-    runs-on: ubuntu-latest
-    if: >-
-      (github.event_name == 'push' && needs.prepare.outputs.should_release == 'true' &&
-        (needs.prepare.outputs.is_main == 'true' || startsWith(github.ref, 'refs/tags/v'))) ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-        needs.prepare.outputs.is_main == 'true' && inputs.publish_crates == true)
-    outputs:
-      publish_names: ${{ steps.plan.outputs.publish_names }}
-      dry_run: ${{ steps.plan.outputs.dry_run }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Verify crate builds
-        run: cargo build --release
-
-      - name: Build publish list (bash, no python)
-        id: plan
-        run: |-
-          set -euo pipefail
-          EVENT_JSON="$GITHUB_EVENT_PATH"
-
-          # Publish crates in dependency order so crates.io can resolve internal dependencies.
-          ORIGINAL_ORDER=("atm-core" "atm-org" "atm-comms" "atm-external-channels" "atm-protocol" "atm-tmux" "atm-claude-adapter" "atm-pi-adapter" "atm-codex-adapter" "atmd" "atm-tui" "atm-chat" "atm")
-
-          selected=()
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            # Using jq (available on GitHub ubuntu runners) to read the dispatch inputs.
-            for box in publish_atm_core publish_atm_org publish_atm_comms publish_atm_external_channels publish_atm_protocol publish_atm_tmux publish_atm_claude_adapter publish_atm_pi_adapter publish_atm_codex_adapter publish_atm_tui publish_atm_chat publish_atmd publish_atm; do
-              val=$(jq -r --arg k "$box" '.inputs[$k] // "false"' "$EVENT_JSON" 2>/dev/null || echo "false")
-              if [ "$(echo "$val" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
-                case "$box" in
-                  publish_atm_core) selected+=("atm-core");;
-                  publish_atm_org) selected+=("atm-org");;
-                  publish_atm_comms) selected+=("atm-comms");;
-                  publish_atm_external_channels) selected+=("atm-external-channels");;
-                  publish_atm_protocol) selected+=("atm-protocol");;
-                  publish_atm_tmux) selected+=("atm-tmux");;
-                  publish_atm_claude_adapter) selected+=("atm-claude-adapter");;
-                  publish_atm_pi_adapter) selected+=("atm-pi-adapter");;
-                  publish_atm_codex_adapter) selected+=("atm-codex-adapter");;
-                  publish_atm_tui) selected+=("atm-tui");;
-                  publish_atm_chat) selected+=("atm-chat");;
-                  publish_atmd) selected+=("atmd");;
-                  publish_atm) selected+=("atm");;
-                esac
-              fi
-            done
-
-            if [ "${#selected[@]}" -eq 0 ]; then
-              echo "::error::No crates selected via checkboxes. Set at least one publish_* checkbox to true in the dispatch form."
-              exit 1
-            fi
-          else
-            # Automatic version-bump releases publish every workspace crate.
-            selected=("${ORIGINAL_ORDER[@]}")
-          fi
-
-          # Compose publish order by filtering ORIGINAL_ORDER
-          publish_list=()
-          for p in "${ORIGINAL_ORDER[@]}"; do
-            for s in "${selected[@]}"; do
-              if [ "$p" = "$s" ]; then
-                publish_list+=("$p")
-              fi
-            done
-          done
-
-          # Export to GITHUB_OUTPUT
-          # space-separated list is fine for the runner; we split it later
-          echo "publish_names=${publish_list[*]}" >> "$GITHUB_OUTPUT"
-
-          dry=$(jq -r '.inputs.dry_run // "false"' "$EVENT_JSON" 2>/dev/null || echo "false")
-          if [ "$(echo "$dry" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
-            echo "dry_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dry_run=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Show plan
-        env:
-          PUBLISH_NAMES: ${{ steps.plan.outputs.publish_names }}
-          DRY_RUN: ${{ steps.plan.outputs.dry_run }}
-        run: |-
-          echo "Publish names: $PUBLISH_NAMES"
-          echo "Dry run: $DRY_RUN"
-
-      - name: Verify packages
-        if: steps.plan.outputs.dry_run == 'true'
-        run: cargo package --workspace
+          name: atm-x86_64-unknown-linux-gnu
+          path: atm-x86_64-unknown-linux-gnu.tar.gz
+          if-no-files-found: error
 
   publish:
     name: Publish to crates.io
-    needs: [prepare, publish_preflight, build]
-    runs-on: ubuntu-latest
+    needs: [prepare, build]
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish_preflight.result == 'success' &&
-        needs.publish_preflight.outputs.publish_names != '' && needs.publish_preflight.outputs.dry_run == 'false' &&
-        ((github.event_name == 'push' && needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' &&
-          (needs.prepare.outputs.is_main == 'true' || startsWith(github.ref, 'refs/tags/v'))) ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.prepare.outputs.is_main == 'true' &&
-          inputs.publish_crates == true && inputs.dry_run != true && needs.build.result == 'skipped')) }}
+      needs.prepare.outputs.should_release == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_crates && !inputs.dry_run)
+    runs-on: ubuntu-24.04
     environment: release
-    permissions:
-      contents: read
-    env:
-      RUSTUP_TOOLCHAIN: '1.99.1'
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
       - name: Check version tag
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: &check_version_tag |-
+          GH_TOKEN: ${{ github.token }}
+        run: &check_version_tag |
           set -euo pipefail
           ref="refs/tags/$TAG"
-          git check-ref-format "$ref" || { echo '::error::Invalid version tag ref'; exit 1; }
-          head=$(git rev-parse HEAD) || { echo '::error::Could not determine checkout commit'; exit 1; }
-          test "$head" = "$GITHUB_SHA" || { echo '::error::Checkout does not match the workflow run commit'; exit 1; }
-          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          git check-ref-format "$ref"
+          head=$(git rev-parse HEAD)
+          test "$head" = "$GITHUB_SHA" || { echo '::error::Checkout does not match this run'; exit 1; }
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           if refs=$(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
             timeout 30s git ls-remote --exit-code --tags -- \
               "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}"); then
-            direct= peeled=
+            direct='' peeled=''
             while IFS=$'\t' read -r oid name extra; do
               if [[ ! "$oid" =~ ^[0-9a-f]{40}$ || -n "$extra" ]]; then
                 echo '::error::Malformed version tag lookup'
                 exit 1
               fi
               case "$name" in
-                "$ref")
-                  test -z "$direct" || { echo '::error::Duplicate version tag ref'; exit 1; }
-                  direct=$oid ;;
-                "$ref^{}")
-                  test -z "$peeled" || { echo '::error::Duplicate peeled version tag ref'; exit 1; }
-                  peeled=$oid ;;
+                "$ref") test -z "$direct"; direct=$oid ;;
+                "$ref^{}") test -z "$peeled"; peeled=$oid ;;
                 *) echo '::error::Unexpected ref in version tag lookup'; exit 1 ;;
               esac
             done <<< "$refs"
-            if [[ -z "$direct" || "${peeled:-$direct}" != "$GITHUB_SHA" ]]; then
+            if [[ -z "$direct" || "${peeled:-$direct}" != "$head" ]]; then
               echo '::error::Version tag does not resolve to this run commit'
               exit 1
             fi
             echo 'exists=true' >> "$GITHUB_OUTPUT"
           else
             status=$?
-            if [[ "$status" != 2 || -n "$refs" ]]; then
+            if [[ "$status" != 2 || -n "$refs" || "$GITHUB_REF_TYPE" = tag ]]; then
               echo "::error::Could not verify version tag (exit $status)"
               exit 1
             fi
             echo 'exists=false' >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Check that no GitHub Release exists
+      - name: Confirm release is still missing
         if: github.event_name == 'push'
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |-
+          GH_TOKEN: ${{ github.token }}
+        run: &confirm_missing_release |
           set -euo pipefail
-          tag=$(jq -rn --arg tag "$TAG" '$tag | @uri')
           status=$(curl --silent --show-error --max-time 30 --output /dev/null --write-out '%{http_code}' \
-            -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
-          if [ "$status" != 404 ]; then
-            echo "::error::Expected a confirmed missing GitHub Release (HTTP $status)"
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Expected no GitHub Release for $TAG (HTTP $status)"
             exit 1
           fi
-
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-
-      - name: Publish crates in order
+      - name: Publish crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          PUBLISH_NAMES: ${{ needs.publish_preflight.outputs.publish_names }}
-        run: |-
+          VERSION: ${{ needs.prepare.outputs.version }}
+          # Topological order of path dependencies from cargo metadata --no-deps.
+          # atm-standin and crates/channels/atm-wa are not published.
+          CRATE_ORDER: >-
+            atm-core atm-protocol atm-cli atm-agy-adapter atm-claude-adapter
+            atm-codex-adapter atm-pi-adapter atm-sandbox atmd atm
+        run: |
           set -euo pipefail
 
-          crate_version() {
-            cargo metadata --no-deps --format-version 1 \
-              | jq -r --arg name "$1" '.packages[] | select(.name == $name) | .version'
+          crate_in_index() {
+            local crate=$1 path status
+            case ${#crate} in
+              3) path="3/${crate:0:1}/$crate" ;; # atm
+              *) path="${crate:0:2}/${crate:2:2}/$crate" ;;
+            esac
+            status=$(curl --silent --show-error --retry 3 --retry-max-time 60 --max-time 20 \
+              --output "$index" --write-out '%{http_code}' "https://index.crates.io/$path") || return
+            case "$status" in
+              200)
+                if jq -es --arg version "$VERSION" 'any(.[]; .vers == $version and .yanked)' "$index" >/dev/null; then
+                  echo "::error::$crate $VERSION is yanked on crates.io" >&2
+                  return 1
+                fi
+                jq -s --arg version "$VERSION" 'any(.[]; .vers == $version)' "$index" ;;
+              404) echo false ;;
+              *) echo "::error::Could not check crates.io index for $crate (HTTP $status)" >&2; return 1 ;;
+            esac
           }
 
-          crate_is_published() {
-            local crate="$1"
-            local version="$2"
-            curl -fsSL \
-              -H "User-Agent: agent-tmux-manager-release-workflow" \
-              "https://crates.io/api/v1/crates/$crate" \
-              | jq -e --arg version "$version" '.versions[] | select(.num == $version)' >/dev/null
-          }
-
-          wait_for_crate() {
-            local crate="$1"
-            local version="$2"
-            for attempt in {1..30}; do
-              if crate_is_published "$crate" "$version"; then
-                echo "$crate $version is visible on crates.io"
-                return 0
-              fi
-              echo "Waiting for $crate $version to appear in crates.io index (attempt $attempt/30)"
-              sleep 10
-            done
-            echo "::error::$crate $version did not become visible on crates.io in time"
-            return 1
-          }
-
-          read -r -a pkgs <<< "$PUBLISH_NAMES"
-
-          for p in "${pkgs[@]}"; do
-            version="$(crate_version "$p")"
-            if [ -z "$version" ] || [ "$version" = "null" ]; then
-              echo "::error::Could not determine version for crate $p"
-              exit 1
-            fi
-
-            if crate_is_published "$p" "$version"; then
-              echo "$p $version is already published; skipping"
+          index=$(mktemp)
+          trap 'rm -f "$index"' EXIT
+          read -r -a crates <<< "$CRATE_ORDER"
+          for crate in "${crates[@]}"; do
+            published=$(crate_in_index "$crate")
+            if [[ "$published" = true ]]; then
+              echo "$crate $VERSION is already published; skipping."
               continue
             fi
 
-            echo "Publishing $p $version"
-            cargo publish -p "$p" || { echo "::error::cargo publish failed for $p"; exit 1; }
-            wait_for_crate "$p" "$version"
+            cargo publish --locked -p "$crate"
+            for attempt in {1..30}; do
+              published=$(crate_in_index "$crate")
+              if [[ "$published" = true ]]; then
+                break
+              fi
+              echo "Waiting for $crate $VERSION in the crates.io index (attempt $attempt/30)"
+              sleep 10
+            done
+            if [[ "$published" != true ]]; then
+              echo "::error::$crate $VERSION did not become visible in the crates.io index"
+              exit 1
+            fi
           done
 
   github_release:
     name: Create GitHub Release
     needs: [prepare, build, publish]
-    runs-on: ubuntu-latest
-    if: >-
-      ${{ !cancelled() && github.event_name == 'push' && needs.prepare.result == 'success' &&
-        needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' &&
-        needs.publish.result == 'success' }}
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Check version tag
-        id: tag
+      - name: Confirm release is still missing
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: *check_version_tag
-
-      - name: Verify tag lookup result
-        env:
-          TAG_EXISTS: ${{ steps.tag.outputs.exists }}
-        run: |-
-          case "$TAG_EXISTS" in
-            true|false) ;;
-            *) echo '::error::Missing or invalid tag lookup result'; exit 1 ;;
-          esac
-
-      - name: Download artifacts
+          GH_TOKEN: ${{ github.token }}
+        run: *confirm_missing_release
+      - name: Download artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: atm-x86_64-unknown-linux-gnu
           path: artifacts
-          pattern: atm-*-unknown-linux-gnu
-
       - name: Verify release assets
-        run: |-
+        run: |
           set -euo pipefail
-          for asset in artifacts/atm-x86_64-unknown-linux-gnu/atm-x86_64-unknown-linux-gnu.tar.gz \
-                       artifacts/atm-aarch64-unknown-linux-gnu/atm-aarch64-unknown-linux-gnu.tar.gz scripts/install.sh; do
+          for asset in "artifacts/atm-$TARGET.tar.gz" scripts/install.sh; do
             if [[ ! -f "$asset" || ! -s "$asset" || -L "$asset" ]]; then
               echo "::error::Missing or invalid release asset: $asset"
               exit 1
             fi
           done
-
+      - name: Check version tag
+        id: tag
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: *check_version_tag
       - name: Create version tag
         if: steps.tag.outputs.exists == 'false'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: |-
+        run: |
           set -euo pipefail
-          # Create only: the API rejects an existing ref rather than moving it.
+          # Create only: the API rejects an existing ref instead of moving it.
           jq -cn --arg ref "refs/tags/$TAG" --arg sha "$GITHUB_SHA" '{ref: $ref, sha: $sha}' \
             | curl --fail-with-body --silent --show-error --max-time 30 --request POST \
-                -H "Authorization: Bearer $GITHUB_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                -H "Content-Type: application/json" \
-                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H 'Accept: application/vnd.github+json' -H 'Content-Type: application/json' \
                 --data-binary @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/refs" >&2
-
       - name: Create release
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v0.1.15
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: |
-            artifacts/atm-x86_64-unknown-linux-gnu/atm-x86_64-unknown-linux-gnu.tar.gz
-            artifacts/atm-aarch64-unknown-linux-gnu/atm-aarch64-unknown-linux-gnu.tar.gz
+            artifacts/atm-x86_64-unknown-linux-gnu.tar.gz
             scripts/install.sh
+          fail_on_unmatched_files: true
           generate_release_notes: true

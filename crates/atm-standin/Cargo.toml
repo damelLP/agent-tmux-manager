@@ -1,0 +1,18 @@
+[package]
+name = "atm-standin"
+description = "Test tooling: a stand-in for atmd that speaks the real protocol and plays scripted agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+atm-core = { workspace = true }
+atm-protocol = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+atm-cli = { workspace = true }
+tempfile = { workspace = true }

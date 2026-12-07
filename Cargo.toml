@@ -8,39 +8,26 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+publish.workspace = true
 description = "Real-time management dashboard for coding agents across tmux sessions"
-readme = "README.md"
-# The atm skills' decision tests: billed `claude -p` runs for development,
-# not part of the crate.
-exclude = ["/evals/", "/chat-app/"]
+include = ["/src", "/tests", "/README.md", "/LICENSE"]
 
 [workspace]
 resolver = "2"
-members = [
-    "crates/atm-core",
-    "crates/atm-org",
-    "crates/atm-comms",
-    "crates/atm-external-channels",
-    "crates/atm-protocol",
-    "crates/atm-tmux",
-    "crates/atm-claude-adapter",
-    "crates/atm-pi-adapter",
-    "crates/atm-codex-adapter",
-    "crates/atmd",
-    "crates/atm",
-    "crates/atm-chat",
-]
-
-[lints]
-workspace = true
+members = ["crates/*"]
+exclude = ["crates/channels"]
 
 [[bin]]
 name = "atm"
-path = "src/bin/atm/main.rs"
+path = "src/bin/atm.rs"
 
 [[bin]]
 name = "atmd"
 path = "src/bin/atmd.rs"
+
+[[bin]]
+name = "atm-launcher"
+path = "src/bin/atm-launcher.rs"
 
 # cargo-binstall support
 [package.metadata.binstall]
@@ -48,122 +35,54 @@ pkg-url = "{ repo }/releases/download/v{ version }/atm-{ target }.tar.gz"
 bin-dir = "atm-{ version }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
-[workspace.lints.clippy]
-# Production code must not panic (AGENTS.md principle 4); tests may (clippy.toml).
-unwrap_used = "warn"
-expect_used = "warn"
-
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
-# MSRV. The floor comes from dependencies (ratatui -> instability, darling).
-# Clippy reads it, so a std API newer than this fails `clippy -D warnings`
-# outside test code; the CI MSRV job builds every target on this toolchain.
-rust-version = "1.88"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/damelLP/agent-tmux-manager"
 authors = ["damelLP"]
 keywords = ["claude", "management", "tmux", "tui", "agents"]
 categories = ["command-line-utilities", "development-tools"]
+publish = true
 
 [workspace.dependencies]
-# Core dependencies
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
-thiserror = "1.0"
-
-# Async runtime
-tokio = { version = "1.35", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec"] }
-openssl = "0.10.81"
-async-trait = "0.1"
-# Non-blocking unix connect for the TUI's daemon probe (already in the tree via tokio)
-socket2 = "0.6"
-
-# TUI
-ratatui = "0.29"
-crossterm = "0.28"
-
-# Terminal cell widths, for atmd's check of a shell prompt (already in the tree via ratatui)
-unicode-width = "0.2.0"
-
-# Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# System monitoring
-sysinfo = "0.32"
-procfs = "0.17"
-
-# Daemon and OS integration
-daemonize = "0.5"
-dirs = "5.0"
+clap = { version = "4.6", features = ["derive"] }
 libc = "0.2"
-
-# Error handling
-anyhow = "1.0"
-
-# CLI argument parsing
-clap = { version = "4.4", features = ["derive"] }
-
-# Testing
-tempfile = "3.14"
-insta = "1"
-proptest = "1"
-
-# Internal crates (version required for crates.io, path for local dev)
-atm-core = { version = "0.7.0", path = "crates/atm-core" }
-atm-org = { version = "0.7.0", path = "crates/atm-org" }
-atm-comms = { version = "0.7.0", path = "crates/atm-comms" }
-atm-external-channels = { version = "0.7.0", path = "crates/atm-external-channels" }
-atm-protocol = { version = "0.7.0", path = "crates/atm-protocol" }
-atm-tmux = { version = "0.7.0", path = "crates/atm-tmux" }
-atm-claude-adapter = { version = "0.7.0", path = "crates/atm-claude-adapter" }
-atm-pi-adapter = { version = "0.7.0", path = "crates/atm-pi-adapter" }
-atm-codex-adapter = { version = "0.7.0", path = "crates/atm-codex-adapter" }
-atm-tui = { version = "0.7.0", path = "crates/atm" }
-atm-chat = { version = "0.7.0", path = "crates/atm-chat" }
-atmd = { version = "0.7.0", path = "crates/atmd" }
-
-[features]
-peer-directory = ["atmd/peer-directory"]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tempfile = "3"
+base64 = "0.22"
+tiny_http = "0.12"
+sha2 = "0.11"
+getrandom = "0.4"
+ratatui = "0.29"
+unicode-width = "0.2"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+toml = "0.8"
+atm-core = { path = "crates/atm-core", version = "0.8.0" }
+atm-protocol = { path = "crates/atm-protocol", version = "0.8.0" }
+atm-cli = { path = "crates/atm", version = "0.8.0" }
+atmd = { path = "crates/atmd", version = "0.8.0" }
+atm-claude-adapter = { path = "crates/atm-claude-adapter", version = "0.8.0" }
+atm-pi-adapter = { path = "crates/atm-pi-adapter", version = "0.8.0" }
+atm-codex-adapter = { path = "crates/atm-codex-adapter", version = "0.8.0" }
+atm-agy-adapter = { path = "crates/atm-agy-adapter", version = "0.8.0" }
+atm-sandbox = { path = "crates/atm-sandbox", version = "0.8.0" }
 
 [dependencies]
-# Required for root package to compile the binaries
+atm-cli = { workspace = true }
 atm-core = { workspace = true }
-atm-org = { workspace = true }
 atm-protocol = { workspace = true }
-atm-tmux = { workspace = true }
-atm-tui = { workspace = true }
-atm-chat = { workspace = true }
-atm-comms = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
+atmd = { workspace = true }
+clap = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { workspace = true }
-chrono = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-sysinfo = { workspace = true }
-anyhow = { workspace = true }
-clap = { workspace = true }
-daemonize = { workspace = true }
-dirs = { workspace = true }
-libc = { workspace = true }
-atmd = { workspace = true }
 
 [dev-dependencies]
-insta = { workspace = true }
-atm-claude-adapter = { workspace = true }
-atm-codex-adapter = { workspace = true }
-atm-pi-adapter = { workspace = true }
+atm-sandbox = { workspace = true }
+base64 = { workspace = true }
+libc = { workspace = true }
 tempfile = { workspace = true }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
-async-trait = { workspace = true }

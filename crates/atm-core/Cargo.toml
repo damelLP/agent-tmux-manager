@@ -1,5 +1,6 @@
 [package]
 name = "atm-core"
+description = "atm's pure types: ids, addresses, messages, process identity, records, limits and the state folder layout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,18 +9,10 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Core domain types for ATM - coding-agent management"
-readme = "../../README.md"
+publish.workspace = true
 
 [dependencies]
+jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
-proptest = { workspace = true }
-
-[lints]
-workspace = true

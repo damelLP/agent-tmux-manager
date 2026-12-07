@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#151821" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+<title>atm</title>
+</head>
+<body>
+<main id="pairing">
+  <section class="sheet">
+    <h1>atm</h1>
+    <p id="pair-status" role="status">Checking this device…</p>
+    <form id="pair-form" hidden>
+      <p>Run <code>atm web pair</code> in a terminal on the machine.</p>
+      <label for="code">Pairing code</label>
+      <div class="pair-row"><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="9" spellcheck="false"><button type="submit">Pair</button></div>
+    </form>
+  </section>
+</main>
+<div id="stage" hidden>
+  <div id="linkbar" role="status"></div>
+  <div class="app" id="app" data-screen="agents">
+    <aside class="pane agents" aria-label="Agents">
+      <header><h1>atm</h1><span class="sub" id="counts"></span><button class="icon keysbtn" type="button" data-do="help" aria-label="Keys">?</button></header>
+      <div class="scroll" id="agent-rows"></div>
+    </aside>
+    <main class="pane talk" aria-label="Conversation">
+      <header id="talk-head"></header>
+      <div class="scroll" id="msgs" aria-label="Messages"></div>
+      <div class="status" id="status"></div>
+      <div class="composer" id="composer">
+        <div id="composer-extra"></div>
+        <div class="row">
+          <button class="icon" type="button" data-do="picture" title="Add a picture" aria-label="Add a picture"></button>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+          <textarea id="box" rows="1" aria-label="Message"></textarea>
+          <button class="icon send" type="button" data-do="send" title="Send" aria-label="Send"></button>
+        </div>
+      </div>
+      <div class="hint">Enter sends · Shift+Enter new line · ? keys</div>
+    </main>
+    <div id="sheet"></div>
+  </div>
+</div>
+<div id="viewer" hidden role="dialog" aria-label="Picture" aria-modal="true"></div>
+<div id="toast" role="status"></div>
+</body>
+</html>

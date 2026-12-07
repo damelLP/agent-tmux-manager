@@ -1,0 +1,319 @@
+//! Request policy and streaming on actual loopback connections; no live ATM is involved.
+
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
+    os::unix::net::UnixListener,
+    sync::{mpsc, Arc},
+    time::Instant,
+};
+use tiny_http::Server;
+
+struct Http {
+    server: Server,
+    app: Arc<App>,
+    port: u16,
+    request_slots: transport::Slots,
+    _dir: tempfile::TempDir,
+}
+
+impl Http {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server::from_listener(listener, None).unwrap();
+        let config: Config = toml::from_str(
+            "port = 0\npublic_url = 'https://desk.example.test'\nlogin = 'person@example.test'",
+        )
+        .unwrap();
+        let app = Arc::new(App {
+            policy: config.policy(port).unwrap(),
+            daemon: Daemon {
+                socket: dir.path().join("daemon.sock"),
+                uploads: dir.path().to_owned(),
+            },
+            pairing: pairing::Pairing::open(dir.path().to_owned()).unwrap(),
+            pair_gate: Mutex::new(()),
+            stream_slots: transport::Slots::streams(),
+        });
+        Self {
+            server,
+            app,
+            port,
+            request_slots: transport::Slots::requests(),
+            _dir: dir,
+        }
+    }
+
+    fn send(&self, method: &str, path: &str, host: &str, headers: &str, body: &str) -> TcpStream {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
+        let request = self
+            .server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let app = Arc::clone(&self.app);
+        let slot = self.request_slots.take().unwrap();
+        thread::spawn(move || app.handle(request, slot));
+        stream
+    }
+
+    fn raw(&self, method: &str, path: &str, host: &str, headers: &str, body: &str) -> String {
+        let mut stream = self.send(method, path, host, headers, body);
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    fn pair(&self) -> String {
+        let code = self.app.pairing.issue().unwrap();
+        let reply = self.raw(
+            "POST",
+            "/api/pair",
+            HOST,
+            &format!("{POST}Content-Type: application/json\r\n"),
+            &json!({"code": code}).to_string(),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let cookie = reply
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .unwrap();
+        for flag in ["Secure", "HttpOnly", "SameSite=Strict", "Max-Age="] {
+            assert!(cookie.contains(flag), "{cookie}");
+        }
+        cookie.split(';').next().unwrap().to_owned()
+    }
+}
+
+const HOST: &str = "desk.example.test";
+const LOGIN: &str = "Tailscale-User-Login: person@example.test\r\n";
+const POST: &str =
+    "Tailscale-User-Login: person@example.test\r\nOrigin: https://desk.example.test\r\n";
+
+#[test]
+fn http_refuses_foreign_host_origin_and_missing_or_different_login() {
+    let h = Http::new();
+    for (host, headers) in [
+        ("foreign.example.test", LOGIN),
+        (
+            HOST,
+            "Tailscale-User-Login: person@example.test\r\nOrigin: https://foreign.example.test\r\n",
+        ),
+        (HOST, ""),
+        (HOST, "Tailscale-User-Login: someone@example.test\r\n"),
+    ] {
+        assert!(h
+            .raw("GET", "/", host, headers, "")
+            .starts_with("HTTP/1.1 403"));
+    }
+    let ok = h.raw("GET", "/", HOST, LOGIN, "");
+    assert!(ok.starts_with("HTTP/1.1 200"));
+    assert!(ok.contains("script-src 'self'"));
+    assert!(!ok.contains("'unsafe-inline'"));
+    assert!(ok.contains("Referrer-Policy: no-referrer"));
+    let local = format!("127.0.0.1:{}", h.port);
+    assert!(h
+        .raw("GET", "/", &local, LOGIN, "")
+        .starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn actions_require_post_with_same_origin_and_json() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let action = format!("{POST}Cookie: {cookie}\r\n");
+    for (method, headers, body, code) in [
+        ("GET", LOGIN.to_owned(), "", "405"),
+        ("POST", LOGIN.to_owned(), "", "403"),
+        (
+            "POST",
+            format!("{action}Content-Type: text/plain\r\n"),
+            "{}",
+            "415",
+        ),
+        (
+            "POST",
+            format!("{action}Content-Type: application/json\r\n"),
+            "not JSON",
+            "400",
+        ),
+    ] {
+        let got = h.raw(method, "/api/stop", HOST, &headers, body);
+        assert!(got.starts_with(&format!("HTTP/1.1 {code}")), "{got}");
+    }
+    assert!(h
+        .raw("GET", "/api/status", HOST, LOGIN, "")
+        .starts_with("HTTP/1.1 401"));
+}
+
+#[test]
+fn tiny_http_flushes_small_events_before_the_daemon_stream_ends() {
+    let h = Http::new();
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (release, hold) = mpsc::channel();
+    let fake = thread::spawn(move || {
+        for (method, reply) in [
+            ("me", json!({"kind": "person", "address": "@fixture"})),
+            ("status", json!({"agents": []})),
+        ] {
+            let (mut stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            writeln!(stream, "{}", json!({"id": request.id, "result": reply})).unwrap();
+            if method == "status" {
+                hold.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+        }
+    });
+    let cookie = h.pair();
+    let stream = h.send(
+        "GET",
+        "/api/status",
+        HOST,
+        &format!("{LOGIN}Cookie: {cookie}\r\n"),
+        "",
+    );
+    let mut reader = BufReader::new(stream);
+    let mut seen = String::new();
+    while !seen.contains("\"me\":\"@fixture\"") {
+        assert_ne!(reader.read_line(&mut seen).unwrap(), 0);
+    }
+    assert!(seen.contains("text/event-stream"));
+    assert!(seen.contains("Referrer-Policy: no-referrer"));
+    assert!(seen.contains("event: status\n"));
+    assert!(seen.contains("event: connection\ndata: {\"connected\":true}"));
+    // Observe disconnect on the same HTTP stream, without the browser reconnecting it.
+    release.send(()).unwrap();
+    fake.join().unwrap();
+    while !seen.contains("{\"connected\":false}") {
+        assert_ne!(reader.read_line(&mut seen).unwrap(), 0);
+    }
+    h.app.pairing.clear().unwrap();
+    reader.read_to_string(&mut seen).unwrap();
+    assert!(seen.ends_with("0\r\n\r\n"));
+}
+
+#[test]
+fn pairing_gate_failures_do_not_spend_a_try() {
+    let h = Http::new();
+    let code = h.app.pairing.issue().unwrap();
+    let path = h._dir.path().join("pairing.json");
+    let before = fs::read(&path).unwrap();
+    let right = json!({"code": code}).to_string();
+    let json = format!("{POST}Content-Type: application/json\r\n");
+    let local = format!("127.0.0.1:{}", h.port);
+    let local_json = format!("{LOGIN}Origin: http://{local}\r\nContent-Type: application/json\r\n");
+    for (method, host, headers, body, status) in [
+        ("POST", local.as_str(), local_json.as_str(), right.as_str(), 403),
+        ("POST", "foreign.example.test", json.as_str(), right.as_str(), 403),
+        ("POST", HOST, "Origin: https://other.example.test\r\nTailscale-User-Login: person@example.test\r\nContent-Type: application/json\r\n", right.as_str(), 403),
+        ("POST", HOST, "Origin: https://desk.example.test\r\nContent-Type: application/json\r\n", right.as_str(), 403),
+        ("POST", HOST, "Origin: https://desk.example.test\r\nTailscale-User-Login: other@example.test\r\nContent-Type: application/json\r\n", right.as_str(), 403),
+        ("GET", HOST, json.as_str(), right.as_str(), 405),
+        ("POST", HOST, POST, right.as_str(), 415),
+        ("POST", HOST, json.as_str(), "not JSON", 400),
+    ] {
+        let result = h.raw(method, "/api/pair", host, headers, body);
+        assert!(result.starts_with(&format!("HTTP/1.1 {status}")), "{result}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    // A wrong or absent code is indistinguishable; the legitimate code is still usable.
+    let body = |text: String| text.split_once("\r\n\r\n").unwrap().1.to_owned();
+    let missing = body(h.raw("POST", "/api/pair", HOST, &json, "{}"));
+    let wrong = body(h.raw("POST", "/api/pair", HOST, &json, r#"{"code":"wrong"}"#));
+    assert_eq!(missing, wrong);
+    assert!(wrong.contains(pairing::BAD_CODE));
+    assert!(h
+        .raw("POST", "/api/pair", HOST, &json, &right)
+        .starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        body(h.raw("POST", "/api/pair", HOST, &json, &right)),
+        missing
+    );
+}
+
+#[test]
+fn only_a_valid_cookie_allows_data_and_session_is_a_read_only_boolean() {
+    let h = Http::new();
+    let wrong = format!("{LOGIN}Cookie: __Host-atm-web={}\r\n", "x".repeat(43));
+    for headers in [LOGIN, &wrong] {
+        assert!(h
+            .raw("GET", "/api/status", HOST, headers, "")
+            .starts_with("HTTP/1.1 401"));
+        let session = h.raw("GET", "/api/session", HOST, headers, "");
+        assert!(!session.contains("Set-Cookie:"));
+        assert_eq!(session.split_once("\r\n\r\n").unwrap().1, "false");
+    }
+    let cookie = h.pair();
+    let headers = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let path = h._dir.path().join("pairing.json");
+    let before = fs::read(&path).unwrap();
+    let session = h.raw("GET", "/api/session", HOST, &headers, "");
+    assert!(!session.contains("Set-Cookie:"));
+    assert_eq!(session.split_once("\r\n\r\n").unwrap().1, "true");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn a_wrong_attempt_is_checked_now_and_delays_only_one_reply_at_a_time() {
+    let h = Http::new();
+    let code = h.app.pairing.issue().unwrap();
+    let path = h._dir.path().join("pairing.json");
+    let before = fs::read(&path).unwrap();
+    let headers = format!("{POST}Content-Type: application/json\r\n");
+    let start = Instant::now();
+    let mut first = h.send("POST", "/api/pair", HOST, &headers, "{}");
+    let checked = loop {
+        let state = fs::read(&path).unwrap();
+        if state != before {
+            break state;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "check was delayed"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let input = json!({"code": code}).to_string();
+    let busy = h.raw("POST", "/api/pair", HOST, &headers, &input);
+    assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+    assert_eq!(fs::read(&path).unwrap(), checked);
+    let mut answer = String::new();
+    first.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert!(start.elapsed() >= BAD_CODE_DELAY);
+    assert!(h
+        .raw("POST", "/api/pair", HOST, &headers, &input)
+        .starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn pairing_public_url_needs_a_dedicated_name_even_on_another_port() {
+    for (name, expected) in [
+        ("127.0.0.1", Some("loopback IP")),
+        ("localhost", Some("not localhost")),
+        ("LOCALHOST", Some("not localhost")),
+        ("atm-web-demo.localhost", None),
+    ] {
+        let config: Config = toml::from_str(&format!(
+            "port = 0\npublic_url = 'https://{name}:12345'\nlogin = 'owner@example.test'"
+        ))
+        .unwrap();
+        match expected {
+            Some(error) => assert!(config.policy(80).err().unwrap().contains(error)),
+            None => assert!(config
+                .policy(80)
+                .unwrap()
+                .is_public(Some("atm-web-demo.localhost:12345"))),
+        }
+    }
+}

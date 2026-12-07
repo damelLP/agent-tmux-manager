@@ -1,0 +1,8 @@
+/target
+*.db
+*.db-*
+/state
+config.toml
+/.worktrees
+/notes
+/handover.md

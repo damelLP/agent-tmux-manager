@@ -1,0 +1,11 @@
+#!/bin/sh
+# Test stand-in for a long-lived headless harness. FAKE_* variables pick its behaviour.
+log() { [ -n "$FAKE_LOG" ] && printf '%s\n' "$1" >>"$FAKE_LOG"; }
+log "argv: $*"; log "cwd: $PWD"; log "pid: $$"
+[ -n "$FAKE_EXIT" ] && exit "$FAKE_EXIT"
+[ -n "$FAKE_IGNORE_TERM" ] && trap '' TERM
+case "$FAKE_CHILD" in
+  plain)  sleep 1000 & log "child: $!" ;;
+  setsid) setsid sleep 1000 & log "child: $!" ;;
+esac
+while IFS= read -r line; do [ "$line" = exit ] && exit 0; printf '%s\n' "$line"; done

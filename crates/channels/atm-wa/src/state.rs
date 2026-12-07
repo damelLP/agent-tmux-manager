@@ -75,7 +75,9 @@ pub fn clear_cursors(dir: &Path, name: &str, keep: Option<&Path>) -> Result<()> 
 }
 
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let dir = path.parent().expect("file in state_dir");
+    let dir = path
+        .parent()
+        .context("state file has no parent directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(contents)?;
     temp.as_file().sync_all()?;

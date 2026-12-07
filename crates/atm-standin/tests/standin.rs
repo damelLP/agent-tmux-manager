@@ -9,12 +9,13 @@
 
 use atm_cli::client::{self, CallError};
 use atm_core::paths::Paths;
-use atm_core::seat::SeatView;
+use atm_core::seat::{SeatConfig, SeatView};
 use atm_protocol::{
     code, Answer, Ended, Interrupted, MeResult, Sent, StatusLine, StopResult, TraceLine, TurnEnd,
     Work,
 };
 use serde_json::json;
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;
@@ -90,6 +91,70 @@ fn demo_profiles_have_skills_an_offline_seat_and_an_agent_without_a_seat() {
         }
     }
     assert!(matches!(read("pi-1"), Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND));
+}
+
+#[test]
+fn show_update_and_status_read_seat_configs_from_disk() {
+    let s = start();
+    let path = Paths::at(s._home.path()).seat_config(&"ux".parse().unwrap());
+    let read = || toml::from_str::<SeatConfig>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let show = || client::call(&s.socket, "seat.show", json!({"name": "ux"}), WAIT);
+    let update = || {
+        client::call(
+            &s.socket,
+            "seat.update",
+            json!({"name": "ux", "section": "via RPC"}),
+            WAIT,
+        )
+    };
+    let mut statuses = client::open(&s.socket, "status", json!({"follow": true}), WAIT).unwrap();
+    let mut next = || {
+        serde_json::from_value::<StatusLine>(statuses.next(Some(WAIT)).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().section_names["ux"], "design");
+    let mut cfg = read();
+    assert_eq!(cfg.section.as_deref(), Some("design"));
+    cfg.summary = "edited outside the stand-in".into();
+    cfg.section = Some("via disk".into());
+    cfg.manage = false;
+    fs::write(&path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let seat: SeatView = serde_json::from_value(show().unwrap()).unwrap();
+    assert_eq!(
+        (&seat.summary, seat.section.as_deref(), seat.manage),
+        (&cfg.summary, Some("via disk"), false)
+    );
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "status did not see the on-disk edit"
+        );
+        let line = next();
+        if line
+            .section_names
+            .get("ux")
+            .is_some_and(|name| name == "via disk")
+        {
+            let ux = line.agents.iter().find(|agent| agent.id == "ux").unwrap();
+            assert_eq!(ux.summary, cfg.summary);
+            assert!(!ux.manage);
+            break;
+        }
+    }
+    update().unwrap();
+    assert_eq!(
+        (read().summary, read().section.as_deref()),
+        (cfg.summary, Some("via RPC"))
+    );
+
+    fs::write(&path, "managge = true\n").unwrap();
+    for reply in [show(), update()] {
+        assert!(
+            matches!(reply, Err(CallError::Daemon(e)) if e.code == code::INVALID_PARAMS && e.message.contains("managge"))
+        );
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "managge = true\n");
 }
 
 #[test]

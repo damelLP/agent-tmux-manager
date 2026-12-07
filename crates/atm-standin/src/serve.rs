@@ -132,11 +132,8 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
         "seat.show" => with(params, &mut out, |p: SeatShowParams, out| {
             let seat = shared.lock().seat(&p.name);
             match seat {
-                Some(view) => out.result(&view),
-                None => out.error(WireError::new(
-                    code::NOT_FOUND,
-                    format!("seat '{}' not found", p.name),
-                )),
+                Ok(view) => out.result(&view),
+                Err(e) => out.error(e),
             }
         }),
         "seat.update" => with(params, &mut out, |p: SeatUpdateParams, out| {

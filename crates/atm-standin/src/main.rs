@@ -4,6 +4,7 @@
 //! Every caller is the person whose login runs it. Speeds: `ATM_STANDIN_BEAT_MS` (between two steps, default
 //! 1800) and `ATM_STANDIN_HOLD_MS` (the hold after an interrupt, default 120000).
 
+mod seats;
 mod serve;
 mod world;
 
@@ -73,7 +74,8 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot protect {}: {e}", socket.display()))?;
 
     let now = serve::now();
-    let mut world = World::new(me.clone(), paths.root.join("work"), timing, now);
+    let mut world = World::new(me.clone(), paths, timing, now)
+        .map_err(|e| format!("cannot seed stand-in seats: {e}"))?;
     if std::env::var("ATM_STANDIN_WEB_DEMO").as_deref() == Ok("1") {
         world.web_demo(now);
     }

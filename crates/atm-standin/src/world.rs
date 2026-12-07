@@ -1,20 +1,20 @@
 //! The stand-in's whole state: one person, a cast of scripted agents, the message log and each agent's trace.
-//! Pure: every call is given the time, so tests drive the clock.
+//! Every call is given the time, so tests drive the clock. Seat profiles are read from the demo home.
 
+use crate::seats::Seats;
 use atm_core::address::Address;
-use atm_core::id::MessageId;
+use atm_core::id::{BadId, MessageId, SeatName};
 use atm_core::limits::{MAX_IMAGE, MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL};
 use atm_core::message::{image_type, Image, Message};
-use atm_core::seat::{
-    ListEntry, McpServer, McpSource, ResolvedMcp, ResolvedSkill, SeatView, SkillSource,
-};
+use atm_core::paths::Paths;
+use atm_core::seat::{ListEntry, SeatConfig, SeatView};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
     code, AgentStatus, Ended, Hold, Interrupted, ListResult, SendImage, SendParams, StatusLine,
     StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Read;
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -113,7 +113,7 @@ pub struct World {
     seen: HashMap<String, u64>,
     agents: Vec<Agent>,
     /// Seats outlast their running agents, so their section names do too.
-    seats: BTreeMap<String, SeatView>,
+    seats: Seats,
     /// Bumped on every change; followers compare it.
     pub version: u64,
 }
@@ -200,31 +200,25 @@ fn answer_beats(body: &str) -> Vec<Beat> {
 }
 
 impl World {
-    pub fn new(me: Address, work: PathBuf, timing: Timing, now: u64) -> World {
+    pub fn new(me: Address, paths: Paths, timing: Timing, now: u64) -> io::Result<World> {
         let mut world = World {
             me,
-            work,
+            work: paths.root.join("work"),
             timing,
             messages: Vec::new(),
             pictures: HashMap::new(),
             seen: HashMap::new(),
             agents: Vec::new(),
-            seats: BTreeMap::new(),
+            seats: Seats::new(paths),
             version: 0,
         };
         world.cast(now);
-        world.seats = world
-            .agents
-            .iter()
-            .filter(|agent| agent.id != "pi-1")
-            .map(|agent| {
-                (
-                    agent.id.clone(),
-                    demo_seat(agent, world.work.join(&agent.id)),
-                )
-            })
-            .collect();
-        world
+        for agent in world.agents.iter().filter(|a| a.id != "pi-1") {
+            let name = agent.id.parse().map_err(io::Error::other)?;
+            let cfg = demo_seat(agent, world.work.join(&agent.id)).map_err(io::Error::other)?;
+            world.seats.seed(name, cfg)?;
+        }
+        Ok(world)
     }
 
     /// Extra history for the web demo. The terminal chat demo keeps the original cast and history.
@@ -1149,9 +1143,6 @@ impl World {
             .position(|a| a.id == id)
             .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("no agent '{id}'")))?;
         let agent = self.agents.remove(at);
-        if let Some(seat) = self.seats.get_mut(id) {
-            seat.running = false;
-        }
         let from = Address::Agent(agent.id.clone());
         let owed = agent
             .running
@@ -1192,6 +1183,7 @@ impl World {
     }
 
     pub fn status(&self) -> StatusLine {
+        let seats = self.seats.configs();
         let agents = self
             .agents
             .iter()
@@ -1230,13 +1222,14 @@ impl World {
                             && m.number() > seen
                     })
                     .count() as u64;
+                let seat = seats.get(a.id.as_str());
                 AgentStatus {
                     id: a.id.clone(),
                     harness: a.harness.into(),
                     model: a.model.clone(),
                     // Every caller is the person here.
                     dir: Some(self.work.join(&a.id)),
-                    summary: a.summary.clone(),
+                    summary: seat.map_or_else(|| a.summary.clone(), |cfg| cfg.summary.clone()),
                     work: match &a.running {
                         None => Work::Idle,
                         Some(r) => Work::Working {
@@ -1255,15 +1248,17 @@ impl World {
                     blocked,
                     unseen,
                     untaken,
-                    lead: a.lead.clone(),
-                    manage: self.seats.get(&a.id).is_some_and(|seat| seat.manage),
+                    lead: seat.map_or_else(
+                        || a.lead.clone(),
+                        |cfg| cfg.lead.as_ref().map(ToString::to_string),
+                    ),
+                    manage: seat.is_some_and(|cfg| cfg.manage),
                 }
             })
             .collect();
-        let section_names = self
-            .seats
-            .iter()
-            .filter_map(|(id, seat)| Some((id.clone(), seat.section.clone()?)))
+        let section_names = seats
+            .into_iter()
+            .filter_map(|(id, cfg)| Some((id.to_owned(), cfg.section?)))
             .collect();
         StatusLine {
             agents,
@@ -1271,35 +1266,20 @@ impl World {
         }
     }
 
-    pub fn seat(&self, id: &str) -> Option<SeatView> {
-        self.seats.get(id).cloned()
+    pub fn seat(&self, name: &SeatName) -> Result<SeatView, WireError> {
+        self.seats
+            .show(name, self.agents.iter().any(|a| a.id == name.as_str()))
     }
 
     pub fn name_section(
         &mut self,
-        head: &str,
+        name: &SeatName,
         text: Option<String>,
     ) -> Result<SeatView, WireError> {
-        let seat = self
-            .seats
-            .get_mut(head)
-            .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("seat '{head}' not found")))?;
-        let text = text.as_deref().unwrap_or_default();
-        let invalid =
-            |why| WireError::new(code::INVALID_PARAMS, format!("invalid seat config: {why}"));
-        if text.contains(['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}']) {
-            return Err(invalid("a section name must be one line"));
-        }
-        let text = text.trim();
-        if text.chars().count() > 40 {
-            return Err(invalid("a section name must be at most 40 characters"));
-        }
-        let name = (!text.is_empty()).then(|| text.to_owned());
-        if seat.section != name {
-            seat.section = name;
-            self.version += 1;
-        }
-        Ok(seat.clone())
+        let running = self.agents.iter().any(|a| a.id == name.as_str());
+        let view = self.seats.name_section(name, text, running)?;
+        self.version += 1;
+        Ok(view)
     }
 
     /// `history`'s selection: the caller's conversation with one address, two addresses' conversation, or all.
@@ -1409,16 +1389,20 @@ impl World {
     }
 
     pub fn list(&self) -> ListResult {
+        let seats = self.seats.configs();
         ListResult {
             ids: self.agents.iter().map(|a| a.id.clone()).collect(),
             entries: self
                 .agents
                 .iter()
-                .map(|a| ListEntry {
-                    id: a.id.clone(),
-                    running: true,
-                    seat: self.seats.contains_key(&a.id),
-                    summary: a.summary.clone(),
+                .map(|a| {
+                    let cfg = seats.get(a.id.as_str());
+                    ListEntry {
+                        id: a.id.clone(),
+                        running: true,
+                        seat: cfg.is_some(),
+                        summary: cfg.map_or_else(|| a.summary.clone(), |cfg| cfg.summary.clone()),
+                    }
                 })
                 .collect(),
         }
@@ -1435,63 +1419,36 @@ impl World {
 }
 
 /// The demo's seat profiles are fictional. No commands, tools or paths here are used to run agents.
-fn demo_seat(agent: &Agent, dir: PathBuf) -> SeatView {
+fn demo_seat(agent: &Agent, dir: PathBuf) -> Result<SeatConfig, BadId> {
     let id = agent.id.as_str();
-    let mut view = SeatView {
-        name: agent.id.clone(),
-        running: true,
+    let mut cfg = SeatConfig {
         summary: agent.summary.clone(),
         lead: agent.lead.as_ref().and_then(|lead| lead.parse().ok()),
         section: (id == "ux").then(|| "design".into()),
-        voice: None,
-        responsibilities: String::new(),
-        soul_bytes: None,
         harness: Some(agent.harness.into()),
         model: agent.model.clone(),
-        effort: None,
         dir: Some(dir),
         manage: matches!(id, "chief" | "core" | "ux"),
-        sandbox: Default::default(),
-        skills: Vec::new(),
-        mcps: Vec::new(),
+        ..SeatConfig::default()
     };
     match id {
         "reviewer" => {
-            view.effort = Some("high".into());
-            view.skills = ["code-review", "release-notes"]
-                .into_iter()
-                .filter_map(|name| {
-                    Some(ResolvedSkill {
-                        name: name.parse().ok()?,
-                        dir: PathBuf::from("~/demo/skills").join(name),
-                        source: SkillSource::Shared,
-                    })
-                })
-                .collect();
-            if let Ok(name) = "pull-requests".parse() {
-                view.mcps.push(ResolvedMcp {
-                    name,
-                    source: McpSource::Local,
-                    server: McpServer::Stdio {
-                        command: "example-pr-index".into(),
-                        args: Vec::new(),
-                        env: Default::default(),
-                    },
-                });
-            }
-            view.sandbox.ro = vec![
+            cfg.effort = Some("high".into());
+            cfg.skills = vec!["code-review".parse()?, "release-notes".parse()?];
+            cfg.mcps = vec!["pull-requests".parse()?];
+            cfg.sandbox.ro = vec![
                 "~/projects/handbook".into(),
                 "~/projects/test-fixtures".into(),
             ];
-            view.sandbox.rw = vec!["~/projects/demo-shop/.worktrees/review-12".into()];
+            cfg.sandbox.rw = vec!["~/projects/demo-shop/.worktrees/review-12".into()];
         }
         "builder-i12" => {
-            view.sandbox.offline = true;
-            view.sandbox.ro = vec!["~/projects/test-fixtures".into()];
+            cfg.sandbox.offline = true;
+            cfg.sandbox.ro = vec!["~/projects/test-fixtures".into()];
         }
         _ => {}
     }
-    view
+    Ok(cfg)
 }
 
 /// What the designer does once the person has answered.
@@ -1522,8 +1479,29 @@ mod tests {
         "@owner".parse().unwrap()
     }
 
-    fn world() -> World {
-        World::new(me(), "/work".into(), T, NOW)
+    struct TestWorld {
+        world: World,
+        _home: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for TestWorld {
+        type Target = World;
+
+        fn deref(&self) -> &World {
+            &self.world
+        }
+    }
+
+    impl std::ops::DerefMut for TestWorld {
+        fn deref_mut(&mut self) -> &mut World {
+            &mut self.world
+        }
+    }
+
+    fn world() -> TestWorld {
+        let home = tempfile::tempdir().unwrap();
+        let world = World::new(me(), Paths::at(home.path()), T, NOW).unwrap();
+        TestWorld { world, _home: home }
     }
 
     fn agent<'a>(s: &'a StatusLine, id: &str) -> &'a AgentStatus {

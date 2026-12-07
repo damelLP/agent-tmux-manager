@@ -2,7 +2,7 @@ import { pictureViewer } from './viewer.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
-const narrow = () => matchMedia('(max-width: 760px)').matches;
+const onePane = matchMedia('(width < 700px)'), touch = matchMedia('(pointer: coarse)');
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clock = ms => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
@@ -15,13 +15,13 @@ const icon = (name, weight = 2.2, size = 22) => `<svg viewBox="0 0 24 24" width=
 $('[data-do="picture"]').innerHTML = icon('plus');
 $('[data-do="send"]').innerHTML = icon('send', 3);
 
-const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: narrow() ? 'agents' : 'talk', picked: null,
+const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: onePane.matches ? 'agents' : 'talk', picked: null,
   conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
 const PAGE = 50;
 const FIRST_STATUS_GRACE = 2000;
 const convo = (id = S.agent) => {
   if (!id) return null;
-  if (!S.conversations.has(id)) S.conversations.set(id, { messages: new Map(), page: PAGE, count: 0, text: '', picture: null, reply: null,
+  if (!S.conversations.has(id)) S.conversations.set(id, { messages: new Map(), page: PAGE, count: 0, text: '', pictures: [], reply: null,
     shown: new Map(), displayed: new Set(), endSince: null, seen: null, sending: false });
   return S.conversations.get(id);
 };
@@ -31,7 +31,7 @@ const messages = () => {
   return items.filter(m => !m.withdrawn && !replaced.has(m.id)).sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
 };
 const agent = (id = S.agent) => S.known.get(id);
-const inTalk = () => !!S.agent && (!narrow() || S.screen === 'talk');
+const inTalk = () => !!S.agent && (!onePane.matches || S.screen === 'talk');
 const liveAgent = () => S.agents.some(a => a.id === S.agent);
 const atEnd = () => msgs.scrollHeight - msgs.clientHeight - msgs.scrollTop < 8;
 const atTail = () => { msgs.scrollTop = msgs.scrollHeight; };
@@ -93,7 +93,7 @@ function startStatus() {
     if (type !== 'status') return;
     const previous = agent()?.untaken.join();
     S.me = snapshot.me; S.agents = snapshot.agents; S.groups = snapshot.groups;
-    S.pictureLimit = snapshot.picture_limit; S.uploadLimit = snapshot.upload_limit;
+    S.pictureLimits = { count: snapshot.picture_count_limit, each: snapshot.picture_limit, total: snapshot.picture_total_limit };
     for (const a of S.agents) S.known.set(a.id, a);
     $('#counts').textContent = `${snapshot.working} working${snapshot.blocked ? ` · ${snapshot.blocked} needs you` : ''}`;
     connected(true);
@@ -162,7 +162,7 @@ function route() {
   if (different || change) resetSight();
   if (different) { S.agent = st.id; S.picked = null; setBox(); }
   S.screen = screen;
-  if (narrow() && change) { S.focus = open ? 'talk' : 'agents'; if (!open) box.blur(); }
+  if (onePane.matches && change) { S.focus = screen; if (!open) box.blur(); }
   S.viewer = open && st.d === 2 ? st.pic : null;
   if (change || different) { S.menu = false; S.sheet = null; }
   drawFocus(); drawAgents(); drawTalkHead(); drawStatus(); drawSheet();
@@ -170,7 +170,12 @@ function route() {
   watchConversation();
 }
 addEventListener('popstate', route);
-function pickAgent(id) { S.focus = 'talk'; go(id); if (!narrow()) box.focus({ preventScroll: true }); }
+function pickAgent(id) {
+  const autoFocus = !touch.matches;
+  if (!autoFocus) box.blur();
+  S.focus = 'talk'; go(id);
+  if (autoFocus) box.focus({ preventScroll: true });
+}
 function drawFocus() {
   app.dataset.screen = S.screen;
   $('.agents').classList.toggle('focused', S.focus === 'agents');
@@ -218,10 +223,29 @@ function attachments(m) {
   return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
     url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
 }
+// Keep the first visible message and its position relative to the viewport, not a pixel
+// scrollTop alone: resizing can rewrap any number of messages above it.
+let lastScroll;
+function scrollPlace() {
+  if (!msgs.clientHeight) return null;
+  const top = msgs.scrollTop;
+  if (atEnd()) return { end: true, top };
+  const edge = msgs.getBoundingClientRect().top;
+  const anchor = [...msgs.querySelectorAll('.msg')].find(el => el.getBoundingClientRect().bottom > edge);
+  return anchor ? { id: anchor.dataset.msg, offset: anchor.getBoundingClientRect().top - edge, top } : { top };
+}
+function restoreScroll(place) {
+  if (!place || !msgs.clientHeight) return;
+  if (place.end) return atTail();
+  const anchor = place.id && byMsg(place.id);
+  if (!anchor) { msgs.scrollTop = place.top; return; }
+  const rect = anchor.getBoundingClientRect();
+  const offset = Math.max(place.offset, 1 - rect.height);
+  msgs.scrollTop += rect.top - msgs.getBoundingClientRect().top - offset;
+}
+function rememberScroll() { lastScroll = scrollPlace() ?? lastScroll; }
 function drawMessages(toEnd = false) {
-  const end = toEnd || atEnd(), view = msgs.getBoundingClientRect();
-  const anchor = !end && [...msgs.querySelectorAll('.msg')].find(el => el.getBoundingClientRect().bottom > view.top);
-  const saved = anchor && { id: anchor.dataset.msg, top: anchor.getBoundingClientRect().top };
+  const place = toEnd ? { end: true } : scrollPlace();
   const c = convo(), all = messages();
   let lastDay;
   // Keep thumbnails already fetched by this viewport. The template is inert until it is inserted,
@@ -234,11 +258,12 @@ function drawMessages(toEnd = false) {
     lastDay = date;
     const mine = m.from === S.me, picked = m.id === S.picked;
     const unseen = mine && agent()?.untaken.includes(m.id);
+    const pictures = attachments(m).map(p => `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`).join('');
     // m.html comes only from the server's Markdown renderer. Escape every other daemon-supplied value.
     return `${dayline}<div class="msg ${mine ? 'mine' : ''} ${picked ? 'picked' : ''}" data-msg="${esc(m.id)}">
       ${m.reply_to ? `<div class="quote">↳ ${quote ? `${esc(quote.from)}: ${esc(quote.preview)}` : `reply to ${esc(m.reply_to)}`}</div>` : ''}
       <div class="head"><span class="who">${esc(m.from)}</span><span class="when">${esc(clock(stamp))}</span>${unseen ? '<span class="unseen">not yet seen</span>' : ''}<span class="mid">${esc(m.id)}</span></div>
-      <div class="body">${m.html}${attachments(m).map(p => `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`).join('')}</div>
+      <div class="body">${m.html}${pictures ? `<div class="pics">${pictures}</div>` : ''}</div>
       ${picked ? '<div class="acts"><button type="button" data-do="reply">Reply<kbd>r</kbd></button><button type="button" data-do="copy">Copy<kbd>y</kbd></button></div>' : ''}</div>`;
   }).join('') || `<p class="empty">${S.agent ? 'No messages yet.' : 'Choose an agent.'}</p>`;
   for (const el of layout.content.querySelectorAll('[data-pic]')) {
@@ -246,9 +271,8 @@ function drawMessages(toEnd = false) {
     if (image) el.replaceChildren(image);
   }
   msgs.replaceChildren(layout.content);
-  if (end) atTail();
-  else if (saved) { const same = byMsg(saved.id); if (same) msgs.scrollTop += same.getBoundingClientRect().top - saved.top; }
-  drawMessages.top = msgs.scrollTop;
+  restoreScroll(place);
+  rememberScroll();
 }
 function queueMessages() {
   if (queueMessages.pending) return;
@@ -261,8 +285,8 @@ function reveal(picked = byMsg(S.picked)) {
   else if (item.top < view.top && item.bottom <= view.bottom) msgs.scrollTop -= Math.min(view.top - item.top + 4, Math.max(0, view.bottom - item.bottom));
 }
 msgs.addEventListener('scroll', () => {
-  const before = drawMessages.top;
-  drawMessages.top = msgs.scrollTop;
+  const before = lastScroll?.top;
+  rememberScroll();
   const c = convo();
   if (c && inTalk() && S.connected && before > msgs.scrollTop && msgs.scrollTop < 24 && c.count >= c.page) {
     c.page += PAGE;
@@ -275,6 +299,7 @@ function grow() {
   const pinned = atEnd();
   box.style.height = 'auto'; box.style.height = `${Math.min(box.scrollHeight, innerHeight * 0.4)}px`;
   if (pinned) atTail();
+  rememberScroll();
 }
 function setBox() {
   box.value = convo()?.text ?? '';
@@ -283,16 +308,31 @@ function setBox() {
 }
 function drawExtras() {
   const c = convo(), quoted = c?.messages.get(c.reply), pinned = atEnd();
-  const extra = (text, action, title) => `<div class="replying"><span>${esc(text)}</span><button type="button" class="icon" data-do="${action}" title="${title}" aria-label="${title}">${icon('x', 2.2, 18)}</button></div>`;
-  $('#composer-extra').innerHTML = (c?.reply ? extra(quoted ? `↳ replying to ${quoted.from}: ${quoted.preview}` : `↳ replying to ${c.reply}`, 'noreply', 'Not a reply') : '') +
-    (c?.picture ? extra(`＋ ${c.picture.name}`, 'nopicture', 'Remove picture') : '');
+  const reply = quoted ? `↳ replying to ${quoted.from}: ${quoted.preview}` : `↳ replying to ${c?.reply}`;
+  const chips = c?.pictures.map((file, i) => `<div class="draft-picture"><span>${esc(file.name)}</span>
+    <button type="button" class="icon" data-do="nopicture" data-picture-index="${i}" title="Remove picture" aria-label="Remove ${esc(file.name)}">${icon('x', 2.2, 18)}</button></div>`).join('');
+  $('#composer-extra').innerHTML = (c?.reply ? `<div class="replying"><span>${esc(reply)}</span><button type="button" class="icon" data-do="noreply" title="Not a reply" aria-label="Not a reply">${icon('x', 2.2, 18)}</button></div>` : '') +
+    (chips ? `<div class="draft-pictures">${chips}</div>` : '');
   if (pinned) atTail();
+  rememberScroll();
 }
 box.addEventListener('input', () => { if (convo()) convo().text = box.value; grow(); });
 box.addEventListener('focus', () => { S.focus = 'talk'; S.menu = false; drawFocus(); drawTalkHead(); });
+const mb = bytes => bytes / 1024 ** 2;
+function pictureError(pictures) {
+  if (!pictures.length) return;
+  const { count, each, total } = S.pictureLimits;
+  if (pictures.length > count) return `A message can have at most ${count} pictures.`;
+  if (pictures.some(file => file.size > each)) return `Each picture can be at most ${mb(each)} MB.`;
+  if (pictures.reduce((sum, file) => sum + file.size, 0) > total) return `Pictures in one message can be at most ${mb(total)} MB together.`;
+}
 $('#file').addEventListener('change', e => {
-  const file = e.target.files[0]; e.target.value = '';
-  if (file && convo()) { convo().picture = file; drawExtras(); }
+  const c = convo(), files = [...e.target.files]; e.target.value = '';
+  if (!c || !files.length) return;
+  const pictures = [...c.pictures, ...files];
+  const error = pictureError(pictures);
+  if (error) return toast(error);
+  c.pictures = pictures; drawExtras();
 });
 function readPicture(file) {
   return new Promise((resolve, reject) => {
@@ -311,19 +351,19 @@ async function request(path, body) {
 }
 async function send() {
   const c = convo(), id = S.agent;
-  if (!c || c.sending || (!c.text.trim() && !c.picture)) return;
+  if (!c || c.sending || (!c.text.trim() && !c.pictures.length)) return;
   if (!S.connected) return toast('Not connected: kept as a draft, nothing was sent');
+  const { text, pictures, reply } = c;
+  const error = pictureError(pictures);
+  if (error) return toast(error);
   c.sending = true; drawStatus();
-  const { text, picture, reply } = c;
   try {
-    // Avoid copying an arbitrarily large file into browser memory. The daemon still reads
-    // ordinary oversize uploads and supplies its own refusal.
-    if (picture && picture.size > S.uploadLimit) throw Error(`The web upload is too large (${S.pictureLimit / 1024 ** 2} MB picture limit)`);
-    const data = picture ? await readPicture(picture) : null;
+    const encoded = [];
+    for (const file of pictures) encoded.push(await readPicture(file));
     if (!S.connected) throw Error('Not connected: kept as a draft, nothing was sent');
-    await request('/api/send', { ...(reply ? { reply_to: reply } : { to: id }), body: text.trim(), picture: data });
-    if (c.text === text && c.picture === picture && c.reply === reply) {
-      c.text = ''; c.picture = null; c.reply = null;
+    await request('/api/send', { ...(reply ? { reply_to: reply } : { to: id }), body: text.trim(), pictures: encoded });
+    if (c.text === text && c.pictures === pictures && c.reply === reply) {
+      c.text = ''; c.pictures = []; c.reply = null;
       if (S.agent === id) { S.picked = null; setBox(); drawMessages(true); }
     }
   } catch (error) { toast(error.message); }
@@ -387,7 +427,10 @@ const actions = {
     catch (error) { toast(error.message); }
   },
   picture() { $('#file').click(); },
-  nopicture() { if (convo()) { convo().picture = null; drawExtras(); } },
+  nopicture(button) {
+    const c = convo(), index = Number(button.dataset.pictureIndex);
+    if (c) { c.pictures = c.pictures.filter((_, i) => i !== index); drawExtras(); }
+  },
   send,
   reply() { if (S.picked && convo()) { convo().reply = S.picked; pick(null); drawExtras(); box.focus({ preventScroll: true }); } },
   noreply() { if (convo()) { convo().reply = null; drawExtras(); } },
@@ -400,7 +443,7 @@ const actions = {
 };
 app.addEventListener('click', e => {
   const act = e.target.closest('[data-do]');
-  if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do](); }
+  if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do]?.(act); }
   const a = e.target.closest('[data-agent]');
   if (a) return pickAgent(a.dataset.agent);
   const pic = e.target.closest('[data-pic]');
@@ -412,7 +455,7 @@ app.addEventListener('click', e => {
   if (pane && e.target !== box) { S.focus = pane.classList.contains('agents') ? 'agents' : 'talk'; S.menu = false; drawFocus(); drawTalkHead(); }
 });
 app.addEventListener('mousedown', e => {
-  if (e.target.closest('.composer button') || (narrow() && document.activeElement === box && e.target.closest('.msg') && !e.target.closest('a'))) e.preventDefault();
+  if (e.target.closest('.composer button') || (touch.matches && document.activeElement === box && e.target.closest('.msg') && !e.target.closest('a'))) e.preventDefault();
 });
 addEventListener('keydown', e => {
   if (!S.paired || e.isComposing) return;
@@ -427,23 +470,45 @@ addEventListener('keydown', e => {
     else if (S.picked || convo()?.reply) { pick(null); actions.noreply(); }
     return;
   }
-  if (typing) { if (k === 'Enter' && !e.shiftKey && !narrow()) { e.preventDefault(); send(); } return; }
+  if (typing) { if (k === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); } return; }
   if (e.ctrlKey || e.metaKey || e.altKey || S.sheet) return;
   if (k === 'j' || k === 'k') step(k === 'j' ? 1 : -1);
-  else if (k === 'h' || k === 'l') { S.focus = k === 'h' ? 'agents' : 'talk'; drawFocus(); }
+  else if (k === 'h' || k === 'l') {
+    if (onePane.matches) {
+      if (k === 'h' && inTalk()) actions.back();
+      if (k === 'l' && S.agent && !inTalk()) go(S.agent);
+    } else { S.focus = k === 'h' ? 'agents' : 'talk'; drawFocus(); }
+  }
   else if ((k === 'i' || k === 'Enter') && S.agent && (k === 'i' || e.target.tagName !== 'BUTTON')) {
     e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
   } else if (k === 'r') actions.reply();
   else if (k === 'y') actions.copy();
   else if (k === '?') actions.help();
 });
-addEventListener('resize', () => { if (narrow() !== route.narrow) { route.narrow = narrow(); route(); } });
+let wasOnePane = onePane.matches, keyboardOverlay = false;
+addEventListener('resize', () => {
+  const place = lastScroll;
+  if (onePane.matches !== wasOnePane) {
+    wasOnePane = onePane.matches;
+    if (wasOnePane) {
+      S.focus = S.screen;
+      if (S.screen !== 'talk') box.blur();
+      drawFocus();
+    }
+    resetSight(); watchConversation();
+  }
+  grow(); restoreScroll(place); rememberScroll();
+});
 window.visualViewport?.addEventListener('resize', () => {
   if (visualViewport.scale !== 1) return;
-  const overlay = innerHeight - visualViewport.height > 80;
+  const place = lastScroll;
+  const overlay = touch.matches && innerHeight - visualViewport.height > 80;
   document.body.style.height = overlay ? visualViewport.height + 'px' : '';
   if (overlay) scrollTo(0, 0);
-  if (document.activeElement === box) { if (S.picked) reveal(); else atTail(); }
+  if (overlay && !keyboardOverlay && document.activeElement === box) { if (S.picked) reveal(); else atTail(); }
+  else restoreScroll(place);
+  keyboardOverlay = overlay;
+  rememberScroll();
 });
 
 // Mark only the unseen suffix that was actually on screen. Being scrolled to the end alone is

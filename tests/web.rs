@@ -10,6 +10,7 @@
 mod support;
 
 use atm_cli::client;
+use atm_core::limits::MAX_IMAGE_COUNT;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
@@ -186,12 +187,16 @@ fn paired_web_sends_and_follows_messages_and_reads_pictures() {
     let mut history =
         BufReader::new(web.connect("GET", "/api/history/reader?last=20", cookie, None));
     wait_for(&mut history, "data: {\"connected\":true}");
-    let picture = b"\x89PNG\r\n\x1a\n";
+    let pictures: [(&[u8], &str); 2] = [
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"GIF89a", "image/gif"),
+    ];
+    let encoded = pictures.map(|(bytes, _)| STANDARD.encode(bytes));
     let (headers, body) = web.request(
         "POST",
         "/api/send",
         cookie,
-        Some(json!({"to":"reader","body":"from web","picture":STANDARD.encode(picture)})),
+        Some(json!({"to":"reader","body":"from web [Image #1]","pictures":encoded})),
     );
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers} {body:?}");
     let sent: Value = serde_json::from_slice(&body).unwrap();
@@ -206,24 +211,30 @@ fn paired_web_sends_and_follows_messages_and_reads_pictures() {
     )
     .unwrap();
     assert_eq!(saved["message"]["id"], id);
-    assert_eq!(saved["message"]["body"], "from web\n[Image #1]");
-    let (headers, body) = web.request("GET", &format!("/api/pictures/{id}/1"), cookie, None);
-    assert!(
-        headers.contains("Content-Type: image/png")
-            && headers.contains("X-Content-Type-Options: nosniff"),
-        "{headers}"
+    assert_eq!(
+        saved["message"]["body"],
+        "from web [Image #1]\n[Image #2]\n[Image #3]"
     );
-    assert_eq!(body, picture);
+    for ((picture, mime), number) in pictures.into_iter().zip([2, 3]) {
+        let (headers, body) =
+            web.request("GET", &format!("/api/pictures/{id}/{number}"), cookie, None);
+        assert!(
+            headers.contains(&format!("Content-Type: {mime}"))
+                && headers.contains("X-Content-Type-Options: nosniff"),
+            "{headers}"
+        );
+        assert_eq!(body, picture);
+    }
     let (headers, body) = web.request(
         "POST",
         "/api/send",
         cookie,
-        Some(json!({"to":"reader","body":"kept","picture":STANDARD.encode("not a picture")})),
+        Some(json!({"to":"reader","body":"kept","pictures":[encoded[0], STANDARD.encode("not a picture")]})),
     );
     assert!(headers.starts_with("HTTP/1.1 400"));
     assert!(String::from_utf8(body)
         .unwrap()
-        .contains("Image #1 is not a PNG, JPEG, GIF or WebP"));
+        .contains("Image #2 is not a PNG, JPEG, GIF or WebP"));
     assert_eq!(fs::read_dir(&uploads).unwrap().count(), 0);
     let unpair = cmd(&sb, state).args(["web", "unpair"]).output().unwrap();
     assert!(unpair.status.success(), "{unpair:?}");
@@ -231,10 +242,69 @@ fn paired_web_sends_and_follows_messages_and_reads_pictures() {
     status.read_to_string(&mut left).unwrap();
     assert!(left.ends_with("0\r\n\r\n"));
     assert!(web
-        .request("GET", &format!("/api/pictures/{id}/1"), cookie, None)
+        .request("GET", &format!("/api/pictures/{id}/2"), cookie, None)
         .0
         .starts_with("HTTP/1.1 401"));
     web.signal_and_wait();
+}
+
+#[test]
+fn a_pre_update_page_can_send_text_or_a_single_picture() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    sb.call(
+        "start",
+        json!({"id":"reader", "harness":"claude", "dir": sb.dir.path()}),
+    )
+    .unwrap();
+    let state = &sb.user_home().join("state");
+    fs::create_dir(state).unwrap();
+    let web = Web::start(&sb, state);
+    let cookie = web.pair(&sb, state);
+    let send = |request| {
+        let (headers, body) = web.request("POST", "/api/send", &cookie, Some(request));
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers} {body:?}");
+        serde_json::from_slice::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let picture = |id: &str, number| {
+        web.request(
+            "GET",
+            &format!("/api/pictures/{id}/{number}"),
+            &cookie,
+            None,
+        )
+    };
+    let id = send(json!({"to":"reader","body":"text only","picture":null}));
+    assert!(picture(&id, 1).0.starts_with("HTTP/1.1 404"));
+
+    let png = b"\x89PNG\r\n\x1a\n";
+    let gif = b"GIF89a";
+    let id = send(json!({"to":"reader","body":"one picture","picture":STANDARD.encode(png)}));
+    assert_eq!(picture(&id, 1).1, png);
+    let id = send(
+        json!({"to":"reader","body":"mixed fields","picture":STANDARD.encode(png),
+        "pictures":[STANDARD.encode(gif)]}),
+    );
+    assert_eq!(picture(&id, 1).1, png);
+    assert_eq!(picture(&id, 2).1, gif);
+
+    let (headers, body) = web.request(
+        "POST",
+        "/api/send",
+        &cookie,
+        Some(json!({
+            "to":"reader", "body":"too many", "picture":STANDARD.encode(png),
+            "pictures":vec![STANDARD.encode(gif); MAX_IMAGE_COUNT]
+        })),
+    );
+    assert!(headers.starts_with("HTTP/1.1 400"), "{headers}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        format!("A message can have at most {MAX_IMAGE_COUNT} pictures.")
+    );
 }
 
 #[test]

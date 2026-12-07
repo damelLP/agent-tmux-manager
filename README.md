@@ -104,8 +104,10 @@ Output goes to `channels/relay.log` in the state directory; each start keeps onl
 ## Web chat on desktop and phone
 
 `atm web` shows your agents and conversations in a browser. You can reply, copy messages, send pictures,
-open them full-screen, and stop an agent after confirming. If the daemon disconnects, the page keeps the draft;
-press Send again yourself when it reconnects.
+open them full-screen, and stop an agent after confirming. Use `+` to select several pictures at once or add
+more later. Remove any picture from its chip before sending. A message can have up to 32 pictures, at most
+10 MB each and 20 MB together. If the daemon disconnects, the page keeps the draft and pictures; press Send
+again yourself when it reconnects.
 
 To try it without your real agents, run `scripts/web-demo.sh` in a checkout with `ATM_WEB_DEMO_PUBLIC_URL`
 set to your Serve HTTPS origin and `ATM_WEB_DEMO_LOGIN` to your exact Tailscale login. Point Serve at the

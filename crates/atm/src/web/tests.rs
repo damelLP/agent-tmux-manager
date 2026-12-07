@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
     os::unix::net::UnixListener,
     sync::{mpsc, Arc},
     time::Instant,
@@ -37,6 +37,7 @@ impl Http {
             pairing: pairing::Pairing::open(dir.path().to_owned()).unwrap(),
             pair_gate: Mutex::new(()),
             stream_slots: transport::Slots::streams(),
+            send_slots: transport::Slots::sends(),
         });
         Self {
             server,
@@ -48,11 +49,23 @@ impl Http {
     }
 
     fn send(&self, method: &str, path: &str, host: &str, headers: &str, body: &str) -> TcpStream {
+        self.start(method, path, host, headers, body.len(), body)
+    }
+
+    fn start(
+        &self,
+        method: &str,
+        path: &str,
+        host: &str,
+        headers: &str,
+        length: usize,
+        body: &str,
+    ) -> TcpStream {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
         let request = self
             .server
             .recv_timeout(Duration::from_secs(2))
@@ -151,6 +164,59 @@ fn actions_require_post_with_same_origin_and_json() {
     assert!(h
         .raw("GET", "/api/status", HOST, LOGIN, "")
         .starts_with("HTTP/1.1 401"));
+}
+
+#[test]
+fn the_fifth_send_is_refused_before_the_body_and_slots_return_after_errors() {
+    fn head(stream: &mut BufReader<TcpStream>) -> String {
+        let mut header = String::new();
+        while !header.ends_with("\r\n\r\n") {
+            assert!(stream.read_line(&mut header).unwrap() > 0, "{header}");
+        }
+        header
+    }
+
+    let h = Http::new();
+    let cookie = h.pair();
+    let headers = format!(
+        "{POST}Cookie: {cookie}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n"
+    );
+    let invalid = r#"{"body":"draft","pictures":["not base64"]}"#;
+    let start = || BufReader::new(h.start("POST", "/api/send", HOST, &headers, invalid.len(), ""));
+    let admitted = || {
+        let mut stream = start();
+        assert!(head(&mut stream).starts_with("HTTP/1.1 100"));
+        stream
+    };
+    let mut pending: Vec<_> = (0..4).map(|_| admitted()).collect();
+    let mut fifth = start();
+    assert!(head(&mut fifth).starts_with("HTTP/1.1 503"));
+    fifth.get_mut().shutdown(Shutdown::Write).unwrap();
+    let mut body = String::new();
+    fifth.read_to_string(&mut body).unwrap();
+    assert_eq!(
+        body,
+        r#"{"error":"Too many messages are being sent. Try again."}"#
+    );
+    assert!(h
+        .raw("POST", "/api/send", HOST, POST, "{}")
+        .starts_with("HTTP/1.1 401"));
+    assert!(h
+        .raw("GET", "/", HOST, LOGIN, "")
+        .starts_with("HTTP/1.1 200"));
+
+    let mut refused = pending.pop().unwrap();
+    refused.get_mut().write_all(invalid.as_bytes()).unwrap();
+    let mut response = String::new();
+    refused.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(response.contains("picture must be base64"), "{response}");
+    pending.push(admitted());
+
+    let mut interrupted = pending.pop().unwrap();
+    interrupted.get_mut().shutdown(Shutdown::Write).unwrap();
+    assert!(head(&mut interrupted).starts_with("HTTP/1.1 400"));
+    pending.push(admitted());
 }
 
 #[test]

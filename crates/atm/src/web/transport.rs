@@ -15,6 +15,7 @@ use tiny_http::{Request, Server};
 
 const REQUEST_LIMIT: usize = 256;
 const STREAM_LIMIT: usize = 64;
+const SEND_LIMIT: usize = 4;
 const POLL: Duration = Duration::from_millis(200);
 
 pub(super) fn serve(
@@ -57,6 +58,10 @@ impl Slots {
 
     pub fn streams() -> Self {
         Self::new(STREAM_LIMIT)
+    }
+
+    pub fn sends() -> Self {
+        Self::new(SEND_LIMIT)
     }
 
     fn new(limit: usize) -> Self {

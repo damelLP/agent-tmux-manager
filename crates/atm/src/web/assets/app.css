@@ -100,7 +100,8 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .msg .body table { border-collapse: collapse; margin: 6px 0; display: block; overflow-x: auto; max-width: 100%; }
 .msg .body th, .msg .body td { text-align: left; padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .msg .body th { color: var(--dim); font-weight: 600; }
-.msg .pic { display: block; width: 150px; height: 100px; margin-top: 6px; border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow: hidden; }
+.msg .pics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.msg .pic { display: block; width: 150px; max-width: 100%; height: 100px; border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow: hidden; }
 @media (hover: hover) { .msg .pic:hover { border-color: var(--dim); } }
 .msg .pic img { width: 100%; height: 100%; display: block; }
 .acts { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
@@ -114,6 +115,10 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .composer:focus-within { border-color: var(--green); }
 .composer .replying { display: flex; gap: 8px; align-items: center; padding: 6px 10px 0; color: var(--dim); font-size: 0.87em; }
 .composer .replying span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-pictures { display: flex; flex-wrap: wrap; gap: 4px; max-height: min(25dvh, 12rem); overflow-y: auto; padding: 6px 6px 0; }
+.draft-picture { display: flex; align-items: center; min-width: 0; max-width: 100%; padding-left: 8px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--dim); font-size: 0.87em; }
+.draft-picture span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-picture button { flex: none; }
 .composer .row { display: flex; align-items: flex-end; gap: 4px; padding: 4px; }
 .composer textarea {
   flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: none; color: var(--text);
@@ -165,7 +170,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 [hidden] { display: none !important; }
 #stage { flex: 1; min-height: 0; min-width: 0; height: 100%; display: flex; flex-direction: column;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-.app { flex: 1; min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / 270px minmax(0, 1fr); }
+.app { flex: 1; min-width: 0; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / min(270px, 30%) minmax(0, 1fr); }
 .app.lost .dot.working { animation: none; }
 .app.lost .send, .app.lost .menu .danger, .composer .send:disabled { opacity: 0.4; }
 .talk { position: relative; }
@@ -189,23 +194,26 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .pair-row input, .pair-row button { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); min-height: 44px; }
 .pair-row button { background: var(--green); color: var(--bg); }
 
-@media (max-width: 760px) {
-  .app { grid-template-columns: minmax(0, 1fr); font-size: 16px; }
+@media (width < 700px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
   .pane { display: none; border-right: 0; }
   .app[data-screen="agents"] .agents, .app[data-screen="talk"] .talk { display: flex; }
   .pane.focused > header { box-shadow: none; }
   .app[data-move="fwd"] .pane { animation: from-right 0.18s ease-out; }
   .app[data-move="back"] .pane { animation: from-left 0.18s ease-out; }
   .back { display: inline-grid; margin-left: -8px; }
-  .agent { padding: 11px 16px; min-height: 52px; }
   .app[data-screen="agents"] .agent.on { background: none; }
+  .msg { margin: 2px 4px; }
+}
+@media (pointer: coarse) {
+  .app { font-size: 16px; }
+  .agent { padding: 11px 16px; min-height: 52px; }
   .group { padding: 16px 16px 4px; }
   .icon { min-width: 44px; height: 44px; }
   .composer .icon { width: 44px; height: 44px; }
   .acts button, .sheet .btns button, .menu button { min-height: 44px; }
   .acts button { padding: 8px 16px; }
   .hint, .acts kbd, .keysbtn { display: none; }
-  .msg { margin: 2px 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dot.working, .app[data-move] .pane { animation: none; }

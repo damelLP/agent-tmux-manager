@@ -6,7 +6,7 @@ use crate::{
 };
 use atm_core::{
     id::{AgentId, MessageId},
-    limits::{MAX_BODY, MAX_IMAGE},
+    limits::{MAX_BODY, MAX_IMAGE, MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL},
     message::image_type,
 };
 use atm_protocol::{
@@ -14,17 +14,25 @@ use atm_protocol::{
     StatusLine, Work,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, IgnoredAny, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
+    fmt,
     io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-/// Room to pass a modestly oversized picture through to the daemon for its own size diagnostic.
-const UPLOAD_LIMIT: usize = MAX_IMAGE as usize + 1024 * 1024;
-pub(super) const SEND_LIMIT: usize = UPLOAD_LIMIT.div_ceil(3) * 4 + MAX_BODY * 6 + 1024;
+const MIB: u64 = 1024 * 1024;
+const ENCODED_IMAGE_LIMIT: usize = (MAX_IMAGE as usize).div_ceil(3) * 4;
+// Allow separate base64 padding, quotes and commas per picture, worst-case JSON escaping for
+// the message text, and the short remainder of the object's fields.
+pub(super) const SEND_LIMIT: usize =
+    (MAX_IMAGE_TOTAL as usize).div_ceil(3) * 4 + MAX_IMAGE_COUNT * 7 + MAX_BODY * 6 + 1024;
 const WAIT: Duration = Duration::from_secs(3);
 
 pub(super) struct Fault(pub u16, pub String);
@@ -81,26 +89,63 @@ impl Daemon {
     }
 
     pub fn send(&self, request: Send) -> Result<Value, Fault> {
+        if request.pictures.len() + usize::from(request.picture.is_some()) > MAX_IMAGE_COUNT {
+            return Err(Fault::bad(format!(
+                "A message can have at most {MAX_IMAGE_COUNT} pictures."
+            )));
+        }
         let mut body = request.body;
-        let mut file = None;
+        if body.len() > MAX_BODY {
+            return Err(Fault::bad(format!(
+                "Message text can be at most {MAX_BODY} bytes."
+            )));
+        }
+        let used: HashSet<_> = body
+            .split("[Image #")
+            .skip(1)
+            .filter_map(|tail| tail.split_once(']').map(|(number, _)| number))
+            .collect();
+        let mut numbers = (1..=u32::MAX).filter(|n| !used.contains(n.to_string().as_str()));
+        let mut files = Vec::new();
         let mut images = Vec::new();
-        if let Some(encoded) = request.picture {
+        let mut total = 0;
+        let too_large = || {
+            Fault::bad(format!(
+                "Each picture can be at most {} MB.",
+                MAX_IMAGE / MIB
+            ))
+        };
+        for encoded in request.picture.into_iter().chain(request.pictures) {
+            if encoded.len() > ENCODED_IMAGE_LIMIT {
+                return Err(too_large());
+            }
             let data = STANDARD
                 .decode(encoded)
                 .map_err(|_| Fault::bad("picture must be base64"))?;
-            let number = (1..=u32::MAX)
-                .find(|n| !body.contains(&format!("[Image #{n}]")))
-                .ok_or_else(Fault::internal)?;
-            if !body.is_empty() {
-                body.push('\n');
+            let bytes = data.len() as u64;
+            if bytes > MAX_IMAGE {
+                return Err(too_large());
             }
-            body.push_str(&format!("[Image #{number}]"));
+            total += bytes;
+            if total > MAX_IMAGE_TOTAL {
+                return Err(Fault::bad(format!(
+                    "Pictures in one message can be at most {} MB together.",
+                    MAX_IMAGE_TOTAL / MIB
+                )));
+            }
+            let number = numbers.next().ok_or_else(Fault::internal)?;
             let tmp = upload(&self.uploads, &data)?;
             images.push(SendImage {
                 number,
                 path: tmp.path().to_string_lossy().into_owned(),
             });
-            file = Some(tmp);
+            files.push(tmp);
+        }
+        for image in &images {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&format!("[Image #{}]", image.number));
         }
         let params = SendParams {
             to: request.to.map(|id| id.to_string()),
@@ -114,7 +159,7 @@ impl Daemon {
             wait: false,
         };
         let result = self.action("send", json!(params), WAIT);
-        drop(file);
+        drop(files);
         result
     }
 
@@ -170,7 +215,35 @@ pub(super) struct Send {
     to: Option<AgentId>,
     reply_to: Option<MessageId>,
     body: String,
+    // Pages loaded before the multi-picture update still send this field, even for text-only sends.
     picture: Option<String>,
+    #[serde(default, deserialize_with = "picture_list")]
+    pictures: Vec<String>,
+}
+
+// Stop parsing at the first excess item instead of allocating a large vector of tiny strings.
+fn picture_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    struct Pictures;
+    impl<'de> Visitor<'de> for Pictures {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of pictures")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut pictures = Vec::new();
+            while pictures.len() < MAX_IMAGE_COUNT {
+                let Some(picture) = seq.next_element()? else {
+                    return Ok(pictures);
+                };
+                pictures.push(picture);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("too many pictures"));
+            }
+            Ok(pictures)
+        }
+    }
+    deserializer.deserialize_seq(Pictures)
 }
 
 pub(super) fn history(agent: &AgentId, last: usize) -> Value {
@@ -230,13 +303,60 @@ pub(super) fn status(line: StatusLine, me: &str) -> Value {
         json!({"id": a.id, "summary": a.summary, "model": a.model.as_deref().map(agents::short), "context": a.context,
             "state": state, "since": since, "step": step, "unseen": a.unseen, "untaken": a.untaken})
     }).collect();
+    // Older pages also need upload_limit to bound their FileReader before sending.
     json!({"me": me, "working": working, "blocked": blocked, "groups": groups, "agents": rows,
-        "picture_limit": MAX_IMAGE, "upload_limit": UPLOAD_LIMIT})
+        "picture_limit": MAX_IMAGE, "picture_count_limit": MAX_IMAGE_COUNT,
+        "picture_total_limit": MAX_IMAGE_TOTAL, "upload_limit": MAX_IMAGE})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_limits_bound_the_list_and_agree_with_status() {
+        let status = status(StatusLine::default(), "@tester");
+        assert_eq!(status["picture_limit"], MAX_IMAGE);
+        assert_eq!(status["upload_limit"], MAX_IMAGE);
+        assert_eq!(status["picture_count_limit"], MAX_IMAGE_COUNT);
+        assert_eq!(status["picture_total_limit"], MAX_IMAGE_TOTAL);
+        let read = |n| serde_json::from_value::<Send>(json!({"body":"", "pictures":vec![""; n]}));
+        assert_eq!(
+            read(MAX_IMAGE_COUNT).ok().unwrap().pictures.len(),
+            MAX_IMAGE_COUNT
+        );
+        assert!(read(MAX_IMAGE_COUNT + 1).is_err());
+    }
+
+    #[test]
+    fn oversize_pictures_fail_before_forwarding_and_drop_partial_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon {
+            socket: dir.path().join("missing.sock"),
+            uploads: dir.path().to_owned(),
+        };
+        let send = |pictures| {
+            daemon.send(Send {
+                to: None,
+                reply_to: None,
+                body: String::new(),
+                picture: None,
+                pictures,
+            })
+        };
+        let max = STANDARD.encode(vec![0; MAX_IMAGE as usize]);
+        let Fault(status, message) =
+            send(vec![STANDARD.encode(vec![0; MAX_IMAGE as usize + 1])]).unwrap_err();
+        assert_eq!(status, 400);
+        assert_eq!(message, "Each picture can be at most 10 MB.");
+        let Fault(status, message) = send(vec![max.clone(), max, "AA==".into()]).unwrap_err();
+        assert_eq!(status, 400);
+        assert_eq!(
+            message,
+            "Pictures in one message can be at most 20 MB together."
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn section_names_change_only_the_heading() {

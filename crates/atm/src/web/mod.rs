@@ -89,6 +89,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         pairing,
         pair_gate: Mutex::new(()),
         stream_slots: transport::Slots::streams(),
+        send_slots: transport::Slots::sends(),
     };
     eprintln!("atm web: listening on http://127.0.0.1:{port}");
     transport::serve(listener, move |request, slot| app.handle(request, slot))
@@ -114,6 +115,7 @@ struct App {
     pairing: pairing::Pairing,
     pair_gate: Mutex<()>,
     stream_slots: transport::Slots,
+    send_slots: transport::Slots,
 }
 
 impl App {
@@ -235,7 +237,13 @@ impl App {
             return Ok(Reply::Body(response(200, mime, bytes)?));
         }
         let value = match path {
-            "/api/send" => self.daemon.send(json_body(request, daemon::SEND_LIMIT)?)?,
+            "/api/send" => {
+                // Large sends also hold an ordinary slot. Admit only four before reading a body.
+                let _send = self.send_slots.take().ok_or_else(|| {
+                    Fault(503, "Too many messages are being sent. Try again.".into())
+                })?;
+                self.daemon.send(json_body(request, daemon::SEND_LIMIT)?)?
+            }
             "/api/seen" => self.daemon.action(
                 "seen",
                 json!(json_body::<SeenParams>(request, SMALL)?),

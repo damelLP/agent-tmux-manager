@@ -266,11 +266,12 @@ pub(super) fn mask_number(number: &str) -> String {
         return "x".repeat(number.len());
     }
     let suffix_start = number.len() - SUFFIX_LEN;
+    let Some((country, suffix)) = number.get(..country_len).zip(number.get(suffix_start..)) else {
+        return "x".repeat(number.len());
+    };
     format!(
-        "{}{}{}",
-        &number[..country_len],
-        "x".repeat(suffix_start - country_len),
-        &number[suffix_start..]
+        "{country}{}{suffix}",
+        "x".repeat(suffix_start - country_len)
     )
 }
 
@@ -657,13 +658,16 @@ async fn forward_batch(
         };
         // Process media before moving on to the next message to preserve arrival order.
         let is_file = matches!(body, Inbound::File(_));
-        let text = match (body, media.transcribe) {
-            (Inbound::Text(text), _) => Cow::Borrowed(text),
-            (Inbound::Voice(audio), Some(settings)) => {
+        let text = match body {
+            Inbound::Text(text) => Cow::Borrowed(text),
+            Inbound::Voice(audio) => {
+                let Some(settings) = media.transcribe else {
+                    eprintln!("atm-wa: ignored WhatsApp message: not text");
+                    continue;
+                };
                 Cow::Owned((media.render_voice)(settings, audio).await)
             }
-            (Inbound::Voice(_), None) => unreachable!("voice disabled"),
-            (Inbound::File(file), _) => Cow::Owned(
+            Inbound::File(file) => Cow::Owned(
                 file.relay(
                     &config.atm,
                     &route.agent,
@@ -673,7 +677,7 @@ async fn forward_batch(
                 )
                 .await,
             ),
-            (Inbound::PollVote(vote), _) => {
+            Inbound::PollVote(vote) => {
                 let thread = inbound.polls.thread(&route);
                 match thread
                     .notice(vote, &item.info.source.sender, &media.decrypt_vote)

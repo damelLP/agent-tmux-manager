@@ -105,6 +105,26 @@ impl Bench {
             .map(|bytes| serde_json::from_slice(&bytes).unwrap())
     }
 
+    /// Starts a turn on `x` held at a gate, slips a blocker in once the harness is in that turn, waits until the
+    /// harness has received it, then lets the turn end. A fixed-length turn could end first on a slow machine.
+    fn slip_into_held_turn(&self, handle: &Handle) -> (Message, Message) {
+        let first = self.offer(handle, "x", "gate held ; say done", false);
+        self.wait_for_turn("x", &first);
+        wait_for(|| self.sb.dir.path().join("held.entered").is_file());
+        let busy = || {
+            self.sb
+                .logged("in")
+                .iter()
+                .filter(|line| line.ends_with(" busy"))
+                .count()
+        };
+        let before = busy();
+        let slip = self.offer(handle, "x", "say side", true);
+        wait_for(|| busy() > before);
+        fs::write(self.sb.dir.path().join("held.release"), "").unwrap();
+        (first, slip)
+    }
+
     fn wait_for_turn(&self, id: &str, m: &Message) {
         // A persisted Taken event makes the test independent of scheduling between the two threads.
         wait_for(|| {
@@ -166,9 +186,7 @@ fn a_blocker_is_slipped_into_a_running_turn() {
     let b = Bench::new(WAIT);
     let x = b.launch("x");
     let handle = b.spawn(&x, true);
-    let first = b.offer(&handle, "x", "work 600 ; say done", false);
-    b.wait_for_turn("x", &first);
-    let slip = b.offer(&handle, "x", "say side", true);
+    let (first, slip) = b.slip_into_held_turn(&handle);
     b.reply(&first, "side\ndone");
     b.reply(&slip, "side");
     handle.halt();
@@ -179,9 +197,7 @@ fn a_slip_answered_by_reply_is_not_asked_again() {
     let b = Bench::new(WAIT);
     let x = b.launch("x");
     let handle = b.spawn(&x, true);
-    let first = b.offer(&handle, "x", "work 600 ; say done", false);
-    b.wait_for_turn("x", &first);
-    let slip = b.offer(&handle, "x", "say side", true);
+    let (first, slip) = b.slip_into_held_turn(&handle);
     b.ctx
         .store
         .append(Draft {

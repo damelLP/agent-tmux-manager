@@ -220,7 +220,10 @@ async fn transcribe(mut command: Command, audio: &[u8]) -> Result<String> {
         .kill_on_drop(true)
         .spawn()
         .context("start transcribe command")?;
-    let mut stdin = child.stdin.take().expect("piped transcribe stdin");
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("missing transcribe stdin pipe")?;
     // Drain output while writing audio in case the command fills a pipe before reading.
     let (written, output) = tokio::join!(
         async move { stdin.write_all(audio).await },

@@ -32,9 +32,7 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    account,
-    atm::{self, ThreadEvent},
-    attachment, call,
+    account, atm, attachment, call,
     config::{Config, LiveConfig, Route},
     echo::EchoBook,
     ingress::{self, Inbound, RecentMessages},
@@ -933,14 +931,7 @@ async fn forward_thread(
     tokio::select! {
         () = atm::follow_thread(&config.atm, thread, after, tx) => bail!("ATM history follower stopped"),
         result = async {
-            while let Some(event) = rx.recv().await {
-                let reply = match event {
-                    ThreadEvent::Person(id) => {
-                        echo.observe_person(id).await;
-                        continue;
-                    }
-                    ThreadEvent::Reply(reply) => reply,
-                };
+            while let Some(reply) = rx.recv().await {
                 while client.wait_for_session_ready(READY_TIMEOUT).await.is_err() {}
                 // An offline reply may have waited since before a removal or rebind.
                 {
@@ -1422,9 +1413,6 @@ m106\nstill flowing\n",
         ] {
             let route = live.route(number).unwrap();
             let thread = echo.thread(&route);
-            thread
-                .observe_person(atm::MessageId::parse("m107").unwrap())
-                .await; // Latest from ATM chat.
             for id in ids {
                 let parent = atm::MessageId::parse(id).unwrap();
                 assert!(thread.has_sent(parent));
@@ -2200,7 +2188,7 @@ esac
                         bail!("history follower ended unexpectedly")
                     }
                     result = async {
-                        while let Some(ThreadEvent::Reply(reply)) = rx.recv().await {
+                        while let Some(reply) = rx.recv().await {
                             let mut delivered = String::new();
                             if !cursor.deliver(reply, async |text| {
                                 delivered = text;

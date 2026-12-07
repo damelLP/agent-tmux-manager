@@ -527,7 +527,6 @@ mod tests {
         };
         let echo = book.thread(&route);
         let chat_id = MessageId::parse("m1").unwrap();
-        echo.observe_person(chat_id).await;
         let (active, mut rx) = replies.open(route.clone());
         for reply_to in [None, Some(chat_id)] {
             let (delivery, ()) = tokio::join!(
@@ -576,17 +575,23 @@ mod tests {
         echo.record_send(std::future::ready(Ok(id(1))))
             .await
             .unwrap();
-        echo.observe_person(id(2)).await;
         let router = Replies::default();
         let (_active, mut rx) = router.open(route.clone());
-        for played in [true, false] {
+        for (played, parent, tag) in [
+            (true, Some(id(1)), ""),
+            (false, Some(id(1)), ""),
+            (true, None, "[whatsapp]\n"),
+            (false, None, "[whatsapp]\n"),
+        ] {
             let (delivered, ()) = tokio::join!(
                 echo.deliver(
                     &router,
                     &route,
                     id(3),
-                    Some(id(1)),
-                    "hello\n[file] ~/folder/private.pdf\n[poll] Pick one\n- A\n- B\nfinish".into(),
+                    parent,
+                    format!(
+                        "{tag}hello\n[file] ~/folder/private.pdf\n[poll] Pick one\n- A\n- B\nfinish"
+                    ),
                     async |reply| {
                         assert_eq!(
                             reply.items,

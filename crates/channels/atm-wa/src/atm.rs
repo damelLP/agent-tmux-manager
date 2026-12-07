@@ -259,21 +259,6 @@ pub struct Reply {
     text: String,
 }
 
-#[derive(Debug, PartialEq)]
-pub enum ThreadEvent {
-    Person(MessageId),
-    Reply(Reply),
-}
-
-impl ThreadEvent {
-    fn id(&self) -> MessageId {
-        match self {
-            Self::Person(id) => *id,
-            Self::Reply(reply) => reply.id,
-        }
-    }
-}
-
 pub fn seed_cursor(path: &Path, baseline: MessageId) -> Result<()> {
     if !path
         .try_exists()
@@ -388,12 +373,12 @@ pub async fn follow_thread(
     atm: &Path,
     thread: Conversation<'_>,
     mut after: MessageId,
-    events: mpsc::UnboundedSender<ThreadEvent>,
+    replies: mpsc::UnboundedSender<Reply>,
 ) {
     let mut backoff = HistoryBackoff(1);
     loop {
         let started = Instant::now();
-        let reason = match follow_once(atm, thread, &mut after, &events).await {
+        let reason = match follow_once(atm, thread, &mut after, &replies).await {
             Ok(Some(status)) => format!("atm history exited ({status})"),
             Ok(None) => "atm history closed stdout".to_owned(),
             Err(error) => format!("{error:#}"),
@@ -425,7 +410,7 @@ async fn follow_once(
     atm: &Path,
     thread: Conversation<'_>,
     after: &mut MessageId,
-    events: &mpsc::UnboundedSender<ThreadEvent>,
+    replies: &mpsc::UnboundedSender<Reply>,
 ) -> Result<Option<ExitStatus>> {
     let mut child = thread
         .history(atm, true)
@@ -439,15 +424,14 @@ async fn follow_once(
     let stdout = child.stdout.take().expect("piped atm history stdout");
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines.next_line().await.context("read atm history")? {
-        // A follower restart can replay rows already queued. Keep the person rows
-        // in order with replies so later chat messages don't change earlier routing.
-        if let Some(event) = thread_event(&line, thread.agent, thread.recipient)
+        // A follower restart can replay replies already queued.
+        if let Some(reply) = thread_reply(&line, thread.agent, thread.recipient)
             .context("invalid atm history line")?
-            .filter(|event| event.id() > *after)
+            .filter(|reply| reply.id > *after)
         {
-            let id = event.id();
-            events
-                .send(event)
+            let id = reply.id;
+            replies
+                .send(reply)
                 .map_err(|_| anyhow::anyhow!("history queue closed"))?;
             *after = id;
         }
@@ -466,7 +450,7 @@ struct HistoryLine {
     reply_to: Option<String>,
 }
 
-fn thread_event(line: &str, agent: &str, recipient: &str) -> Result<Option<ThreadEvent>> {
+fn thread_reply(line: &str, agent: &str, recipient: &str) -> Result<Option<Reply>> {
     let HistoryLine {
         id,
         from,
@@ -475,19 +459,17 @@ fn thread_event(line: &str, agent: &str, recipient: &str) -> Result<Option<Threa
         reply_to,
     } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("invalid JSON record"))?;
     let id = MessageId::parse(&id)?;
-    if from == recipient && to == agent {
-        Ok(Some(ThreadEvent::Person(id)))
-    } else if from == agent && to == recipient {
+    if from == agent && to == recipient {
         let reply_to = reply_to
             .as_deref()
             .map(MessageId::parse)
             .transpose()
             .context("invalid ATM reply target")?;
-        Ok(Some(ThreadEvent::Reply(Reply {
+        Ok(Some(Reply {
             id,
             reply_to,
             text: body,
-        })))
+        }))
     } else {
         Ok(None)
     }
@@ -506,41 +488,34 @@ mod tests {
         guest: false,
     };
 
-    fn reply(event: ThreadEvent) -> Reply {
-        let ThreadEvent::Reply(reply) = event else {
-            panic!("expected reply, got {event:?}")
-        };
-        reply
-    }
-
     #[test]
-    fn history_keeps_only_the_two_thread_directions_and_retains_reply_to() {
+    fn history_keeps_only_agent_to_person_messages_and_retains_reply_to() {
         let reply = Reply {
             id: MessageId(2),
             reply_to: Some(MessageId(1)),
             text: "line one\nline two".into(),
         };
         for (from, to, expected) in [
-            ("helper", "@owner", Some(ThreadEvent::Reply(reply))),
-            ("@owner", "helper", Some(ThreadEvent::Person(MessageId(2)))),
+            ("helper", "@owner", Some(reply)),
+            ("@owner", "helper", None),
             ("helper", "@elsewhere", None),
             ("helper", "other-agent", None),
             ("other-agent", "@owner", None),
         ] {
             let line = serde_json::json!({"id": "m2", "from": from, "to": to, "body": "line one\nline two", "reply_to": "m1"}).to_string();
-            assert_eq!(thread_event(&line, "helper", "@owner").unwrap(), expected);
+            assert_eq!(thread_reply(&line, "helper", "@owner").unwrap(), expected);
         }
         let standalone =
             r#"{"id":"m2","from":"helper","to":"@owner","body":"a reminder","reply_to":null}"#;
         assert_eq!(
-            thread_event(standalone, "helper", "@owner").unwrap(),
-            Some(ThreadEvent::Reply(Reply {
+            thread_reply(standalone, "helper", "@owner").unwrap(),
+            Some(Reply {
                 id: MessageId(2),
                 reply_to: None,
                 text: "a reminder".into()
-            }))
+            })
         );
-        assert!(thread_event("not JSON", "helper", "@owner").is_err());
+        assert!(thread_reply("not JSON", "helper", "@owner").is_err());
     }
 
     #[test]
@@ -836,10 +811,9 @@ printf '%s\n' '{"id":"m12","from":"helper","to":"@owner","body":"after restart"}
         let first = tokio::select! {
             () = follow_thread(&atm, OWNER_THREAD, cursor.last(), tx) => panic!("follower unexpectedly returned"),
             result = timeout(Duration::from_secs(5), async {
-                let first = reply(rx.recv().await.unwrap());
+                let first = rx.recv().await.unwrap();
                 assert_eq!(first.text, "after snapshot");
-                assert_eq!(rx.recv().await.unwrap(), ThreadEvent::Person(MessageId(11)));
-                assert_eq!(reply(rx.recv().await.unwrap()).text, "after restart");
+                assert_eq!(rx.recv().await.unwrap().text, "after restart");
                 first
             }) => result.unwrap(),
         };
@@ -854,8 +828,7 @@ printf '%s\n' '{"id":"m12","from":"helper","to":"@owner","body":"after restart"}
         follow_once(&atm, OWNER_THREAD, &mut after, &tx)
             .await
             .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Person(MessageId(11)));
-        assert_eq!(reply(rx.try_recv().unwrap()).text, "after restart");
+        assert_eq!(rx.try_recv().unwrap().text, "after restart");
         assert!(rx.try_recv().is_err());
     }
 
@@ -904,7 +877,7 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
             follow_once(&atm, thread, &mut after, &tx).await.unwrap();
             cursor
                 .deliver(
-                    reply(rx.try_recv().unwrap()),
+                    rx.try_recv().unwrap(),
                     async |text| {
                         assert_eq!(text, expected);
                         Ok(())
@@ -914,16 +887,11 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
                 .await
                 .unwrap();
             if thread.recipient == "@friend" {
-                assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Person(MessageId(45)));
                 assert_eq!(fs::read_to_string(&second_path).unwrap(), "m43\n");
             }
             assert!(rx.try_recv().is_err());
             let mut after = ReplyCursor::open(path.clone()).unwrap().last();
             follow_once(&atm, thread, &mut after, &tx).await.unwrap();
-            if thread.recipient == "@friend" {
-                // It is safe to observe person rows again; only replies advance the cursor.
-                assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Person(MessageId(45)));
-            }
             assert!(
                 rx.try_recv().is_err(),
                 "a restarted follower replayed a delivered reply"
@@ -976,56 +944,54 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
             echo.record_send(std::future::ready(Ok(id))).await.unwrap();
         }
         let mut texts = Vec::new();
-        for (id, from, to, reply_to) in [
-            ("m1", "@owner", "helper", None),       // A message from WhatsApp.
-            ("m2", "helper", "helper", None),       // A schedule notice, not a person row.
-            ("m3", "helper", "@owner", Some("m2")), // Echo: latest person used WhatsApp.
-            ("m4", "@owner", "helper", None),       // A message typed in ATM.
-            ("m5", "helper", "@owner", None),
-            ("m6", "helper", "helper", None), // Another schedule notice.
-            ("m7", "helper", "@owner", Some("m6")), // Skip: latest person used ATM chat.
-            ("m8", "helper", "@owner", Some("m1")), // A recorded WhatsApp parent wins.
-            ("m9", "@owner", "helper", None), // A later message from WhatsApp.
-            ("m10", "helper", "@owner", Some("m4")), // A recorded chat parent wins.
-            ("m11", "helper", "@owner", None),
+        for (id, from, to, reply_to, body) in [
+            ("m1", "@owner", "helper", None, "from WhatsApp"),
+            ("m2", "helper", "helper", None, "schedule notice"),
+            ("m3", "helper", "@owner", Some("m2"), "skip schedule reply"),
+            ("m4", "@owner", "helper", None, "from ATM chat"),
+            ("m5", "helper", "@owner", None, "skip standalone after chat"),
+            ("m6", "helper", "helper", None, "another schedule notice"),
+            ("m7", "helper", "@owner", Some("m6"), "skip schedule reply"),
+            ("m8", "helper", "@owner", Some("m1"), "reply to WhatsApp"),
+            ("m9", "@owner", "helper", None, "from WhatsApp again"),
+            ("m10", "helper", "@owner", Some("m4"), "skip chat reply"),
+            (
+                "m11",
+                "helper",
+                "@owner",
+                None,
+                "skip standalone after WhatsApp",
+            ),
+            ("m12", "helper", "@owner", None, "[whatsapp]\nexplicit"),
         ] {
             let line =
-                serde_json::json!({"id":id,"from":from,"to":to,"reply_to":reply_to,"body":id})
+                serde_json::json!({"id":id,"from":from,"to":to,"reply_to":reply_to,"body":body})
                     .to_string();
-            match thread_event(&line, &route.agent, &route.address).unwrap() {
-                None => assert_eq!(from, to),
-                Some(ThreadEvent::Person(id)) => echo.observe_person(id).await,
-                Some(ThreadEvent::Reply(reply)) => {
-                    let (id, reply_to) = (reply.id, reply.reply_to);
-                    assert!(
-                        cursor
-                            .deliver(
-                                reply,
-                                async |text| {
-                                    echo.deliver(
-                                        &replies,
-                                        &route,
-                                        id,
-                                        reply_to,
-                                        text,
-                                        async |reply| {
-                                            assert!(reply.items.is_empty());
-                                            texts.push(reply.text);
-                                            Ok(())
-                                        },
-                                    )
-                                    .await
-                                },
-                                || Ok(())
-                            )
+            let Some(reply) = thread_reply(&line, &route.agent, &route.address).unwrap() else {
+                assert_ne!((from, to), ("helper", "@owner"));
+                continue;
+            };
+            let (id, reply_to) = (reply.id, reply.reply_to);
+            assert!(
+                cursor
+                    .deliver(
+                        reply,
+                        async |text| {
+                            echo.deliver(&replies, &route, id, reply_to, text, async |reply| {
+                                assert!(reply.items.is_empty());
+                                texts.push(reply.text);
+                                Ok(())
+                            })
                             .await
-                            .unwrap()
-                    );
-                    assert_eq!(ReplyCursor::open(cursor_path.clone()).unwrap().last(), id);
-                }
-            }
+                        },
+                        || Ok(())
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(ReplyCursor::open(cursor_path.clone()).unwrap().last(), id);
         }
-        assert_eq!(texts, ["m3", "m8", "m11"]);
+        assert_eq!(texts, ["reply to WhatsApp", "explicit"]);
     }
 
     #[tokio::test]

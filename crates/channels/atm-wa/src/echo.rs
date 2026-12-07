@@ -17,8 +17,8 @@ use crate::{
     atm::MessageId, attachment::outbound, call::Replies, config::Route, state::write_atomic,
 };
 
-// Bound each origin set per route. Forgotten IDs follow the latest-person rule.
-const MAX_ORIGIN_IDS: usize = 2048;
+// Bound the recorded WhatsApp send IDs per route.
+const MAX_SENT_IDS: usize = 2048;
 
 pub struct EchoBook {
     dir: PathBuf,
@@ -65,24 +65,13 @@ impl EchoBook {
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
     sent: BTreeSet<MessageId>,
-    #[serde(default)]
-    chat: BTreeSet<MessageId>,
-    last_person: Option<PersonOrigin>,
 }
 
 impl Ledger {
     fn load(path: &Path) -> Self {
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(mut ledger) => {
-                    // Pre-upgrade ledgers only remember the latest person origin.
-                    if let Some(person) = &ledger.last_person
-                        && !person.via_wa
-                    {
-                        remember(&mut ledger.chat, person.id);
-                    }
-                    return ledger;
-                }
+                Ok(ledger) => return ledger,
                 Err(_) => {
                     eprintln!("atm-wa: ignoring unreadable WhatsApp echo record: invalid JSON")
                 }
@@ -92,12 +81,6 @@ impl Ledger {
         }
         Self::default()
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct PersonOrigin {
-    id: MessageId,
-    via_wa: bool,
 }
 
 pub struct ThreadEcho {
@@ -129,53 +112,14 @@ impl ThreadEcho {
         let _active = SendInFlight(&self.sends_in_flight);
         let id = send.await?;
         let mut ledger = self.ledger.lock().expect("echo ledger lock");
-        remember(&mut ledger.sent, id);
+        ledger.sent.insert(id);
+        if ledger.sent.len() > MAX_SENT_IDS {
+            ledger.sent.pop_first();
+        }
         // ATM accepted the message. Keep the ID in memory and let ingress dedupe
         // the WhatsApp message even if the ledger couldn't be written to disk.
         self.save(&ledger, id);
         Ok(())
-    }
-
-    async fn wait_for_attribution(&self, id: MessageId) {
-        // ATM can publish a history row before `atm send` prints its id. Don't
-        // classify an unknown id while an inbound send could still claim it.
-        // The barrier is per route and never serializes call and text sends.
-        let mut in_flight = self.sends_in_flight.subscribe();
-        loop {
-            let pending = *in_flight.borrow_and_update();
-            if pending == 0
-                || self
-                    .ledger
-                    .lock()
-                    .expect("echo ledger lock")
-                    .sent
-                    .contains(&id)
-            {
-                return;
-            }
-            if in_flight.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
-    pub async fn observe_person(&self, id: MessageId) {
-        self.wait_for_attribution(id).await;
-        let mut ledger = self.ledger.lock().expect("echo ledger lock");
-        let via_wa = ledger.sent.contains(&id);
-        let remembered = !via_wa && remember(&mut ledger.chat, id);
-        // The follower can replay older person rows. Learn their origins
-        // without letting them replace the most recent person message.
-        let newer = ledger
-            .last_person
-            .as_ref()
-            .is_none_or(|prior| prior.id < id);
-        if newer {
-            ledger.last_person = Some(PersonOrigin { id, via_wa });
-        }
-        if newer || remembered {
-            self.save(&ledger, id);
-        }
     }
 
     pub async fn deliver(
@@ -187,22 +131,30 @@ impl ThreadEcho {
         text: String,
         send_chat: impl AsyncFnOnce(outbound::Reply) -> Result<()>,
     ) -> Result<()> {
+        let is_tag = |line: &str| line.trim() == "[whatsapp]";
+        let tagged = text.lines().any(is_tag);
+        let text = if tagged {
+            text.split_inclusive('\n')
+                .filter(|line| !is_tag(line))
+                .collect()
+        } else {
+            text
+        };
         let mut reply = outbound::Reply::split(text, id);
-        // Valid file/poll directives are never spoken, even when their chat echo is denied.
+        // Tags and valid file/poll directives are never spoken.
         if !reply.text.trim().is_empty() && calls.try_speak(route, &reply.text).await {
             reply.text.clear();
         }
         if reply.text.trim().is_empty() && reply.items.is_empty() {
             return Ok(());
         }
-        if !self.should_echo(reply_to).await {
+        if !tagged && !self.should_echo(reply_to).await {
             eprintln!("atm-wa: skipping WhatsApp echo for {id}");
             return Ok(()); // Consumed, not a send failure to replay at restart.
         }
         send_chat(reply).await
     }
 
-    #[cfg(test)]
     pub(super) fn has_sent(&self, id: MessageId) -> bool {
         self.ledger
             .lock()
@@ -212,30 +164,22 @@ impl ThreadEcho {
     }
 
     async fn should_echo(&self, reply_to: Option<MessageId>) -> bool {
-        if let Some(id) = reply_to {
-            self.wait_for_attribution(id).await;
+        let Some(id) = reply_to else {
+            return false;
+        };
+        // ATM can publish a reply before `atm send` prints the parent's id.
+        // Wait for possible attribution without serializing inbound sends.
+        let mut in_flight = self.sends_in_flight.subscribe();
+        loop {
+            let pending = *in_flight.borrow_and_update();
+            if self.has_sent(id) {
+                return true;
+            }
+            if pending == 0 || in_flight.changed().await.is_err() {
+                return false;
+            }
         }
-        let ledger = self.ledger.lock().expect("echo ledger lock");
-        match reply_to {
-            Some(id) if ledger.sent.contains(&id) => true,
-            Some(id) if ledger.chat.contains(&id) => false,
-            _ => ledger
-                .last_person
-                .as_ref()
-                .is_none_or(|origin| origin.via_wa),
-        }
     }
-}
-
-// Return whether inserting this ID changed the retained set.
-fn remember(ids: &mut BTreeSet<MessageId>, id: MessageId) -> bool {
-    if !ids.insert(id) {
-        return false;
-    }
-    if ids.len() > MAX_ORIGIN_IDS {
-        return ids.pop_first() != Some(id);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -260,55 +204,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_echo_cases_survive_restart_and_do_not_cross_route_bindings() {
+    async fn tag_is_a_trimmed_whole_line_and_only_nonempty_replies_send() {
+        use crate::{attachment::outbound::Item, poll::Definition};
+
+        let dir = tempfile::tempdir().unwrap();
+        let route = route();
+        let thread = EchoBook::new(dir.path().to_path_buf()).thread(&route);
+        thread.record_send(ready(Ok(id(1)))).await.unwrap();
+        let calls = Replies::default();
+        for (body, parent, expected) in [
+            (
+                "one\r\n  [whatsapp]\t\r\ntwo: [whatsapp]\r\n[whatsapp]",
+                Some(id(2)),
+                Some(("one\r\ntwo: [whatsapp]\r\n", vec![])),
+            ),
+            (
+                "[whatsapp]\nsee attached\n[file] ~/report.pdf\n[poll] Pick one\n- A\n- B",
+                None,
+                Some((
+                    "see attached\n",
+                    vec![
+                        Item::File("~/report.pdf".into()),
+                        Item::Poll(
+                            Definition::from_lines("Pick one", vec!["A".into(), "B".into()])
+                                .unwrap(),
+                        ),
+                    ],
+                )),
+            ),
+            (
+                "[whatsapp]\n[file] ~/report.pdf",
+                None,
+                Some(("", vec![Item::File("~/report.pdf".into())])),
+            ),
+            (" \n[whatsapp]\n\t", None, None),
+            ("[whatsapp]", Some(id(1)), None),
+            ("[whatsapp] inline\n[WhatsApp]", None, None),
+            ("no tag", Some(id(1)), Some(("no tag", vec![]))),
+        ] {
+            let mut sent = None;
+            thread
+                .deliver(&calls, &route, id(3), parent, body.into(), async |reply| {
+                    sent = Some((reply.text, reply.items));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                sent,
+                expected.map(|(text, items)| (text.into(), items)),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sent_ids_survive_restart_and_do_not_cross_route_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
         let route = route();
         let thread = EchoBook::new(path.clone()).thread(&route);
-        assert!(
-            thread.should_echo(None).await,
-            "fresh thread defaults to WhatsApp"
-        );
-        assert!(
-            thread.should_echo(Some(id(1))).await,
-            "unknown parent uses the same default as no parent"
-        );
+        assert!(!thread.should_echo(None).await);
+        assert!(!thread.should_echo(Some(id(2))).await);
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
-        thread.observe_person(id(2)).await;
-        assert!(
-            thread.should_echo(None).await,
-            "WA latest permits reminders"
-        );
-        thread.observe_person(id(3)).await;
-        assert!(
-            thread.should_echo(Some(id(2))).await,
-            "WA parent wins over ATM latest"
-        );
-        assert!(!thread.should_echo(Some(id(3))).await);
-        assert!(
-            !thread.should_echo(None).await,
-            "ATM latest keeps reminders in ATM"
-        );
         drop(thread);
-
-        let reopened = EchoBook::new(path.clone());
-        let thread = reopened.thread(&route);
-        assert!(thread.should_echo(Some(id(2))).await);
-        assert!(!thread.should_echo(None).await);
-        // Recording a send before its history row must not change how a prior
-        // unaddressed reply (already queued ahead of that row) is routed.
-        thread.record_send(ready(Ok(id(5)))).await.unwrap();
-        assert!(!thread.should_echo(None).await);
-        thread.observe_person(id(5)).await;
-        thread.observe_person(id(4)).await; // Old chat row not yet recorded.
-        assert!(thread.should_echo(None).await);
-        assert!(!thread.should_echo(Some(id(3))).await);
-        assert!(!thread.should_echo(Some(id(4))).await);
-        drop((thread, reopened));
 
         let reopened = EchoBook::new(path);
         let thread = reopened.thread(&route);
-        assert!(thread.should_echo(None).await);
+        assert!(thread.should_echo(Some(id(2))).await);
+        assert!(!thread.should_echo(None).await);
         assert!(!thread.should_echo(Some(id(3))).await);
         for other in [
             Route {
@@ -325,9 +289,6 @@ mod tests {
             },
         ] {
             let thread = reopened.thread(&other);
-            assert!(thread.should_echo(Some(id(3))).await);
-            assert!(thread.should_echo(None).await);
-            thread.observe_person(id(6)).await;
             assert!(!thread.should_echo(Some(id(2))).await);
         }
     }
@@ -340,14 +301,8 @@ mod tests {
         let path = book.path(&route);
         fs::write(&path, b"broken JSON").unwrap();
         let thread = book.thread(&route);
-        assert!(
-            thread.should_echo(None).await,
-            "fresh unthreaded replies go to WhatsApp"
-        );
-        assert!(
-            thread.should_echo(Some(id(1))).await,
-            "unknown parent follows the fresh default too"
-        );
+        assert!(!thread.should_echo(None).await);
+        assert!(!thread.should_echo(Some(id(1))).await);
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
         drop(thread);
         let reopened = book.thread(&route);
@@ -355,25 +310,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_ledger_preserves_last_chat_parent_after_new_whatsapp_message() {
+    async fn legacy_ledgers_keep_sent_ids_and_ignore_old_origin_fields() {
         let dir = tempfile::tempdir().unwrap();
         let route = route();
         let book = EchoBook::new(dir.path().to_path_buf());
-        fs::write(
-            book.path(&route),
-            br#"{"sent":[1],"last_person":{"id":2,"via_wa":false}}"#,
-        )
-        .unwrap();
-        let thread = book.thread(&route);
-        assert!(thread.should_echo(Some(id(1))).await);
-        assert!(!thread.should_echo(None).await);
-        thread.record_send(ready(Ok(id(3)))).await.unwrap();
-        thread.observe_person(id(3)).await;
-        drop(thread);
-
-        let reloaded = book.thread(&route);
-        assert!(!reloaded.should_echo(Some(id(2))).await);
-        assert!(reloaded.should_echo(None).await);
+        let path = book.path(&route);
+        for legacy in [
+            r#"{"sent":[1],"last_person":{"id":2,"via_wa":false}}"#,
+            r#"{"sent":[1],"chat":[2],"last_person":{"id":1,"via_wa":true}}"#,
+        ] {
+            fs::write(&path, legacy).unwrap();
+            let thread = book.thread(&route);
+            assert!(thread.should_echo(Some(id(1))).await);
+            assert!(!thread.should_echo(Some(id(2))).await);
+            assert!(!thread.should_echo(None).await);
+            thread.record_send(ready(Ok(id(3)))).await.unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"sent":[1,3]}"#);
+        }
     }
 
     #[tokio::test]
@@ -384,21 +337,18 @@ mod tests {
         let path = book.path(&route);
         fs::create_dir(&path).unwrap(); // Unreadable as a file, cannot atomically replace.
         let thread = book.thread(&route);
-        assert!(thread.should_echo(None).await);
         thread
             .record_send(ready(Ok(id(3))))
             .await
             .expect("ATM success must not be reported as a failed forward");
         assert!(path.is_dir());
-        thread.observe_person(id(3)).await; // This write failure cannot stop outbound text either.
         assert!(thread.should_echo(Some(id(3))).await);
-        assert!(thread.should_echo(None).await);
         fs::remove_dir(path).unwrap();
-        thread.observe_person(id(4)).await; // The next successful write includes the existing ID.
+        thread.record_send(ready(Ok(id(4)))).await.unwrap();
         drop(thread);
         let reopened = book.thread(&route);
         assert!(reopened.should_echo(Some(id(3))).await);
-        assert!(!reopened.should_echo(None).await);
+        assert!(reopened.should_echo(Some(id(4))).await);
     }
 
     #[tokio::test]
@@ -421,18 +371,18 @@ mod tests {
         in_flight.await.unwrap();
         // A second inbound send, e.g. text while a call sends, need not wait.
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
-        let observe = thread.observe_person(id(1));
-        tokio::pin!(observe);
+        let echo = thread.should_echo(Some(id(1)));
+        tokio::pin!(echo);
         tokio::select! {
             biased;
-            result = &mut observe => panic!("classified without seeing atm send stdout: {result:?}"),
+            result = &mut echo => panic!("classified without seeing atm send stdout: {result:?}"),
             () = tokio::task::yield_now() => (),
         }
+        assert!(thread.should_echo(Some(id(2))).await);
+        assert!(!thread.should_echo(None).await);
         finish.send(id(1)).unwrap();
         post.await.unwrap().unwrap();
-        observe.await;
-        assert!(thread.should_echo(Some(id(1))).await);
-        assert!(thread.should_echo(None).await);
+        assert!(echo.await);
     }
 
     #[tokio::test]
@@ -456,45 +406,20 @@ mod tests {
         in_flight.await.unwrap();
         post.abort();
         assert!(post.await.unwrap_err().is_cancelled());
-        thread.observe_person(id(1)).await;
-        assert!(!thread.should_echo(None).await);
+        assert!(!thread.should_echo(Some(id(1))).await);
         thread
             .ledger
             .lock()
             .unwrap()
             .sent
-            .extend((2..=MAX_ORIGIN_IDS + 1).map(id));
+            .extend((2..=MAX_SENT_IDS + 1).map(id));
         thread
-            .record_send(ready(Ok(id(MAX_ORIGIN_IDS + 2))))
+            .record_send(ready(Ok(id(MAX_SENT_IDS + 2))))
             .await
             .unwrap();
         let reloaded = EchoBook::new(dir.path().to_path_buf()).thread(&route);
-        assert_eq!(reloaded.ledger.lock().unwrap().sent.len(), MAX_ORIGIN_IDS);
+        assert_eq!(reloaded.ledger.lock().unwrap().sent.len(), MAX_SENT_IDS);
         assert!(!reloaded.should_echo(Some(id(2))).await);
-        assert!(reloaded.should_echo(Some(id(MAX_ORIGIN_IDS + 2))).await);
-    }
-
-    #[tokio::test]
-    async fn forgotten_chat_parent_follows_latest_person_after_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let book = EchoBook::new(dir.path().to_path_buf());
-        let route = route();
-        let thread = book.thread(&route);
-        thread
-            .ledger
-            .lock()
-            .unwrap()
-            .chat
-            .extend((1..=MAX_ORIGIN_IDS).map(id));
-        thread.observe_person(id(MAX_ORIGIN_IDS + 1)).await;
-        let wa = id(MAX_ORIGIN_IDS + 2);
-        thread.record_send(ready(Ok(wa))).await.unwrap();
-        thread.observe_person(wa).await;
-        drop(thread);
-
-        let reloaded = book.thread(&route);
-        assert_eq!(reloaded.ledger.lock().unwrap().chat.len(), MAX_ORIGIN_IDS);
-        assert!(reloaded.should_echo(Some(id(1))).await);
-        assert!(!reloaded.should_echo(Some(id(2))).await);
+        assert!(reloaded.should_echo(Some(id(MAX_SENT_IDS + 2))).await);
     }
 }

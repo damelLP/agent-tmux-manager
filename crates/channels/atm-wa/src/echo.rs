@@ -6,7 +6,7 @@ use std::{
     future::Future,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use anyhow::Result;
@@ -45,7 +45,7 @@ impl EchoBook {
     }
 
     pub fn thread(&self, route: &Route) -> Arc<ThreadEcho> {
-        let mut threads = self.threads.lock().expect("echo book lock");
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(thread) = threads.get(route).and_then(Weak::upgrade) {
             return thread;
         }
@@ -98,6 +98,10 @@ impl Drop for SendInFlight<'_> {
 }
 
 impl ThreadEcho {
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn save(&self, ledger: &Ledger, id: MessageId) {
         let result = serde_json::to_vec(ledger)
             .map_err(anyhow::Error::from)
@@ -111,7 +115,7 @@ impl ThreadEcho {
         self.sends_in_flight.send_modify(|count| *count += 1);
         let _active = SendInFlight(&self.sends_in_flight);
         let id = send.await?;
-        let mut ledger = self.ledger.lock().expect("echo ledger lock");
+        let mut ledger = self.ledger();
         ledger.sent.insert(id);
         if ledger.sent.len() > MAX_SENT_IDS {
             ledger.sent.pop_first();
@@ -156,11 +160,7 @@ impl ThreadEcho {
     }
 
     pub(super) fn has_sent(&self, id: MessageId) -> bool {
-        self.ledger
-            .lock()
-            .expect("echo ledger lock")
-            .sent
-            .contains(&id)
+        self.ledger().sent.contains(&id)
     }
 
     async fn should_echo(&self, reply_to: Option<MessageId>) -> bool {

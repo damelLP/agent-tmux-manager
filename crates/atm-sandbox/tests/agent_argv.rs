@@ -1,5 +1,12 @@
 //! An ordinary seat's box must not change when plain-command boxes share its builder.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 use atm_sandbox::{prepare, HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
 use std::fs;
 use std::path::Path;

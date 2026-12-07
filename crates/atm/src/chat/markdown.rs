@@ -54,40 +54,43 @@ fn blocks(body: &str) -> Vec<Block<'_>> {
             .copied()
             .filter(|c| matches!(c, b'`' | b'~'));
         let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
+        let after_marks = text.get(marks..).unwrap_or_default();
         if let Some((open, count)) = fence {
-            if marker == Some(open) && marks >= count && text[marks..].trim().is_empty() {
+            if marker == Some(open) && marks >= count && after_marks.trim().is_empty() {
                 fence = None;
             } else {
                 out.push(Block::Code(line));
             }
             continue;
         }
-        if marks >= 3 && (marker != Some(b'`') || !text[marks..].contains('`')) {
+        if marks >= 3 && (marker != Some(b'`') || !after_marks.contains('`')) {
             fence = marker.map(|c| (c, marks));
             continue;
         }
-        let dashes = lines.get(at).and_then(|next| aligns(next));
-        if line.contains('|') && dashes.is_some_and(|d| d.len() == cells(line).len()) {
-            let rows = lines[at + 1..].iter().take_while(|row| row.contains('|'));
-            let end = at + 1 + rows.count();
-            out.push(Block::Table(lines[at - 1..end].to_vec()));
-            at = end;
-            continue;
+        if line.contains('|') {
+            if let Some((dashes, rest)) = lines.get(at..).and_then(|tail| tail.split_first()) {
+                if aligns(dashes).is_some_and(|d| d.len() == cells(line).len()) {
+                    let mut table = vec![line, *dashes];
+                    table.extend(rest.iter().copied().take_while(|row| row.contains('|')));
+                    at += table.len() - 1;
+                    out.push(Block::Table(table));
+                    continue;
+                }
+            }
         }
         if is_rule(text) {
             out.push(Block::Rule);
             continue;
         }
-        let hashes = text.bytes().take_while(|c| *c == b'#').count();
-        out.push(
-            if (1..=6).contains(&hashes) && text[hashes..].starts_with(' ') {
-                Block::Text(text[hashes..].trim_start_matches(' '), BOLD)
-            } else if let Some(quote) = text.strip_prefix('>') {
-                Block::Quote(quote.strip_prefix(' ').unwrap_or(quote))
-            } else {
-                Block::Text(line, Style::new())
-            },
-        );
+        let heading = text.trim_start_matches('#');
+        let hashes = text.len() - heading.len();
+        out.push(if (1..=6).contains(&hashes) && heading.starts_with(' ') {
+            Block::Text(heading.trim_start_matches(' '), BOLD)
+        } else if let Some(quote) = text.strip_prefix('>') {
+            Block::Quote(quote.strip_prefix(' ').unwrap_or(quote))
+        } else {
+            Block::Text(line, Style::new())
+        });
     }
     out
 }
@@ -95,21 +98,24 @@ fn blocks(body: &str) -> Vec<Block<'_>> {
 /// A table line's cells: split at each `|` (`\|` is a `|` inside a cell), less the pipes at its two ends.
 fn cells(line: &str) -> Vec<String> {
     let line = line.trim();
-    let mut cells = vec![String::new()];
+    let mut cells = Vec::new();
+    let mut cell = String::new();
     let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
     while let Some(c) = chars.next() {
-        let cell = cells.last_mut().expect("never empty");
         match c {
             '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
-            '|' => cells.push(String::new()),
+            '|' => {
+                cells.push(cell.trim().to_owned());
+                cell.clear();
+            }
             c => cell.push(c),
         }
     }
     // After the closing pipe there is no cell.
-    if cells.len() > 1 && cells.last().is_some_and(|last| last.trim().is_empty()) {
-        cells.pop();
+    if cells.is_empty() || !cell.trim().is_empty() {
+        cells.push(cell.trim().to_owned());
     }
-    cells.iter().map(|cell| cell.trim().to_owned()).collect()
+    cells
 }
 
 /// How a table's line of dashes aligns each column, if `line` is one: every cell is dashes, with a colon at an
@@ -141,15 +147,18 @@ fn table(
     targets: &mut Vec<String>,
 ) -> Option<(Vec<Vec<Span<'static>>>, Vec<Stretch>)> {
     const GAP: usize = 2;
-    let aligns = aligns(lines.get(1)?)?;
+    let [head, dashes, body @ ..] = lines else {
+        return None;
+    };
+    let aligns = aligns(dashes)?;
     let columns = aligns.len();
     let room = max
-        .checked_sub(GAP * (columns - 1))
+        .checked_sub(GAP * columns.checked_sub(1)?)
         .filter(|room| *room >= columns)?;
     // Each row's cells as styled characters: a row short of cells has empty ones, and cells beyond the header's
     // are left out.
-    let rows: Vec<Vec<Vec<Shown>>> = std::iter::once(&lines[0])
-        .chain(&lines[2..])
+    let rows: Vec<Vec<Vec<Shown>>> = std::iter::once(head)
+        .chain(body)
         .enumerate()
         .map(|(row, line)| {
             let base = if row == 0 { BOLD } else { Style::new() };
@@ -161,59 +170,76 @@ fn table(
                 .collect()
         })
         .collect();
-    let mut widths: Vec<usize> = (0..columns)
-        .map(|c| rows.iter().map(|row| width(&plain(&row[c]))).max())
-        .map(|widest| widest.unwrap_or(0).max(1))
-        .collect();
+    let mut widths = vec![1; columns];
+    for row in &rows {
+        for (wide, cell) in widths.iter_mut().zip(row) {
+            *wide = (*wide).max(width(&plain(cell)));
+        }
+    }
     let mut cap = widths.iter().copied().max().unwrap_or(1);
     while widths.iter().map(|w| (*w).min(cap)).sum::<usize>() > room {
         cap -= 1;
     }
     widths.iter_mut().for_each(|w| *w = (*w).min(cap));
-    // Where each column starts.
-    let starts: Vec<usize> = (0..columns)
-        .map(|c| widths[..c].iter().sum::<usize>() + GAP * c)
+    let layout: Vec<_> = widths
+        .iter()
+        .copied()
+        .zip(aligns)
+        .scan(0, |start, (wide, align)| {
+            let column = (*start, wide, align);
+            *start += wide + GAP;
+            Some(column)
+        })
         .collect();
-    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut parts = Vec::new();
-    for (n, row) in rows.iter().enumerate() {
-        let wrapped: Vec<_> = (0..columns)
-            .map(|c| restyle(wrap(&plain(&row[c]), widths[c]), &row[c]))
-            .collect();
-        let first = out.len();
-        let height = wrapped
-            .iter()
-            .map(|(cell, _)| cell.len())
-            .max()
-            .unwrap_or(1);
-        // The columns to the left of a cell's text in its row `k`: what its alignment leaves there.
-        let indent = |c: usize, k: usize| {
-            let cell: &[Span] = wrapped[c].0.get(k).map_or(&[], Vec::as_slice);
-            let spare = widths[c] - cell.iter().map(|span| width(&span.content)).sum::<usize>();
-            match aligns[c] {
+    let span_width = |spans: &[Span]| spans.iter().map(|span| width(&span.content)).sum::<usize>();
+    let indent = |(start, wide, align), spans: &[Span]| {
+        let spare = wide - span_width(spans);
+        start
+            + match align {
                 Align::Left => 0,
                 Align::Centre => spare / 2,
                 Align::Right => spare,
             }
-        };
+    };
+    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut parts = Vec::new();
+    for (n, row) in rows.iter().enumerate() {
+        let wrapped: Vec<_> = row
+            .iter()
+            .zip(&layout)
+            .map(|(cell, &column @ (_, wide, _))| {
+                let (rows, links) = restyle(wrap(&plain(cell), wide), cell);
+                // An individual wide character may not fit the column even after wrapping.
+                rows.iter()
+                    .all(|row| span_width(row) <= wide)
+                    .then_some((column, rows, links))
+            })
+            .collect::<Option<_>>()?;
+        let first = out.len();
+        let height = wrapped
+            .iter()
+            .map(|(_, cell, _)| cell.len())
+            .max()
+            .unwrap_or(1);
         for k in 0..height {
             let mut line = Vec::new();
             let mut used = 0;
-            for (c, (cell, _)) in wrapped.iter().enumerate() {
+            for (column, cell, _) in &wrapped {
                 let Some(spans) = cell.get(k).filter(|spans| !spans.is_empty()) else {
                     continue;
                 };
                 // Spaces up to where this cell's text starts; a row's last cell is not padded.
-                let from = starts[c] + indent(c, k);
+                let from = indent(*column, spans);
                 line.push(Span::raw(" ".repeat(from - used)));
                 line.extend(spans.iter().cloned());
-                used = from + spans.iter().map(|span| width(&span.content)).sum::<usize>();
+                used = from + span_width(spans);
             }
             out.push(line);
         }
-        for (c, (_, links)) in wrapped.iter().enumerate() {
-            for &(k, col, width_, link) in links {
-                parts.push((first + k, starts[c] + indent(c, k) + col, width_, link));
+        for (column, cell, links) in wrapped {
+            for (k, col, width_, link) in links {
+                let spans = cell.get(k).map_or(&[][..], Vec::as_slice);
+                parts.push((first + k, indent(column, spans) + col, width_, link));
             }
         }
         if n == 0 {
@@ -271,11 +297,13 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
             Block::Table(lines) => {
                 match table(&lines, max, &mut targets) {
                     Some((rows, parts)) => {
-                        links.extend(parts.into_iter().map(|(row, col, width_, link)| Link {
-                            row: out.len() + row,
-                            col,
-                            width: width_,
-                            target: targets[link].clone(),
+                        links.extend(parts.into_iter().filter_map(|(row, col, width_, link)| {
+                            Some(Link {
+                                row: out.len() + row,
+                                col,
+                                width: width_,
+                                target: targets.get(link)?.clone(),
+                            })
                         }));
                         // A table is copied as it is drawn, less the rule under its header.
                         for row in rows {
@@ -305,11 +333,13 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 .map(|(skip, join)| Some((width(prefix) + skip, join))),
         );
         let (rows, parts) = restyle(wrapped, &chars);
-        links.extend(parts.into_iter().map(|(row, col, width_, link)| Link {
-            row: out.len() + row,
-            col: width(prefix) + col,
-            width: width_,
-            target: targets[link].clone(),
+        links.extend(parts.into_iter().filter_map(|(row, col, width_, link)| {
+            Some(Link {
+                row: out.len() + row,
+                col: width(prefix) + col,
+                width: width_,
+                target: targets.get(link)?.clone(),
+            })
         }));
         for mut row in rows {
             if !prefix.is_empty() {
@@ -364,7 +394,7 @@ pub fn preview(body: &str) -> String {
                 Block::Rule => return None,
                 // A table by its header.
                 Block::Table(lines) => plain(&styled(
-                    &cells(lines[0]).join(" "),
+                    &cells(lines.first()?).join(" "),
                     Style::new(),
                     &mut Vec::new(),
                 )),
@@ -389,17 +419,19 @@ fn is_rule(text: &str) -> bool {
 
 /// `text` in rows of at most `max` columns, broken wherever a row ends.
 fn chunks(text: &str, max: usize) -> Vec<String> {
-    let mut rows = vec![String::new()];
+    let mut rows = Vec::new();
+    let mut row = String::new();
     let mut used = 0;
     for c in text.chars() {
         let w = width(c.encode_utf8(&mut [0; 4]));
         if used + w > max && used > 0 {
-            rows.push(String::new());
+            rows.push(std::mem::take(&mut row));
             used = 0;
         }
-        rows.last_mut().expect("never empty").push(c);
+        row.push(c);
         used += w;
     }
+    rows.push(row);
     rows
 }
 
@@ -435,9 +467,9 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
         // The next run of the same length can close inline code. Backslashes inside code are literal.
         let mut next = HashMap::new();
         let mut end = chars.len();
-        while end > 0 {
-            if chars[end - 1] == '`' {
-                let count = chars[..end].iter().rev().take_while(|c| **c == '`').count();
+        while let Some((last, before)) = chars.get(..end).and_then(|prefix| prefix.split_last()) {
+            if *last == '`' {
+                let count = 1 + before.iter().rev().take_while(|c| **c == '`').count();
                 if let Some(close) = next.insert(count, end - count) {
                     ticks.insert(end - count, close);
                 }
@@ -460,12 +492,15 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
             }
             None => {
                 // Code comes first: a link that starts inside it is never reached.
-                if let Some(link) = found.get(&at) {
+                if let Some((link, shown)) = found
+                    .get(&at)
+                    .and_then(|link| Some((link, chars.get(link.shown.clone())?)))
+                {
                     targets.push(link.target.clone());
                     let link_at = targets.len() - 1;
                     if link.literal {
                         tokens.push(Token {
-                            text: &chars[link.shown.clone()],
+                            text: shown,
                             style: Style::new(),
                             close: None,
                             link: Some(link_at),
@@ -490,12 +525,15 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
                 (at + 1, at + 2, at + 2, Style::new())
             }
             '`' | '*' | '_' => {
-                let len = chars[at..limit].iter().take_while(|n| **n == c).count();
+                let Some(run) = chars.get(at..limit) else {
+                    break;
+                };
+                let len = run.iter().take_while(|n| **n == c).count();
                 if let Some(&close) = ticks.get(&at).filter(|close| **close + len <= limit) {
                     (at + len, close, close + len, CODE)
                 } else {
                     if matches!(c, '*' | '_') && len <= 3 {
-                        let before = at.checked_sub(1).map(|i| chars[i]);
+                        let before = at.checked_sub(1).and_then(|i| chars.get(i)).copied();
                         let after = chars.get(at + len).copied();
                         let opens = after.is_some_and(|c| !c.is_whitespace())
                             && (c == '*' || !before.is_some_and(char::is_alphanumeric));
@@ -509,8 +547,11 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
             }
             _ => (at, at + 1, at + 1, Style::new()),
         };
+        let Some(text) = chars.get(start..end) else {
+            break;
+        };
         tokens.push(Token {
-            text: &chars[start..end],
+            text,
             style,
             close: None,
             link: inside.map(|(link, ..)| link),
@@ -519,19 +560,23 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
     }
     let mut nearest = [None; 6];
     for (i, kind, opens, closes) in emphasis.into_iter().rev() {
+        let Some(closer) = nearest.get_mut(kind) else {
+            continue;
+        };
         if opens {
-            tokens[i].close = nearest[kind].filter(|&j| j > i + 1);
+            if let Some(token) = tokens.get_mut(i) {
+                token.close = closer.filter(|&j| j > i + 1);
+            }
         }
         if closes {
-            nearest[kind] = Some(i);
+            *closer = Some(i);
         }
     }
     let mut out = Vec::new();
     let mut scopes = Vec::new();
     let mut style = base;
     for (i, token) in tokens.into_iter().enumerate() {
-        if scopes.last().is_some_and(|&(end, _)| i == end) {
-            let (_, enclosing) = scopes.pop().expect("closing delimiter has an opener");
+        if let Some((_, enclosing)) = scopes.pop_if(|&mut (end, _)| i == end) {
             style = enclosing;
         } else if let Some(end) = token
             .close
@@ -760,6 +805,8 @@ mod tests {
         }
         // No room for a column each: as typed, wrapped like any text.
         assert_eq!(plain_rows("a|b|c|d\n-|-|-|-\n1|2|3|4", 9)[0], "a|b|c|d");
+        // After wrapping, a double-width character still cannot fit a one-column cell.
+        assert_eq!(plain_rows("界|x\n-|-", 4), ["界|x", "-|-"]);
     }
 
     #[test]

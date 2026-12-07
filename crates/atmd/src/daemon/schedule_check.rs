@@ -106,11 +106,15 @@ fn run_box(prepared: PreparedSandbox, timeout: Duration) -> Result<CheckResult, 
             .try_clone()
             .map_err(|_| "cannot open the check's status pipe")?
     };
-    let mut command = Command::new(&prepared.argv[0]);
+    let (program, args) = prepared
+        .argv
+        .split_first()
+        .ok_or("cannot start the check box")?;
+    let mut command = Command::new(program);
     command
         .arg("--json-status-fd")
         .arg(status_out.as_raw_fd().to_string())
-        .args(&prepared.argv[1..]);
+        .args(args);
     launcher::inherit(
         &mut command,
         prepared
@@ -144,13 +148,20 @@ impl ChildGroup {
 
     fn capture(mut self, status_pipe: OwnedFd, timeout: Duration) -> io::Result<CheckResult> {
         let deadline = Instant::now() + timeout;
-        let child = self.0.as_mut().expect("check child");
-        let mut pipes = [
-            OwnedFd::from(child.stdout.take().expect("piped stdout")),
-            OwnedFd::from(child.stderr.take().expect("piped stderr")),
-            status_pipe,
-        ]
-        .map(|fd| Some(File::from(fd)));
+        let child = self
+            .0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no check child"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no check stdout pipe"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("no check stderr pipe"))?;
+        let mut pipes = [OwnedFd::from(stdout), OwnedFd::from(stderr), status_pipe]
+            .map(|fd| Some(File::from(fd)));
         for pipe in pipes.iter().flatten() {
             make_nonblocking(pipe.as_raw_fd())?;
         }
@@ -200,7 +211,12 @@ impl ChildGroup {
                     Ok(0) => {
                         pipe.take();
                     }
-                    Ok(n) => output.push(idx, &buf[..n]),
+                    Ok(n) => {
+                        let bytes = buf
+                            .get(..n)
+                            .ok_or_else(|| io::Error::other("invalid pipe read length"))?;
+                        output.push(idx, bytes);
+                    }
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -298,9 +314,9 @@ impl Captured {
 }
 
 fn append(to: &mut Vec<u8>, from: &[u8], limit: usize) -> bool {
-    let keep = from.len().min(limit - to.len());
-    to.extend_from_slice(&from[..keep]);
-    keep != from.len()
+    let kept = from.get(..limit.saturating_sub(to.len())).unwrap_or(from);
+    to.extend_from_slice(kept);
+    kept.len() != from.len()
 }
 
 fn text(bytes: &[u8], limit: usize) -> (String, bool) {

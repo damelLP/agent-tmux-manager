@@ -169,7 +169,7 @@ impl App {
             return Err(Fault(405, "method not allowed".into()));
         }
         if let Some((mime, bytes)) = asset {
-            return Ok(Reply::Body(response(200, mime, bytes.to_vec())));
+            return Ok(Reply::Body(response(200, mime, bytes.to_vec())?));
         }
         let cookie = header(request, "Cookie")?.map(str::to_owned);
         if path == "/api/session" {
@@ -202,7 +202,7 @@ impl App {
                 thread::sleep(BAD_CODE_DELAY);
                 return Err(Fault(401, pairing::BAD_CODE.into()));
             };
-            let reply = json_response(200, true).with_header(http_header("Set-Cookie", &cookie));
+            let reply = json_response(200, true).with_header(http_header("Set-Cookie", &cookie)?);
             return Ok(Reply::Body(reply));
         }
         if !self.pairing.valid(cookie.as_deref()) {
@@ -232,7 +232,7 @@ impl App {
                 .parse()
                 .map_err(|_| Fault::bad("invalid picture number"))?;
             let (mime, bytes) = self.daemon.picture(id, number)?;
-            return Ok(Reply::Body(response(200, mime, bytes)));
+            return Ok(Reply::Body(response(200, mime, bytes)?));
         }
         let value = match path {
             "/api/send" => self.daemon.send(json_body(request, daemon::SEND_LIMIT)?)?,
@@ -246,7 +246,7 @@ impl App {
                 json!(json_body::<StopParams>(request, SMALL)?),
                 crate::stop::WAIT,
             )?,
-            _ => unreachable!("known route"),
+            _ => return Err(Fault(404, "not found".into())),
         };
         Ok(Reply::Body(json_response(200, value)))
     }
@@ -291,24 +291,27 @@ fn json_body<T: DeserializeOwned>(request: &mut Request, limit: usize) -> Result
     serde_json::from_slice(&data).map_err(|_| Fault::bad("invalid JSON body"))
 }
 
-fn http_header(key: &str, value: &str) -> Header {
-    Header::from_bytes(key, value).expect("valid response header")
+fn http_header(key: &str, value: &str) -> Result<Header, Fault> {
+    Header::from_bytes(key, value).map_err(|_| Fault::internal())
 }
 
-fn response(status: u16, mime: &str, body: Vec<u8>) -> Body {
-    Response::from_data(body)
+fn response(status: u16, mime: &str, body: Vec<u8>) -> Result<Body, Fault> {
+    Ok(Response::from_data(body)
         .with_status_code(StatusCode(status))
-        .with_header(http_header("Content-Type", mime))
-        .with_header(http_header("Cache-Control", "no-store"))
-        .with_header(http_header("Referrer-Policy", "no-referrer"))
-        .with_header(http_header("X-Content-Type-Options", "nosniff"))
-        .with_header(http_header("Content-Security-Policy", CSP))
+        .with_header(http_header("Content-Type", mime)?)
+        .with_header(http_header("Cache-Control", "no-store")?)
+        .with_header(http_header("Referrer-Policy", "no-referrer")?)
+        .with_header(http_header("X-Content-Type-Options", "nosniff")?)
+        .with_header(http_header("Content-Security-Policy", CSP)?))
 }
 
 fn json_response(status: u16, value: impl Serialize) -> Body {
-    response(
-        status,
-        "application/json",
-        serde_json::to_vec(&value).expect("JSON response"),
-    )
+    let (status, body) = match serde_json::to_vec(&value) {
+        Ok(body) => (status, body),
+        Err(_) => (500, br#"{"error":"web request failed"}"#.to_vec()),
+    };
+    response(status, "application/json", body).unwrap_or_else(|_| {
+        // No content is safe to send if the required response headers could not be built.
+        Response::from_data(Vec::new()).with_status_code(StatusCode(500))
+    })
 }

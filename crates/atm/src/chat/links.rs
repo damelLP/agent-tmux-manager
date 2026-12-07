@@ -50,10 +50,14 @@ pub fn web(target: &str) -> bool {
 pub fn find(chars: &[char]) -> HashMap<usize, Found> {
     let mut found = HashMap::new();
     let mut at = 0;
-    while at < chars.len() {
-        let link = if chars[at] == '[' {
+    while let Some(&ch) = chars.get(at) {
+        let link = if ch == '[' {
             markdown(chars, at)
-        } else if at == 0 || !chars[at - 1].is_alphanumeric() {
+        } else if !at
+            .checked_sub(1)
+            .and_then(|before| chars.get(before))
+            .is_some_and(|before| before.is_alphanumeric())
+        {
             address(chars, at)
         } else {
             None
@@ -77,7 +81,8 @@ fn starts_with(chars: &[char], text: &str) -> bool {
 /// An address written out from `at`: up to a space, without the sentence's punctuation after it or a bracket
 /// that closes one opened before it.
 fn address(chars: &[char], at: usize) -> Option<Found> {
-    if !starts_with(&chars[at..], "http://") && !starts_with(&chars[at..], "https://") {
+    let rest = chars.get(at..)?;
+    if !starts_with(rest, "http://") && !starts_with(rest, "https://") {
         return None;
     }
     let mut end = at;
@@ -91,9 +96,9 @@ fn address(chars: &[char], at: usize) -> Option<Found> {
         }
         end += 1;
     }
-    let count = |end: usize, c: char| chars[at..end].iter().filter(|n| **n == c).count();
-    while let Some(&last) = chars[at..end].last() {
-        let closes = |open, close| last == close && count(end, close) > count(end, open);
+    while let Some(&last) = chars.get(at..end)?.last() {
+        let count = |c: char| rest.iter().take(end - at).filter(|n| **n == c).count();
+        let closes = |open, close| last == close && count(close) > count(open);
         if matches!(
             last,
             '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '\''
@@ -105,7 +110,7 @@ fn address(chars: &[char], at: usize) -> Option<Found> {
             break;
         }
     }
-    let target: String = chars[at..end].iter().collect();
+    let target: String = chars.get(at..end)?.iter().collect();
     web(&target).then_some(Found {
         shown: at..end,
         next: end,
@@ -117,22 +122,19 @@ fn address(chars: &[char], at: usize) -> Option<Found> {
 /// `[text](address)` from the `[` at `at`. Not when the text is itself another address: that link would hide
 /// where it goes, so it stays as typed.
 fn markdown(chars: &[char], at: usize) -> Option<Found> {
-    let close = at
-        + 1
-        + chars[at + 1..]
-            .iter()
-            .position(|c| matches!(c, '[' | ']'))?;
-    if chars[close] != ']' || chars.get(close + 1) != Some(&'(') {
+    let text_at = at + 1;
+    let rest = chars.get(text_at..)?;
+    let close = rest.iter().position(|c| matches!(c, '[' | ']'))?;
+    let (shown, [']', '(', address @ ..]) = rest.split_at_checked(close)? else {
         return None;
-    }
-    let from = close + 2;
+    };
     let mut depth = 0;
     let mut end = None;
-    for (i, &c) in chars[from..].iter().enumerate() {
+    for (i, &c) in address.iter().enumerate() {
         match c {
             '(' => depth += 1,
             ')' if depth == 0 => {
-                end = Some(from + i);
+                end = Some(i);
                 break;
             }
             ')' => depth -= 1,
@@ -141,8 +143,8 @@ fn markdown(chars: &[char], at: usize) -> Option<Found> {
         }
     }
     let end = end?;
-    let target: String = chars[from..end].iter().collect();
-    let text: String = chars[at + 1..close].iter().collect();
+    let target: String = address.get(..end)?.iter().collect();
+    let text: String = shown.iter().collect();
     let text = text.trim().to_ascii_lowercase();
     let an_address = ["http://", "https://", "www."]
         .iter()
@@ -154,9 +156,10 @@ fn markdown(chars: &[char], at: usize) -> Option<Found> {
     {
         return None;
     }
+    let target_at = text_at + close + 2;
     Some(Found {
-        shown: at + 1..close,
-        next: end + 1,
+        shown: text_at..text_at + close,
+        next: target_at + end + 1,
         target,
         literal: false,
     })

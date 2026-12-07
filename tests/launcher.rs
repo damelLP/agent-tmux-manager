@@ -1,5 +1,12 @@
 //! The launcher, run as `atmd` will run it: a spec on stdin, one report line on stdout.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};

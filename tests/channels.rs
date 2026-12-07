@@ -1,5 +1,12 @@
 //! Private daemons running stand-in bridges (no accounts, real harnesses or live ATM).
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_core::{address::Address, message::Message, paths::Paths, procid::ProcId};

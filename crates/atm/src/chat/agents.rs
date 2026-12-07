@@ -53,9 +53,10 @@ impl Agents {
             .iter()
             .position(|a| Some(&a.id) == c.focus.as_ref())
             .and_then(|at| {
-                previous[at + 1..]
+                previous
                     .iter()
-                    .chain(previous[..at].iter().rev())
+                    .skip(at + 1)
+                    .chain(previous.iter().take(at).rev())
                     .find(|a| still_here(&a.id))
             });
         neighbor.or_else(|| c.agents.first()).map(|a| a.id.clone())
@@ -165,8 +166,14 @@ pub fn section_members(c: &Common, id: &str) -> Option<Vec<String>> {
 pub fn next_section(c: &Common, times: usize) -> Option<String> {
     let all = &c.agents;
     // Where each stretch of the list starts: the agents on top, then each section.
-    let starts: Vec<usize> = (0..all.len())
-        .filter(|&i| i == 0 || section(&all[i], all) != section(&all[i - 1], all))
+    let mut prior = None;
+    let starts: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let here = section(a, all);
+            (prior.replace(here) != Some(here)).then_some(i)
+        })
         .collect();
     if starts.len() < 2 {
         return None;

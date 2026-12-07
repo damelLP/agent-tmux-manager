@@ -2,6 +2,14 @@
 //! harness. Check 3 (cron and clock changes) is `atm_core::schedule`'s unit tests; check 14 is
 //! scripts/acceptance-scheduling.sh, on real models.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::string_slice,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

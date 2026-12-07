@@ -264,11 +264,10 @@ impl World {
             false,
             now,
         );
-        self.messages
-            .last_mut()
-            .expect("message just stored")
-            .images = pictures.iter().map(|p| p.info.clone()).collect();
-        self.pictures.insert(id, pictures);
+        if let Some(message) = self.messages.last_mut() {
+            message.images = pictures.iter().map(|p| p.info.clone()).collect();
+            self.pictures.insert(id, pictures);
+        }
     }
 
     pub(crate) fn picture(
@@ -607,7 +606,9 @@ impl World {
     }
 
     fn next_id(&self) -> MessageId {
-        MessageId::new(self.messages.len() as u64 + 1).expect("message count fits memory")
+        std::num::NonZeroU64::MIN
+            .saturating_add(self.messages.len() as u64)
+            .into()
     }
 
     fn push(&mut self, message: Message) -> MessageId {
@@ -1459,21 +1460,25 @@ fn demo_seat(agent: &Agent, dir: PathBuf) -> SeatView {
             view.effort = Some("high".into());
             view.skills = ["code-review", "release-notes"]
                 .into_iter()
-                .map(|name| ResolvedSkill {
-                    name: name.parse().unwrap(),
-                    dir: PathBuf::from("~/demo/skills").join(name),
-                    source: SkillSource::Shared,
+                .filter_map(|name| {
+                    Some(ResolvedSkill {
+                        name: name.parse().ok()?,
+                        dir: PathBuf::from("~/demo/skills").join(name),
+                        source: SkillSource::Shared,
+                    })
                 })
                 .collect();
-            view.mcps.push(ResolvedMcp {
-                name: "pull-requests".parse().unwrap(),
-                source: McpSource::Local,
-                server: McpServer::Stdio {
-                    command: "example-pr-index".into(),
-                    args: Vec::new(),
-                    env: Default::default(),
-                },
-            });
+            if let Ok(name) = "pull-requests".parse() {
+                view.mcps.push(ResolvedMcp {
+                    name,
+                    source: McpSource::Local,
+                    server: McpServer::Stdio {
+                        command: "example-pr-index".into(),
+                        args: Vec::new(),
+                        env: Default::default(),
+                    },
+                });
+            }
             view.sandbox.ro = vec![
                 "~/projects/handbook".into(),
                 "~/projects/test-fixtures".into(),

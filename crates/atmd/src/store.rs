@@ -129,7 +129,9 @@ impl Store {
             sent_at,
         };
         let message = self.append_locked(&mut state, draft, &[], Some(id))?;
-        state.messages[index].withdrawn = true;
+        if let Some(old) = state.messages.get_mut(index) {
+            old.withdrawn = true;
+        }
         state.edits.push(message.id);
         drop(state);
         self.changed.bump();
@@ -140,8 +142,10 @@ impl Store {
     pub(crate) fn edits_after(&self, mark: u64, to: &Address) -> Vec<(MessageId, MessageId)> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let start = state.edits.partition_point(|id| id.number() <= mark);
-        state.edits[start..]
+        state
+            .edits
             .iter()
+            .skip(start)
             .filter_map(|id| {
                 let message = state.messages.get(index(*id)?)?;
                 if &message.to == to {

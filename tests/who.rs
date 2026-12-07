@@ -1,6 +1,13 @@
 //! Who is calling, on a socket the test listens on in place of `atmd`. The callers are real `atm` processes,
 //! some of them under a launcher.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

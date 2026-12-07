@@ -126,7 +126,10 @@ impl MessageRows {
         if !self.area.contains(at) {
             return None;
         }
-        self.ids[usize::from(at.y - self.area.y)]
+        self.ids
+            .get(usize::from(at.y - self.area.y))
+            .copied()
+            .flatten()
     }
 }
 
@@ -309,8 +312,7 @@ impl Talk {
         if self.editing(c).is_some() {
             return self.enter_box(c, true);
         }
-        let picked = self.picked.and_then(|id| self.message_index(id));
-        let Some(m) = picked.map(|i| &self.messages[i]) else {
+        let Some(m) = self.picked.and_then(|id| self.message(id)) else {
             return c.say("j k pick a message, then e edits it");
         };
         let id = m.id;
@@ -343,14 +345,14 @@ impl Talk {
 
     /// The picked message can be edited: his own, not yet taken by the agent, and without pictures.
     pub fn can_edit(&self, c: &Common) -> bool {
-        let picked = self.picked.and_then(|id| self.message_index(id));
-        picked.is_some_and(|i| {
-            let m = &self.messages[i];
-            !matches!(m.from, Address::Agent(_))
-                && m.firing.is_none()
-                && m.images.is_empty()
-                && untaken(c).contains(&m.id)
-        })
+        self.picked
+            .and_then(|id| self.message(id))
+            .is_some_and(|m| {
+                !matches!(m.from, Address::Agent(_))
+                    && m.firing.is_none()
+                    && m.images.is_empty()
+                    && untaken(c).contains(&m.id)
+            })
     }
 
     /// The message being edited, in the conversation shown.
@@ -477,8 +479,7 @@ impl Talk {
 
     /// The picked message as it was written, to copy whole.
     pub fn picked_text(&self) -> Option<String> {
-        let at = self.picked.and_then(|id| self.message_index(id))?;
-        Some(self.messages[at].body.clone())
+        Some(self.message(self.picked?)?.body.clone())
     }
 
     /// The first press picks the lowest visible message. Subsequent presses step to the next one, skipping notices.
@@ -493,8 +494,8 @@ impl Talk {
                 .messages
                 .iter()
                 .rfind(|m| pickable(m) && self.drawn.contains(&m.id)),
-            Some(i) if by < 0 => self.messages[..i].iter().rfind(|m| pickable(m)),
-            Some(i) => self.messages[i + 1..].iter().find(|m| pickable(m)),
+            Some(i) if by < 0 => self.messages.iter().take(i).rfind(|m| pickable(m)),
+            Some(i) => self.messages.iter().skip(i + 1).find(|m| pickable(m)),
         };
         self.picked = next.map(|m| m.id).or(self.picked);
         self.reveal_pick = self.picked.is_some();
@@ -502,10 +503,7 @@ impl Talk {
 
     /// A click outside the composer leaves it without changing the draft, then picks the clicked message.
     pub(super) fn pick_at(&mut self, c: &mut Common, id: MessageId) {
-        if !self
-            .message_index(id)
-            .is_some_and(|i| !self.messages[i].notice)
-        {
+        if !self.message(id).is_some_and(|m| !m.notice) {
             return;
         }
         if c.mode == Mode::Insert {
@@ -864,7 +862,9 @@ impl Talk {
                 let first = from.saturating_sub(edge).max(start);
                 let last = (to + edge).min(hits_end);
                 if first < last {
-                    ids[first - start..last - start].fill(Some(m.id));
+                    if let Some(hits) = ids.get_mut(first - start..last - start) {
+                        hits.fill(Some(m.id));
+                    }
                 }
             }
         }
@@ -1051,9 +1051,9 @@ impl Talk {
             };
             // The line this answers, unless that is the message right above (notices aside).
             if let Some(id) = m.reply_to.filter(|r| Some(*r) != above) {
-                let quote = self.message_index(id).map_or_else(
+                let quote = self.message(id).map_or_else(
                     || format!("╭ re {id}"),
-                    |i| format!("╭ {}", preview(&self.messages[i])),
+                    |message| format!("╭ {}", preview(message)),
                 );
                 let mut row = lead();
                 row.push(Span::styled(fit(&quote, text_w), DIM));
@@ -1147,19 +1147,23 @@ impl Talk {
             spans.push((first, rows.len()));
         }
         // Reuse gap rows and margin columns for the outline; no message moves when it is highlighted.
-        if let Some((first, last)) = self
+        if let Some(&(first, last)) = self
             .outlined(width_)
             .and_then(|id| self.message_index(id))
-            .map(|i| spans[i])
+            .and_then(|i| spans.get(i))
         {
-            rows[first - 1] = selection_edge(off, col, '╭', '╮');
-            for row in &mut rows[first..last] {
+            if let Some(row) = first.checked_sub(1).and_then(|i| rows.get_mut(i)) {
+                *row = selection_edge(off, col, '╭', '╮');
+            }
+            for row in rows.get_mut(first..last).into_iter().flatten() {
                 let used = row
                     .spans
                     .iter()
                     .map(|span| width(&span.content))
                     .sum::<usize>();
-                row.spans[0] = Span::raw(format!("{}│", " ".repeat(off - 1)));
+                if let Some(lead) = row.spans.first_mut() {
+                    *lead = Span::raw(format!("{}│", " ".repeat(off - 1)));
+                }
                 row.spans.push(Span::raw(format!(
                     "{}│",
                     " ".repeat((off + col).saturating_sub(used))
@@ -1174,6 +1178,10 @@ impl Talk {
 
     fn message_index(&self, id: MessageId) -> Option<usize> {
         self.messages.binary_search_by_key(&id, |m| m.id).ok()
+    }
+
+    fn message(&self, id: MessageId) -> Option<&Message> {
+        self.message_index(id).and_then(|i| self.messages.get(i))
     }
 
     /// Writing or dictating: the wrapped draft and a green border, with a cursor only when writing.
@@ -1212,7 +1220,7 @@ impl Talk {
             let skip = rows.len().saturating_sub(max);
             let rows: Vec<_> = rows.into_iter().skip(skip).map(|text| one(&text)).collect();
             let caret = writing
-                .then(|| rows.last().map(|last| (last[0].width(), rows.len() - 1)))
+                .then(|| Some((rows.last()?.first()?.width(), rows.len() - 1)))
                 .flatten();
             (rows, caret)
         } else {
@@ -1245,11 +1253,11 @@ impl Talk {
         let answered = self
             .picked
             .filter(|_| writing && col >= 16)
-            .and_then(|id| self.message_index(id));
-        let top = if let Some(i) = answered {
+            .and_then(|id| self.message(id));
+        let top = if let Some(message) = answered {
             let label = match self.editing(c) {
                 Some(id) => format!("editing {id}"),
-                None => format!("reply to {}", preview(&self.messages[i])),
+                None => format!("reply to {}", preview(message)),
             };
             let label = fit(&label, col - 6);
             let fill = col - 5 - width(&label);
@@ -1320,8 +1328,11 @@ impl Talk {
                 let row = ranges
                     .partition_point(|&(from, _)| from <= byte)
                     .saturating_sub(1);
-                let (from, to) = ranges[row];
-                let before: String = text[from..byte.min(to)].chars().map(shown).collect();
+                let before = ranges
+                    .get(row)
+                    .and_then(|&(from, to)| text.get(from..byte.min(to)))
+                    .unwrap_or_default();
+                let before: String = before.chars().map(shown).collect();
                 let x = Span::raw(before).width();
                 if x >= inner && byte == text.len() && self.editor.writing() {
                     caret = (0, wrapped.len() + ranges.len());
@@ -1330,7 +1341,11 @@ impl Talk {
                     caret = (x, wrapped.len() + row);
                 }
             }
-            wrapped.extend(ranges.into_iter().map(|(from, to)| (i, from, to)));
+            wrapped.extend(
+                ranges
+                    .into_iter()
+                    .map(|(from, to)| (i, from, text.get(from..to).unwrap_or_default())),
+            );
         }
         let top = self.box_top.get().clamp(
             (caret.1 + 1).saturating_sub(max),
@@ -1342,9 +1357,9 @@ impl Talk {
             .into_iter()
             .skip(top)
             .take(max)
-            .map(|(line, from, to)| {
+            .map(|(line, from, text)| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                for (offset, ch) in lines[line][from..to].char_indices() {
+                for (offset, ch) in text.char_indices() {
                     let style = if known && self.editor.selected(line, from + offset) {
                         reversed
                     } else {

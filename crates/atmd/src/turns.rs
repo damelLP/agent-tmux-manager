@@ -217,8 +217,11 @@ impl Trace {
                     open.message = Some(message.clone());
                     open.from = from.clone();
                     open.schedule = schedule.clone();
-                    let at = self.starts.last().expect("an open turn has a start").0;
-                    if let TraceLine::Turn(head) = &mut self.lines[at] {
+                    if let Some(TraceLine::Turn(head)) = self
+                        .starts
+                        .last()
+                        .and_then(|&(at, _)| self.lines.get_mut(at))
+                    {
                         head.message = Some(message);
                         head.from = from;
                         head.schedule = schedule;

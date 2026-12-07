@@ -1,5 +1,12 @@
 //! Explicit seat restarts against a private daemon and scripted harnesses.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_cli::client;

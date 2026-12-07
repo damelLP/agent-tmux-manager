@@ -88,9 +88,9 @@ impl Daemon {
             let data = STANDARD
                 .decode(encoded)
                 .map_err(|_| Fault::bad("picture must be base64"))?;
-            let number = (1..)
+            let number = (1..=u32::MAX)
                 .find(|n| !body.contains(&format!("[Image #{n}]")))
-                .expect("finite draft");
+                .ok_or_else(Fault::internal)?;
             if !body.is_empty() {
                 body.push('\n');
             }
@@ -207,17 +207,18 @@ pub(super) fn status(line: StatusLine, me: &str) -> Value {
     let mut within = None;
     for agent in &all {
         let section = agents::section(agent, &all);
-        if within != Some(section) {
+        if let Some(group) = groups.last_mut().filter(|_| within == Some(section)) {
+            group.ids.push(&agent.id);
+        } else {
             within = Some(section);
             groups.push(Group {
                 title: section
                     .map(|head| line.section_names.get(head).map_or(head, String::as_str))
                     .or((blocked > 0).then_some("all")),
                 needs: false,
-                ids: Vec::new(),
+                ids: vec![&agent.id],
             });
         }
-        groups.last_mut().expect("one group").ids.push(&agent.id);
     }
     let mut working = 0;
     let rows: Vec<_> = all.iter().map(|a| {

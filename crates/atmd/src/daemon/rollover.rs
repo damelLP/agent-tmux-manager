@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -72,6 +72,11 @@ impl Logins {
             marks: Mutex::new(marks),
         })
     }
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<PathBuf, LoginMarks>> {
+        // Only a complete, persisted snapshot replaces the in-memory marks.
+        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn mark(
         &self,
         login: &Path,
@@ -79,7 +84,7 @@ impl Logins {
         observed: u64,
         reset: Option<u64>,
     ) -> io::Result<()> {
-        let mut marks = self.marks.lock().unwrap();
+        let mut marks = self.lock();
         let reset = reset.filter(|&r| r > observed);
         if let Some(old) = marks.get(login).and_then(|m| match model {
             Some(model) => m.models.get(model),
@@ -112,7 +117,7 @@ impl Logins {
         model: Option<&str>,
         now: u64,
     ) -> Result<&'a PathBuf, Option<u64>> {
-        let marks = self.marks.lock().unwrap();
+        let marks = self.lock();
         let mut earliest: Option<u64> = None;
         for p in candidates {
             let Some(until) = marks.get(p).and_then(|m| m.until(model, now)) else {
@@ -123,11 +128,11 @@ impl Logins {
         Err(earliest)
     }
     pub fn until(&self, path: &Path, model: Option<&str>, now: u64) -> Option<u64> {
-        self.marks.lock().unwrap().get(path)?.until(model, now)
+        self.lock().get(path)?.until(model, now)
     }
 
     pub(super) fn known_paths(&self) -> Vec<PathBuf> {
-        self.marks.lock().unwrap().keys().cloned().collect()
+        self.lock().keys().cloned().collect()
     }
 }
 

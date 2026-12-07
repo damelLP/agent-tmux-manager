@@ -65,8 +65,8 @@ impl Pairing {
             misses: 0,
         });
         self.save(&state)?;
-        let digits = std::str::from_utf8(&digits).expect("decimal digits");
-        Ok(format!("{} {}", &digits[..4], &digits[4..]))
+        let [a, b, c, d, e, f, g, h] = digits.map(char::from);
+        Ok(format!("{a}{b}{c}{d} {e}{f}{g}{h}"))
     }
 
     pub fn exchange(&self, code: Option<&str>) -> io::Result<Option<String>> {
@@ -172,10 +172,13 @@ fn new_code() -> io::Result<[u8; 8]> {
         fill(&mut bytes)?;
         let n = u32::from_le_bytes(bytes);
         if n < CUT {
-            return Ok(format!("{:08}", n % VALUES)
-                .into_bytes()
-                .try_into()
-                .expect("eight digits"));
+            let mut code = [b'0'; 8];
+            let mut number = n % VALUES;
+            for digit in code.iter_mut().rev() {
+                *digit += (number % 10) as u8;
+                number /= 10;
+            }
+            return Ok(code);
         }
     }
 }

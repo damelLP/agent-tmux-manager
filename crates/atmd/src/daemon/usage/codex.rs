@@ -33,7 +33,12 @@ pub(super) fn read(login: &Path, cwd: &Path) -> Snapshot {
     )?;
     probe.send(&json!({"method":"initialized"}))?;
     let account = request(&mut probe, 2, "account/read", json!({"refreshToken":false}))?;
-    if account["account"]["type"] != "chatgpt" {
+    if account
+        .get("account")
+        .and_then(|account| account.get("type"))
+        .and_then(Value::as_str)
+        != Some("chatgpt")
+    {
         return Err("subscription usage unavailable (not a ChatGPT login)".into());
     }
     let result = request(
@@ -74,8 +79,12 @@ struct WindowWire {
 }
 
 fn decode(mut result: Value) -> Snapshot {
-    let rates: SnapshotWire = serde_json::from_value(result["rateLimits"].take())
-        .map_err(|_| "unexpected Codex usage response")?;
+    let rates = result
+        .get_mut("rateLimits")
+        .map(Value::take)
+        .ok_or("unexpected Codex usage response")?;
+    let rates: SnapshotWire =
+        serde_json::from_value(rates).map_err(|_| "unexpected Codex usage response")?;
     let windows: Vec<_> = [("primary", rates.primary), ("secondary", rates.secondary)]
         .into_iter()
         .filter_map(|(name, w)| w.map(|w| (name, w)))
@@ -143,6 +152,20 @@ mod tests {
             ),
             ("7d", 43.0, Some(1797004740), false)
         );
+    }
+
+    #[test]
+    fn malformed_usage_replies_return_the_existing_diagnostic() {
+        for reply in [
+            json!({}),
+            json!("unavailable"),
+            json!({"rateLimits": false}),
+        ] {
+            assert_eq!(
+                decode(reply).unwrap_err(),
+                "unexpected Codex usage response"
+            );
+        }
     }
 
     #[test]

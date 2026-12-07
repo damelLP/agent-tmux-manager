@@ -211,18 +211,8 @@ pub(in crate::daemon) fn spawn_after(
     let r = record.clone();
     let status = Arc::clone(&live);
     let open = move || Worker::open(ctx, &r, dialect, fresh, status);
-    // Ordinary fresh starts still establish their high-water mark before the gate opens.
-    let (ready, deferred) = match old {
-        None => (Some(open()), None),
-        Some(old) => (None, Some((old, open))),
-    };
     let shown = Arc::clone(&live);
-    let thread = thread::spawn(move || {
-        let opened = ready.unwrap_or_else(|| {
-            let (old, open) = deferred.unwrap();
-            old.halt();
-            open()
-        });
+    let run = move |opened: std::io::Result<(Worker, bool)>| {
         if let Err(error) = opened.and_then(|(mut worker, resumed)| worker.run(rx, resumed)) {
             eprintln!("{id}: delivery stopped: {error}");
         }
@@ -231,7 +221,18 @@ pub(in crate::daemon) fn spawn_after(
         live.gone = true;
         drop(live);
         changed.bump();
-    });
+    };
+    let thread = match old {
+        // Ordinary fresh starts still establish their high-water mark before the gate opens.
+        None => {
+            let opened = open();
+            thread::spawn(move || run(opened))
+        }
+        Some(old) => thread::spawn(move || {
+            old.halt();
+            run(open());
+        }),
+    };
     Handle {
         thread,
         endpoint: AgentRun {

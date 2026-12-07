@@ -1,5 +1,12 @@
 //! Loopback web server and pairing over HTTP, backed by a private real daemon.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_cli::client;

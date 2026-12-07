@@ -1,6 +1,13 @@
 //! `bwrap` argv order and real `/usr/bin/bwrap` namespace tests.
 //! Captured: bubblewrap 0.13.1, git 2.56.1, Linux 7.3, 2026-12-02.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 use atm_core::{id::SeatName, paths::Paths};
 use atm_sandbox::{
     prepare, prepare_check, CheckSpec, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,

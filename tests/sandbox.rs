@@ -2,6 +2,13 @@
 //! Captured: bubblewrap 0.13.1, Claude 2.1.334 and pi 1.6.1, 2026-12-02.
 //! Run from a checkout outside `/tmp` and `/var/tmp`: the auth override must be a valid login path.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

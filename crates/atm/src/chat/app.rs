@@ -1501,17 +1501,6 @@ impl App {
     ) -> (Line<'static>, Option<u16>) {
         let c = &self.common;
         // Do not replace a live confirmation with a connection notice: y still acts on its snapshot.
-        if let Mode::ConfirmStop(ids) = &c.mode {
-            let suffix = "? y / n";
-            let name = match ids.as_slice() {
-                [id] => fit(id, width_.saturating_sub(width("stop ") + width(suffix))),
-                _ => format!("these {}", ids.len()),
-            };
-            return (
-                Line::styled(fit(&format!("stop {name}{suffix}"), width_), RED),
-                None,
-            );
-        }
         let prefix = self.prefix.filter(|_| c.mode == Mode::Normal);
         if c.mode == Mode::Normal && prefix.is_none() && self.count.is_none() {
             if let Some(agent) = &self.dictated_for {
@@ -1527,11 +1516,9 @@ impl App {
                 return (Line::styled(fit(&text, width_), style), None);
             }
         }
-        if let Some(why) = c
-            .lost
-            .as_ref()
-            .filter(|_| prefix.is_none() && !self.dictating())
-        {
+        if let Some(why) = c.lost.as_ref().filter(|_| {
+            prefix.is_none() && !self.dictating() && !matches!(c.mode, Mode::ConfirmStop(_))
+        }) {
             return (
                 Line::styled(fit(&format!("{why}; retrying"), width_), RED),
                 None,
@@ -1564,7 +1551,17 @@ impl App {
                     Some(cursor),
                 );
             }
-            Mode::ConfirmStop(_) => unreachable!("confirmation rendered above"),
+            Mode::ConfirmStop(ids) => {
+                let suffix = "? y / n";
+                let name = match ids.as_slice() {
+                    [id] => fit(id, width_.saturating_sub(width("stop ") + width(suffix))),
+                    _ => format!("these {}", ids.len()),
+                };
+                return (
+                    Line::styled(fit(&format!("stop {name}{suffix}"), width_), RED),
+                    None,
+                );
+            }
             Mode::Dictate {
                 recording: Some(recording),
                 ..
@@ -1792,7 +1789,7 @@ fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
         }
         start = at;
     }
-    Span::styled(shown[start..].to_owned(), BOLD)
+    Span::styled(shown.get(start..).unwrap_or_default().to_owned(), BOLD)
 }
 
 /// Draws a part: its title, its body (or an overlay over it), the part's own rows below the body, and the last row.
@@ -1824,8 +1821,12 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             Part::Agents(list) => app.agent_hits = Some(list.draw(&app.common, frame, body, now)),
             Part::Talk(t) => {
                 (app.links, app.cuts, app.message_rows) = t.draw(&app.common, frame, body);
-                if !body.is_empty() {
-                    below[0][0] = t.gap(width);
+                if let Some(gap) = below
+                    .first_mut()
+                    .and_then(|rows| rows.first_mut())
+                    .filter(|_| !body.is_empty())
+                {
+                    *gap = t.gap(width);
                 }
             }
             Part::Trace(t) => t.draw(&app.common, frame, inner),

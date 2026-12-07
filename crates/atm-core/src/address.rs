@@ -31,15 +31,16 @@ impl FromStr for Address {
     type Err = BadAddress;
 
     fn from_str(text: &str) -> Result<Address, BadAddress> {
+        let bad = || BadAddress(text.to_owned());
         let address = match text.as_bytes().first() {
-            Some(b'@') => Address::Person(text[1..].to_owned()),
-            Some(b'#') => Address::Group(text[1..].to_owned()),
+            Some(b'@') => Address::Person(text.get(1..).ok_or_else(bad)?.to_owned()),
+            Some(b'#') => Address::Group(text.get(1..).ok_or_else(bad)?.to_owned()),
             _ => Address::Agent(text.to_owned()),
         };
         if valid_id(address.name()) {
             Ok(address)
         } else {
-            Err(BadAddress(text.to_owned()))
+            Err(bad())
         }
     }
 }

@@ -220,9 +220,13 @@ impl Worker {
             }
         };
         let mut state = state;
-        if let Some(old) = prior.filter(|_| carried) {
-            let park = old.parked.unwrap();
-            state.tracker = old.tracker;
+        if let Some(Saved {
+            parked: Some(park),
+            tracker,
+            ..
+        }) = prior.filter(|_| carried)
+        {
+            state.tracker = tracker;
             let login = login.as_deref().unwrap_or(Path::new("default")).display();
             state.rollover_note=Some(format!("New session after the subscription limit at {}: {} → {login}. Your handover note may be behind; check work already done before repeating it.",park.observed,park.login.display()));
         }

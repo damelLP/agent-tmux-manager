@@ -193,7 +193,8 @@ impl InterruptDialect for Pi {
 impl ToolBodyDialect for Pi {
     fn body(&self, line: &str, nth: usize) -> Option<String> {
         let value: Value = serde_json::from_str(line).ok()?;
-        (value["type"] == "tool_execution_end" && nth == 0).then(|| body(&value["result"]))
+        (value.get("type").and_then(Value::as_str) == Some("tool_execution_end") && nth == 0)
+            .then(|| value.get("result").map(body).unwrap_or_default())
     }
 }
 
@@ -251,10 +252,10 @@ impl Pi {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
-        if value["type"] == "response"
-            && value["command"] == "clear_queue"
-            && value["success"] == false
-        {
+        let kind = value.get("type").and_then(Value::as_str);
+        let clearing = kind == Some("response")
+            && value.get("command").and_then(Value::as_str) == Some("clear_queue");
+        if clearing && value.get("success").and_then(Value::as_bool) == Some(false) {
             // Not cleared (the shape of any refused command, as for `abort`): everything accepted and not yet
             // taken is still queued, and runs next.
             return self
@@ -265,11 +266,11 @@ impl Pi {
                 })
                 .collect();
         }
-        if value["type"] == "response" && value["command"] == "clear_queue" {
+        if clearing {
             // What was queued and not yet taken, oldest first: the prompts accepted and not yet echoed.
             let cleared = ["steering", "followUp"]
-                .iter()
-                .filter_map(|queue| value["data"][queue].as_array())
+                .into_iter()
+                .filter_map(|queue| value.get("data")?.get(queue)?.as_array())
                 .map(Vec::len)
                 .sum::<usize>();
             let cleared = cleared.min(self.accepted.len());
@@ -279,7 +280,7 @@ impl Pi {
                 .map(|marker| Event::Withdrawn { marker })
                 .collect();
         }
-        if value["type"] == "agent_settled" {
+        if kind == Some("agent_settled") {
             // The run is over, and with it pi's queue: what it accepted and never took, it dropped (at an abort
             // whose clear_queue answer was lost, say). Those wait again, and no later echo is matched to them.
             // Captured: pi 1.6.1, 2026-12-04: a queued prompt is taken (its echo) before the run's agent_end
@@ -293,7 +294,8 @@ impl Pi {
                     Some((text, reason)) => (text, Some(reason)),
                     None => (
                         String::new(),
-                        (value["aborted"] == true).then(|| harness::ABORTED.to_owned()),
+                        (value.get("aborted").and_then(Value::as_bool) == Some(true))
+                            .then(|| harness::ABORTED.to_owned()),
                     ),
                 };
                 events.push(Event::Answered { text, error });
@@ -306,7 +308,13 @@ impl Pi {
             events.extend(self.event(&value));
             return events;
         }
-        if value["type"] == "message_end" && value["message"]["role"] == "user" {
+        if kind == Some("message_end")
+            && value
+                .get("message")
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+                == Some("user")
+        {
             // An abort that leaves a queue (clear_queue refused) ends the turn it ran, and pi goes on to what is
             // queued in the same run (docs/rpc-commands.md, above): no agent_end for the aborted turn, so its end
             // is here, ahead of the message that begins the next.
@@ -340,7 +348,11 @@ impl Pi {
                 .and_then(|(a, b)| a.checked_add(b));
         }
         let previous = if first { Some(0.0) } else { self.usage.cost };
-        let cost = reported["cost"]["total"].as_f64().filter(|n| *n >= 0.0);
+        let cost = reported
+            .get("cost")
+            .and_then(|cost| cost.get("total"))
+            .and_then(Value::as_f64)
+            .filter(|n| *n >= 0.0);
         self.usage.cost = previous
             .zip(cost)
             .map(|(a, b)| a + b)
@@ -390,10 +402,10 @@ impl Pi {
             }
             // Not a receipt: only a prompt's response is.
             "response" if value["command"] == "get_session_stats" => {
-                let usage = &value["data"]["contextUsage"];
+                let usage = value.get("data")?.get("contextUsage")?;
                 Some(Event::Context {
-                    used: usage["tokens"].as_u64()?,
-                    window: usage["contextWindow"].as_u64()?,
+                    used: usage.get("tokens")?.as_u64()?,
+                    window: usage.get("contextWindow")?.as_u64()?,
                 })
             }
             // Captured: pi 1.6.1, 2026-12-04: {"id":M,"type":"response","command":"abort","success":true}, after

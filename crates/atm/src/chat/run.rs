@@ -711,8 +711,11 @@ fn fit_default_widths(
     // Move only the two internal boundaries of the chat. If the parts aren't side by side (e.g. parts
     // started by hand), resizing might borrow from an unrelated pane; leave their sizes alone.
     if a.is_left_of(&b) && b.is_left_of(&c) {
-        let (agents_width, talk_width, _) = default_widths(a.width + b.width + c.width + 2)
-            .expect("three panes and their separators occupy at least five columns");
+        let width = u32::from(a.width) + u32::from(b.width) + u32::from(c.width) + 2;
+        let (agents_width, talk_width, _) = u16::try_from(width)
+            .ok()
+            .and_then(default_widths)
+            .ok_or("invalid width for three chat panes")?;
         t.resize_width(agents, agents_width)?;
         t.resize_width(talk, talk_width)?;
     }

@@ -1,5 +1,12 @@
 //! `atm` against a one-shot fake daemon on a temp `ATM_CORE_HOME`.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 use atm_core::message::{Firing, Image, Message};
 use atm_core::paths::Paths;
 use serde_json::{json, Value};

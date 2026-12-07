@@ -52,7 +52,7 @@ impl Rect {
     pub fn is_left_of(&self, right: &Self) -> bool {
         self.top == right.top
             && self.height == right.height
-            && self.left + self.width + 1 == right.left
+            && u32::from(self.left) + u32::from(self.width) + 1 == u32::from(right.left)
     }
 
     /// The full column, if `below` is directly below this pane at the same width.

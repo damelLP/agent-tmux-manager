@@ -157,6 +157,12 @@ macro_rules! numbered_id {
 numbered_id!(MessageId, "m");
 numbered_id!(ScheduleId, "s");
 
+impl From<std::num::NonZeroU64> for MessageId {
+    fn from(number: std::num::NonZeroU64) -> Self {
+        Self(number)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

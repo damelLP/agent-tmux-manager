@@ -1,5 +1,12 @@
 //! Named people through a private atmd and its owner and agent clients.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_core::message::Message;

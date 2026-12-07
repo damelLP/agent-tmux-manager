@@ -133,7 +133,10 @@ impl TurnTrace {
                 return Ok(());
             };
             let row = TurnRecord::new(record, open, at, &how, usage.clone().unwrap_or_default());
-            (live.trace.end(at, how, usage).expect("open turn"), row)
+            let Some(mark) = live.trace.end(at, how, usage) else {
+                return Ok(());
+            };
+            (mark, row)
         };
         self.save_mark(&mark)?;
         self.records.push(row);

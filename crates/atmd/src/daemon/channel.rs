@@ -12,7 +12,7 @@ use process::{Files, Process, Spec};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ pub(super) struct Channels {
 struct State {
     entries: BTreeMap<ValidId, Entry>,
     closing: bool,
-    watcher: Option<JoinHandle<()>>,
+    watcher: Option<JoinHandle<io::Result<()>>>,
 }
 
 struct Entry {
@@ -67,7 +67,7 @@ impl Channels {
         }
         match self.files.read_config(&config) {
             Ok(specs) if !specs.is_empty() => {
-                let mut state = self.inner.lock().unwrap();
+                let mut state = self.lock()?;
                 state.entries = specs
                     .into_iter()
                     .map(|(name, spec)| (name, Entry::new(spec)))
@@ -94,8 +94,12 @@ impl Channels {
         Ok(())
     }
 
-    fn watch(&self) {
-        let mut state = self.inner.lock().unwrap();
+    fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
+        self.inner.lock().map_err(poisoned)
+    }
+
+    fn watch(&self) -> io::Result<()> {
+        let mut state = self.lock()?;
         loop {
             let mut wait: Option<Duration> = None;
             let mut stopped = false;
@@ -112,16 +116,16 @@ impl Channels {
                 self.wake.notify_all();
             }
             state = match wait {
-                Some(wait) => self.wake.wait_timeout(state, wait).unwrap().0,
-                None if state.closing => return,
-                None => self.wake.wait(state).unwrap(),
+                Some(wait) => self.wake.wait_timeout(state, wait).map_err(poisoned)?.0,
+                None if state.closing => return Ok(()),
+                None => self.wake.wait(state).map_err(poisoned)?,
             };
         }
     }
 
     pub(super) fn shutdown(&self) -> io::Result<()> {
         let watcher = {
-            let mut state = self.inner.lock().unwrap();
+            let mut state = self.lock()?;
             state.closing = true;
             for (name, entry) in &mut state.entries {
                 entry.begin_stop(&self.files, name);
@@ -132,7 +136,7 @@ impl Channels {
         if let Some(watcher) = watcher {
             watcher
                 .join()
-                .map_err(|_| io::Error::other("channel watcher panicked"))?;
+                .map_err(|_| io::Error::other("channel watcher panicked"))??;
         }
         Ok(())
     }
@@ -141,12 +145,16 @@ impl Channels {
         &self,
         name: &ValidId,
         mut state: MutexGuard<'a, State>,
-    ) -> MutexGuard<'a, State> {
+    ) -> io::Result<MutexGuard<'a, State>> {
         self.wake.notify_all();
-        while matches!(state.entries[name].phase, Phase::Stopping(_)) {
-            state = self.wake.wait(state).unwrap();
+        while state
+            .entries
+            .get(name)
+            .is_some_and(|entry| matches!(entry.phase, Phase::Stopping(_)))
+        {
+            state = self.wake.wait(state).map_err(poisoned)?;
         }
-        state
+        Ok(state)
     }
 
     fn start(self: &Arc<Self>, name: ValidId) -> Result<ChannelEntry, WireError> {
@@ -163,14 +171,14 @@ impl Channels {
                     self.files.legacy_config_path().display()
                 ))
             })?;
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.lock().map_err(internal)?;
         check_open(&state)?;
         if let Some(entry) = state.entries.get_mut(&name) {
             if entry.spec == spec && matches!(entry.phase, Phase::Running { .. }) {
                 return Ok(entry.summary(&self.files, name));
             }
             entry.begin_stop(&self.files, &name);
-            state = self.await_stop(&name, state);
+            state = self.await_stop(&name, state).map_err(internal)?;
             check_open(&state)?;
         }
         self.ensure_watcher(&mut state).map_err(internal)?;
@@ -183,14 +191,15 @@ impl Channels {
     }
 
     fn stop(&self, name: ValidId) -> Result<ChannelEntry, WireError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.lock().map_err(internal)?;
         state
             .entries
             .get_mut(&name)
             .ok_or_else(|| missing(&name))?
             .begin_stop(&self.files, &name);
-        let state = self.await_stop(&name, state);
-        Ok(state.entries[&name].summary(&self.files, name.clone()))
+        let state = self.await_stop(&name, state).map_err(internal)?;
+        let entry = state.entries.get(&name).ok_or_else(|| missing(&name))?;
+        Ok(entry.summary(&self.files, name))
     }
 }
 
@@ -302,6 +311,10 @@ impl Entry {
     }
 }
 
+fn poisoned<T>(_: PoisonError<T>) -> io::Error {
+    io::Error::other("channel state lock poisoned")
+}
+
 fn missing(name: &ValidId) -> WireError {
     not_found(format!("no channel '{name}'"))
 }
@@ -324,7 +337,7 @@ fn person(caller: &Caller) -> Result<(), WireError> {
 pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<Vec<ChannelEntry>, WireError> {
     person(caller)?;
     let channels = d.channels();
-    let state = channels.inner.lock().unwrap();
+    let state = channels.lock().map_err(internal)?;
     Ok(state
         .entries
         .iter()
@@ -339,7 +352,7 @@ pub(super) fn show(
 ) -> Result<ChannelView, WireError> {
     person(caller)?;
     let channels = d.channels();
-    let state = channels.inner.lock().unwrap();
+    let state = channels.lock().map_err(internal)?;
     let name = params.name;
     let entry = state.entries.get(&name).ok_or_else(|| missing(&name))?;
     let log = channels.files.log(&name);

@@ -826,7 +826,7 @@ pub(crate) fn prepare(
         Run::Agent(agent) => {
             if let Some(program) = wrapper_program {
                 a.0.push(arg(&program)?);
-                a.0.extend(agent.wrapper[1..].iter().cloned());
+                a.0.extend(agent.wrapper.iter().skip(1).cloned());
             }
             a.0.extend(agent.harness_argv.iter().cloned());
         }
@@ -909,15 +909,16 @@ fn prepare_image_inbox(state: &Path, inbox: &Path) -> Result<PathBuf, SandboxErr
     };
     let canonical_state = fs::canonicalize(state).map_err(|err| io_err(state, err))?;
     let canonical_archive = fs::canonicalize(&archive).map_err(|err| io_err(&archive, err))?;
+    let forbidden = || SandboxError::ForbiddenPath {
+        path: inbox.to_path_buf(),
+        why: "image inbox must be directly inside the image archive, through no links".into(),
+    };
     if inbox.parent() != Some(&archive)
         || canonical_archive != Paths::at(canonical_state).message_images()
     {
-        return Err(SandboxError::ForbiddenPath {
-            path: inbox.to_path_buf(),
-            why: "image inbox must be directly inside the image archive, through no links".into(),
-        });
+        return Err(forbidden());
     }
-    let inbox = canonical_archive.join(inbox.file_name().expect("inbox is a child of the archive"));
+    let inbox = canonical_archive.join(inbox.file_name().ok_or_else(forbidden)?);
     clean_scratch(&inbox).map_err(|err| io_err(&inbox, err))?;
     DirBuilder::new()
         .mode(0o700)

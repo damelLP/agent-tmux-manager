@@ -1,5 +1,12 @@
 //! Message edits through a private daemon and scripted harness.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_cli::client::{self, CallError};

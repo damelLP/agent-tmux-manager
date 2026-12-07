@@ -1,5 +1,12 @@
 //! History and list over the daemon socket, with the real store and kernel-stamped callers.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 
 use atm_cli::client::{self, CallError, Lines};

@@ -1,6 +1,13 @@
 //! The messaging design's thirteen acceptance cases, and the replies design's (`replies_*`), through the real
 //! binaries.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

@@ -108,7 +108,8 @@ pub fn wrap_ranges(line: &str, max: usize) -> Vec<(usize, usize)> {
                 }
                 (_, Some(broke)) => {
                     rows.push((start, broke));
-                    (start, used, space) = (broke + 1, cols(&line[broke + 1..at]), None);
+                    let next = broke + 1;
+                    (start, used, space) = (next, line.get(next..at).map_or(0, cols), None);
                 }
                 (_, None) => {
                     rows.push((start, at));
@@ -138,7 +139,11 @@ pub fn wrap_body(text: &str, max: usize) -> Vec<String> {
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
         let mark = if rest.starts_with("- ") || rest.starts_with("* ") {
             2
-        } else if digits > 0 && rest[digits..].starts_with(". ") {
+        } else if digits > 0
+            && rest
+                .get(digits..)
+                .is_some_and(|suffix| suffix.starts_with(". "))
+        {
             digits + 2
         } else {
             0
@@ -151,7 +156,7 @@ pub fn wrap_body(text: &str, max: usize) -> Vec<String> {
             lead
         };
         let (marker, body) = if hang == lead + mark {
-            rest.split_at(mark)
+            rest.split_at_checked(mark).unwrap_or(("", rest))
         } else {
             ("", rest)
         };
@@ -225,7 +230,7 @@ mod tests {
         fn rows(line: &str, max: usize) -> Vec<&str> {
             wrap_ranges(line, max)
                 .into_iter()
-                .map(|(from, to)| &line[from..to])
+                .map(|(from, to)| line.get(from..to).unwrap())
                 .collect()
         }
         assert_eq!(rows("", 5), [""]);

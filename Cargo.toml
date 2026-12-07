@@ -17,6 +17,19 @@ resolver = "2"
 members = ["crates/*"]
 exclude = ["crates/channels"]
 
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints]
+workspace = true
+
 [[bin]]
 name = "atm"
 path = "src/bin/atm.rs"

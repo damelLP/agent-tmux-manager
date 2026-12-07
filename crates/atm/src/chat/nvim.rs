@@ -312,14 +312,19 @@ impl Vim {
             let mut held = Vec::new();
             let mut chunk = [0u8; 8192];
             while let Ok(n @ 1..) = stdout.read(&mut chunk) {
-                held.extend_from_slice(&chunk[..n]);
-                let mut consumed = 0;
-                while let Some((val, used)) = decode(&held[consumed..]) {
-                    consumed += used;
+                let Some(bytes) = chunk.get(..n) else { return };
+                held.extend_from_slice(bytes);
+                let mut remaining = held.as_slice();
+                while let Some((val, used)) = decode(remaining) {
+                    let Some(rest) = remaining.get(used..) else {
+                        return;
+                    };
+                    remaining = rest;
                     if tx.send(val).is_err() {
                         return;
                     }
                 }
+                let consumed = held.len() - remaining.len();
                 held.drain(..consumed);
                 if held.len() > MAX_FRAME {
                     return;

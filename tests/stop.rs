@@ -1,5 +1,12 @@
 //! `stop`, tested on agents launched directly, without `start` and without a watcher.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

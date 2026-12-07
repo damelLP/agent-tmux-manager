@@ -123,7 +123,7 @@ fn named_model(model: &str) -> Option<&str> {
 // covers account-wide windows, model windows and spend caps.
 impl PlanLimit {
     fn from_assistant(v: &Value, current_model: Option<&str>) -> Option<Self> {
-        let info = &v["api_error_params"]["rate_limit_info"];
+        let info = v.get("api_error_params")?.get("rate_limit_info")?;
         if v["is_api_error_message"] != true
             || v["api_error"] != "usage_limit_reached"
             || info["status"] != "rejected"
@@ -159,12 +159,17 @@ impl PlanLimit {
                 }) =>
             {
                 UsageScope::Model(
-                    [&info["model"], &v["model"], &v["message"]["model"]]
-                        .into_iter()
-                        .filter_map(Value::as_str)
-                        .find_map(named_model)
-                        .or(current_model)
-                        .map(str::to_owned),
+                    [
+                        info.get("model"),
+                        v.get("model"),
+                        v.get("message").and_then(|message| message.get("model")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find_map(named_model)
+                    .or(current_model)
+                    .map(str::to_owned),
                 )
             }
             _ => return None,
@@ -221,7 +226,7 @@ fn body(content: &Value) -> String {
 /// The content blocks of a line of `kind` (`assistant` or `user`).
 fn blocks<'a>(v: &'a Value, kind: &str) -> impl Iterator<Item = &'a Value> {
     (v["type"] == kind)
-        .then(|| v["message"]["content"].as_array())
+        .then(|| v.get("message")?.get("content")?.as_array())
         .flatten()
         .into_iter()
         .flatten()
@@ -268,10 +273,12 @@ impl Dialect for Claude {
         let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
-        let event = match v["type"].as_str() {
+        let field = |key| v.get(key).and_then(Value::as_str);
+        let top_level = v.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let event = match field("type") {
             Some("assistant") => {
                 self.usage.assistant(&v);
-                if v["parent_tool_use_id"].is_null() {
+                if top_level {
                     self.plan_limit = PlanLimit::from_assistant(&v, self.current_model());
                 }
                 return self.said(&v);
@@ -281,10 +288,14 @@ impl Dialect for Claude {
             // [],"cancelled":[...]}}}. Refused, claude 2.1.336's own code (not captured): {"subtype":"error",
             // "request_id":M,"error":"..."}. What is `still_queued` it kept, and runs next.
             Some("control_response") => {
-                let response = &v["response"];
+                let Some(response) = v.get("response") else {
+                    return Vec::new();
+                };
                 let markers = |list: &str| {
-                    response["response"][list]
-                        .as_array()
+                    response
+                        .get("response")
+                        .and_then(|data| data.get(list))
+                        .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
@@ -321,8 +332,8 @@ impl Dialect for Claude {
             // Captured: claude 2.1.337, 2026-12-05. Every turn begins with a `system/init` naming the model in full
             // (`claude-haiku-5-5`); after `/model sonnet` the next one names `claude-sonnet-5-5`. The first one seen
             // is the model the agent started on, as atm named it; only a change is news.
-            Some("system") if v["subtype"] == "init" => {
-                let Some(model) = v["model"].as_str().and_then(named_model) else {
+            Some("system") if field("subtype") == Some("init") => {
+                let Some(model) = field("model").and_then(named_model) else {
                     return Vec::new();
                 };
                 let before = self.init_model.replace(model.to_owned());
@@ -332,8 +343,8 @@ impl Dialect for Claude {
                 }
             }
             Some("command_lifecycle") => {
-                let marker = v["command_uuid"].as_str().map(str::to_string);
-                match (v["state"].as_str(), marker) {
+                let marker = field("command_uuid").map(str::to_string);
+                match (field("state"), marker) {
                     (Some("queued"), Some(marker)) => Event::Received { marker },
                     (Some("started"), Some(marker)) => {
                         self.plan_limit = None;
@@ -346,29 +357,30 @@ impl Dialect for Claude {
                     _ => return Vec::new(),
                 }
             }
-            Some("result") if v["parent_tool_use_id"].is_null() => {
+            Some("result") if top_level => {
                 let plan_limit = self.plan_limit.take();
                 let usage = self.usage.result(&v, self.init_model.as_deref());
-                if let Some(window) = self
-                    .model
-                    .as_deref()
-                    .and_then(|model| v["modelUsage"][model]["contextWindow"].as_u64())
-                {
+                if let Some(window) = self.model.as_deref().and_then(|model| {
+                    v.get("modelUsage")?
+                        .get(model)?
+                        .get("contextWindow")?
+                        .as_u64()
+                }) {
                     self.window = Some(window);
                 }
-                let subtype = v["subtype"].as_str().unwrap_or_default();
-                let failed = v["is_error"].as_bool() == Some(true) || subtype != "success";
+                let subtype = field("subtype").unwrap_or_default();
+                let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
+                let failed = is_error || subtype != "success";
                 // Captured: claude 2.1.336, 2026-12-03. An interrupted turn's `result` is `error_during_execution`,
                 // as other failures are; its `terminal_reason` says it was aborted: `aborted_tools` mid-tool,
                 // `aborted_streaming` mid-text.
-                let aborted = v["terminal_reason"]
-                    .as_str()
-                    .is_some_and(|reason| reason.starts_with("aborted"));
+                let aborted =
+                    field("terminal_reason").is_some_and(|reason| reason.starts_with("aborted"));
                 if let Some(limit) = plan_limit.filter(|l| {
-                    v["is_error"] == true
+                    is_error
                         && !aborted
-                        && v["api_error"] == "usage_limit_reached"
-                        && v["session_id"] == l.session
+                        && field("api_error") == Some("usage_limit_reached")
+                        && field("session_id") == Some(l.session.as_str())
                 }) {
                     let end = Event::UsageLimit {
                         scope: limit.scope,
@@ -382,7 +394,7 @@ impl Dialect for Claude {
                         .collect();
                 }
                 let answered = Event::Answered {
-                    text: v["result"].as_str().unwrap_or_default().to_string(),
+                    text: field("result").unwrap_or_default().to_string(),
                     error: failed.then(|| {
                         if aborted {
                             harness::ABORTED.to_string()
@@ -532,17 +544,31 @@ impl Claude {
             };
             events.extend(event.map(|kind| self.steps.step(kind)));
         }
-        let usage = &v["message"]["usage"];
-        if v["parent_tool_use_id"].is_null() && usage.is_object() {
-            let sent = [
-                "input_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            ];
-            self.used = Some(sent.iter().filter_map(|key| usage[key].as_u64()).sum());
-            self.model = v["message"]["model"].as_str().map(str::to_owned);
-            events.extend(self.context());
+        if v.get("parent_tool_use_id")
+            .is_some_and(|parent| !parent.is_null())
+        {
+            return events;
         }
+        let Some(message) = v.get("message") else {
+            return events;
+        };
+        let Some(usage) = message.get("usage").and_then(Value::as_object) else {
+            return events;
+        };
+        let sent = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ];
+        self.used = sent
+            .into_iter()
+            .filter_map(|key| usage.get(key).and_then(Value::as_u64))
+            .try_fold(0, u64::checked_add);
+        self.model = message
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        events.extend(self.context());
         events
     }
 

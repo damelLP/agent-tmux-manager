@@ -12,7 +12,7 @@ use atm_protocol::{UsageRow, WireError};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -43,12 +43,12 @@ impl Cache {
         let entry = self
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry((provider, login.to_owned()))
             .or_default()
             .clone();
         // Hold only this login's lock over the read, so simultaneous requests share the same probe.
-        let mut entry = entry.lock().unwrap();
+        let mut entry = entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, result)) = &*entry {
             if at.elapsed() < CACHE_FOR {
                 return result.clone();
@@ -182,8 +182,12 @@ mod tests {
         let b = Path::new("/b");
         assert!(cache.read("claude", a, || Ok(vec![])).is_ok());
         assert!(cache.read("claude", b, || Err("no".into())).is_err());
-        assert!(cache.read("claude", a, || unreachable!()).is_ok());
-        assert!(cache.read("claude", b, || unreachable!()).is_err());
+        assert!(cache
+            .read("claude", a, || panic!("should use cached success"))
+            .is_ok());
+        assert!(cache
+            .read("claude", b, || panic!("should use cached error"))
+            .is_err());
         let entry = cache.0.lock().unwrap()[&("claude", a.to_owned())].clone();
         entry.lock().unwrap().as_mut().unwrap().0 -= CACHE_FOR;
         assert!(cache.read("claude", a, || Err("expired".into())).is_err());

@@ -1,5 +1,12 @@
 //! Seat identity through the real CLI, daemon and /usr/bin/bwrap. Only the harness is faked.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

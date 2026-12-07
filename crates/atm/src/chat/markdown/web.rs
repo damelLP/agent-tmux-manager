@@ -10,18 +10,7 @@ pub(crate) fn html(body: &str) -> String {
     let mut code = false;
     let mut list = None;
     for block in blocks(&cleaned) {
-        if let Block::Code(line) = block {
-            close_list(&mut out, &mut list);
-            if code {
-                out.push('\n');
-            } else {
-                out.push_str("<pre><code>");
-            }
-            escaped(&mut out, line);
-            code = true;
-            continue;
-        }
-        if code {
+        if code && !matches!(block, Block::Code(_)) {
             out.push_str("</code></pre>");
             code = false;
         }
@@ -55,7 +44,15 @@ pub(crate) fn html(body: &str) -> String {
             }
             Block::Rule => out.push_str("<hr>"),
             Block::Table(lines) => table(&mut out, &lines),
-            Block::Code(_) => unreachable!(),
+            Block::Code(line) => {
+                if code {
+                    out.push('\n');
+                } else {
+                    out.push_str("<pre><code>");
+                }
+                escaped(&mut out, line);
+                code = true;
+            }
         }
     }
     close_list(&mut out, &mut list);
@@ -81,9 +78,14 @@ fn list_item(line: &str) -> Option<(bool, &str)> {
 }
 
 fn table(out: &mut String, lines: &[&str]) {
-    let columns = aligns(lines[1]).expect("parsed table");
+    let [head, dashes, body @ ..] = lines else {
+        return;
+    };
+    let Some(columns) = aligns(dashes) else {
+        return;
+    };
     out.push_str("<table><thead>");
-    for (n, row) in std::iter::once(&lines[0]).chain(&lines[2..]).enumerate() {
+    for (n, row) in std::iter::once(head).chain(body).enumerate() {
         let (tag, end) = if n == 0 {
             ("th", "</th>")
         } else {
@@ -117,8 +119,9 @@ fn inline(out: &mut String, text: &str, base: Style) {
     let mut targets = Vec::new();
     let tokens = styled(text, base, &mut targets);
     for link in tokens.chunk_by(|a, b| a.2 == b.2) {
-        let href = link[0]
-            .2
+        let href = link
+            .first()
+            .and_then(|&(_, _, target)| target)
             .and_then(|n| targets.get(n))
             .filter(|url| links::web(url));
         if let Some(url) = href {
@@ -127,7 +130,9 @@ fn inline(out: &mut String, text: &str, base: Style) {
             out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
         }
         for run in link.chunk_by(|a, b| a.1 == b.1) {
-            let style = run[0].1;
+            let Some(&(_, style, _)) = run.first() else {
+                continue;
+            };
             let bold = style.add_modifier.contains(Modifier::BOLD) || style == BOLD;
             let italic = style.add_modifier.contains(Modifier::ITALIC) || style == ITALIC;
             let code = style.fg == CODE.fg;

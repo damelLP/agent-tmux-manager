@@ -248,7 +248,7 @@ fn tail(text: &str, max: usize) -> String {
         }
         start = at;
     }
-    format!("…{}", &text[start..])
+    format!("…{}", text.get(start..).unwrap_or_default())
 }
 
 #[cfg(test)]

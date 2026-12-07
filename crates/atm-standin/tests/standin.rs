@@ -1,5 +1,12 @@
 //! The stand-in over its socket, as `atm chat` reaches it.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 use atm_cli::client::{self, CallError};
 use atm_core::paths::Paths;
 use atm_core::seat::SeatView;

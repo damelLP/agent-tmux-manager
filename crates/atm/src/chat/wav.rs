@@ -24,11 +24,12 @@ pub fn snapshot(path: &Path, dir: &Path) -> io::Result<NamedTempFile> {
         recording.seek(SeekFrom::Start(at))?;
         let mut chunk = [0; 8];
         recording.read_exact(&mut chunk)?;
-        let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
-        if &chunk[..4] == b"data" {
+        let [kind @ .., a, b, c, d] = chunk;
+        let size = u64::from(u32::from_le_bytes([a, b, c, d]));
+        if &kind == b"data" {
             break at + 8;
         }
-        if &chunk[..4] == b"fmt " && size >= 16 && at + 24 <= end {
+        if &kind == b"fmt " && size >= 16 && at + 24 <= end {
             let mut format = [0; 16];
             recording.read_exact(&mut format)?;
             align = Some(u64::from(u16::from_le_bytes([format[12], format[13]])));

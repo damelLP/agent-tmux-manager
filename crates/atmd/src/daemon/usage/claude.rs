@@ -50,9 +50,13 @@ pub(super) fn read(login: &Path, cwd: &Path) -> Snapshot {
         "request":{"subtype":"get_usage", "skip_behaviors":true}}))?;
     probe.close_input();
     let answer = probe.wait_for(|v| {
-        v["type"] == "control_response" && v["response"]["request_id"] == REQUEST_ID
+        v["type"] == "control_response"
+            && v.get("response")
+                .and_then(|response| response.get("request_id"))
+                .and_then(Value::as_str)
+                == Some(REQUEST_ID)
     })?;
-    decode(&answer["response"])
+    decode(answer.get("response").unwrap_or(&Value::Null))
 }
 
 #[derive(Deserialize)]

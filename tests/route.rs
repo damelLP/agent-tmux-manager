@@ -1,5 +1,12 @@
 //! send (with and without `reply_to`), quiet and waiting, through a real `atmd` and the scripted fake agent. The test is the person.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

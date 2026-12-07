@@ -1,5 +1,12 @@
 //! Exercise agent lifetimes through the actual `atm` and `atmd` binaries.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
+
 mod support;
 use support::agent_id;
 

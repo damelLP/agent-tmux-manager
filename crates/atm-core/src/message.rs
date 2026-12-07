@@ -60,7 +60,7 @@ pub fn image_type(first: &[u8]) -> Option<&'static str> {
         Some("image/jpeg")
     } else if first.starts_with(b"GIF87a") || first.starts_with(b"GIF89a") {
         Some("image/gif")
-    } else if first.len() >= 12 && first.starts_with(b"RIFF") && &first[8..12] == b"WEBP" {
+    } else if first.starts_with(b"RIFF") && first.get(8..12) == Some(b"WEBP") {
         Some("image/webp")
     } else {
         None

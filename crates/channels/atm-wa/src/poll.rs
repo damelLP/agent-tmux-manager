@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use anyhow::{Context, Result, bail};
@@ -34,7 +34,7 @@ impl Definition {
             || options
                 .iter()
                 .enumerate()
-                .any(|(i, opt)| !valid(opt) || options[..i].contains(opt))
+                .any(|(i, opt)| !valid(opt) || options.iter().take(i).any(|prior| prior == opt))
         {
             return None;
         }
@@ -59,7 +59,7 @@ impl Book {
     }
 
     pub fn thread(&self, route: &Route) -> Arc<Thread> {
-        let mut threads = self.threads.lock().expect("poll book lock");
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(thread) = threads.get(route).and_then(Weak::upgrade) {
             return thread;
         }

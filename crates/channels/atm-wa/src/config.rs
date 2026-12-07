@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -45,7 +45,7 @@ pub struct Route {
 
 impl Route {
     pub fn name(&self) -> &str {
-        &self.address[1..]
+        self.address.strip_prefix('@').unwrap_or_default()
     }
 
     pub fn cursor_path(&self, state_dir: &Path) -> PathBuf {
@@ -101,12 +101,16 @@ impl Config {
         Ok(current)
     }
 
+    pub fn owner_name(&self) -> Option<&str> {
+        self.owner_address.strip_prefix('@')
+    }
+
     pub fn route(&self, number: &str) -> Option<Route> {
         let guest = number != self.owner;
         let name = if guest {
             self.people.get(number)?
         } else {
-            &self.owner_address[1..]
+            self.owner_name()?
         };
         Some(Route {
             number: number.into(),
@@ -117,7 +121,7 @@ impl Config {
     }
 
     pub fn route_for_person(&self, name: &str) -> Option<Route> {
-        if name == &self.owner_address[1..] {
+        if self.owner_name() == Some(name) {
             return self.route(&self.owner);
         }
         self.people
@@ -145,10 +149,11 @@ impl Config {
                 "legacy allow must list only the owner number; put other numbers in [people]"
             );
         }
-        ensure!(
-            config.owner_address.strip_prefix('@').is_some_and(valid_id),
-            "owner_address must be the ATM person address (@login)"
-        );
+        let owner_name = config
+            .owner_address
+            .strip_prefix('@')
+            .filter(|name| valid_id(name))
+            .context("owner_address must be the ATM person address (@login)")?;
         let mut people = BTreeMap::new();
         let mut names = BTreeSet::new();
         for (mut number, name) in config.people {
@@ -159,7 +164,7 @@ impl Config {
                 "[people] cannot use the owner or bot number"
             );
             ensure!(
-                config.owner_address[1..] != name,
+                owner_name != name,
                 "[people] cannot use the owner's ATM name"
             );
             ensure!(names.insert(name.clone()), "duplicate name in [people]");
@@ -173,7 +178,7 @@ impl Config {
         for (name, agent) in &config.agents {
             validate_person_name(name)?;
             ensure!(
-                name == &config.owner_address[1..] || names.contains(name),
+                name == owner_name || names.contains(name),
                 "[agents] names '{name}', which is not the owner or in [people]"
             );
             ensure!(valid_id(agent), "[agents].{name} must be an ATM agent id");
@@ -226,7 +231,10 @@ impl LiveConfig {
     }
 
     pub fn current(&self) -> Arc<Config> {
-        let mut last = self.last_good.lock().expect("live config lock");
+        let mut last = self
+            .last_good
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match self.startup.reload(&self.path) {
             Ok(config) => {
                 if last.config.people != config.people || last.config.agents != config.agents {

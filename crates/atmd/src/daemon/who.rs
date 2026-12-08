@@ -8,7 +8,7 @@
 //! closes it).
 
 use super::{refused, Caller};
-use crate::procid::{self, Held};
+use crate::procid::{self, AcceptedAt, Held};
 use crate::registry::Registry;
 
 use atm_core::procid::ProcId;
@@ -28,12 +28,19 @@ const LAUNCHER: &str = "atm-launcher";
 /// Records keyed by verified launcher identity.
 type Launchers = HashMap<(u32, u64), Record>;
 
-pub fn caller(registry: &Registry, stream: &UnixStream) -> Result<Caller, WireError> {
+pub fn caller(
+    registry: &Registry,
+    stream: &UnixStream,
+    accepted: AcceptedAt,
+) -> Result<Caller, WireError> {
     let uid = procid::peer(stream).map_err(|_| unknown())?.uid;
     require_owner(uid)?;
-    // The hold is of the process that connected. `SO_PEERCRED` alone gives a pid, and a caller that connects
-    // and exits could wait for a process outside its agent to take that pid before it sends its request.
-    let held = Held::connected(stream).ok().flatten().ok_or_else(unknown)?;
+    // A numeric pid alone is not enough: a caller that connects and exits could wait for a process outside
+    // its agent to take that pid before a request arrives. Held::connected checks the peer before the walk.
+    let held = Held::connected(stream, accepted)
+        .ok()
+        .flatten()
+        .ok_or_else(unknown)?;
     let mut launchers = Launchers::new();
     let mut unreadable = None;
     for record in registry.all() {

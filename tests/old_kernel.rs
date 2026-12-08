@@ -128,7 +128,7 @@ fn check_person(sb: &Sandbox) {
 #[test]
 fn missing_peerpidfd_still_identifies_person_and_agent() {
     let sb = Sandbox::scripted();
-    let _daemon = sb.atmd_with(&[], |command| peerpidfd_error(command, libc::ENOPROTOOPT));
+    let mut daemon = sb.atmd_with(&[], |command| peerpidfd_error(command, libc::ENOPROTOOPT));
     check_person(&sb);
     atm(&sb, &["start", "reviewer", "--harness", "claude"]);
     let command = r#""$ATM" me"#;
@@ -147,6 +147,20 @@ fn missing_peerpidfd_still_identifies_person_and_agent() {
         sb.logged("ran"),
         [format!("{command} -> 0: reviewer (ephemeral)")]
     );
+    atm(&sb, &["stop", "reviewer"]);
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    let stderr = daemon.stderr();
+    assert_eq!(stderr.matches("using weaker caller identity").count(), 1);
+}
+
+#[test]
+fn unexpected_peerpidfd_error_refuses_the_request() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd_with(&[], |command| peerpidfd_error(command, libc::EINVAL));
+    let output = sb.atm(&["me"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot tell who is calling"));
 }
 
 #[test]

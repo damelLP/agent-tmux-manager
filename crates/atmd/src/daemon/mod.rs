@@ -22,6 +22,7 @@ mod view;
 mod watch;
 pub mod who;
 
+use crate::procid::AcceptedAt;
 pub use crate::pulse::Pulse;
 use atm_core::harness::Harness;
 use atm_core::limits::MAX_LINE;
@@ -245,15 +246,16 @@ fn serve(
             }
             Err(error) => return Err(error),
         };
+        let accepted = AcceptedAt::now();
         let daemon = Arc::clone(daemon);
         let _ = thread::Builder::new().spawn(move || {
-            let _ = handle(&daemon, stream);
+            let _ = handle(&daemon, stream, accepted);
         });
     }
     Ok(())
 }
 
-fn handle(daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
+fn handle(daemon: &Arc<Daemon>, stream: UnixStream, accepted: AcceptedAt) -> io::Result<()> {
     let limit = Some(Duration::from_secs(5));
     stream.set_read_timeout(limit)?;
     let mut line = Vec::new();
@@ -266,7 +268,7 @@ fn handle(daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
         Err(invalid_params("incomplete or oversized request line"))
     };
     match request {
-        Ok(request) => dispatch(daemon, request, &stream),
+        Ok(request) => dispatch(daemon, request, &stream, accepted),
         Err(error) => Reply {
             stream: &stream,
             id: String::new(),
@@ -275,10 +277,15 @@ fn handle(daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
     }
 }
 
-fn dispatch(daemon: &Arc<Daemon>, request: Request, stream: &UnixStream) -> io::Result<()> {
+fn dispatch(
+    daemon: &Arc<Daemon>,
+    request: Request,
+    stream: &UnixStream,
+    accepted: AcceptedAt,
+) -> io::Result<()> {
     let Request { id, method, params } = request;
     let mut out = Reply { stream, id };
-    let caller = match who::caller(daemon.registry(), stream) {
+    let caller = match who::caller(daemon.registry(), stream, accepted) {
         Ok(caller) => caller,
         Err(error) => return out.error(error),
     };

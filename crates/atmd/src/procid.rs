@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use atm_core::procid::ProcId;
@@ -130,6 +131,38 @@ impl ProcIdExt for ProcId {
     }
 }
 
+/// The boot clock sampled right after accept, before the daemon hands the socket to a worker.
+#[derive(Clone, Copy)]
+pub struct AcceptedAt(Option<libc::timespec>);
+
+impl AcceptedAt {
+    pub fn now() -> Self {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is writable and lives past the call.
+        let got = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time) };
+        Self((got == 0).then_some(time))
+    }
+
+    fn ticks(self) -> io::Result<u64> {
+        let time = self.0.ok_or_else(|| io::Error::other("no accept time"))?;
+        // /proc stat's starttime is in USER_HZ ticks since boot. Since Linux 5.11 it applies the
+        // reader's time namespace boot offset, just as CLOCK_BOOTTIME does. Earlier time
+        // namespaces with a nonzero boot offset do not have that shared basis.
+        // SAFETY: sysconf takes one integer and touches no memory of ours.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz <= 0 {
+            return Err(io::Error::other("no clock tick rate"));
+        }
+        let sec = u128::try_from(time.tv_sec).map_err(io::Error::other)?;
+        let nsec = u128::try_from(time.tv_nsec).map_err(io::Error::other)?;
+        let hz = hz as u128;
+        u64::try_from(sec * hz + nsec * hz / 1_000_000_000).map_err(io::Error::other)
+    }
+}
+
 /// A live process held by pidfd. A signal sent through it reaches that process or nothing.
 pub struct Held {
     fd: OwnedFd,
@@ -150,8 +183,9 @@ impl Held {
     /// Holds the process that connected `stream` (or made it, for a pair). `None` once it has exited.
     ///
     /// The kernel makes the pidfd for that very process (`SO_PEERPIDFD`, Linux 6.5), so a process that has taken
-    /// its pid since the connect is never held in its place. On an older kernel this is an error.
-    pub fn connected(stream: &UnixStream) -> io::Result<Option<Held>> {
+    /// its pid since the connect is never held in its place. If the kernel lacks that option, hold the peer's
+    /// numeric pid and check its start time against the accept time instead.
+    pub fn connected(stream: &UnixStream, accepted: AcceptedAt) -> io::Result<Option<Held>> {
         let pid = peer(stream)?.pid;
         let mut fd: libc::c_int = -1;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -167,11 +201,16 @@ impl Held {
         };
         if got != 0 {
             let err = io::Error::last_os_error();
-            // Exited and reaped.
-            return if err.raw_os_error() == Some(libc::ESRCH) {
-                Ok(None)
-            } else {
-                Err(err)
+            return match err.raw_os_error() {
+                Some(libc::ESRCH) => Ok(None), // Exited and reaped.
+                Some(libc::ENOPROTOOPT) => {
+                    static WARN: Once = Once::new();
+                    WARN.call_once(|| {
+                        eprintln!("atmd: kernel lacks SO_PEERPIDFD; using weaker caller identity (SO_PEERCRED)");
+                    });
+                    Self::connected_by_pid(pid, accepted.ticks()?)
+                }
+                _ => Err(err),
             };
         }
         // SAFETY: a successful SO_PEERPIDFD returns a new descriptor that nothing else owns.
@@ -186,6 +225,15 @@ impl Held {
         let held = Held { fd, id };
         // Stat first, liveness second: a process still alive after its stat was read is the one the stat described.
         Ok((!held.exited(Duration::ZERO)?).then_some(held))
+    }
+
+    fn connected_by_pid(pid: u32, accept_ticks: u64) -> io::Result<Option<Held>> {
+        let Some((held, found)) = open_stat(pid)? else {
+            return Ok(None);
+        };
+        // This catches reuse after accept, except within the same clock tick. A pid reused between
+        // connect and accept can still name a different process here.
+        Ok((found.start <= accept_ticks && !held.exited(Duration::ZERO)?).then_some(held))
     }
 
     pub fn id(&self) -> ProcId {
@@ -496,9 +544,22 @@ mod tests {
     #[test]
     fn connected_holds_whoever_made_the_socket() {
         let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let held = Held::connected(&ours).unwrap().unwrap();
+        let held = Held::connected(&ours, AcceptedAt::now()).unwrap().unwrap();
         assert_eq!(Some(held.id()), ProcId::me());
         assert!(!held.exited(Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn pid_fallback_refuses_a_process_started_after_accept() {
+        let process = ProcId::me().unwrap();
+        // Synthetic accept times on either side of the guard, against a real pidfd and /proc stat.
+        assert!(Held::connected_by_pid(process.pid, process.start - 1)
+            .unwrap()
+            .is_none());
+        let held = Held::connected_by_pid(process.pid, process.start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.id(), process);
     }
 
     #[test]

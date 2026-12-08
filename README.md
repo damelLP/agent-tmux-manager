@@ -58,6 +58,10 @@ Seat souls and notes paths still work where supported. Scheduled `--check` comma
 `bwrap`. This setting applies to new runs: if you switch to `none`, a boxed agent comes back unboxed the next
 time it starts or restarts. Stop existing agents before switching providers.
 
+With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
+As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be
+visible through the read-only host root.
+
 ## Agent profiles in chat
 
 The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It

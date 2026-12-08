@@ -102,6 +102,20 @@ impl Desk {
             Some(home.clone().into()),
             None,
         );
+        if matches!(
+            location,
+            StateLocation::External | StateLocation::ExternalAlias
+        ) {
+            let state = fs::canonicalize(&paths.root).unwrap();
+            let home = fs::canonicalize(&home).unwrap();
+            assert!(
+                !state.starts_with(&home)
+                    && !["/tmp", "/var/tmp", "/run", "/dev", "/proc"]
+                        .iter()
+                        .any(|root| state.starts_with(root)),
+                "external state must be outside HOME and the box's standard masks: {state:?}"
+            );
+        }
         let mut desk = Self {
             daemon: None,
             fixture,
@@ -254,6 +268,7 @@ fn boxed_agent_hides_default_state() {
 fn boxed_agent_state_visibility(location: StateLocation) {
     let d = Desk::with_state(location);
     let state = fs::canonicalize(&d.paths.root).unwrap();
+    fs::write(state.join("config.toml"), "# private config fixture\n").unwrap();
     // Re-exporting an ancestor via a tool tree or state itself via a cargo cache must not
     // make the covered files visible at a second path in the box.
     symlink(state.parent().unwrap(), d.home.join(".rustup")).unwrap();
@@ -265,6 +280,7 @@ fn boxed_agent_state_visibility(location: StateLocation) {
         fs::write(notes.join("fixture"), name).unwrap();
     }
     d.atm(&["start", "--seat", "reader"]);
+    assert!(d.paths.record(&agent_id("reader")).is_file());
 
     let image = d.home.join("picture.png");
     fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
@@ -292,7 +308,7 @@ test "$(wc -c < '{}/{id}-1.png')" = 8
 test ! -e "$RUSTUP_HOME/{state_name}/messages/log.jsonl"
 test ! -e "$CARGO_HOME/git/messages/log.jsonl"
 private=yes
-for path in messages/log.jsonl seats/other/notes/fixture; do
+for path in config.toml agents/reader/record.json messages/log.jsonl seats/other/notes/fixture; do
     if test -e "$ATM_CORE_HOME/$path"; then
         printf '%s is visible\n' "$path"
         private=no

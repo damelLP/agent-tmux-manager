@@ -49,7 +49,7 @@ bin-dir = "atm-{ version }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
@@ -74,15 +74,15 @@ ratatui = "0.29"
 unicode-width = "0.2"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 toml = "0.8"
-atm-core = { path = "crates/atm-core", version = "0.8.0" }
-atm-protocol = { path = "crates/atm-protocol", version = "0.8.0" }
-atm-cli = { path = "crates/atm", version = "0.8.0" }
-atmd = { path = "crates/atmd", version = "0.8.0" }
-atm-claude-adapter = { path = "crates/atm-claude-adapter", version = "0.8.0" }
-atm-pi-adapter = { path = "crates/atm-pi-adapter", version = "0.8.0" }
-atm-codex-adapter = { path = "crates/atm-codex-adapter", version = "0.8.0" }
-atm-agy-adapter = { path = "crates/atm-agy-adapter", version = "0.8.0" }
-atm-sandbox = { path = "crates/atm-sandbox", version = "0.8.0" }
+atm-core = { path = "crates/atm-core", version = "0.8.1" }
+atm-protocol = { path = "crates/atm-protocol", version = "0.8.1" }
+atm-cli = { path = "crates/atm", version = "0.8.1" }
+atmd = { path = "crates/atmd", version = "0.8.1" }
+atm-claude-adapter = { path = "crates/atm-claude-adapter", version = "0.8.1" }
+atm-pi-adapter = { path = "crates/atm-pi-adapter", version = "0.8.1" }
+atm-codex-adapter = { path = "crates/atm-codex-adapter", version = "0.8.1" }
+atm-agy-adapter = { path = "crates/atm-agy-adapter", version = "0.8.1" }
+atm-sandbox = { path = "crates/atm-sandbox", version = "0.8.1" }
 
 [dependencies]
 atm-cli = { workspace = true }

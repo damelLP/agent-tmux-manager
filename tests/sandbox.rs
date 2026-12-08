@@ -32,11 +32,16 @@ const WAIT: Duration = Duration::from_secs(10);
 const ATMD: &str = env!("CARGO_BIN_EXE_atmd");
 const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-agent");
 
+enum StateLocation {
+    Temp,
+    Default,
+    External,
+}
+
 struct Desk {
     daemon: Option<Atmd>,
     fixture: tempfile::TempDir,
-    // Keep the kernel's Unix socket pathname short, irrespective of the checkout depth.
-    _state: tempfile::TempDir,
+    state_override: Option<tempfile::TempDir>,
     paths: Paths,
     home: PathBuf,
     work: PathBuf,
@@ -44,12 +49,32 @@ struct Desk {
 
 impl Desk {
     fn new() -> Self {
-        // Explicit auth overrides cannot live under /tmp or /var/tmp: the fixture goes in cargo's own temp
-        // folder under target/, outside the source tree.
-        let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let state = tempfile::tempdir_in("/tmp").unwrap();
-        let paths = Paths::at(state.path());
+        Self::with_state(StateLocation::Temp)
+    }
+
+    fn with_state(location: StateLocation) -> Self {
+        // Explicit auth overrides cannot live under /tmp or /var/tmp. The default state test
+        // has no override and needs a short HOME for the kernel's Unix socket pathname limit.
+        let temp = env!("CARGO_TARGET_TMPDIR");
+        let (fixture, state_override) = match location {
+            StateLocation::Temp => (
+                tempfile::tempdir_in(temp),
+                Some(tempfile::tempdir_in("/tmp")),
+            ),
+            StateLocation::Default => (tempfile::tempdir_in("/tmp"), None),
+            // A sibling outside HOME and the box's other standard masks (e.g. /tmp).
+            StateLocation::External => {
+                (tempfile::tempdir_in(temp), Some(tempfile::tempdir_in(temp)))
+            }
+        };
+        let fixture = fixture.unwrap();
+        let state_override = state_override.transpose().unwrap();
         let home = fixture.path().join("home");
+        let paths = Paths::resolve(
+            state_override.as_ref().map(|dir| dir.path().into()),
+            Some(home.clone().into()),
+            None,
+        );
         let work = fixture.path().join("work");
         let bin = home.join("bin");
         for dir in [
@@ -66,7 +91,7 @@ impl Desk {
         let mut desk = Self {
             daemon: None,
             fixture,
-            _state: state,
+            state_override,
             paths,
             home,
             work,
@@ -75,18 +100,25 @@ impl Desk {
         desk
     }
 
+    fn command(&self, program: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(program.as_ref());
+        command.env_clear().env("HOME", &self.home);
+        if self.state_override.is_some() {
+            command.env("ATM_CORE_HOME", &self.paths.root);
+        }
+        command
+    }
+
     fn restart(&mut self) {
         self.daemon = None;
         let mut daemon = Atmd {
-            child: Command::new(ATMD)
-                .env_clear() // No ATM_CORE_BWRAP, so atmd uses /usr/bin/bwrap.
-                .env("HOME", &self.home)
+            child: self
+                .command(ATMD)
                 .env(
                     "PATH",
                     std::env::join_paths([self.home.join("bin"), "/usr/bin".into(), "/bin".into()])
                         .unwrap(),
                 )
-                .env("ATM_CORE_HOME", &self.paths.root)
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -110,13 +142,11 @@ impl Desk {
     }
 
     fn atm(&self, args: &[&str]) -> String {
-        let out = Command::new("/usr/bin/timeout")
+        let out = self
+            .command("/usr/bin/timeout")
             .args(["--kill-after=1s", "15s"])
             .arg(Path::new(ATMD).with_file_name("atm"))
             .args(args)
-            .env_clear()
-            .env("HOME", &self.home)
-            .env("ATM_CORE_HOME", &self.paths.root)
             .current_dir(&self.work)
             .output()
             .unwrap();
@@ -190,6 +220,72 @@ fn seat_folder_patch_is_mounted_read_only_at_next_start() {
         "not mounted",
     );
     d.atm(&["stop", "reviewer"]);
+}
+
+#[test]
+fn boxed_agent_hides_external_state() {
+    boxed_agent_state_visibility(StateLocation::External);
+}
+
+#[test]
+fn boxed_agent_hides_default_state() {
+    boxed_agent_state_visibility(StateLocation::Default);
+}
+
+fn boxed_agent_state_visibility(location: StateLocation) {
+    let d = Desk::with_state(location);
+    for name in ["reader", "other"] {
+        d.atm(&["seat", "new", name, "--dir", "."]);
+        let notes = d.paths.seat_notes(&name.parse().unwrap());
+        fs::write(notes.join("fixture"), name).unwrap();
+    }
+    d.atm(&["start", "--seat", "reader"]);
+
+    let image = d.home.join("picture.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    let params = json!({"to": "reader", "body": "Describe [Image #1]", "wait": true,
+        "images": [{"number": 1, "path": image}]
+    });
+    let mut lines = client::open(&d.paths.socket(), "send", params, WAIT).unwrap();
+    let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    let answer: Answer = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    assert!(answer.reply.is_some());
+    assert!(fs::metadata(d.paths.log()).unwrap().len() > 0);
+
+    d.probe(
+        "reader",
+        &d.work,
+        &format!(
+            r#"
+atm me > .me
+grep -q '^reader  running$' .me
+notes="$ATM_CORE_HOME/seats/reader/notes"
+test "$(cat "$notes/fixture")" = reader
+printf 'from box' > "$notes/written"
+test "$(wc -c < '{}/{id}-1.png')" = 8
+private=yes
+for path in messages/log.jsonl seats/other/notes/fixture; do
+    if test -e "$ATM_CORE_HOME/$path"; then
+        printf '%s is visible\n' "$path"
+        private=no
+    fi
+done
+test "$private" = yes
+"#,
+            atm_sandbox::BOX_IMAGES,
+            id = sent.id,
+        ),
+        "state is private",
+    );
+    assert_eq!(
+        fs::read_to_string(
+            d.paths
+                .seat_notes(&"reader".parse().unwrap())
+                .join("written")
+        )
+        .unwrap(),
+        "from box"
+    );
 }
 
 #[test]

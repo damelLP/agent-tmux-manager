@@ -12,14 +12,15 @@ use atm_core::paths::Paths;
 use atm_core::seat::{SeatConfig, SeatView};
 use atm_protocol::{
     code, Answer, Ended, Interrupted, MeResult, Sent, StatusLine, StopResult, TraceLine, TurnEnd,
-    Work,
+    UsageRow, Work,
 };
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -70,6 +71,46 @@ fn refuses_to_run_without_a_private_home() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("ATM_CORE_HOME"));
+}
+
+#[test]
+fn usage_has_example_logins_windows_and_a_failure() {
+    let s = start();
+    let seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let before = seconds();
+    let rows: Vec<UsageRow> =
+        serde_json::from_value(client::call(&s.socket, "usage", json!({}), WAIT).unwrap()).unwrap();
+    let after = seconds();
+    let logins = |harness| {
+        rows.iter()
+            .filter(|r| r.harness == harness)
+            .filter_map(|r| r.login.as_deref())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(logins("claude").len(), 2);
+    assert_eq!(logins("openai").len(), 1);
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().any(|r| r.window.as_deref() == Some("7d all")));
+    assert!(rows.iter().any(|r| r.window.as_deref() == Some("7d")));
+    let binding: Vec<_> = rows.iter().filter(|r| r.binding).collect();
+    assert_eq!(binding.len(), 1);
+    let row = binding[0];
+    assert_eq!(row.used_percent, Some(96.0));
+    assert_eq!(row.window.as_deref(), Some("5h"));
+    assert!(((before + 1200)..=(after + 1200)).contains(&row.resets_at.unwrap()));
+    let failed: Vec<_> = rows.iter().filter(|r| r.error.is_some()).collect();
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0].login.is_some()
+            && failed[0].window.is_none()
+            && failed[0].resets_at.is_none()
+            && failed[0].used_percent.is_none()
+    );
 }
 
 #[test]

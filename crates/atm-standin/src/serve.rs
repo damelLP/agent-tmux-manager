@@ -8,7 +8,7 @@ use atm_protocol::{
     code, Answer, Body, HistoryImageLine, HistoryImageParams, HistoryLine, HistoryParams,
     InterruptParams, MeResult, Request, Response, SeatShowParams, SeatUpdateParams, SeenParams,
     SeenResult, SendParams, Sent, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams,
-    WireError,
+    UsageRow, WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -149,6 +149,7 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
                 Err(e) => out.error(e),
             }
         }),
+        "usage" => out.result(&usage(now())),
         "status" => with(params, &mut out, |p: StatusParams, out| {
             status(shared, p, out)
         }),
@@ -223,6 +224,51 @@ fn with<P: DeserializeOwned>(
         Ok(p) => f(p, out),
         Err(e) => out.error(WireError::new(code::INVALID_PARAMS, e.to_string())),
     }
+}
+
+/// A local fixture, never a harness call. The protocol names reset times in seconds.
+fn usage(now_ms: u64) -> [UsageRow; 7] {
+    let now = (now_ms / 1000) as i64;
+    let window = |harness: &str, login: &str, name: &str, percent, remaining, binding| UsageRow {
+        harness: harness.into(),
+        login: Some(login.into()),
+        window: Some(name.into()),
+        used_percent: Some(percent),
+        resets_at: Some(now + remaining),
+        binding,
+        error: None,
+    };
+    [
+        window("claude", "~/demo-logins/first", "5h", 96.0, 20 * 60, true),
+        window(
+            "claude",
+            "~/demo-logins/first",
+            "7d all",
+            41.0,
+            3 * 86_400,
+            false,
+        ),
+        window("claude", "~/demo-logins/second", "5h", 82.0, 90 * 60, false),
+        window(
+            "claude",
+            "~/demo-logins/second",
+            "7d all",
+            22.0,
+            5 * 86_400,
+            false,
+        ),
+        window("openai", "~/demo-logins/third", "5h", 48.0, 70 * 60, false),
+        window("openai", "~/demo-logins/third", "7d", 12.0, 86_400, false),
+        UsageRow {
+            harness: "gemini".into(),
+            login: Some("~/demo-logins/unreadable".into()),
+            window: None,
+            used_percent: None,
+            resets_at: None,
+            binding: false,
+            error: Some("This example login could not be read.".into()),
+        },
+    ]
 }
 
 fn status(shared: &Shared, p: StatusParams, out: &mut Out<'_>) -> io::Result<()> {

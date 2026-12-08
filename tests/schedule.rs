@@ -18,6 +18,7 @@ use atmd::registry::Registry;
 use serde_json::{json, Value};
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
@@ -367,6 +368,88 @@ mv check.tmp check.fds"#,
         fds.is_empty(),
         "check inherited unexpected descriptors:\n{fds}"
     );
+}
+
+#[test]
+fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
+    let sb = Sandbox::scripted();
+    let repo = sb.dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@local"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "--template="]);
+    git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+    // Three read-only pins per entry, plus the mounts not related to worktrees.
+    for i in 0..659 {
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            "--no-checkout",
+            &format!("../tree-{i}"),
+        ]);
+    }
+    let daemon = sb.atmd_with(REAL_CHECKS, |command| {
+        // SAFETY: only the private child changes its own limits before exec, via setrlimit.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 1024,
+                    rlim_max: 4096,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    });
+    let d = Desk {
+        daemon: Some(daemon),
+        sb,
+        env: REAL_CHECKS,
+    };
+    d.seat("checker");
+    d.atm(&["seat", "update", "checker", "--rw", repo.to_str().unwrap()]);
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--say",
+        "--check",
+        "test -f repo/.git/worktrees/tree-658/config.worktree && echo checked",
+        "checker",
+        "worktree check",
+    ]);
+    let mut message = None;
+    until("worktree check result", || {
+        message = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("worktree check"));
+        message.is_some()
+    });
+    let message = message.unwrap().body;
+    let out = d.run(&["start", "--seat", "checker"]);
+    assert!(
+        out.status.success(),
+        "{}; check said {message:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(message, "worktree check\n\nchecked");
 }
 
 #[test]

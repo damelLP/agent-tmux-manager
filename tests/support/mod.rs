@@ -103,6 +103,19 @@ impl Sandbox {
     }
 
     pub fn atmd_from(&self, exe: &Path, env: &[(&str, &str)]) -> Atmd {
+        self.spawn_atmd(exe, env, |_| {})
+    }
+
+    pub fn atmd_with(&self, env: &[(&str, &str)], configure: impl FnOnce(&mut Command)) -> Atmd {
+        self.spawn_atmd(Path::new(env!("CARGO_BIN_EXE_atmd")), env, configure)
+    }
+
+    fn spawn_atmd(
+        &self,
+        exe: &Path,
+        env: &[(&str, &str)],
+        configure: impl FnOnce(&mut Command),
+    ) -> Atmd {
         let mut path = self.dir.path().join("bin").into_os_string();
         if let Some(old_path) = std::env::var_os("PATH") {
             path.push(":");
@@ -118,6 +131,7 @@ impl Sandbox {
         self.fake_env(&mut command);
         // Last, so a test can replace any of the above.
         command.envs(env.iter().copied());
+        configure(&mut command);
         let mut daemon = Atmd {
             child: command.spawn().unwrap(),
         };

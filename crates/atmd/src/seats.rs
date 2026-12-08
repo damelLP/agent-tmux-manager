@@ -183,7 +183,7 @@ impl SeatStore {
         Ok(cfg)
     }
 
-    /// For a failure notice only: the lead can be named even if another field is invalid.
+    /// Reads the configured lead even if another field is invalid.
     pub(crate) fn load_lead(&self, name: &SeatName) -> Option<AgentId> {
         let raw = self.read_config(name).ok()?;
         let doc: toml::Table = toml::from_str(&raw).ok()?;

@@ -178,6 +178,18 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             Err(error) => return Err(internal(error)),
             Ok(_) => return Err(super::refused("seat directory already exists")),
         }
+        // Filling a missing lead would bring existing seats under the new seat's lead chain.
+        if let Some(seat) = store
+            .list_names()
+            .map_err(seat_error)?
+            .into_iter()
+            .find(|name| store.load_lead(name).as_deref() == Some(params.name.as_str()))
+        {
+            return Err(super::refused(format!(
+                "cannot create seat '{}': seat '{seat}' names it as lead",
+                params.name
+            )));
+        }
         let target_cfg = SeatConfig {
             summary: params.summary.clone(),
             lead: params.lead.clone(),

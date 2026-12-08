@@ -81,10 +81,11 @@ fn missing_or_broken_bwrap_never_launches_the_harness() {
     }
 }
 
-#[test]
-fn invalid_provider_refuses_daemon_start() {
+fn refused_config(text: &str) -> String {
     let sb = Sandbox::new();
-    config(&sb, "[sandbox]\nprovider = 'missing'\n");
+    config(&sb, text);
+    // If the daemon regresses and ignores the error, it still can't listen and hang this test.
+    fs::create_dir_all(sb.paths.socket()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_atmd"))
         .env_clear()
         .env("ATM_CORE_HOME", &sb.paths.root)
@@ -92,8 +93,26 @@ fn invalid_provider_refuses_daemon_start() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("sandbox.provider"));
-    assert!(!sb.paths.socket().exists());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains(UNBOXED), "{stderr}");
+    stderr
+}
+
+#[test]
+fn invalid_provider_refuses_daemon_start() {
+    let stderr = refused_config("[sandbox]\nprovider = 'missing'\n");
+    assert!(stderr.contains("expected sandbox.provider"), "{stderr}");
+}
+
+#[test]
+fn invalid_toml_refuses_daemon_start_without_blaming_the_provider() {
+    let stderr = refused_config("[sandbox]\nprovider = 'none'\n[web]\ntoken = 'unterminated\n");
+    assert!(
+        stderr.contains("config.toml is not valid TOML at byte "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sandbox.provider"), "{stderr}");
+    assert!(!stderr.contains("unterminated"), "{stderr}");
 }
 
 #[test]

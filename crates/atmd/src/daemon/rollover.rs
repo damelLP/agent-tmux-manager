@@ -137,7 +137,7 @@ impl Logins {
 }
 
 pub(super) fn login(d: &Daemon, record: &Record) -> Option<PathBuf> {
-    if record.unboxed || d.unboxed() {
+    if record.unboxed {
         return None;
     }
     record

@@ -51,7 +51,8 @@ bypass tool permission prompts. Start `atmd` from the environment you want the h
 
 Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
 Seat souls and notes paths still work where supported. Scheduled `--check` commands stay boxed and still need
-`bwrap`. This setting applies to new runs; stop existing agents before switching providers.
+`bwrap`. This setting applies to new runs: if you switch to `none`, a boxed agent comes back unboxed the next
+time it starts or restarts. Stop existing agents before switching providers.
 
 ## Agent profiles in chat
 

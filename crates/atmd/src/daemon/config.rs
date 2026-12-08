@@ -13,12 +13,6 @@ pub(super) enum SandboxProvider {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
-struct Config {
-    sandbox: Sandbox,
-}
-
-#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Sandbox {
     provider: SandboxProvider,
@@ -31,7 +25,7 @@ pub(super) fn sandbox_provider(paths: &Paths) -> io::Result<SandboxProvider> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SandboxProvider::default()),
         Err(e) => return Err(e),
     };
-    let c: Config = toml::from_str(&text).map_err(|e| {
+    let mut config: toml::Table = toml::from_str(&text).map_err(|e: toml::de::Error| {
         // TOML errors can quote other settings on the line, such as credentials.
         let at = e
             .span()
@@ -39,11 +33,20 @@ pub(super) fn sandbox_provider(paths: &Paths) -> io::Result<SandboxProvider> {
             .unwrap_or_default();
         io::Error::new(
             io::ErrorKind::InvalidData,
+            format!("{} is not valid TOML{at}", path.display()),
+        )
+    })?;
+    let Some(sandbox) = config.remove("sandbox") else {
+        return Ok(SandboxProvider::default());
+    };
+    let sandbox: Sandbox = sandbox.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
             format!(
-                "cannot read {}{at}: expected sandbox.provider to be \"bwrap\" or \"none\" if set",
+                "invalid [sandbox] in {}: expected sandbox.provider to be \"bwrap\" or \"none\" if set",
                 path.display()
             ),
         )
     })?;
-    Ok(c.sandbox.provider)
+    Ok(sandbox.provider)
 }

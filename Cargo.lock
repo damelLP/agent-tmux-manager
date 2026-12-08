@@ -66,7 +66,7 @@ checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
 
 [[package]]
 name = "atm"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-cli",
  "atm-core",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "atm-agy-adapter"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "serde_json",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "atm-claude-adapter"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "serde",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "atm-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "atm-protocol",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "atm-codex-adapter"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "serde_json",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "atm-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "jiff",
  "serde",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "atm-pi-adapter"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "atm-protocol"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "serde",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "atm-sandbox"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-core",
  "libc",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "atm-standin"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-cli",
  "atm-core",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "atmd"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "atm-agy-adapter",
  "atm-claude-adapter",

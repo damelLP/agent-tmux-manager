@@ -14,6 +14,7 @@ use super::seat_edit::Outcome;
 use super::talk::{self, MessageRows, Talk};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::trace::{self, Trace};
+use super::usage::Usage;
 use atm_core::id::{MessageId, SeatName};
 use atm_protocol::{AgentStatus, SendParams, StopResult, Work};
 use ratatui::crossterm::event::{
@@ -76,6 +77,8 @@ pub enum Mode {
         text: String,
     },
     Help,
+    /// The subscription usage sheet, over the agents list.
+    Usage,
     /// Typing a `:` command.
     Command(String),
     /// A `:` command's output, over the part's body.
@@ -117,6 +120,7 @@ pub enum Effect {
         text: String,
     },
     EditSeat(SeatName),
+    ReadUsage,
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
     Send(String, SendParams),
     /// Read the clipboard's picture, for the draft to this agent.
@@ -336,6 +340,7 @@ pub struct App {
     pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
     seat_editing: bool,
+    usage: Usage,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
     /// The draft the transcript went into, when its box was not opened.
@@ -383,6 +388,7 @@ impl App {
             prefix: None,
             stopping: None,
             seat_editing: false,
+            usage: Usage::default(),
             dictations: 0,
             dictated_for: None,
             last_space: None,
@@ -441,6 +447,7 @@ impl App {
             }
             Update::Lost(why) => self.common.lost = Some(why),
             Update::Said(said) => self.common.said = Some(said),
+            Update::Usage(answer) => self.usage = Usage::Answered(answer),
             Update::SeatEdited(name, result) => {
                 self.seat_editing = false;
                 if let (Ok(Outcome::Saved), true, Part::Profile(profile)) = (
@@ -1283,6 +1290,16 @@ impl App {
         Vec::new()
     }
 
+    /// Open or refresh the usage sheet. One request can serve a close/reopen without starting a second probe.
+    pub fn read_usage(&mut self) -> Vec<Effect> {
+        self.common.mode = Mode::Usage;
+        if matches!(self.usage, Usage::Reading) {
+            return Vec::new();
+        }
+        self.usage = Usage::Reading;
+        vec![Effect::ReadUsage]
+    }
+
     /// Clears the last row's notice and any picked message.
     pub fn dismiss(&mut self) -> Vec<Effect> {
         self.common.said = None;
@@ -1676,6 +1693,11 @@ impl App {
                 }
             }
             Mode::Help => ("HELP".to_owned(), "any key closes".to_owned(), DIM),
+            Mode::Usage => (
+                "USAGE".to_owned(),
+                "r refresh · other closes".to_owned(),
+                DIM,
+            ),
             Mode::Normal => match &c.said {
                 Some(Ok(text)) => ("NORMAL".to_owned(), text.clone(), GREEN),
                 Some(Err(text)) => ("NORMAL".to_owned(), text.clone(), RED),
@@ -1921,6 +1943,10 @@ pub(super) fn inset(area: Rect) -> Rect {
 fn overlay(app: &mut App, frame: &mut Frame, body: Rect) -> bool {
     match app.common.mode {
         Mode::Help => frame.render_widget(Paragraph::new(app.help_body(body.width as usize)), body),
+        Mode::Usage => {
+            let rows = app.usage.body(body.width as usize, &jiff::Zoned::now());
+            frame.render_widget(Paragraph::new(rows), body);
+        }
         Mode::Pick(..) => {
             frame.render_widget(Paragraph::new(app.pick_body(body.width as usize)), body)
         }

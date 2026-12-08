@@ -72,6 +72,8 @@ impl App {
             },
             // Any key closes the help.
             Mode::Help => self.leave(),
+            Mode::Usage if !ctrl && !alt && key.code == KeyCode::Char('r') => self.read_usage(),
+            Mode::Usage => self.leave(),
             Mode::Jump(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Enter => self.agent_jump(Some(&text)),
@@ -163,6 +165,7 @@ impl App {
                 KeyCode::Char('o') => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
                 KeyCode::Char('i') => self.write(),
+                KeyCode::Char('u') if !alt && self.kind() == Kind::Agents => self.read_usage(),
                 KeyCode::Char(' ') if space && self.kind() == Kind::Talk => {
                     self.dictate(now, recent_space)
                 }

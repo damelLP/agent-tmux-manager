@@ -12,6 +12,7 @@ are listed under it.
 
 Press `cs` in the list to name the selected agent's section. Submit an empty name to restore the head's seat
 name. `atm seat update NAME --section TEXT` does the same.
+Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.

@@ -19,6 +19,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("ds", "stop this section after asking"),
     ("cs", "name this section; empty clears the name"),
     ("e", "edit the selected agent's seat.toml"),
+    ("u", "subscription usage by login"),
 ];
 
 #[derive(Debug, Default)]

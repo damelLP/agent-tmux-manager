@@ -10,7 +10,7 @@ use atm_core::message::Message;
 use atm_core::seat::SeatView;
 use atm_protocol::{
     code, HistoryLine, HistoryParams, StatusLine, StatusParams, StopParams, StopResult, TraceLine,
-    TraceParams,
+    TraceParams, UsageRow,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -29,11 +29,14 @@ const CHECK: Duration = Duration::from_millis(250);
 const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How long an interrupt waits: atmd waits up to 10 seconds for the agent's worker, then 10 for the turn to end.
 const INTERRUPT_WAIT: Duration = Duration::from_secs(25);
+/// A cold usage probe gets up to ten seconds; allow time for the daemon's setup and reply, as in `atm usage`.
+const USAGE_WAIT: Duration = Duration::from_secs(15);
 
 /// What the threads tell the drawing thread.
 #[derive(Debug)]
 pub enum Update {
     Status(StatusLine),
+    Usage(Result<Vec<UsageRow>, String>),
     /// The status stream broke; the text says why.
     Lost(String),
     /// A stream (re)opened: drop what it sent before. Carries the agent it is for.
@@ -214,10 +217,10 @@ pub fn try_call<T: DeserializeOwned>(
     thread::Builder::new()
         .name("call".into())
         .spawn(move || {
-            let wait = if method == "interrupt" {
-                INTERRUPT_WAIT
-            } else {
-                CALL_WAIT
+            let wait = match method {
+                "interrupt" => INTERRUPT_WAIT,
+                "usage" => USAGE_WAIT,
+                _ => CALL_WAIT,
             };
             let reply = client::call(&socket, method, params, wait)
                 .map_err(|e| e.to_string())

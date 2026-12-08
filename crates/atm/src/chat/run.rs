@@ -378,6 +378,15 @@ impl Runner<'_> {
         let socket = self.socket.clone();
         match effect {
             Effect::Quit | Effect::QuitChat | Effect::StopAgent(_) => {}
+            Effect::ReadUsage => {
+                let started = feed::try_call(socket, "usage", serde_json::Value::Null, tx, |r| {
+                    Some(Update::Usage(r))
+                });
+                if let Err(e) = started {
+                    self.app
+                        .update(Update::Usage(Err(format!("cannot start usage read: {e}"))));
+                }
+            }
             Effect::RenameSection { head, text } => {
                 if let Err(e) = feed::rename_section(socket, head, text, tx) {
                     self.app

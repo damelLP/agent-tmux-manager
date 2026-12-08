@@ -20,6 +20,7 @@ mod talk;
 mod text;
 mod tmux;
 mod trace;
+mod usage;
 mod voice;
 mod wav;
 

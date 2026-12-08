@@ -28,6 +28,11 @@ Install `bubblewrap` and `tmux` using your system package manager. `nvim` 0.10 o
 the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the plain box. Make sure the install
 folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
 
+Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
+without it, `atmd` warns once and uses weaker caller identification: it can mistake a reused PID for the
+original caller if the PID is reused before `atmd` accepts the connection or in the same clock tick.
+In a time namespace with a nonzero boot-time offset, this fallback requires Linux 5.11 or newer.
+
 ## Agent profiles in chat
 
 The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It

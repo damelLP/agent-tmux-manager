@@ -9,11 +9,12 @@
 
 mod support;
 
-use atm_cli::client::CallError;
+use atm_cli::client::{self, CallError};
 use atm_core::message::Draft;
 use atm_core::seat::{ListEntry, McpSource, SeatView, SkillSource};
-use atm_protocol::{code, ListResult, MeResult, SeatRmResult, WireError};
+use atm_protocol::{code, Answer, ListResult, MeResult, SeatRmResult, WireError};
 use atmd::registry::Registry;
+use atmd::seats::SeatStore;
 use atmd::store::Store;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -119,17 +120,24 @@ fn agent_call(
     );
     fs::write(&req_path, line).unwrap();
 
-    let before = sb.logged("ran").len();
-    let cmd = format!(
-        "python3 {} {} {}",
+    let body = format!(
+        "run python3 {} {} {} ; say done",
         helper.display(),
         req_path.display(),
         resp_path.display()
     );
-    let body = format!("run {cmd} ; say done");
-    sb.call("send", json!({"to": agent_id, "body": body, "wait": true}))
-        .unwrap();
-    until(&cmd, || sb.logged("ran").len() > before);
+    // The turn's reply comes after the scripted command exits and its response file is closed.
+    let wait = Duration::from_secs(40);
+    let mut lines = client::open(
+        &sb.paths.socket(),
+        "send",
+        json!({"to": agent_id, "body": body, "wait": true}),
+        wait,
+    )
+    .unwrap();
+    assert!(lines.next(Some(wait)).unwrap().is_some());
+    let answer: Answer = serde_json::from_value(lines.next(Some(wait)).unwrap().unwrap()).unwrap();
+    assert_eq!(answer.reply.unwrap().body, "done");
     let raw = fs::read_to_string(&resp_path).unwrap();
     parse_reply(&raw)
 }
@@ -1002,6 +1010,55 @@ fn an_agent_can_only_edit_its_subtree_and_keep_new_leads_in_it() {
         ask("seat.rm", json!({"name": "new"})).unwrap()["removed"],
         true
     );
+}
+
+#[test]
+fn agent_cannot_create_a_dangling_lead_seat() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "dir": sb.dir.path(), "manage": true}),
+    )
+    .unwrap();
+    sb.call("seat.new", json!({"name": "reviewer", "lead": "absent"}))
+        .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+    let store = SeatStore::new(sb.paths.clone());
+    let reviewer = "reviewer".parse().unwrap();
+    let absent = "absent".parse().unwrap();
+    let mgr = "mgr".parse().unwrap();
+    assert!(!store.is_above(&mgr, &reviewer));
+    assert!(!store.is_above(&absent, &reviewer));
+
+    let create = |name| agent_call(&sb, "mgr", "seat.new", json!({"name": name}));
+    assert_eq!(create("helper").unwrap()["lead"], "mgr");
+    let err = create("absent").expect_err("an agent must not fill a dangling lead");
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(
+        err.message,
+        "cannot create seat 'absent': seat 'reviewer' names it as lead"
+    );
+    assert!(!sb.paths.seat(&absent).exists());
+    assert!(!store.is_above(&mgr, &reviewer));
+    assert!(!store.is_above(&absent, &reviewer));
+}
+
+#[test]
+fn person_can_create_a_dangling_lead_seat() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+    sb.call("seat.new", json!({"name": "reviewer", "lead": "absent"}))
+        .unwrap();
+    let store = SeatStore::new(sb.paths.clone());
+    let reviewer = "reviewer".parse().unwrap();
+    let absent = "absent".parse().unwrap();
+    assert!(!store.is_above(&absent, &reviewer));
+
+    let created = sb.call("seat.new", json!({"name": "absent"})).unwrap();
+    assert_eq!(created["name"], "absent");
+    assert!(store.is_above(&absent, &reviewer));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use atm_core::{
 };
 use atm_protocol::{
     code, HistoryImageLine, HistoryImageParams, HistoryParams, MeResult, SendImage, SendParams,
-    StatusLine, Work,
+    StatusLine, StepBodyParams, TraceLine, TraceParams, Work,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{
@@ -161,6 +161,25 @@ impl Daemon {
         let result = self.action("send", json!(params), WAIT);
         drop(files);
         result
+    }
+
+    pub fn trace(&self, params: TraceParams) -> Result<(String, Lines), Fault> {
+        self.owner()?;
+        let mut lines = self.open("trace", json!(params))?;
+        // The first reply is either the daemon's refusal or the run named by the trace. Read it
+        // before sending HTTP headers so the browser gets the daemon's actual authorization result.
+        let run = lines.next(Some(WAIT))?.and_then(|value| {
+            match serde_json::from_value::<TraceLine>(value) {
+                Ok(TraceLine::Run(run)) => Some(run),
+                _ => None,
+            }
+        });
+        let run = run.ok_or_else(|| Fault(502, "atmd did not name the trace's run".into()))?;
+        Ok((run, lines))
+    }
+
+    pub fn step_body(&self, params: StepBodyParams) -> Result<Value, Fault> {
+        self.action("trace.step", json!(params), WAIT)
     }
 
     pub fn picture(&self, id: MessageId, number: u32) -> Result<(&'static str, Vec<u8>), Fault> {

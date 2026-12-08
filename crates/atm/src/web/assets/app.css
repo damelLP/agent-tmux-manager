@@ -155,6 +155,20 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .details .pic { min-width: 0; min-height: 44px; border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow: hidden; background: var(--bg); aspect-ratio: 3 / 2; }
 .details .pic img { width: 100%; height: 100%; display: block; object-fit: cover; }
 @media (hover: hover) { .details .pic:hover { border-color: var(--dim); } }
+#trace-mark { padding: 0 8px; color: var(--dim); font-size: 0.87em; white-space: nowrap; }
+#trace-mark.live, .trace-result.ok { color: var(--green); }
+#trace { overflow-anchor: none; }
+.trace-turn { color: var(--dim); font-size: 0.84em; font-weight: 650; padding: 8px 0 4px; border-bottom: 1px solid var(--line); }
+.trace-line { padding: 4px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.trace-call { color: var(--blue); }
+.trace-dim, .trace-cut, .trace-end { color: var(--dim); }
+.trace-end.bad, .trace-result.bad { color: var(--red); }
+.trace-result, .trace-earlier { min-height: 36px; border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); }
+.trace-earlier { padding: 4px 10px; margin-bottom: 6px; color: var(--dim); }
+.trace-earlier:disabled { cursor: default; }
+.trace-result { display: block; width: 100%; padding: 4px 8px; text-align: left; }
+.trace-body { margin: 5px 0 8px; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); }
+@media (hover: hover) { .trace-result:hover, .trace-earlier:not(:disabled):hover { background: var(--raise); } }
 
 /* Over everything */
 .veil { position: absolute; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 10; padding: 16px; }
@@ -250,7 +264,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
   .group { padding: 16px 16px 4px; }
   .icon { min-width: 44px; height: 44px; }
   .composer .icon { width: 44px; height: 44px; }
-  .acts button, .sheet .btns button, .menu button, .seg button { min-height: 44px; }
+  .acts button, .sheet .btns button, .menu button, .seg button, .trace-result, .trace-earlier { min-height: 44px; }
   .acts button { padding: 8px 16px; }
   .hint, .acts kbd, .keysbtn { display: none; }
 }

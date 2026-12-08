@@ -14,7 +14,7 @@ use atm_core::{
     id::{AgentId, MessageId},
     paths::Paths,
 };
-use atm_protocol::{SeenParams, StopParams};
+use atm_protocol::{SeenParams, StepBodyParams, StopParams, TraceParams};
 use config::{Config, Policy};
 use daemon::{Daemon, Fault};
 use events::Feed;
@@ -135,9 +135,11 @@ impl App {
                 };
                 // The stream now occupies only a stream slot, not a regular request slot.
                 drop(request_slot);
-                let _ = events::serve(request, &self.daemon, feed, || {
-                    self.pairing.valid(cookie.as_deref())
-                });
+                let allowed = || self.pairing.valid(cookie.as_deref());
+                let _ = match feed {
+                    Event::Follow(feed) => events::serve(request, &self.daemon, feed, allowed),
+                    Event::Trace(params) => events::trace(request, &self.daemon, params, allowed),
+                };
             }
             Err(Fault(status, message)) => {
                 let _ = request.respond(json_response(status, json!({"error": message})));
@@ -147,11 +149,12 @@ impl App {
 
     fn route(&self, request: &mut Request) -> Result<Reply, Fault> {
         let host = header(request, "Host")?;
+        let login = header(request, "Tailscale-User-Login")?;
         let allowed = self.policy.allows(
             host,
             header(request, "Origin")?,
             request.method() == &Method::Post,
-            header(request, "Tailscale-User-Login")?,
+            login,
         );
         if !allowed {
             return Err(Fault(403, "request is not from this site and login".into()));
@@ -162,7 +165,10 @@ impl App {
             _ if asset.is_some() => Method::Get,
             "/api/session" | "/api/status" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
-            _ if path.starts_with("/api/history/") || path.starts_with("/api/pictures/") => {
+            _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
+                .into_iter()
+                .any(|prefix| path.starts_with(prefix)) =>
+            {
                 Method::Get
             }
             _ => return Err(Fault(404, "not found".into())),
@@ -211,7 +217,7 @@ impl App {
             return Err(Fault(401, "device not paired".into()));
         }
         if path == "/api/status" {
-            return Ok(Reply::Events(Feed::Status, cookie));
+            return Ok(Reply::Events(Event::Follow(Feed::Status), cookie));
         }
         if let Some(agent) = path.strip_prefix("/api/history/") {
             let last = match query {
@@ -223,7 +229,18 @@ impl App {
                     .ok_or_else(|| Fault::bad("invalid history size"))?,
             };
             let agent: AgentId = agent.parse().map_err(|_| Fault::bad("invalid agent id"))?;
-            return Ok(Reply::Events(Feed::History(agent, last), cookie));
+            return Ok(Reply::Events(
+                Event::Follow(Feed::History(agent, last)),
+                cookie,
+            ));
+        }
+        if let Some(path) = path.strip_prefix("/api/trace/") {
+            // Site admission and pairing are not trace permission. If the site admits more
+            // logins in the future, the trace still needs the exact owner principal.
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can read traces".into()));
+            }
+            return self.trace(path, query, cookie);
         }
         if let Some(path) = path.strip_prefix("/api/pictures/") {
             let (id, number) = path
@@ -258,13 +275,69 @@ impl App {
         };
         Ok(Reply::Body(json_response(200, value)))
     }
+
+    fn trace(&self, path: &str, query: &str, cookie: Option<String>) -> Result<Reply, Fault> {
+        let (id, step) = path
+            .split_once("/step/")
+            .map_or((path, None), |(id, n)| (id, Some(n)));
+        let id: AgentId = id.parse().map_err(|_| Fault::bad("invalid agent id"))?;
+        let id = id.to_string();
+        let (mut before, mut run) = (None, None);
+        for pair in query.split('&').filter(|_| !query.is_empty()) {
+            match pair.split_once('=') {
+                Some(("before", turn)) if before.is_none() && step.is_none() => {
+                    before = Some(positive(turn).ok_or_else(|| Fault::bad("invalid trace turn"))?);
+                }
+                Some(("run", name))
+                    if run.is_none()
+                        && !name.is_empty()
+                        && name.len() <= 128
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) =>
+                {
+                    run = Some(name.to_owned());
+                }
+                _ => return Err(Fault::bad("invalid trace query")),
+            }
+        }
+        if (step.is_some() || before.is_some()) && run.is_none() {
+            return Err(Fault::bad("name the trace's run"));
+        }
+        if let Some(step) = step {
+            let step = positive(step).ok_or_else(|| Fault::bad("invalid trace step"))?;
+            let body = self.daemon.step_body(StepBodyParams { id, step, run });
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::Body(json_response(200, body?)));
+        }
+        let follow = before.is_none();
+        let params = TraceParams {
+            id,
+            follow,
+            turns: if follow { 3 } else { 1 },
+            before,
+            run,
+        };
+        Ok(Reply::Events(Event::Trace(params), cookie))
+    }
+}
+
+fn positive(input: &str) -> Option<u64> {
+    input.parse().ok().filter(|&n| n > 0)
 }
 
 type Body = Response<io::Cursor<Vec<u8>>>;
 
 enum Reply {
     Body(Body),
-    Events(Feed, Option<String>),
+    Events(Event, Option<String>),
+}
+
+enum Event {
+    Follow(Feed),
+    Trace(TraceParams),
 }
 
 fn header<'a>(request: &'a Request, name: &'static str) -> Result<Option<&'a str>, Fault> {

@@ -1,10 +1,10 @@
 //! An HTTP event stream follows one daemon socket at a time. The browser can keep cached data
 //! across a reconnect, then merge the replayed messages by ID.
 
-use super::{daemon, STOP};
+use super::{daemon, json_response, STOP};
 use crate::client::CallError;
 use atm_core::id::AgentId;
-use atm_protocol::{HistoryLine, StatusLine};
+use atm_protocol::{HistoryLine, StatusLine, TraceLine, TraceParams};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -30,24 +30,8 @@ pub(super) fn serve(
     feed: Feed,
     allowed: impl Fn() -> bool,
 ) -> io::Result<()> {
-    let mut stream = Stream {
-        out: request.into_writer(),
-        heartbeat: Instant::now() + HEARTBEAT,
-    };
-    // tiny_http exposes a writer so that a short event can be flushed immediately, without waiting
-    // for its buffered Response reader to fill. Finish with the ordinary HTTP/1.1 chunk terminator.
-    write!(
-        stream.out,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-        Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-        X-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-    )?;
-    stream.chunk(b": atm\n\n")?;
-    let mut session = SessionCheck {
-        next: Instant::now(),
-        live: true,
-    };
-    let mut running = || !STOP.load(Ordering::Relaxed) && session.allows(Instant::now(), &allowed);
+    let mut stream = Stream::start(request)?;
+    let mut running = running(allowed);
     let mut online = None;
     while running() {
         let opened = daemon.owner().and_then(|me| {
@@ -89,8 +73,59 @@ pub(super) fn serve(
             stream.heartbeat()?;
         }
     }
-    stream.out.write_all(b"0\r\n\r\n")?;
-    stream.out.flush()
+    stream.finish()
+}
+
+/// A trace belongs to one run. Unlike history, do not reconnect it across the daemon's End line.
+pub(super) fn trace(
+    request: Request,
+    daemon: &daemon::Daemon,
+    params: TraceParams,
+    allowed: impl Fn() -> bool,
+) -> io::Result<()> {
+    let opened = daemon.trace(params);
+    if !allowed() {
+        return request.respond(json_response(401, json!({"error": "device not paired"})));
+    }
+    let (run, mut lines) = match opened {
+        Ok(opened) => opened,
+        Err(daemon::Fault(status, message)) => {
+            return request.respond(json_response(status, json!({"error": message})));
+        }
+    };
+    let mut stream = Stream::start(request)?;
+    let mut running = running(allowed);
+    if running() {
+        stream.event("trace", TraceLine::Run(run))?;
+    }
+    while running() {
+        stream.heartbeat()?;
+        match lines.next(Some(CHECK)) {
+            Ok(Some(value)) if running() => {
+                let line: TraceLine = serde_json::from_value(value)?;
+                stream.event("trace", &line)?;
+                if matches!(line, TraceLine::End(_)) {
+                    break;
+                }
+            }
+            Err(CallError::Timeout) => (),
+            Err(error @ CallError::Daemon(_)) if running() => {
+                let daemon::Fault(status, message) = error.into();
+                stream.event("error", json!({"status": status, "error": message}))?;
+                break;
+            }
+            _ => break,
+        }
+    }
+    stream.finish()
+}
+
+fn running(allowed: impl Fn() -> bool) -> impl FnMut() -> bool {
+    let mut session = SessionCheck {
+        next: Instant::now(),
+        live: true,
+    };
+    move || !STOP.load(Ordering::Relaxed) && session.allows(Instant::now(), &allowed)
 }
 
 // Reading an idle feed needs short waits for heartbeats and shutdown. Neither those waits nor a
@@ -160,6 +195,28 @@ struct Stream {
 }
 
 impl Stream {
+    fn start(request: Request) -> io::Result<Self> {
+        let mut stream = Self {
+            out: request.into_writer(),
+            heartbeat: Instant::now() + HEARTBEAT,
+        };
+        // tiny_http exposes a writer so that a short event can be flushed immediately, without
+        // waiting for its buffered Response reader to fill.
+        write!(
+            stream.out,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+            Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+            X-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )?;
+        stream.chunk(b": atm\n\n")?;
+        Ok(stream)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.out.write_all(b"0\r\n\r\n")?;
+        self.out.flush()
+    }
+
     fn chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
         write!(self.out, "{:x}\r\n", bytes.len())?;
         self.out.write_all(bytes)?;

@@ -120,6 +120,10 @@ load older messages and their pictures. Open any thumbnail to swipe or step thro
 room. On a keyboard, `3` opens Pictures, `t` shows or hides Details on a wide screen (opens it on a narrow
 screen), and `w` changes how much room it has on a wide screen.
 
+**Trace** (`1` on a keyboard) shows the last three turns and follows the agent as it works. Use **Earlier
+turns** to read back, and open a tool result to read its body. Only a paired session with the configured
+owner login can read Trace; the daemon applies the same rules as for the terminal trace pane.
+
 To try it without your real agents, run `scripts/web-demo.sh` in a checkout with `ATM_WEB_DEMO_PUBLIC_URL`
 set to your Serve HTTPS origin and `ATM_WEB_DEMO_LOGIN` to your exact Tailscale login. Point Serve at the
 printed loopback backend, then open the HTTPS address and enter the code. Set `ATM_WEB_DEMO_PORT` if you need

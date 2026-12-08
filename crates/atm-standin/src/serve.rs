@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a write may block before the client counts as stuck and is dropped.
@@ -198,6 +198,9 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             trace(shared, p, out)
         }),
         "trace.step" => with(params, &mut out, |p: StepBodyParams, out| {
+            if let Err(error) = same_run(&p.id, p.run.as_deref()) {
+                return out.error(error);
+            }
             // Read, then write with the world unlocked: a client that does not read holds up nobody.
             let body = shared.lock().step_body(&p.id, p.step);
             match body {
@@ -312,7 +315,27 @@ fn send(shared: &Shared, me: &Address, p: SendParams, out: &mut Out<'_>) -> io::
     }
 }
 
+// The stand-in never restarts an agent within a process. Name the run so the demo's
+// earlier-turn and body requests make the same run-scoped round trips as real chat.
+fn trace_run() -> &'static str {
+    static RUN: OnceLock<String> = OnceLock::new();
+    RUN.get_or_init(|| format!("{}.{}", std::process::id(), now()))
+}
+
+fn same_run(id: &str, run: Option<&str>) -> Result<(), WireError> {
+    if run.is_some_and(|run| run != trace_run()) {
+        return Err(WireError::new(
+            code::NOT_FOUND,
+            format!("{id}'s run you are reading has ended"),
+        ));
+    }
+    Ok(())
+}
+
 fn trace(shared: &Shared, p: TraceParams, out: &mut Out<'_>) -> io::Result<()> {
+    if let Err(error) = same_run(&p.id, p.run.as_deref()) {
+        return out.error(error);
+    }
     let (backlog, mut cursor, mut version) = {
         let w = shared.lock();
         match w.trace(&p.id, p.turns, p.before) {
@@ -323,6 +346,7 @@ fn trace(shared: &Shared, p: TraceParams, out: &mut Out<'_>) -> io::Result<()> {
             }
         }
     };
+    out.result(&TraceLine::Run(trace_run().to_owned()))?;
     for line in backlog {
         out.result(&line)?;
     }

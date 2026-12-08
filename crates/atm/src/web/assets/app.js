@@ -1,4 +1,5 @@
 import { pictureViewer } from './viewer.js';
+import { tracePanel } from './trace.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
@@ -18,7 +19,7 @@ $('[data-do="send"]').innerHTML = icon('send', 3);
 $('.details .back').innerHTML = icon('back');
 
 const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: onePane.matches ? 'agents' : 'talk', picked: null,
-  details: true, room: false,
+  details: true, room: false, detailView: 'trace',
   conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
 const PAGE = 50;
 const FIRST_STATUS_GRACE = 2000;
@@ -45,6 +46,35 @@ const toast = text => {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('on'), 2600);
 };
 
+async function get(path, signal) {
+  const response = await fetch(path, { signal, cache: 'no-store' });
+  if (response.status === 401 && !signal.aborted) showPairing();
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({}));
+    throw Object.assign(Error(error || 'Cannot read from atmd'), { status: response.status });
+  }
+  return response;
+}
+async function readEvents(path, signal, receive, activity = () => {}) {
+  const response = await get(path, signal);
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let partial = '';
+  while (!signal.aborted) {
+    const next = await reader.read();
+    if (next.done) break;
+    activity();
+    partial += decoder.decode(next.value, { stream: true });
+    let end;
+    while (!signal.aborted && (end = partial.indexOf('\n\n')) !== -1) {
+      const [type, data] = partial.slice(0, end).split('\n');
+      partial = partial.slice(end + 2);
+      if (type.startsWith('event: ') && data?.startsWith('data: ')) {
+        if (receive(type.slice(7), JSON.parse(data.slice(6))) === false) return false;
+      }
+    }
+  }
+}
+
 // Each attempt keeps its own deadline: even a comment heartbeat is activity, and a phone need not
 // tell fetch that its old connection is gone. Stopping a feed never stops its replacement.
 function follow(path, receive, lost) {
@@ -56,27 +86,14 @@ function follow(path, receive, lost) {
       let timer;
       const activity = () => { clearTimeout(timer); timer = setTimeout(() => attempt.abort(), 40000); };
       activity();
-      try {
-        const response = await fetch(path, { signal, cache: 'no-store' });
-        if (response.status === 401) { showPairing(); return; }
-        if (!response.ok) throw Error('Cannot follow atmd');
-        const reader = response.body.getReader(), decoder = new TextDecoder();
-        let partial = '';
-        while (!done) {
-          const next = await reader.read();
-          if (next.done) break;
-          activity();
-          partial += decoder.decode(next.value, { stream: true });
-          let end;
-          while (!done && (end = partial.indexOf('\n\n')) !== -1) {
-            const [type, data] = partial.slice(0, end).split('\n');
-            partial = partial.slice(end + 2);
-            if (type.startsWith('event: ') && data?.startsWith('data: ')) receive(type.slice(7), JSON.parse(data.slice(6)));
-          }
-        }
-      } catch (_) { /* retry unless the owner changed streams */ }
+      let failure;
+      try { if (await readEvents(path, signal, receive, activity) === false) return; }
+      catch (error) { failure = error; }
       finally { clearTimeout(timer); attempt.abort(); }
-      if (!done) { lost(); await new Promise(resolve => setTimeout(resolve, 1000)); }
+      if (!done) {
+        if (lost(failure) === false) return;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
     }
   })();
   return () => { done = true; attempt?.abort(); };
@@ -110,7 +127,7 @@ function startStatus() {
     }
     drawAgents(); drawTalkHead(); drawStatus();
     if (previous !== agent()?.untaken.join()) queueMessages();
-    watchConversation();
+    watchConversation(); watchTrace();
   }, () => connected(false));
 }
 function watchConversation(force = false) {
@@ -199,6 +216,7 @@ function drawFocus() {
   app.classList.toggle('has-details', !!S.agent && S.details);
   app.classList.toggle('more-room', S.room);
   for (const pane of paneOrder) $(`.${pane}`).classList.toggle('focused', S.focus === pane);
+  watchTrace();
 }
 function setDetails(show, focus = show ? 'details' : 'talk') {
   const place = scrollPlace() ?? lastScroll;
@@ -421,6 +439,20 @@ function updatePictures() {
   const i = pics.findIndex(p => p.key === S.viewer);
   viewer.show(pics[i], i, pics.length);
 }
+const trace = tracePanel($('#trace'), $('#trace-mark'), { follow, readEvents, get, esc, clock });
+function watchTrace() {
+  const active = S.detailView === 'trace';
+  $('#trace').hidden = !active;
+  $('#trace-mark').hidden = !active;
+  gallery.hidden = active;
+  for (const button of $('.tabs').querySelectorAll('[data-detail-view]')) {
+    const selected = button.dataset.detailView === S.detailView;
+    button.classList.toggle('on', selected);
+    button.setAttribute('aria-pressed', selected);
+  }
+  const visible = threePanes.matches ? S.details : S.screen === 'details';
+  trace.watch(S.paired && active && visible ? S.agent : null, liveAgent());
+}
 function openPicture(key) {
   const screen = entry().d ? S.screen : 'talk', loc = agentHash(S.agent, screen);
   if (!entry().d) history.pushState(where(1, S.agent, screen), '', loc);
@@ -443,7 +475,7 @@ function drawSheet() {
       <dt>h l</dt><dd>move between agents, conversation and details</dd><dt>j k</dt><dd>next and previous agent or message</dd>
       <dt>i Enter</dt><dd>write; Enter sends from the desktop box</dd><dt>Esc</dt><dd>leave the box, let go of a message, close this</dd>
       <dt>r y</dt><dd>reply to or copy the picked message</dd>
-      <dt>3</dt><dd>open Pictures</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
+      <dt>1 3</dt><dd>open Trace or Pictures</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
       <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
 }
@@ -474,6 +506,7 @@ const actions = {
     if (!S.agent) return;
     if (threePanes.matches) setDetails(true); else go(S.agent, 'details');
   },
+  detailview(button) { showDetailView(button.dataset.detailView); },
   details() {
     if (!threePanes.matches) return actions.showdetails();
     if (S.agent) setDetails(!S.details, S.focus === 'details' ? 'talk' : S.focus);
@@ -515,6 +548,10 @@ const actions = {
     catch (_) { toast('Could not copy'); }
   },
 };
+function showDetailView(view) {
+  S.detailView = view;
+  actions.showdetails();
+}
 app.addEventListener('click', e => {
   const act = e.target.closest('[data-do]');
   if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do]?.(act); }
@@ -555,7 +592,7 @@ addEventListener('keydown', e => {
     e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
   } else if (k === 'r' && inTalk()) actions.reply();
   else if (k === 'y' && inTalk()) actions.copy();
-  else if (k === '3') actions.showdetails();
+  else if (k === '1' || k === '3') showDetailView(k === '1' ? 'trace' : 'pictures');
   else if (k === 't') actions.details();
   else if (k === 'w') actions.room();
   else if (k === '?') actions.help();
@@ -663,7 +700,7 @@ function showPairing(message = '') {
   S.paired = false; connected(false);
   clearTimeout(firstStatusTimer);
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
-  unfollowStatus?.(); unfollowStatus = null; watchConversation();
+  unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchTrace();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
   S.viewer = null; viewer.show();
 }

@@ -56,10 +56,15 @@
         <button type="button" data-do="talk" aria-pressed="false">Talk</button><button type="button" class="on" aria-pressed="true">Details</button>
       </div>
       <div class="details-bar">
-        <div class="tabs" role="group" aria-label="Detail views"><button type="button" class="on" data-do="showdetails" aria-pressed="true">Pictures <span class="n" id="picture-count"></span></button></div>
+        <div class="tabs" role="group" aria-label="Detail views">
+          <button type="button" class="on" data-do="detailview" data-detail-view="trace" aria-pressed="true">Trace</button>
+          <button type="button" data-do="detailview" data-detail-view="pictures" aria-pressed="false">Pictures <span class="n" id="picture-count"></span></button>
+        </div>
+        <span id="trace-mark" role="status"></span>
         <button type="button" class="icon widebtn" data-do="room" aria-label="Give the details more room" aria-pressed="false" title="Give the details more room">⇤</button>
       </div>
-      <div class="scroll" id="gallery"></div>
+      <div class="scroll" id="trace"></div>
+      <div class="scroll" id="gallery" hidden></div>
     </aside>
     <div id="sheet"></div>
   </div>

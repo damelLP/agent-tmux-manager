@@ -92,10 +92,26 @@ impl Web {
     }
 
     fn connect(&self, method: &str, route: &str, cookie: &str, body: Option<Value>) -> TcpStream {
+        self.connect_as(method, route, LOGIN, cookie, body)
+    }
+
+    fn connect_as(
+        &self,
+        method: &str,
+        route: &str,
+        login: &str,
+        cookie: &str,
+        body: Option<Value>,
+    ) -> TcpStream {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
         socket.set_read_timeout(Some(WAIT)).unwrap();
         let body = body.map(|b| b.to_string()).unwrap_or_default();
-        write!(socket, "{method} {route} HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\nConnection: close\r\nOrigin: https://{HOST}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let cookie = if cookie.is_empty() {
+            String::new()
+        } else {
+            format!("Cookie: {cookie}\r\n")
+        };
+        write!(socket, "{method} {route} HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {login}\r\nConnection: close\r\nOrigin: https://{HOST}\r\n{cookie}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         socket
     }
 
@@ -106,15 +122,7 @@ impl Web {
         cookie: &str,
         body: Option<Value>,
     ) -> (String, Vec<u8>) {
-        let mut socket = self.connect(method, route, cookie, body);
-        let mut response = Vec::new();
-        socket.read_to_end(&mut response).unwrap();
-        let at = response
-            .windows(4)
-            .position(|part| part == b"\r\n\r\n")
-            .unwrap();
-        let data = response.split_off(at + 4);
-        (String::from_utf8(response).unwrap(), data)
+        read_response(self.connect(method, route, cookie, body))
     }
 
     fn pair(&self, sb: &Sandbox, state: &Path) -> String {
@@ -147,6 +155,17 @@ impl Web {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+fn read_response(mut socket: TcpStream) -> (String, Vec<u8>) {
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).unwrap();
+    let at = response
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .unwrap();
+    let data = response.split_off(at + 4);
+    (String::from_utf8(response).unwrap(), data)
 }
 
 fn wait_for(stream: &mut BufReader<TcpStream>, pattern: &str) {
@@ -246,6 +265,135 @@ fn paired_web_sends_and_follows_messages_and_reads_pictures() {
         .0
         .starts_with("HTTP/1.1 401"));
     web.signal_and_wait();
+}
+
+#[test]
+fn only_the_owner_can_follow_a_trace_and_read_step_bodies() {
+    let sb = Sandbox::scripted();
+    // The scripted fixture supplies Claude and Pi; explicitly add a fake for the untraced harness.
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
+        sb.dir.path().join("bin/codex"),
+    )
+    .unwrap();
+    let _daemon = sb.atmd(&[]);
+    for (id, harness) in [("reader", "claude"), ("untraced", "codex")] {
+        sb.call(
+            "start",
+            json!({"id":id, "harness":harness, "dir": sb.dir.path()}),
+        )
+        .unwrap();
+    }
+    for body in [
+        "tool Read older.txt ; say first",
+        "say second",
+        "say third",
+        "say fourth",
+    ] {
+        let mut answer = client::open(
+            &sb.paths.socket(),
+            "send",
+            json!({"to":"reader","body":body,"wait":true}),
+            WAIT,
+        )
+        .unwrap();
+        assert!(answer.next(Some(WAIT)).unwrap().unwrap()["id"].is_string());
+        assert!(answer.next(Some(WAIT)).unwrap().unwrap()["reply"].is_object());
+    }
+    let state = &sb.user_home().join("state");
+    fs::create_dir(state).unwrap();
+    let web = Web::start(&sb, state);
+    let cookie = &web.pair(&sb, state);
+    let run = sb.call("trace", json!({"id":"reader"})).unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let step = format!("/api/trace/reader/step/2?run={run}");
+    for path in ["/api/trace/reader", &step] {
+        for (login, cookie, status) in [
+            (LOGIN, "", 401),
+            ("other@example.test", cookie.as_str(), 403),
+        ] {
+            let (headers, body) = read_response(web.connect_as("GET", path, login, cookie, None));
+            assert!(
+                headers.starts_with(&format!("HTTP/1.1 {status}")),
+                "{headers}"
+            );
+            assert!(!headers.contains("text/event-stream"));
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                value["error"].is_string() && value["body"].is_null() && value["run"].is_null(),
+                "{value}"
+            );
+        }
+    }
+    // Use the untraced agent's actual run to reach the daemon's unsupported-harness refusal.
+    let record = atmd::registry::Registry::new(sb.paths.clone())
+        .get(&"untraced".parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let untraced_step = format!(
+        "/api/trace/untraced/step/1?run={}.{}",
+        record.launcher.pid, record.launcher.start
+    );
+    for path in ["/api/trace/untraced", &untraced_step] {
+        let (headers, body) = web.request("GET", path, cookie, None);
+        assert!(headers.starts_with("HTTP/1.1 403"), "{headers} {body:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"],
+            "untraced runs on codex, which atm does not follow"
+        );
+    }
+    let mut trace = BufReader::new(web.connect("GET", "/api/trace/reader", cookie, None));
+    let mut backlog = String::new();
+    while !backlog.contains(r#"data: {"live":true}"#) {
+        assert!(trace.read_line(&mut backlog).unwrap() > 0, "{backlog}");
+    }
+    assert!(
+        backlog.starts_with("HTTP/1.1 200") && backlog.contains("Content-Type: text/event-stream")
+    );
+    assert!(backlog.contains(&format!(r#"data: {{"run":"{run}"}}"#)));
+    for n in [2, 3, 4] {
+        assert!(backlog.contains(&format!(r#""turn":{n},"#)), "{backlog}");
+    }
+    assert!(!backlog.contains(r#""turn":1,"#));
+
+    let earlier = format!("/api/trace/reader?before=2&run={run}");
+    let (headers, body) = web.request("GET", &earlier, cookie, None);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains(r#""turn":1,"#) && !body.contains(r#""turn":2,"#));
+    assert!(
+        !body.contains("result 1"),
+        "tool bodies do not travel in the stream"
+    );
+    assert!(body.contains(r#"data: {"end":true}"#) && body.ends_with("0\r\n\r\n"));
+    let (headers, body) = web.request("GET", &step, cookie, None);
+    assert!(headers.starts_with("HTTP/1.1 200") && headers.contains("Cache-Control: no-store"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"step":2,"body":"Read older.txt: result 1","truncated":false})
+    );
+    let (headers, body) = web.request("GET", "/api/trace/reader/step/2?run=old", cookie, None);
+    assert!(headers.starts_with("HTTP/1.1 404"), "{headers}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "reader's run you are reading has ended"
+    );
+
+    sb.call(
+        "send",
+        json!({"to":"reader","body":"tool Read live-trace.txt ; gate trace-stop ; say later"}),
+    )
+    .unwrap();
+    wait_for(&mut trace, "live-trace.txt");
+    sb.call("stop", json!({"id":"reader"})).unwrap();
+    let mut end = String::new();
+    trace.read_to_string(&mut end).unwrap();
+    assert!(
+        end.contains(r#"data: {"end":true}"#) && end.ends_with("0\r\n\r\n"),
+        "{end}"
+    );
 }
 
 #[test]

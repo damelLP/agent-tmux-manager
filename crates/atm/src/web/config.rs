@@ -44,7 +44,7 @@ impl Config {
         Ok(Policy {
             local: Origin::new("http", "127.0.0.1", port),
             public,
-            login,
+            owner_login: login,
         })
     }
 }
@@ -106,12 +106,19 @@ impl Origin {
 pub(super) struct Policy {
     local: Origin,
     public: Option<Origin>,
-    login: Option<String>,
+    owner_login: Option<String>,
 }
 
 impl Policy {
     pub fn checks_login(&self) -> bool {
-        self.login.is_some()
+        self.owner_login.is_some()
+    }
+
+    /// A trace is for the owner's login, not merely any login allowed onto the site.
+    pub fn is_owner(&self, login: Option<&str>) -> bool {
+        self.owner_login
+            .as_deref()
+            .is_some_and(|owner| login == Some(owner))
     }
 
     pub fn is_public(&self, host: Option<&str>) -> bool {
@@ -127,9 +134,7 @@ impl Policy {
         post: bool,
         login: Option<&str>,
     ) -> bool {
-        self.login
-            .as_deref()
-            .is_none_or(|expected| login == Some(expected))
+        (self.owner_login.is_none() || self.is_owner(login))
             && host.is_some_and(|host| {
                 std::iter::once(&self.local)
                     .chain(self.public.iter())

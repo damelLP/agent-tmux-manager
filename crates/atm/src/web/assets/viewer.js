@@ -7,23 +7,27 @@ export function pictureViewer(viewer, { icon, close, turn }) {
   let scale = 1, x = 0, y = 0, from, many = false, tap = -Infinity, shown;
 
   function show(item, index, total) {
-    if (item?.key === shown) return;
-    shown = item?.key;
-    viewer.hidden = !item;
-    viewer.replaceChildren();
-    at.clear();
-    tap = -Infinity;
+    if (item?.key !== shown) {
+      shown = item?.key;
+      viewer.hidden = !item;
+      viewer.replaceChildren();
+      at.clear();
+      tap = -Infinity;
+      if (!item) return;
+      viewer.innerHTML = `<header><button type="button" class="icon" data-view="close" title="Close" aria-label="Close">${icon('x')}</button><p></p><span></span></header>
+        <button type="button" class="icon side prev" data-view="prev" title="Previous" aria-label="Previous">${icon('back')}</button>
+        <button type="button" class="icon side next" data-view="next" title="Next" aria-label="Next">${icon('fwd')}</button>
+        <div class="frame"><div class="pic"><img alt="" draggable="false"></div></div>`;
+      viewer.querySelector('header p').textContent = item.label;
+      const image = viewer.querySelector('img');
+      image.alt = item.label;
+      image.src = item.url;
+      place(1, 0, 0);
+    }
     if (!item) return;
-    viewer.innerHTML = `<header><button type="button" class="icon" data-view="close" title="Close" aria-label="Close">${icon('x')}</button><p></p><span></span></header>
-      <button type="button" class="icon side prev" data-view="prev" title="Previous" aria-label="Previous" ${index === 0 ? 'disabled' : ''}>${icon('back')}</button>
-      <button type="button" class="icon side next" data-view="next" title="Next" aria-label="Next" ${index + 1 === total ? 'disabled' : ''}>${icon('fwd')}</button>
-      <div class="frame"><div class="pic"><img alt="" draggable="false"></div></div>`;
-    viewer.querySelector('header p').textContent = item.label;
     viewer.querySelector('header span').textContent = `${index + 1} / ${total}`;
-    const image = viewer.querySelector('img');
-    image.alt = item.label;
-    image.src = item.url;
-    place(1, 0, 0);
+    viewer.querySelector('.prev').disabled = index === 0;
+    viewer.querySelector('.next').disabled = index + 1 === total;
   }
   function place(s, px, py, ease = false) {
     const f = frame(), pic = picture();

@@ -34,6 +34,9 @@
     </aside>
     <main class="pane talk" aria-label="Conversation">
       <header id="talk-head"></header>
+      <div class="seg" role="group" aria-label="Conversation view">
+        <button type="button" class="on" aria-pressed="true">Talk</button><button type="button" data-do="showdetails" aria-pressed="false">Details</button>
+      </div>
       <div class="scroll" id="msgs" aria-label="Messages"></div>
       <div class="status" id="status"></div>
       <div class="composer" id="composer">
@@ -47,6 +50,17 @@
       </div>
       <div class="hint">Enter sends · Shift+Enter new line · ? keys</div>
     </main>
+    <aside class="pane details" aria-label="Details">
+      <header><button type="button" class="icon back" data-do="talk" title="Conversation" aria-label="Conversation"></button><h1 id="details-agent"></h1></header>
+      <div class="seg" role="group" aria-label="Conversation view">
+        <button type="button" data-do="talk" aria-pressed="false">Talk</button><button type="button" class="on" aria-pressed="true">Details</button>
+      </div>
+      <div class="details-bar">
+        <div class="tabs" role="group" aria-label="Detail views"><button type="button" class="on" data-do="showdetails" aria-pressed="true">Pictures <span class="n" id="picture-count"></span></button></div>
+        <button type="button" class="icon widebtn" data-do="room" aria-label="Give the details more room" aria-pressed="false" title="Give the details more room">⇤</button>
+      </div>
+      <div class="scroll" id="gallery"></div>
+    </aside>
     <div id="sheet"></div>
   </div>
 </div>

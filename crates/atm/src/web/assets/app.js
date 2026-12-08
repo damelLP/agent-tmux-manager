@@ -2,7 +2,8 @@ import { pictureViewer } from './viewer.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
-const onePane = matchMedia('(width < 700px)'), touch = matchMedia('(pointer: coarse)');
+const onePane = matchMedia('(width < 700px)'), threePanes = matchMedia('(width >= 1100px)'), touch = matchMedia('(pointer: coarse)');
+const gallery = $('#gallery');
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clock = ms => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
@@ -14,8 +15,10 @@ const iconPaths = {
 const icon = (name, weight = 2.2, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
 $('[data-do="picture"]').innerHTML = icon('plus');
 $('[data-do="send"]').innerHTML = icon('send', 3);
+$('.details .back').innerHTML = icon('back');
 
 const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: onePane.matches ? 'agents' : 'talk', picked: null,
+  details: true, room: false,
   conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
 const PAGE = 50;
 const FIRST_STATUS_GRACE = 2000;
@@ -31,7 +34,8 @@ const messages = () => {
   return items.filter(m => !m.withdrawn && !replaced.has(m.id)).sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
 };
 const agent = (id = S.agent) => S.known.get(id);
-const inTalk = () => !!S.agent && (!onePane.matches || S.screen === 'talk');
+const inConversation = () => !!S.agent && (!onePane.matches || S.screen !== 'agents');
+const inTalk = () => inConversation() && (threePanes.matches || S.screen !== 'details');
 const liveAgent = () => S.agents.some(a => a.id === S.agent);
 const atEnd = () => msgs.scrollHeight - msgs.clientHeight - msgs.scrollTop < 8;
 const atTail = () => { msgs.scrollTop = msgs.scrollHeight; };
@@ -98,9 +102,11 @@ function startStatus() {
     $('#counts').textContent = `${snapshot.working} working${snapshot.blocked ? ` · ${snapshot.blocked} needs you` : ''}`;
     connected(true);
     if (!S.agent && S.agents.length) {
+      if (openOnLoad && S.known.has(openOnLoad.id)) {
+        const { id, screen } = openOnLoad; openOnLoad = null; return go(id, screen);
+      }
       S.agent = S.agents[0].id;
-      if (openOnLoad && S.known.has(openOnLoad)) { const id = openOnLoad; openOnLoad = null; return go(id); }
-      setBox();
+      setBox(); drawFocus(); updatePictures();
     }
     drawAgents(); drawTalkHead(); drawStatus();
     if (previous !== agent()?.untaken.join()) queueMessages();
@@ -108,7 +114,8 @@ function startStatus() {
   }, () => connected(false));
 }
 function watchConversation(force = false) {
-  const id = inTalk() && S.paired ? S.agent : null;
+  // Pictures use the same loaded history, even while Talk is off screen.
+  const id = inConversation() && S.paired ? S.agent : null;
   if (watchId === id && !force) return;
   watchId = id;
   unfollowHistory?.();
@@ -138,35 +145,46 @@ function connected(now) {
 // add a single extra step. A stale entry from another visit always resolves to the list.
 const visit = crypto.randomUUID?.() ?? String(Date.now());
 const entry = () => history.state?.visit === visit ? history.state : { d: 0 };
-const where = (d, id = null, pic = null) => ({ visit, d, id, pic });
-const agentHash = id => '#/' + encodeURIComponent(id);
-let openOnLoad = (() => { try { return decodeURIComponent(location.hash.slice(2)) || null; } catch (_) { return null; } })();
+const where = (d, id = null, screen = 'talk', pic = null) => ({ visit, d, id, screen, pic });
+const agentHash = (id, screen) => '#/' + encodeURIComponent(id) + (screen === 'details' ? '/details' : '');
+const paneOrder = ['agents', 'talk', 'details'];
+let openOnLoad = (() => {
+  try {
+    const [encoded, sub] = location.hash.slice(2).split('/');
+    return encoded ? { id: decodeURIComponent(encoded), screen: sub === 'details' ? 'details' : 'talk' } : null;
+  } catch (_) { return null; }
+})();
 history.replaceState(where(0), '', '#/');
-function go(id) {
-  const loc = agentHash(id), next = where(1, id);
+function go(id, screen = 'talk') {
+  const loc = agentHash(id, screen), next = where(1, id, screen);
   if (entry().d) history.replaceState(next, '', loc); else history.pushState(next, '', loc);
   route();
 }
 function route() {
   const st = entry();
-  const open = st.d > 0 && S.known.has(st.id);
-  const screen = open ? 'talk' : 'agents';
-  const change = screen !== S.screen;
+  const open = st.d > 0 && S.known.has(st.id), before = S.screen;
+  const screen = open ? st.screen : 'agents', change = screen !== before;
+  const different = open && S.agent !== st.id;
+  const place = different || (open && before === 'agents' && onePane.matches) ? { end: true } : lastScroll;
   if (change) {
     clearTimeout(route.timer);
-    app.dataset.move = open ? 'fwd' : 'back';
+    app.dataset.move = paneOrder.indexOf(screen) > paneOrder.indexOf(before) ? 'fwd' : 'back';
     route.timer = setTimeout(() => { delete app.dataset.move; }, 240);
   }
   if (!open && st.d === 0 && location.hash !== '#/') history.replaceState(where(0), '', '#/');
-  const different = open && S.agent !== st.id;
   if (different || change) resetSight();
-  if (different) { S.agent = st.id; S.picked = null; setBox(); }
+  if (different) { S.agent = st.id; S.picked = null; }
   S.screen = screen;
-  if (onePane.matches && change) { S.focus = screen; if (!open) box.blur(); }
+  if (change && (onePane.matches || screen === 'details' || before === 'details')) {
+    S.focus = screen === 'agents' && !onePane.matches ? 'talk' : screen;
+    if (screen === 'details' && threePanes.matches) S.details = true;
+  }
+  if (!inTalk()) box.blur();
   S.viewer = open && st.d === 2 ? st.pic : null;
   if (change || different) { S.menu = false; S.sheet = null; }
   drawFocus(); drawAgents(); drawTalkHead(); drawStatus(); drawSheet();
-  grow(); drawMessages(different || (open && change)); updateViewer();
+  if (different) setBox(); else grow();
+  drawMessages(place); updatePictures();
   watchConversation();
 }
 addEventListener('popstate', route);
@@ -178,8 +196,15 @@ function pickAgent(id) {
 }
 function drawFocus() {
   app.dataset.screen = S.screen;
-  $('.agents').classList.toggle('focused', S.focus === 'agents');
-  $('.talk').classList.toggle('focused', S.focus === 'talk');
+  app.classList.toggle('has-details', !!S.agent && S.details);
+  app.classList.toggle('more-room', S.room);
+  for (const pane of paneOrder) $(`.${pane}`).classList.toggle('focused', S.focus === pane);
+}
+function setDetails(show, focus = show ? 'details' : 'talk') {
+  const place = scrollPlace() ?? lastScroll;
+  S.details = show; S.focus = focus; S.menu = false;
+  drawFocus(); drawTalkHead();
+  grow(); restoreScroll(place); rememberScroll();
 }
 
 const workAge = since => {
@@ -200,12 +225,16 @@ function drawAgents() {
 function drawTalkHead() {
   $('#talk-head').innerHTML = `<button type="button" class="icon back" data-do="back" title="Agents" aria-label="Agents">${icon('back')}</button>
     <h1>${esc(S.agent || 'Conversation')}</h1><span class="sub">${esc(agent()?.summary)}</span>
-    ${S.agent ? `<button type="button" class="icon" data-do="menu" title="More" aria-label="More">${icon('more')}</button>` : ''}`;
+    ${S.agent ? `<button type="button" class="icon detailsbtn" data-do="details" title="Show or hide the details" aria-pressed="${S.details}">details</button>
+    <button type="button" class="icon" data-do="menu" title="More" aria-label="More">${icon('more')}</button>` : ''}`;
   $('.talk .menu')?.remove();
   if (S.menu) {
-    $('#talk-head').insertAdjacentHTML('afterend', `<div class="menu"><button type="button" class="danger" data-do="stop">Stop ${esc(S.agent)}…</button></div>`);
+    $('#talk-head').insertAdjacentHTML('afterend', `<div class="menu"><button type="button" class="details-toggle" data-do="details">${S.details ? 'Hide' : 'Show'} the details</button>
+      <button type="button" class="danger" data-do="stop">Stop ${esc(S.agent)}…</button></div>`);
   }
   $('#composer').hidden = !S.agent;
+  $('.talk .seg').hidden = !S.agent;
+  $('#details-agent').textContent = S.agent || '';
 }
 function drawStatus() {
   const lost = S.link === 'lost';
@@ -222,6 +251,9 @@ function drawStatus() {
 function attachments(m) {
   return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
     url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
+}
+function thumbnail(p) {
+  return `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`;
 }
 // Keep the first visible message and its position relative to the viewport, not a pixel
 // scrollTop alone: resizing can rewrap any number of messages above it.
@@ -244,8 +276,7 @@ function restoreScroll(place) {
   msgs.scrollTop += rect.top - msgs.getBoundingClientRect().top - offset;
 }
 function rememberScroll() { lastScroll = scrollPlace() ?? lastScroll; }
-function drawMessages(toEnd = false) {
-  const place = toEnd ? { end: true } : scrollPlace();
+function drawMessages(place = scrollPlace()) {
   const c = convo(), all = messages();
   let lastDay;
   // Keep thumbnails already fetched by this viewport. The template is inert until it is inserted,
@@ -258,7 +289,7 @@ function drawMessages(toEnd = false) {
     lastDay = date;
     const mine = m.from === S.me, picked = m.id === S.picked;
     const unseen = mine && agent()?.untaken.includes(m.id);
-    const pictures = attachments(m).map(p => `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`).join('');
+    const pictures = attachments(m).map(thumbnail).join('');
     // m.html comes only from the server's Markdown renderer. Escape every other daemon-supplied value.
     return `${dayline}<div class="msg ${mine ? 'mine' : ''} ${picked ? 'picked' : ''}" data-msg="${esc(m.id)}">
       ${m.reply_to ? `<div class="quote">↳ ${quote ? `${esc(quote.from)}: ${esc(quote.preview)}` : `reply to ${esc(m.reply_to)}`}</div>` : ''}
@@ -276,7 +307,7 @@ function drawMessages(toEnd = false) {
 }
 function queueMessages() {
   if (queueMessages.pending) return;
-  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updateViewer(); });
+  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updatePictures(); });
 }
 function reveal(picked = byMsg(S.picked)) {
   if (!picked) return;
@@ -364,26 +395,42 @@ async function send() {
     await request('/api/send', { ...(reply ? { reply_to: reply } : { to: id }), body: text.trim(), pictures: encoded });
     if (c.text === text && c.pictures === pictures && c.reply === reply) {
       c.text = ''; c.pictures = []; c.reply = null;
-      if (S.agent === id) { S.picked = null; setBox(); drawMessages(true); }
+      if (S.agent === id) { S.picked = null; setBox(); drawMessages({ end: true }); }
     }
   } catch (error) { toast(error.message); }
   finally { c.sending = false; drawStatus(); }
 }
 
 function allPictures() { return messages().flatMap(attachments); }
-function updateViewer() {
-  const pics = allPictures(), i = pics.findIndex(p => p.key === S.viewer);
+let galleryKeys, galleryAgent;
+function updatePictures() {
+  const pics = allPictures(), keys = pics.map(p => p.key).join(' ');
+  if (keys !== galleryKeys || S.agent !== galleryAgent) {
+    const top = S.agent === galleryAgent ? gallery.scrollTop : 0;
+    galleryKeys = keys; galleryAgent = S.agent;
+    $('#picture-count').textContent = pics.length || '';
+    const existing = new Map([...gallery.querySelectorAll('[data-pic]')].map(el => [el.dataset.pic, el]));
+    const layout = document.createElement('template');
+    layout.innerHTML = pics.length ? `<div class="pics">${pics.map(thumbnail).join('')}</div>` : '<p class="empty">No pictures in the loaded messages.</p>';
+    for (const el of layout.content.querySelectorAll('[data-pic]')) {
+      const previous = existing.get(el.dataset.pic);
+      if (previous) el.replaceWith(previous);
+    }
+    gallery.replaceChildren(layout.content); gallery.scrollTop = top;
+  }
+  const i = pics.findIndex(p => p.key === S.viewer);
   viewer.show(pics[i], i, pics.length);
 }
 function openPicture(key) {
-  if (!entry().d) history.pushState(where(1, S.agent), '', agentHash(S.agent));
-  resetSight(); history.pushState(where(2, S.agent, key), '', agentHash(S.agent)); route();
+  const screen = entry().d ? S.screen : 'talk', loc = agentHash(S.agent, screen);
+  if (!entry().d) history.pushState(where(1, S.agent, screen), '', loc);
+  resetSight(); history.pushState(where(2, S.agent, screen, key), '', loc); route();
 }
-function closePicture() { if (S.viewer) { S.viewer = null; updateViewer(); history.back(); } }
+function closePicture() { if (S.viewer) { S.viewer = null; viewer.show(); history.back(); } }
 function turnPicture(by) {
   const pics = allPictures(), i = pics.findIndex(p => p.key === S.viewer), next = pics[i + by];
   if (!next) return false;
-  history.replaceState(where(2, S.agent, next.key), '', agentHash(S.agent)); route();
+  history.replaceState(where(2, S.agent, S.screen, next.key), '', agentHash(S.agent, S.screen)); route();
   return true;
 }
 const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: turnPicture });
@@ -393,9 +440,11 @@ function drawSheet() {
   $('#sheet').innerHTML = stop ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Stop ${esc(stop)}?</h2>
     <p>The agent stops now. Its conversation stays.</p><div class="btns"><button type="button" data-do="close">Cancel</button><button type="button" class="danger" data-do="stopped">Stop</button></div></section></div>`
     : S.sheet?.kind === 'help' ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Keys</h2><dl>
-      <dt>h l</dt><dd>move between agents and conversation</dd><dt>j k</dt><dd>next and previous agent or message</dd>
+      <dt>h l</dt><dd>move between agents, conversation and details</dd><dt>j k</dt><dd>next and previous agent or message</dd>
       <dt>i Enter</dt><dd>write; Enter sends from the desktop box</dd><dt>Esc</dt><dd>leave the box, let go of a message, close this</dd>
-      <dt>r y</dt><dd>reply to or copy the picked message</dd><dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
+      <dt>r y</dt><dd>reply to or copy the picked message</dd>
+      <dt>3</dt><dd>open Pictures</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
+      <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
 }
 function pick(id) { S.focus = 'talk'; S.picked = id; S.menu = false; drawFocus(); drawTalkHead(); drawMessages(); reveal(); }
@@ -403,14 +452,39 @@ function step(by) {
   if (S.focus === 'agents') {
     const i = S.agents.findIndex(a => a.id === S.agent), next = S.agents[Math.max(0, Math.min(S.agents.length - 1, i + by))];
     if (next) { go(next.id); rows.querySelector('.agent.on')?.scrollIntoView({ block: 'nearest' }); }
-  } else {
+  } else if (S.focus === 'talk' && inTalk()) {
     const all = messages().filter(m => !m.notice), i = all.findIndex(m => m.id === S.picked);
     const next = all[i < 0 ? all.length - 1 : Math.max(0, Math.min(all.length - 1, i + by))];
     if (next) pick(next.id);
   }
 }
+function movePane(by) {
+  const panes = threePanes.matches && !S.details ? paneOrder.slice(0, 2) : paneOrder;
+  const next = panes[panes.indexOf(S.focus) + by];
+  if (!next || (next !== 'agents' && !S.agent)) return;
+  if (next === 'agents' && onePane.matches) return actions.back();
+  if (next === 'talk' && !inTalk()) return go(S.agent);
+  if (next === 'details' && !threePanes.matches) return go(S.agent, 'details');
+  S.focus = next; drawFocus();
+}
 const actions = {
   back() { if (entry().d) history.back(); },
+  talk() { if (S.agent) go(S.agent); },
+  showdetails() {
+    if (!S.agent) return;
+    if (threePanes.matches) setDetails(true); else go(S.agent, 'details');
+  },
+  details() {
+    if (!threePanes.matches) return actions.showdetails();
+    if (S.agent) setDetails(!S.details, S.focus === 'details' ? 'talk' : S.focus);
+  },
+  room() {
+    if (!S.agent || !threePanes.matches) return;
+    S.room = !S.room; setDetails(true);
+    const button = $('.widebtn'), label = S.room ? 'Give the conversation its room back' : 'Give the details more room';
+    button.textContent = S.room ? '⇥' : '⇤'; button.title = label;
+    button.setAttribute('aria-label', label); button.setAttribute('aria-pressed', S.room);
+  },
   help() { resetSight(); S.sheet = { kind: 'help' }; drawSheet(); },
   close() { S.sheet = null; drawSheet(); },
   menu() { S.menu = !S.menu; drawTalkHead(); },
@@ -447,12 +521,15 @@ app.addEventListener('click', e => {
   const a = e.target.closest('[data-agent]');
   if (a) return pickAgent(a.dataset.agent);
   const pic = e.target.closest('[data-pic]');
-  if (pic) return openPicture(pic.dataset.pic);
+  if (pic) {
+    if (pic.closest('.details')) S.focus = 'details';
+    return openPicture(pic.dataset.pic);
+  }
   if (e.target.closest('a')) return;
   const m = e.target.closest('[data-msg]');
   if (m && !String(getSelection()) && !convo()?.messages.get(m.dataset.msg)?.notice) return pick(S.picked === m.dataset.msg ? null : m.dataset.msg);
   const pane = e.target.closest('.pane');
-  if (pane && e.target !== box) { S.focus = pane.classList.contains('agents') ? 'agents' : 'talk'; S.menu = false; drawFocus(); drawTalkHead(); }
+  if (pane && e.target !== box) { S.focus = paneOrder.find(name => pane.classList.contains(name)); S.menu = false; drawFocus(); drawTalkHead(); }
 });
 app.addEventListener('mousedown', e => {
   if (e.target.closest('.composer button') || (touch.matches && document.activeElement === box && e.target.closest('.msg') && !e.target.closest('a'))) e.preventDefault();
@@ -467,48 +544,46 @@ addEventListener('keydown', e => {
   if (k === 'Escape') {
     if (S.sheet || S.menu) { S.sheet = null; S.menu = false; drawSheet(); drawTalkHead(); }
     else if (typing) box.blur();
-    else if (S.picked || convo()?.reply) { pick(null); actions.noreply(); }
+    else if (inTalk() && (S.picked || convo()?.reply)) { pick(null); actions.noreply(); }
     return;
   }
   if (typing) { if (k === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); } return; }
   if (e.ctrlKey || e.metaKey || e.altKey || S.sheet) return;
   if (k === 'j' || k === 'k') step(k === 'j' ? 1 : -1);
-  else if (k === 'h' || k === 'l') {
-    if (onePane.matches) {
-      if (k === 'h' && inTalk()) actions.back();
-      if (k === 'l' && S.agent && !inTalk()) go(S.agent);
-    } else { S.focus = k === 'h' ? 'agents' : 'talk'; drawFocus(); }
-  }
+  else if (k === 'h' || k === 'l') movePane(k === 'l' ? 1 : -1);
   else if ((k === 'i' || k === 'Enter') && S.agent && (k === 'i' || e.target.tagName !== 'BUTTON')) {
     e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
-  } else if (k === 'r') actions.reply();
-  else if (k === 'y') actions.copy();
+  } else if (k === 'r' && inTalk()) actions.reply();
+  else if (k === 'y' && inTalk()) actions.copy();
+  else if (k === '3') actions.showdetails();
+  else if (k === 't') actions.details();
+  else if (k === 'w') actions.room();
   else if (k === '?') actions.help();
 });
 const viewport = window.visualViewport;
-let lastViewport = { folded: onePane.matches };
+let lastViewport = { folded: onePane.matches, wide: threePanes.matches };
 function resizeViewport(revealOpening) {
   if (document.hidden) return;
   // Fit the shell to what is visible, regardless of why it changed. At pinch zoom,
   // let the browser pan over the layout instead of reflowing it under the gesture.
   const height = viewport?.scale === 1 ? viewport.height : 0;
   const top = height > 0 ? viewport.offsetTop : 0;
-  const width = innerWidth, layoutHeight = innerHeight, folded = onePane.matches;
+  const width = innerWidth, layoutHeight = innerHeight, folded = onePane.matches, wide = threePanes.matches;
   const overlay = height > 0 && touch.matches && layoutHeight - height > 80;
   const before = lastViewport;
   if (height === before.height && top === before.top && width === before.width &&
-      layoutHeight === before.layoutHeight && folded === before.folded && overlay === before.overlay) return;
-  lastViewport = { height, top, width, layoutHeight, folded, overlay };
+      layoutHeight === before.layoutHeight && folded === before.folded && wide === before.wide && overlay === before.overlay) return;
+  lastViewport = { height, top, width, layoutHeight, folded, wide, overlay };
   const place = lastScroll;
   if (height !== before.height) document.body.style.setProperty('--visible-height', height ? `${height}px` : '');
   if (top !== before.top) document.body.style.setProperty('--visible-top', top ? `${top}px` : '');
-  if (folded !== before.folded) {
-    if (folded) {
-      S.focus = S.screen;
-      if (S.screen !== 'talk') box.blur();
-      drawFocus();
-    }
-    resetSight(); watchConversation();
+  if (folded !== before.folded || wide !== before.wide) {
+    if (wide && S.screen === 'details') S.details = true;
+    if (folded) S.focus = S.screen;
+    else if (!wide && S.screen === 'details') S.focus = 'details';
+    else if (S.focus === 'details' && !(wide && S.details)) S.focus = 'talk';
+    if (!inTalk()) box.blur();
+    drawFocus(); resetSight(); watchConversation();
   }
   grow();
   // A likely keyboard opening can reveal the conversation tail or picked message.
@@ -590,7 +665,7 @@ function showPairing(message = '') {
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
   unfollowStatus?.(); unfollowStatus = null; watchConversation();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
-  S.viewer = null; updateViewer();
+  S.viewer = null; viewer.show();
 }
 async function session() {
   const response = await fetch('/api/session', { cache: 'no-store' });

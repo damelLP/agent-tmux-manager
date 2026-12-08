@@ -1,4 +1,4 @@
-/* The agents, conversation and picture viewer from the approved web mock. */
+/* The agents, conversation, details and picture viewer from the approved web mock. */
 :root {
   --bg: #0f1115; --panel: #151821; --raise: #1c202b; --line: #272c38;
   --text: #e6e8ee; --dim: #8b93a3; --green: #7ec77e; --yellow: #e5c07b; --red: #e06c75; --blue: #7aa2f7;
@@ -33,7 +33,7 @@ html, body { overscroll-behavior: none; }
 html { touch-action: manipulation; } /* no zoom from a double tap; a pinch still works */
 button, .pane > header, .group, .status { -webkit-user-select: none; user-select: none; }
 .agent:active, .menu button:active { background: var(--raise); }
-.icon:active, .acts button:active, .pic:active { opacity: 0.6; }
+.icon:active, .acts button:active, .pic:active, .seg button:active, .tabs button:active { opacity: 0.6; }
 a { color: var(--blue); text-decoration: none; }
 @media (hover: hover) { a:hover { text-decoration: underline; } }
 code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
@@ -136,6 +136,26 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 @media (hover: hover) { .composer .send:hover { background: var(--green); color: var(--bg); filter: brightness(1.1); } }
 .hint { color: var(--dim); font-size: 0.8em; padding: 0 14px 8px; }
 
+/* Details: a third column, or in place of the conversation. */
+.details { display: none; background: var(--panel); border-right: 0; }
+.details > header { display: none; }
+.talk > header h1, .details > header h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.details-bar { flex: none; display: flex; align-items: center; min-height: 48px; padding: 0 8px 0 6px; gap: 2px; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; flex: 1; align-self: stretch; gap: 2px; min-width: 0; overflow-x: auto; }
+.tabs button { padding: 0 12px; color: var(--dim); min-height: 44px; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--green); }
+.tabs .n { color: var(--dim); font-size: 0.8em; margin-left: 2px; }
+.detailsbtn, .widebtn, .menu .details-toggle, .seg { display: none; }
+.seg { flex: none; gap: 6px; padding: 6px 14px; border-bottom: 1px solid var(--line); }
+.seg button { flex: 1; min-height: 36px; border-radius: calc(var(--radius) * 0.6); color: var(--dim); }
+.seg button.on { background: var(--pick); color: var(--text); }
+@media (hover: hover) { .seg button:hover { color: var(--text); } }
+.details .scroll { padding: 10px 14px 14px; }
+.details .pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 130px), 1fr)); gap: 8px; }
+.details .pic { min-width: 0; min-height: 44px; border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow: hidden; background: var(--bg); aspect-ratio: 3 / 2; }
+.details .pic img { width: 100%; height: 100%; display: block; object-fit: cover; }
+@media (hover: hover) { .details .pic:hover { border-color: var(--dim); } }
+
 /* Over everything */
 .veil { position: absolute; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 10; padding: 16px; }
 .sheet { background: var(--panel); border: 1px solid var(--line); border-radius: calc(var(--radius) + 4px); padding: 18px; width: min(440px, 100%); max-height: calc(var(--shell-height) * .86); overflow: auto; }
@@ -200,6 +220,19 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .pair-row input, .pair-row button { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); min-height: 44px; }
 .pair-row button { background: var(--green); color: var(--bg); }
 
+@media (width >= 1100px) {
+  .app.has-details { grid-template-columns: 270px minmax(0, 1fr) minmax(0, 1.15fr); }
+  .app.has-details.more-room { grid-template-columns: 270px minmax(0, 0.62fr) minmax(0, 1.6fr); }
+  .app.has-details .details { display: flex; }
+  .details.focused .details-bar { box-shadow: inset 0 -2px 0 var(--green); }
+  .detailsbtn, .widebtn { display: inline-grid; }
+  .menu .details-toggle { display: block; }
+}
+@media (width < 1100px) {
+  .app[data-screen="details"] .talk { display: none; }
+  .app[data-screen="details"] .details, .details > header, .seg { display: flex; }
+  .talk, .details { border-right: 0; }
+}
 @media (width < 700px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   .pane { display: none; border-right: 0; }
@@ -217,7 +250,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
   .group { padding: 16px 16px 4px; }
   .icon { min-width: 44px; height: 44px; }
   .composer .icon { width: 44px; height: 44px; }
-  .acts button, .sheet .btns button, .menu button { min-height: 44px; }
+  .acts button, .sheet .btns button, .menu button, .seg button { min-height: 44px; }
   .acts button { padding: 8px 16px; }
   .hint, .acts kbd, .keysbtn { display: none; }
 }

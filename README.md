@@ -114,6 +114,12 @@ more later. Remove any picture from its chip before sending. A message can have 
 10 MB each and 20 MB together. If the daemon disconnects, the page keeps the draft and pictures; press Send
 again yourself when it reconnects.
 
+**Pictures** in Details collects the pictures from the messages you have loaded. Scroll back in Talk to
+load older messages and their pictures. Open any thumbnail to swipe or step through the pictures. Use
+**Talk / Details** on a narrow screen; a wide window has a third column with a button to give Details more
+room. On a keyboard, `3` opens Pictures, `t` shows or hides Details on a wide screen (opens it on a narrow
+screen), and `w` changes how much room it has on a wide screen.
+
 To try it without your real agents, run `scripts/web-demo.sh` in a checkout with `ATM_WEB_DEMO_PUBLIC_URL`
 set to your Serve HTTPS origin and `ATM_WEB_DEMO_LOGIN` to your exact Tailscale login. Point Serve at the
 printed loopback backend, then open the HTTPS address and enter the code. Set `ATM_WEB_DEMO_PORT` if you need

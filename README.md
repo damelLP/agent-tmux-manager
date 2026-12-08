@@ -2,7 +2,10 @@
 
 atm starts and stops coding agents through its daemon, `atmd`, and lets you message them. `atm chat` is the
 terminal client: in tmux, one window with the running agents, the selected agent's profile, your conversation,
-and its trace. The agents list groups seats by lead, and a managing seat that reports to another agent heads
+and its trace. A red number counts unseen messages from that agent and clears after two seconds at the end of
+its conversation; the red `new` line marks where those messages began.
+
+The agents list groups seats by lead, and a managing seat that reports to another agent heads
 its own section even when nobody reports to it.
 A managing agent can start only seats below it unless it sits in a seat with no lead, and throwaways it starts
 are listed under it.

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use atm_core::harness::{snapshot, AckMode, Commands, Dialect, Event, QueueTrack, WritePolicy};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// The long-lived headless command line: program first, `extra` last.
 pub fn argv(model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Vec<String> {
@@ -42,6 +42,88 @@ pub fn seat_args(skills_workspace: Option<&Path>) -> Vec<String> {
         Some(dir) => vec!["--add-dir".to_owned(), dir.to_string_lossy().into_owned()],
         None => Vec::new(),
     }
+}
+
+/// Add ATM's existing paths to agy's own tool sandbox. A seat's MCP permissions join the
+/// caller's settings, since agy takes only one `--settings` flag.
+pub fn launch_args(
+    atm_dir: Option<&Path>,
+    socket_dir: &Path,
+    seat: &[String],
+    allow: &[String],
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    let mut own = Vec::new();
+    for folder in atm_dir.into_iter().chain([socket_dir]) {
+        own.extend([
+            "--add-dir".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        ]);
+    }
+    own.extend_from_slice(seat);
+    if allow.is_empty() {
+        own.extend_from_slice(args);
+        return Ok(own);
+    }
+    let (settings, rest) = take_settings(args)?;
+    own.extend([
+        "--settings".to_owned(),
+        with_allowed(settings, allow)?.to_string(),
+    ]);
+    own.extend(rest);
+    Ok(own)
+}
+
+/// Split one `--settings <json>` or `--settings=<json>` out of `args`; `{}` if there is none.
+fn take_settings(args: &[String]) -> Result<(Value, Vec<String>), String> {
+    let mut settings = None;
+    let mut rest = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let given = match word.strip_prefix("--settings") {
+            Some("") => Some(
+                words
+                    .next()
+                    .map(String::as_str)
+                    .ok_or_else(|| "--settings needs a value".to_owned())?,
+            ),
+            Some(value) => value.strip_prefix('='),
+            None => None,
+        };
+        let Some(given) = given else {
+            rest.push(word.clone());
+            continue;
+        };
+        if settings.is_some() {
+            return Err("agy takes one --settings".to_owned());
+        }
+        let parsed = serde_json::from_str(given).map_err(|error| format!("--settings: {error}"))?;
+        settings = Some(parsed);
+    }
+    Ok((settings.unwrap_or_else(|| Value::Object(Map::new())), rest))
+}
+
+/// Append seat entries once, after the caller's own `permissions.allow` entries.
+fn with_allowed(mut settings: Value, allow: &[String]) -> Result<Value, String> {
+    let not = |what: &str| format!("--settings: {what}");
+    let list = settings
+        .as_object_mut()
+        .ok_or_else(|| not("not a JSON object"))?
+        .entry("permissions")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| not("permissions is not an object"))?
+        .entry("allow")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| not("permissions.allow is not a list"))?;
+    for entry in allow {
+        let entry = Value::String(entry.clone());
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+    Ok(settings)
 }
 
 /// What agy's stream-json lines mean to atmd.

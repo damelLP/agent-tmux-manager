@@ -282,6 +282,12 @@ fn none_preserves_owner_environment_seat_identity_and_restart() {
     success(&sb, &["stop", "reviewer"]);
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
-    assert_eq!(daemon.stderr().matches(UNBOXED).count(), 1);
+    let log = daemon.stderr();
+    assert_eq!(log.matches(UNBOXED).count(), 1);
+    assert_eq!(
+        log.matches("seat skill/MCP injection skipped (sandbox = none)")
+            .count(),
+        2
+    );
     assert!(sb.logged("boxed").is_empty());
 }

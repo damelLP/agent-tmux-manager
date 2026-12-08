@@ -2,6 +2,7 @@
 
 use crate::seat_runtime::SeatLaunch;
 use atm_core::harness::{Dialect, Harness};
+use std::path::Path;
 
 /// The long-lived headless command line: program first, `extra` last.
 pub fn argv(
@@ -15,6 +16,23 @@ pub fn argv(
         Harness::Pi => atm_pi_adapter::argv(model, effort, extra),
         Harness::Codex => atm_codex_adapter::argv(model, effort, extra),
         Harness::Agy => atm_agy_adapter::argv(model, effort, extra),
+    }
+}
+
+/// Combine seat flags and caller arguments with any adapter setup needed to reach ATM.
+pub fn launch_args(
+    harness: Harness,
+    atm_exe: &Path,
+    socket_dir: &Path,
+    seat: &[String],
+    allow: &[String],
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    match harness {
+        Harness::Agy => {
+            atm_agy_adapter::launch_args(atm_exe.parent(), socket_dir, seat, allow, args)
+        }
+        Harness::Claude | Harness::Pi | Harness::Codex => Ok([seat, args].concat()),
     }
 }
 

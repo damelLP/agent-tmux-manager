@@ -528,6 +528,31 @@ impl World {
                 agent.lead = Some(lead.into());
             }
         }
+
+        // reporter: a conversation longer than a history page, with 40 unread batch reports at the end.
+        self.add(
+            "reporter",
+            "pi",
+            Some("openai-codex/gpt-5.6-luna"),
+            "Reports batch check results",
+            None,
+            true,
+        );
+        let reporter = Address::Agent("reporter".into());
+        let to = me.to_string();
+        for batch in 1..=210 {
+            let id = self.store(
+                &reporter,
+                &to,
+                &format!("Batch {batch}: all checks passed."),
+                None,
+                false,
+                ago((211 - batch) * min),
+            );
+            if batch == 170 {
+                self.mark_seen("reporter", &id);
+            }
+        }
         self.version = 1;
     }
 
@@ -1548,7 +1573,8 @@ mod tests {
                 "builder-i12",
                 "pi-1",
                 "core",
-                "ux"
+                "ux",
+                "reporter"
             ]
         );
         // Two teams for the agents pane's sections; chief and pi-1 report to nobody.
@@ -1565,6 +1591,16 @@ mod tests {
         assert_eq!(agent(&s, "designer3").blocked.len(), 1);
         assert!(matches!(agent(&s, "reviewer").work, Work::Working { .. }));
         assert!(!agent(&s, "builder-i12").interrupt);
+    }
+
+    #[test]
+    fn reporter_has_a_page_of_history_and_forty_unseen_reports() {
+        let mut w = world();
+        let history = w.history(&["reporter".parse().unwrap()]);
+        assert_eq!(history.len(), 210);
+        assert_eq!(agent(&w.status(), "reporter").unseen, 40);
+        let newest = history.last().unwrap().id.to_string();
+        assert_eq!(w.seen("reporter", &newest).unwrap(), 0);
     }
 
     #[test]

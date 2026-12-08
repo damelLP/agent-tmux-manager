@@ -297,7 +297,7 @@ msgs.addEventListener('scroll', () => {
 function grow() {
   if (!box.offsetParent) return;
   const pinned = atEnd();
-  box.style.height = 'auto'; box.style.height = `${Math.min(box.scrollHeight, innerHeight * 0.4)}px`;
+  box.style.height = 'auto'; box.style.height = `${box.scrollHeight}px`;
   if (pinned) atTail();
   rememberScroll();
 }
@@ -485,31 +485,68 @@ addEventListener('keydown', e => {
   else if (k === 'y') actions.copy();
   else if (k === '?') actions.help();
 });
-let wasOnePane = onePane.matches, keyboardOverlay = false;
-addEventListener('resize', () => {
+const viewport = window.visualViewport;
+let lastViewport = { folded: onePane.matches };
+function resizeViewport(revealOpening) {
+  if (document.hidden) return;
+  // Fit the shell to what is visible, regardless of why it changed. At pinch zoom,
+  // let the browser pan over the layout instead of reflowing it under the gesture.
+  const height = viewport?.scale === 1 ? viewport.height : 0;
+  const top = height > 0 ? viewport.offsetTop : 0;
+  const width = innerWidth, layoutHeight = innerHeight, folded = onePane.matches;
+  const overlay = height > 0 && touch.matches && layoutHeight - height > 80;
+  const before = lastViewport;
+  if (height === before.height && top === before.top && width === before.width &&
+      layoutHeight === before.layoutHeight && folded === before.folded && overlay === before.overlay) return;
+  lastViewport = { height, top, width, layoutHeight, folded, overlay };
   const place = lastScroll;
-  if (onePane.matches !== wasOnePane) {
-    wasOnePane = onePane.matches;
-    if (wasOnePane) {
+  if (height !== before.height) document.body.style.setProperty('--visible-height', height ? `${height}px` : '');
+  if (top !== before.top) document.body.style.setProperty('--visible-top', top ? `${top}px` : '');
+  if (folded !== before.folded) {
+    if (folded) {
       S.focus = S.screen;
       if (S.screen !== 'talk') box.blur();
       drawFocus();
     }
     resetSight(); watchConversation();
   }
-  grow(); restoreScroll(place); rememberScroll();
-});
-window.visualViewport?.addEventListener('resize', () => {
-  if (visualViewport.scale !== 1) return;
-  const place = lastScroll;
-  const overlay = touch.matches && innerHeight - visualViewport.height > 80;
-  document.body.style.height = overlay ? visualViewport.height + 'px' : '';
-  if (overlay) scrollTo(0, 0);
-  if (overlay && !keyboardOverlay && document.activeElement === box) { if (S.picked) reveal(); else atTail(); }
-  else restoreScroll(place);
-  keyboardOverlay = overlay;
+  grow();
+  // A likely keyboard opening can reveal the conversation tail or picked message.
+  // It is a scroll decision only; it never decides how much screen we can use.
+  if (revealOpening && overlay && !before.overlay && document.activeElement === box) {
+    if (S.picked) reveal(); else atTail();
+  } else restoreScroll(place);
   rememberScroll();
-});
+}
+let viewportFrame = null, revealOnResize = false, resumeTimer;
+function queueViewport(event) {
+  if (document.hidden) return;
+  // Window and visual viewport events can describe the same change. Fit the
+  // latest geometry once per frame, keeping any request to reveal on resize.
+  revealOnResize ||= event?.type === 'resize';
+  if (viewportFrame !== null) return;
+  viewportFrame = requestAnimationFrame(() => {
+    viewportFrame = null;
+    const revealOpening = revealOnResize;
+    revealOnResize = false;
+    resizeViewport(revealOpening);
+  });
+}
+function resumeViewport() {
+  if (document.hidden) return;
+  queueViewport();
+  // Mobile viewport metrics can settle after foregrounding without another resize.
+  clearTimeout(resumeTimer);
+  resumeTimer = setTimeout(queueViewport, 250);
+}
+addEventListener('resize', queueViewport);
+viewport?.addEventListener('resize', queueViewport);
+viewport?.addEventListener('scroll', queueViewport);
+// A press can recover a quiet viewport change even after the resume retry.
+addEventListener('pointerdown', queueViewport, { capture: true, passive: true });
+addEventListener('pageshow', resumeViewport);
+addEventListener('focus', resumeViewport);
+queueViewport();
 
 // Mark only the unseen suffix that was actually on screen. Being scrolled to the end alone is
 // not enough when some unseen messages are still above the viewport or before the loaded page.
@@ -541,7 +578,10 @@ function seen() {
   request('/api/seen', { with: S.agent, up_to: newest }).catch(() => { c.seen = null; c.endSince = null; });
 }
 setInterval(seen, 250);
-document.addEventListener('visibilitychange', () => { if (document.hidden) resetSight(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { revealOnResize = false; resetSight(); }
+  else resumeViewport();
+});
 setInterval(() => { if (S.paired && !document.hidden) drawStatus(); }, 1000);
 
 function showPairing(message = '') {

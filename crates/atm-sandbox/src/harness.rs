@@ -1,6 +1,6 @@
 //! Per-harness `auth_dir` setup, `.claude.json` seed and read-only hook/settings locks (Task s3).
 
-use crate::paths::check_login_dir;
+use crate::paths::{check_login_dir, overlaps};
 use crate::{HarnessKind, SandboxError};
 use atm_core::paths::expand_tilde;
 use serde_json::{json, Map, Value};
@@ -59,6 +59,11 @@ pub(crate) fn prepare_harness(
         Some(dir) => dir.clone(),
         None => default_auth_dir(kind, host_home)?,
     };
+    // The default login does not pass through check_login_dir. Refuse a conflicting
+    // directory before creating placeholders in it or binding it over the state mask.
+    if overlaps(&auth_dir, state_root) {
+        return Err(SandboxError::AgentState("overlaps a harness mount"));
+    }
     let mut m = HarnessMounts {
         active_login: auth_dir.clone(),
         custom_auth_dir,

@@ -21,7 +21,7 @@ use atmd::registry::Registry;
 use serde_json::{json, Value};
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{symlink, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -36,6 +36,7 @@ enum StateLocation {
     Temp,
     Default,
     External,
+    ExternalAlias,
 }
 
 struct Desk {
@@ -66,15 +67,14 @@ impl Desk {
             StateLocation::External => {
                 (tempfile::tempdir_in(temp), Some(tempfile::tempdir_in(temp)))
             }
+            StateLocation::ExternalAlias => (
+                tempfile::tempdir_in("/tmp"),
+                Some(tempfile::tempdir_in(temp)),
+            ),
         };
         let fixture = fixture.unwrap();
         let state_override = state_override.transpose().unwrap();
         let home = fixture.path().join("home");
-        let paths = Paths::resolve(
-            state_override.as_ref().map(|dir| dir.path().into()),
-            Some(home.clone().into()),
-            None,
-        );
         let work = fixture.path().join("work");
         let bin = home.join("bin");
         for dir in [
@@ -88,6 +88,20 @@ impl Desk {
         for name in ["claude", "pi"] {
             fs::copy(BIN, bin.join(name)).unwrap();
         }
+        let override_path = state_override.as_ref().map(|dir| {
+            if matches!(location, StateLocation::ExternalAlias) {
+                let alias = home.join("state-alias");
+                symlink(dir.path(), &alias).unwrap();
+                alias
+            } else {
+                dir.path().to_path_buf()
+            }
+        });
+        let paths = Paths::resolve(
+            override_path.map(PathBuf::into_os_string),
+            Some(home.clone().into()),
+            None,
+        );
         let mut desk = Self {
             daemon: None,
             fixture,
@@ -228,12 +242,23 @@ fn boxed_agent_hides_external_state() {
 }
 
 #[test]
+fn boxed_agent_hides_external_state_named_by_an_alias() {
+    boxed_agent_state_visibility(StateLocation::ExternalAlias);
+}
+
+#[test]
 fn boxed_agent_hides_default_state() {
     boxed_agent_state_visibility(StateLocation::Default);
 }
 
 fn boxed_agent_state_visibility(location: StateLocation) {
     let d = Desk::with_state(location);
+    let state = fs::canonicalize(&d.paths.root).unwrap();
+    // Re-exporting an ancestor via a tool tree or state itself via a cargo cache must not
+    // make the covered files visible at a second path in the box.
+    symlink(state.parent().unwrap(), d.home.join(".rustup")).unwrap();
+    fs::create_dir(d.home.join(".cargo")).unwrap();
+    symlink(&state, d.home.join(".cargo/git")).unwrap();
     for name in ["reader", "other"] {
         d.atm(&["seat", "new", name, "--dir", "."]);
         let notes = d.paths.seat_notes(&name.parse().unwrap());
@@ -260,9 +285,12 @@ fn boxed_agent_state_visibility(location: StateLocation) {
 atm me > .me
 grep -q '^reader  running$' .me
 notes="$ATM_CORE_HOME/seats/reader/notes"
+grep -Fxq "notes: $notes" .me
 test "$(cat "$notes/fixture")" = reader
 printf 'from box' > "$notes/written"
 test "$(wc -c < '{}/{id}-1.png')" = 8
+test ! -e "$RUSTUP_HOME/{state_name}/messages/log.jsonl"
+test ! -e "$CARGO_HOME/git/messages/log.jsonl"
 private=yes
 for path in messages/log.jsonl seats/other/notes/fixture; do
     if test -e "$ATM_CORE_HOME/$path"; then
@@ -274,6 +302,7 @@ test "$private" = yes
 "#,
             atm_sandbox::BOX_IMAGES,
             id = sent.id,
+            state_name = state.file_name().unwrap().to_str().unwrap(),
         ),
         "state is private",
     );

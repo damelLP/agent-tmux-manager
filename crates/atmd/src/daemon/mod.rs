@@ -135,7 +135,7 @@ pub enum DaemonError {
 }
 
 pub fn run(
-    paths: Paths,
+    mut paths: Paths,
     bwrap_exe: PathBuf,
     host_home: PathBuf,
     limits: Limits,
@@ -172,11 +172,15 @@ pub fn run(
     }
 
     let sandbox_provider = config::sandbox_provider(&paths)?;
+    let socket = paths.socket();
     if sandbox_provider == config::SandboxProvider::None {
         eprintln!("atmd: UNBOXED (sandbox = none): agents run as the owner with no file or network isolation");
+    } else {
+        // Boxes may hide the configured alias along with home or a system temp directory.
+        // Refer to the canonical tree in mounts, harness args and replies such as `atm me`.
+        paths.root = fs::canonicalize(&paths.root)?;
     }
     let exe = std::env::current_exe()?;
-    let socket = paths.socket();
     let daemon = Arc::new(Daemon::open(DaemonConfig {
         paths,
         launcher_exe: exe.with_file_name("atm-launcher"),
@@ -427,7 +431,9 @@ fn sandbox_error(error: SandboxError) -> WireError {
         | SandboxError::MissingBinary { .. }
         | SandboxError::BadGitIdentity(_)
         | SandboxError::ReservedEnv(_) => code::INVALID_PARAMS,
-        SandboxError::ForbiddenPath { .. } | SandboxError::Escalation(_) => code::REFUSED,
+        SandboxError::ForbiddenPath { .. }
+        | SandboxError::AgentState(_)
+        | SandboxError::Escalation(_) => code::REFUSED,
         SandboxError::Io { .. } | SandboxError::CheckSetup { .. } => code::INTERNAL,
     };
     WireError::new(code, error.to_string())

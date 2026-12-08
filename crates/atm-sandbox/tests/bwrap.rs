@@ -89,6 +89,49 @@ impl Host {
 }
 
 #[test]
+fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
+    let host = Host::new();
+    let mut spec = host.spec(&host.work("repo"), "", SandboxConfig::default());
+    for (root, reason) in [
+        (PathBuf::from("/"), "covers the home folder"),
+        (host.root.clone(), "covers the home folder"),
+        (
+            PathBuf::from("/var/tmp"),
+            "overlaps the box's required filesystem",
+        ),
+        (host.home.join(".claude"), "overlaps a harness mount"),
+    ] {
+        spec.state_root = root.clone();
+        spec.state_run = root.join("run");
+        if root.starts_with(&host.root) {
+            fs::create_dir_all(&spec.state_run).unwrap();
+        }
+        assert_eq!(
+            prepare(&spec).err().unwrap().to_string(),
+            format!("cannot box an agent: atm state {reason}")
+        );
+        assert!(!spec.scratch_dir.exists());
+    }
+    spec.state_root = host.state.clone();
+    spec.state_run = host.state.join("run");
+    fs::remove_dir(&spec.state_run).unwrap();
+    symlink(&host.state, &spec.state_run).unwrap();
+    assert_eq!(
+        prepare(&spec).err().unwrap().to_string(),
+        "cannot box an agent: atm state run folder must be a real directory inside state"
+    );
+    assert!(!spec.scratch_dir.exists());
+
+    spec.state_root = host.state.join("long".repeat(25));
+    spec.state_run = spec.state_root.join("run");
+    fs::create_dir_all(&spec.state_run).unwrap();
+    assert_eq!(
+        prepare(&spec).err().unwrap().to_string(),
+        "cannot box an agent: atm state socket path is too long inside the box"
+    );
+}
+
+#[test]
 fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     let host = Host::new();
     let wrapper = host.work("bin").join("wrapper");
@@ -97,11 +140,8 @@ fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     spec.wrapper = vec!["~/bin/wrapper".into(), "~/literal-arg".into()];
     let prepared = prepare(&spec).unwrap();
     let path = wrapper.to_str().unwrap();
-    let bin = wrapper.parent().unwrap().to_str().unwrap();
-    assert!(prepared
-        .argv
-        .windows(3)
-        .any(|a| a == ["--ro-bind", bin, bin]));
+    let bin = wrapper.parent().unwrap();
+    assert_eq!(pos(&prepared.argv, mount("--ro-bind-fd", bin)).len(), 1);
     assert!(prepared
         .argv
         .windows(3)
@@ -278,7 +318,7 @@ fn argv_puts_git_and_harness_ro_locks_after_all_rw_binds() {
 
     // rustup's cargo proxy is mounted; that other atm, and ~/.cargo/bin on PATH, are not.
     assert_eq!(
-        pos(argv, mount("--ro-bind", &cargo_bin.join("cargo"))).len(),
+        pos(argv, mount("--ro-bind-fd", &cargo_bin.join("cargo"))).len(),
         1
     );
     assert!(!argv.iter().any(|w| w.ends_with(".cargo/bin/atm")));
@@ -1048,13 +1088,17 @@ fn real_bwrap_runs_binaries_through_their_links_with_their_packages() {
         let under_nvm = pos(argv, |w| {
             w.len() > 2 && w[0].starts_with("--") && Path::new(&w[2]).starts_with(&nvm)
         });
-        assert_eq!(under_nvm, pos(argv, mount("--ro-bind", &nvm)), "{argv:?}");
+        assert_eq!(
+            under_nvm,
+            pos(argv, mount("--ro-bind-fd", &nvm)),
+            "{argv:?}"
+        );
     }
     let mut spec = host.spec(&dir, "", SandboxConfig::default());
     spec.harness_bin = local_bin.join("pi");
     let argv = prepare(&spec).unwrap().argv;
     assert_eq!(
-        pos(&argv, mount("--ro-bind", &pi_versions)).len(),
+        pos(&argv, mount("--ro-bind-fd", &pi_versions)).len(),
         1,
         "{argv:?}"
     );
@@ -1114,7 +1158,7 @@ fn atm_in_cargo_bin_is_mounted_as_one_file() {
     let prepared = prepare(&host.spec(&dir, "true", SandboxConfig::default())).unwrap();
     let argv = &prepared.argv;
     assert_eq!(
-        pos(argv, mount("--ro-bind", &host.atm)).len(),
+        pos(argv, mount("--ro-bind-fd", &host.atm)).len(),
         1,
         "{argv:?}"
     );
@@ -1716,7 +1760,11 @@ if {{ echo x > skills/new; }} 2>/dev/null; then exit 2; fi"#,
     let mut spec = host.spec(&dir, &script, SandboxConfig::default());
     spec.harness = HarnessKind::Agy;
     let prepared = prepare(&spec).unwrap();
-    assert!(!prepared.argv.iter().any(|w| w == "--remount-ro"));
+    // It still gets the state remount, but no harness-specific masks.
+    assert_eq!(
+        pos(&prepared.argv, |w| w[0] == "--remount-ro"),
+        pos(&prepared.argv, mount_dst("--remount-ro", &host.state))
+    );
     assert_ok(&run_boxed(&prepared));
 }
 

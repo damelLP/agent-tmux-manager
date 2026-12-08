@@ -175,6 +175,10 @@ fn forbidden(path: &Path, why: impl Into<String>) -> SandboxError {
     }
 }
 
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 fn is_same_or_under(canonical_path: &Path, root: &Path) -> bool {
     canonical_path.starts_with(root)
         || fs::canonicalize(root).is_ok_and(|c| canonical_path.starts_with(&c))

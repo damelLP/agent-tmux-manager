@@ -17,10 +17,12 @@
 /run
 --tmpfs
 <fixture>/home
---ro-bind
+--ro-bind-fd
 <fixture>/home/.cargo/bin/atm
 <fixture>/home/.cargo/bin/atm
---ro-bind
+--tmpfs
+<fixture>/home/.local/state/atm-core
+--ro-bind-fd
 <fixture>/home/.local/state/atm-core/run
 <fixture>/home/.local/state/atm-core/run
 --bind
@@ -112,6 +114,8 @@
 --ro-bind-data
 <data-pipe>
 <fixture>/home/.pi/agent/mcp.json
+--remount-ro
+<fixture>/home/.local/state/atm-core
 --chdir
 <fixture>/home/work
 --clearenv

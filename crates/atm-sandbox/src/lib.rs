@@ -70,7 +70,7 @@ pub struct SandboxSpec {
     pub bwrap_program: PathBuf,
     /// Canonical host `$HOME`.
     pub host_home: PathBuf,
-    /// `<state>`: never mounted; `<state>/run` is mounted read-only at `<state>/run`.
+    /// `<state>`: masked before mounting the run folder and the seat's permitted files.
     pub state_root: PathBuf,
     /// `<state>/run` (must exist).
     pub state_run: PathBuf,
@@ -162,6 +162,8 @@ impl Resolved<'_> {
 pub enum SandboxError {
     #[error("invalid sandbox logins: {0}")]
     BadLogins(&'static str),
+    #[error("cannot box an agent: atm state {0}")]
+    AgentState(&'static str),
     #[error("missing folder {path}: {why}")]
     MissingDir { path: PathBuf, why: String },
     #[error("missing binary {path}: {why}")]
@@ -224,7 +226,9 @@ impl From<SandboxError> for CheckSetupError {
             SandboxError::MissingBinary { .. } => {
                 "a required executable is missing or inaccessible"
             }
-            SandboxError::ForbiddenPath { .. } => "a path is not allowed in the check box",
+            SandboxError::ForbiddenPath { .. } | SandboxError::AgentState(_) => {
+                "a path is not allowed in the check box"
+            }
             SandboxError::BadGitIdentity(_) => "the seat's Git identity is invalid",
             SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
             SandboxError::Escalation(_) => "the check box would exceed the seat's grants",

@@ -14,7 +14,9 @@
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{default_auth_path, prepare_harness};
-use crate::paths::{check_grant_dir, check_login_dir, check_package_dir, link_chain, package_dir};
+use crate::paths::{
+    check_grant_dir, check_login_dir, check_package_dir, link_chain, overlaps, package_dir,
+};
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
     SandboxSpec,
@@ -24,6 +26,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 /// Where the scratch folder appears inside the box.
@@ -115,6 +118,7 @@ pub(crate) struct Checked {
     seat_rw: Vec<PathBuf>,
     /// `(canonical source, destination)` (see [`check_overlay`]).
     seat_overlays: Vec<(PathBuf, PathBuf)>,
+    agent_state: Option<PathBuf>,
     check: Option<CheckMounts>,
     pub(crate) grants: EffectiveGrants,
 }
@@ -134,6 +138,10 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         .as_deref()
         .map(validate_git_identity)
         .transpose()?;
+    let agent_state = match spec.run {
+        Run::Agent(agent) => Some(agent_state(spec, agent)?),
+        Run::Check(_) => None,
+    };
     let dir = spec.check_diagnostic(check_grant_dir(spec.dir, home, state), |err| {
         if matches!(err, SandboxError::MissingDir { .. }) {
             "the seat's working folder is missing or inaccessible"
@@ -186,7 +194,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             why: "not an existing file".into(),
         });
     }
-    let mut files = FileMounts::new(home, state);
+    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state));
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
         .transpose()?
@@ -326,6 +334,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         seat_ro,
         seat_rw,
         seat_overlays,
+        agent_state,
         check,
         grants,
     })
@@ -350,17 +359,15 @@ fn agent_files(
     spec: &SandboxSpec,
     files: &mut FileMounts<'_>,
 ) -> Result<Option<PathBuf>, SandboxError> {
-    if !spec.state_run.is_dir() {
-        return Err(SandboxError::MissingDir {
-            path: spec.state_run.clone(),
-            why: "the daemon's run folder must exist".into(),
-        });
-    }
     // `atm` is mounted alone, never as a package. It must be a regular file outside `<state>`:
     // a link to a folder would show that whole folder.
-    let atm = link_chain(&spec.atm_bin)?.target;
-    let state = fs::canonicalize(&spec.state_root).unwrap_or_else(|_| spec.state_root.clone());
-    if !fs::metadata(&atm).is_ok_and(|meta| meta.is_file()) || atm.starts_with(&state) {
+    let atm = link_chain(&spec.atm_bin)?;
+    let state = files.state;
+    if !fs::metadata(&atm.target).is_ok_and(|meta| meta.is_file())
+        || spec.atm_bin.starts_with(state)
+        || atm.target.starts_with(state)
+        || atm.hops.iter().any(|(link, _)| link.starts_with(state))
+    {
         return Err(SandboxError::ForbiddenPath {
             path: spec.atm_bin.clone(),
             why: "atm must be a regular file outside the state folder".into(),
@@ -377,9 +384,47 @@ fn agent_files(
     if let Some(path) = &wrapper {
         if path.starts_with(&spec.host_home) || path.starts_with("/tmp") {
             files.add(path, true)?;
+        } else if path.is_absolute()
+            && (path.starts_with(state)
+                || fs::canonicalize(path).is_ok_and(|target| target.starts_with(state)))
+        {
+            return Err(SandboxError::AgentState("contains a launch executable"));
         }
     }
     Ok(wrapper)
+}
+
+fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, SandboxError> {
+    let state = canonical_state(spec)?;
+    if spec.host_home.starts_with(&state) {
+        return Err(SandboxError::AgentState("covers the home folder"));
+    }
+    // The scratch bind would cover (or land on the wrong side of) a mask at an overlapping path.
+    // Keep the box's kernel filesystems and the roots needed for system executables and libraries.
+    if ["/dev", "/proc", "/sys", BOX_SCRATCH]
+        .iter()
+        .any(|root| overlaps(&state, Path::new(root)))
+        || ["/etc", "/usr/bin", "/usr/lib", "/bin", "/lib", "/lib64"]
+            .iter()
+            .any(|root| Path::new(root).starts_with(&state))
+    {
+        return Err(SandboxError::AgentState(
+            "overlaps the box's required filesystem",
+        ));
+    }
+    let paths = Paths::at(&state);
+    if !fs::canonicalize(&agent.state_run).is_ok_and(|run| run == paths.run() && run.is_dir()) {
+        return Err(SandboxError::AgentState(
+            "run folder must be a real directory inside state",
+        ));
+    }
+    // The listener can have a shorter configured alias that the box cannot use.
+    if SocketAddr::from_pathname(paths.socket()).is_err() {
+        return Err(SandboxError::AgentState(
+            "socket path is too long inside the box",
+        ));
+    }
+    Ok(state)
 }
 
 fn check_mounts(spec: &BoxSpec<'_>, check: &CheckSpec) -> Result<CheckMounts, SandboxError> {
@@ -507,6 +552,7 @@ pub(crate) fn prepare(
         seat_ro,
         seat_rw,
         seat_overlays,
+        agent_state,
         check,
         mut grants,
     } = checked;
@@ -514,6 +560,24 @@ pub(crate) fn prepare(
         path: path.to_path_buf(),
         why: format!("{what} changed while the start was being checked"),
     };
+
+    if let Some(state) = &agent_state {
+        if canonical_state(spec)? != *state {
+            return Err(SandboxError::AgentState("changed during setup"));
+        }
+        if grants
+            .hidden_logins
+            .iter()
+            .any(|login| overlaps(state, login))
+        {
+            return Err(SandboxError::AgentState("overlaps a hidden login"));
+        }
+        if seat_overlays.iter().any(|(_, dst)| overlaps(state, dst)) {
+            return Err(SandboxError::AgentState(
+                "overlaps a seat overlay destination",
+            ));
+        }
+    }
 
     // 2. Git: lock hooks and config of every writable repo; mount backing worktree git dirs writable.
     let mut git_locks = Vec::new();
@@ -545,7 +609,7 @@ pub(crate) fn prepare(
                     .auth_dir
                     .as_deref()
                     .or_else(|| spec.config.logins.as_ref()?.first().map(PathBuf::as_path)),
-                state,
+                agent_state.as_deref().unwrap_or(state),
                 &dir,
                 agent
                     .seat
@@ -554,6 +618,22 @@ pub(crate) fn prepare(
             )
         })
         .transpose()?;
+    if let Some((state, h)) = agent_state.as_ref().zip(harness.as_ref()) {
+        if h.rw_binds
+            .iter()
+            .chain(&h.ro_binds)
+            .chain(&h.rw_after_ro)
+            .chain(&h.ro_last)
+            .any(|(src, dst)| overlaps(src, state) || overlaps(dst, state))
+            || h.tmpfs_dirs
+                .iter()
+                .chain(&h.masks)
+                .chain(h.ro_data.iter().map(|(dst, _)| dst))
+                .any(|dst| overlaps(dst, state))
+        {
+            return Err(SandboxError::AgentState("overlaps a harness mount"));
+        }
+    }
     let auth = harness.as_ref().and_then(|h| h.custom_auth_dir.as_deref());
     if auth != grants.custom_auth_dir.as_deref() {
         return Err(changed(auth.unwrap_or(home), "auth_dir"));
@@ -573,22 +653,15 @@ pub(crate) fn prepare(
         Mount::same(Kind::Tmpfs, "/run"),
         Mount::same(Kind::Tmpfs, home),
     ];
-    let hidden_roots = check
+    let hidden_roots = agent_state
         .iter()
-        .map(|check| &check.state)
-        .chain(&grants.hidden_logins);
+        .chain(check.iter().map(|check| &check.state))
+        .chain(grants.hidden_logins.iter().filter(|_| check.is_some()));
     let tool_mount = |src: &Path, dst: &Path| -> Result<Option<Mount>, SandboxError> {
-        if check.is_none() {
-            return Ok(Some(Mount::new(Kind::RoBind, src, dst)));
-        }
         let target = fs::canonicalize(src).map_err(|err| SandboxError::io(src, err))?;
         // A redirected tool tree/cache may otherwise re-export a protected tree under a different
         // name, where the mask on the canonical path does not hide it.
-        if target != dst
-            && hidden_roots
-                .clone()
-                .any(|p| target.starts_with(p) || p.starts_with(&target))
-        {
+        if target != dst && hidden_roots.clone().any(|p| overlaps(p, &target)) {
             return Ok(None);
         }
         Ok(Some(Mount::new(Kind::RoBindFd, target, dst)))
@@ -596,16 +669,16 @@ pub(crate) fn prepare(
     for tree in tool_trees(home) {
         mounts.extend(tool_mount(&tree, &tree)?);
     }
-    for mut mount in bin_mounts {
-        if check.is_some() && mount.kind == Kind::RoBind {
-            mount.kind = Kind::RoBindFd;
-        }
+    for mount in bin_mounts {
         if !mounts.contains(&mount) {
             mounts.push(mount);
         }
     }
-    if let Some(agent) = agent {
-        mounts.push(Mount::same(Kind::RoBind, &agent.state_run));
+    if let Some(state) = &agent_state {
+        // The root bind (and a tool tree at its original path) can expose state. Mask it before
+        // restoring only the run folder and the approved seat mounts below.
+        mounts.push(Mount::same(Kind::Tmpfs, state));
+        mounts.push(Mount::same(Kind::RoBindFd, state.join("run")));
     }
 
     if let Some(agent) = agent {
@@ -768,10 +841,11 @@ pub(crate) fn prepare(
         a.mount(&mount, &mut fds)?;
     }
     if let Some(inbox) = agent.and_then(|agent| agent.image_inbox.as_deref()) {
-        // The archive is hidden by the existing mounts with the default state under home.
-        // A custom state root outside the masked trees can be visible through the host root bind.
         let inbox = prepare_image_inbox(state, inbox)?;
         a.mount(&Mount::new(Kind::RoBindFd, inbox, BOX_IMAGES), &mut fds)?;
+    }
+    if let Some(state) = &agent_state {
+        a.mount(&Mount::same(Kind::RemountRo, state), &mut fds)?;
     }
     a.path("--chdir", &dir)?;
     a.flags(&["--clearenv"]);
@@ -780,7 +854,7 @@ pub(crate) fn prepare(
     a.env("TMPDIR", format!("{BOX_SCRATCH}/tmp"));
     a.env("CARGO_HOME", format!("{BOX_SCRATCH}/cargo-home"));
     a.env("RUSTUP_HOME", arg(&home.join(".rustup"))?);
-    if agent.is_some() {
+    if let Some(state) = &agent_state {
         a.env("ATM_CORE_HOME", arg(state)?);
     }
     a.env("LANG", host_var("LANG").unwrap_or_else(|| "C.UTF-8".into()));
@@ -1053,6 +1127,16 @@ impl<'a> FileMounts<'a> {
     /// otherwise only that file.
     fn add(&mut self, path: &Path, binary: bool) -> Result<(), SandboxError> {
         let chain = link_chain(path)?;
+        if binary
+            && (path.starts_with(self.state)
+                || chain.target.starts_with(self.state)
+                || chain
+                    .hops
+                    .iter()
+                    .any(|(link, _)| link.starts_with(self.state)))
+        {
+            return Err(SandboxError::AgentState("contains a launch executable"));
+        }
         for (link, value) in chain.hops {
             if self.missing(&link) {
                 push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
@@ -1067,7 +1151,8 @@ impl<'a> FileMounts<'a> {
             if binary {
                 check_package_dir(&file, self.home, self.state)?;
             }
-            push_unique(&mut self.files, Mount::same(Kind::RoBind, file));
+            // A package below a writable grant could be redirected after link_chain checked it.
+            push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
         }
         Ok(())
     }

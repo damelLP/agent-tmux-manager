@@ -138,6 +138,11 @@ pub fn run(
     host_home: PathBuf,
     limits: Limits,
 ) -> Result<(), DaemonError> {
+    // Keep one live descriptor per pinned mount until bubblewrap has inherited them. A repo
+    // with hundreds of worktrees alone can exceed systemd's default soft limit of 1024.
+    if let Err(error) = raise_nofile_limit() {
+        eprintln!("atmd: cannot raise the soft file descriptor limit: {error}");
+    }
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -196,6 +201,29 @@ pub fn run(
     result?;
     stopped?;
     removed?;
+    Ok(())
+}
+
+fn raise_nofile_limit() -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes to a valid rlimit, then setrlimit reads it synchronously.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if limit.rlim_cur < limit.rlim_max {
+            // Children inherit this limit: the launcher and bubblewrap still need the pins.
+            // Bubblewrap closes the pins before running the harness or check command, so
+            // the higher limit does not force high descriptor numbers on select() callers.
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
     Ok(())
 }
 

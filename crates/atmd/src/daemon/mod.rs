@@ -4,6 +4,7 @@ mod auth;
 pub use auth::Caller;
 pub mod agent;
 mod channel;
+mod config;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
@@ -169,6 +170,10 @@ pub fn run(
         eprintln!("atmd: cannot rotate the turn ledger: {error}");
     }
 
+    let sandbox_provider = config::sandbox_provider(&paths)?;
+    if sandbox_provider == config::SandboxProvider::None {
+        eprintln!("atmd: UNBOXED (sandbox = none): agents run as the owner with no file or network isolation");
+    }
     let exe = std::env::current_exe()?;
     let socket = paths.socket();
     let daemon = Arc::new(Daemon::open(DaemonConfig {
@@ -176,6 +181,7 @@ pub fn run(
         launcher_exe: exe.with_file_name("atm-launcher"),
         atm_exe: exe.with_file_name("atm"),
         bwrap_exe,
+        sandbox_provider,
         host_home,
         limits,
     })?);

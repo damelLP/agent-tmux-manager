@@ -88,6 +88,9 @@ pub(crate) fn check_seat_escalation(
         }
     }
 
+    if d.unboxed() && caller.unboxed {
+        return Ok(());
+    }
     let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
         .map_err(invalid_params)?;
     let dir = match target_cfg.dir.as_deref() {
@@ -132,25 +135,23 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
         params.lead = caller.map(|record| record.id.clone());
     }
     super::start::validate_model_effort(params.model.as_deref(), params.effort.as_deref())?;
-    if let Some(harness) = &params.harness {
-        Harness::parse(harness).map_err(invalid_params)?;
+    let harness =
+        Harness::parse(params.harness.as_deref().unwrap_or("claude")).map_err(invalid_params)?;
+    if !d.unboxed() {
+        super::start::inherit_login(
+            caller,
+            harness_kind(harness),
+            &mut params.sandbox,
+            &d.config().host_home,
+            &d.config().paths.root,
+        )?;
+        params.sandbox.logins = atm_sandbox::login_list(
+            &params.sandbox,
+            &d.config().host_home,
+            &d.config().paths.root,
+        )
+        .map_err(sandbox_error)?;
     }
-    let kind = harness_kind(
-        Harness::parse(params.harness.as_deref().unwrap_or("claude")).map_err(invalid_params)?,
-    );
-    super::start::inherit_login(
-        caller,
-        kind,
-        &mut params.sandbox,
-        &d.config().host_home,
-        &d.config().paths.root,
-    )?;
-    params.sandbox.logins = atm_sandbox::login_list(
-        &params.sandbox,
-        &d.config().host_home,
-        &d.config().paths.root,
-    )
-    .map_err(sandbox_error)?;
     refuse_personal(&params.sandbox)?;
     let _claim = claim_seat(d, &params.name)?;
     let _tree = d.lock_seat_tree();
@@ -249,7 +250,10 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
             if let Some(run) = d.registry().get(&(&params.name).into()).map_err(internal)? {
-                atm_sandbox::check_bounds(&caller.grants, &run.grants).map_err(sandbox_error)?;
+                if !d.unboxed() || !caller.unboxed {
+                    atm_sandbox::check_bounds(&caller.grants, &run.grants)
+                        .map_err(sandbox_error)?;
+                }
                 if run.mcps.iter().any(|mcp| !caller.mcps.contains(mcp)) {
                     return Err(super::refused(
                         "a running seat's MCP grants exceed the caller's",
@@ -263,12 +267,14 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
     }
-    merged_cfg.sandbox.logins = atm_sandbox::login_list(
-        &merged_cfg.sandbox,
-        &d.config().host_home,
-        &d.config().paths.root,
-    )
-    .map_err(sandbox_error)?;
+    if !d.unboxed() {
+        merged_cfg.sandbox.logins = atm_sandbox::login_list(
+            &merged_cfg.sandbox,
+            &d.config().host_home,
+            &d.config().paths.root,
+        )
+        .map_err(sandbox_error)?;
+    }
     if let Some(caller) = caller {
         check_requested_mcps(caller, &merged_cfg.mcps)?;
         let merged_mcps = store
@@ -291,7 +297,8 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
 pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatView, WireError> {
     let store = SeatStore::new(d.config().paths.clone());
     let running = is_running(d, &params.name)?;
-    let view = store.view(&params.name, running).map_err(seat_error)?;
+    let mut view = store.view(&params.name, running).map_err(seat_error)?;
+    view.unboxed = d.unboxed();
     Ok(for_caller(from, view))
 }
 
@@ -373,13 +380,15 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
     match from {
         Caller::Person(_) => Ok(MeResult::Person {
             address: from.address().to_string(),
+            unboxed: d.unboxed(),
         }),
         Caller::Agent(record) => match &record.seat {
             Some(seat) => {
                 let store = SeatStore::new(d.config().paths.clone());
                 // Config may have changed since launch. Include only public fields as in seat.show. A read: no claim
                 // of the seat, which its own start still holds while a startup hook asks.
-                let view = for_caller(from, store.view(seat, true).map_err(seat_error)?);
+                let mut view = for_caller(from, store.view(seat, true).map_err(seat_error)?);
+                view.unboxed = d.unboxed() || record.unboxed;
                 let schedules = d.schedules().live(seat);
                 let notes_dir = d.config().paths.seat_notes(seat);
                 let handover_path = notes_dir.join("handover.md");
@@ -396,6 +405,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
             }
             None => Ok(MeResult::Agent {
                 id: record.id.to_string(),
+                unboxed: d.unboxed() || record.unboxed,
                 context: super::view::own_context(d, record),
             }),
         },
@@ -511,6 +521,9 @@ fn is_running(d: &Daemon, name: &SeatName) -> Result<bool, WireError> {
 /// Person callers do not run `check_seat_escalation`, but new folder grants must
 /// still pass the same path rules used by sandbox resolution at start.
 fn check_folder_grants(d: &Daemon, ro: &[PathBuf], rw: &[PathBuf]) -> Result<(), WireError> {
+    if d.unboxed() {
+        return Ok(());
+    }
     for path in ro.iter().chain(rw) {
         check_seat_path("sandbox path", path)?;
         atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths.root)
@@ -580,6 +593,7 @@ mod tests {
             output: d.config().paths.output(&id),
             manage: false,
             sandbox: Default::default(),
+            unboxed: false,
             grants: Default::default(),
             seat: Some("assistant".parse().unwrap()),
             started_by: None,

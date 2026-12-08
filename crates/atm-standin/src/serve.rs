@@ -124,6 +124,7 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
     match request.method.as_str() {
         "me" => out.result(&MeResult::Person {
             address: me.to_string(),
+            unboxed: false,
         }),
         "list" => {
             let list = shared.lock().list();

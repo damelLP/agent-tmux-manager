@@ -555,6 +555,7 @@ mod tests {
         a.update(Update::Status(StatusLine {
             agents: a.common.agents.clone(),
             section_names: [("ci".into(), name.into()), ("ux".into(), name.into())].into(),
+            ..StatusLine::default()
         }));
         let (rows, _) = body(&a.common, 18, 0);
         let titles: Vec<_> = rows

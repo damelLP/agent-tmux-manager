@@ -97,6 +97,8 @@ pub struct StartParams {
 pub struct StartResult {
     pub id: String,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unboxed: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -707,9 +709,13 @@ pub struct SeatRmResult {
 pub enum MeResult {
     Person {
         address: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unboxed: bool,
     },
     Agent {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unboxed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<ContextUsage>,
     },
@@ -749,6 +755,9 @@ pub struct StatusParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusLine {
     pub agents: Vec<AgentStatus>,
+    /// The machine starts agents unboxed, or an unboxed run is still alive after reconfiguration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unboxed: bool,
     /// Custom section headings by seat ID, including seats that are not running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub section_names: BTreeMap<String, String>,
@@ -1286,6 +1295,7 @@ mod tests {
     fn me_result_shapes() {
         let person = MeResult::Person {
             address: "@ada".into(),
+            unboxed: false,
         };
         assert_eq!(
             round_trip(&person),
@@ -1294,6 +1304,7 @@ mod tests {
 
         let agent = MeResult::Agent {
             id: "x".into(),
+            unboxed: false,
             context: None,
         };
         assert_eq!(round_trip(&agent), json!({"kind": "agent", "id": "x"}));
@@ -1304,6 +1315,7 @@ mod tests {
             view: SeatView {
                 name: "reviewer".into(),
                 running: true,
+                unboxed: false,
                 summary: "Reviews".into(),
                 lead: Some("chief".parse().unwrap()),
                 section: None,

@@ -282,6 +282,7 @@ fn launch_with(sb: &Sandbox, id: &str, harness: &str, env: &[(&str, &str)]) -> R
             .join(harness)
             .display()
             .to_string()],
+        atm_core_home: None,
         input: sb.paths.input(&agent_id(id)),
         output: sb.paths.output(&agent_id(id)),
         grace_ms: 300,
@@ -319,6 +320,7 @@ fn launch_with(sb: &Sandbox, id: &str, harness: &str, env: &[(&str, &str)]) -> R
         output: spec.output,
         manage: false,
         sandbox: Default::default(),
+        unboxed: false,
         grants: Default::default(),
         seat: None,
         started_by: None,

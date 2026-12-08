@@ -1,4 +1,4 @@
-//! Start an agent, boxed, and register it once the launcher reports its identity.
+//! Start an agent and register it once the launcher reports its identity.
 
 use super::{
     harness_kind, internal, route, sandbox_error, seat, stop, watch, Caller, Claim, Daemon,
@@ -15,7 +15,7 @@ use atm_core::limits::{GRACE, REPORT_WAIT, SETTLE};
 use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
-use atm_sandbox::{SandboxConfig, SandboxSpec, SeatMounts};
+use atm_sandbox::{EffectiveGrants, PreparedSandbox, SandboxConfig, SandboxSpec, SeatMounts};
 use serde_json::{Map, Value};
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, BufReader};
@@ -213,10 +213,16 @@ fn launch_claimed(
             p.dir.display()
         )));
     }
+    if d.unboxed() && manager.is_some_and(|record| !record.unboxed) {
+        return Err(super::refused(
+            "a boxed agent cannot start an unboxed agent",
+        ));
+    }
     // Before anything is written: a refused seat start leaves no trace.
-    if seat.is_some() {
+    if !d.unboxed() && seat.is_some() {
         seat::refuse_personal(&p.sandbox)?;
     }
+    p.harness = Some(harness.id().into());
     // Shared by ordinary starts, scheduled starts and rollover replacements. Validate before
     // modifying the previous run's files or starting a process.
     let soul = if let Some(seat) = &seat {
@@ -229,6 +235,14 @@ fn launch_claimed(
     let soul_delivery = soul
         .as_deref()
         .and_then(|text| harness::soul_delivery(harness, text));
+    if d.unboxed() {
+        let prepared = prepare_unboxed(d, &id, &p, seat.as_ref(), harness, soul_delivery)
+            .inspect_err(|_| {
+                let _ = discard(d, &id, None);
+                let _ = fs::remove_dir(d.config().paths.agent(&id));
+            })?;
+        return launch_prepared(d, id, manager, p, seat, None, prepared);
+    }
     if let (Some(manager), Some(seat)) = (manager, &seat) {
         let asked = SeatConfig {
             harness: Some(harness.id().into()),
@@ -300,19 +314,9 @@ fn launch_claimed(
         }
     }
 
-    let folder = d.config().paths.agent(&id);
     let scratch = d.config().paths.scratch(&id);
     let runtime_dir = d.config().paths.seat_runtime(&id);
-    // What a start that goes no further undoes: the scratch and seat runtime, and the folder unless earlier outputs
-    // are in it.
-    let discard = || {
-        let _ = atm_sandbox::clean_scratch(&scratch);
-        let _ = seat_runtime::clean_runtime(&runtime_dir);
-        match replacement {
-            Some((old, _)) => d.registry().put(old),
-            None => d.registry().remove(&id),
-        }
-    };
+    let discard = || discard(d, &id, replacement.map(|(old, _)| old));
     let auth_dir = mount.auth_dir.as_deref();
     let runtime = seat
         .as_ref()
@@ -387,7 +391,7 @@ fn launch_claimed(
         atm_bin: d.config().atm_exe.clone(),
         harness: harness_kind(harness),
         harness_bin,
-        dir: p.dir,
+        dir: p.dir.clone(),
         // Inside the box, in front of the harness: a wrapper outside it would be a way around the box.
         wrapper: p.wrapper.clone(),
         harness_argv,
@@ -443,7 +447,89 @@ fn launch_claimed(
         return Err(super::refused("login folder changed since start"));
     }
     prepared.grants.logins = list;
-    keep_output(&d.config().paths.output(&id)).map_err(|error| {
+    launch_prepared(
+        d,
+        id,
+        manager,
+        p,
+        seat,
+        replacement.map(|(old, _)| old),
+        prepared,
+    )
+}
+
+fn prepare_unboxed(
+    d: &Daemon,
+    id: &AgentId,
+    p: &StartParams,
+    seat: Option<&Seat>,
+    harness: Harness,
+    soul: Option<SoulDelivery<'_>>,
+) -> Result<PreparedSandbox, WireError> {
+    let paths = &d.config().paths;
+    let mut args = own_args(d, harness, &[], &[], &p.args)?;
+    match soul {
+        Some(SoulDelivery::Args(soul)) => drop(args.splice(..0, soul)),
+        Some(SoulDelivery::Brief(soul)) => {
+            seat_runtime::prepare_soul_only(&paths.seat_runtime(id), soul)
+                .map_err(super::refused)?;
+        }
+        None => (),
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(paths.agent(id))
+        .map_err(internal)?;
+    if let Some(seat) = seat {
+        ensure_seat_files(d, &seat.name)?;
+    }
+    let mut argv = p.wrapper.clone();
+    argv.extend(harness::argv(
+        harness,
+        p.model.as_deref(),
+        p.effort.as_deref(),
+        &args,
+    ));
+    Ok(PreparedSandbox {
+        argv,
+        dir: p.dir.clone(),
+        grants: EffectiveGrants {
+            manage: p.manage,
+            ..EffectiveGrants::default()
+        },
+        fds: Vec::new(),
+    })
+}
+
+/// What a start that goes no further undoes, without removing any earlier outputs.
+fn discard(d: &Daemon, id: &AgentId, replacement: Option<&Record>) -> io::Result<()> {
+    let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
+    let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
+    match replacement {
+        Some(old) => d.registry().put(old),
+        None => d.registry().remove(id),
+    }
+}
+
+fn launch_prepared(
+    d: &Arc<Daemon>,
+    id: AgentId,
+    manager: Option<&Record>,
+    p: StartParams,
+    seat: Option<Seat>,
+    replacement: Option<&Record>,
+    prepared: PreparedSandbox,
+) -> Result<StartResult, WireError> {
+    let paths = &d.config().paths;
+    let folder = paths.agent(&id);
+    let discard = || discard(d, &id, replacement);
+    let unboxed = d.unboxed();
+    let atm_core_home = unboxed
+        .then(|| paths.root.canonicalize())
+        .transpose()
+        .map_err(internal)?;
+    keep_output(&paths.output(&id)).map_err(|error| {
         let _ = discard();
         internal(error)
     })?;
@@ -451,8 +537,9 @@ fn launch_claimed(
     let spec = Spec {
         dir: prepared.dir,
         argv: prepared.argv,
-        input: d.config().paths.input(&id),
-        output: d.config().paths.output(&id),
+        atm_core_home,
+        input: paths.input(&id),
+        output: paths.output(&id),
         grace_ms: GRACE.as_millis() as u64,
         replacement: replacement
             .map(|_| launcher::Ticket::issue(&folder))
@@ -461,12 +548,12 @@ fn launch_claimed(
         fds: prepared.fds.iter().map(|fd| fd.as_raw_fd()).collect(),
     };
     let report = launch(&d.config().launcher_exe, &folder, &spec);
-    // The launcher has its own copies now, and `bwrap` gets them from it.
+    // The launcher has its own copies now, and `bwrap` gets them from it on boxed starts.
     drop(prepared.fds);
     let report = report.inspect_err(|_| {
         // The folder goes only if the launcher left nothing in it to inspect.
-        let _ = atm_sandbox::clean_scratch(&scratch);
-        let _ = seat_runtime::clean_runtime(&runtime_dir);
+        let _ = atm_sandbox::clean_scratch(&paths.scratch(&id));
+        let _ = seat_runtime::clean_runtime(&paths.seat_runtime(&id));
         let _ = fs::remove_dir(&folder);
     })?;
     let (launcher, agent) = match report {
@@ -483,7 +570,7 @@ fn launch_claimed(
     };
     let record = Record {
         id: id.clone(),
-        harness: harness.id().into(),
+        harness: p.harness.unwrap_or_else(|| Harness::Claude.id().into()),
         model: p.model,
         effort: p.effort,
         dir: spec.dir,
@@ -495,10 +582,11 @@ fn launch_claimed(
         output: spec.output,
         manage: p.manage,
         sandbox: p.sandbox,
+        unboxed,
         grants: prepared.grants,
         seat: seat.as_ref().map(|seat| seat.name.clone()),
         started_by: match replacement {
-            Some((old, _)) => old.started_by.clone(),
+            Some(old) => old.started_by.clone(),
             None => Some(match manager {
                 Some(record) => Starter::Agent {
                     id: record.id.clone(),
@@ -555,6 +643,7 @@ fn launch_claimed(
     Ok(StartResult {
         id: id.to_string(),
         pid: agent.pid,
+        unboxed,
     })
 }
 
@@ -668,12 +757,17 @@ fn with_seat_config(
     p: &mut StartParams,
     cfg: SeatConfig,
 ) -> Result<Seat, WireError> {
-    let skills = store.resolve_skills(name, &cfg).map_err(seat::seat_error)?;
-    let mcps = store.resolve_mcps(name, &cfg).map_err(seat::seat_error)?;
-    seat::refuse_personal(&cfg.sandbox)?;
-    if let Some(manager) = manager {
-        seat::check_seat_escalation(d, manager, &cfg, &mcps)?;
-    }
+    let (skills, mcps) = if d.unboxed() {
+        (Vec::new(), Vec::new())
+    } else {
+        let skills = store.resolve_skills(name, &cfg).map_err(seat::seat_error)?;
+        let mcps = store.resolve_mcps(name, &cfg).map_err(seat::seat_error)?;
+        seat::refuse_personal(&cfg.sandbox)?;
+        if let Some(manager) = manager {
+            seat::check_seat_escalation(d, manager, &cfg, &mcps)?;
+        }
+        (skills, mcps)
+    };
     p.id = Some(name.to_string());
 
     // A seat with no harness runs claude, so its model and effort are claude's.
@@ -783,11 +877,23 @@ fn seat_mounts(
             .map(|skill| skill.dir.clone()),
     );
     ro_paths.extend(runtime.ro_mounts.iter().cloned());
-    let mut rw_paths = vec![
+    Ok(SeatMounts {
+        ro_paths,
+        rw_paths: ensure_seat_files(d, name)?,
+        mask_harness_personal: true,
+        overlays: runtime.overlays.clone(),
+        pi_memory_home: runtime
+            .pi_memory
+            .then(|| d.config().paths.seat_notes(name).join("pi-memory")),
+    })
+}
+
+fn ensure_seat_files(d: &Daemon, name: &SeatName) -> Result<Vec<PathBuf>, WireError> {
+    let mut paths = vec![
         d.config().paths.seat_notes(name),
         d.config().paths.seat_skills(name),
     ];
-    for dir in &rw_paths {
+    for dir in &paths {
         match DirBuilder::new().mode(0o700).create(dir) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
                 return Err(internal(error))
@@ -798,16 +904,8 @@ fn seat_mounts(
     let soul = SeatStore::new(d.config().paths.clone())
         .ensure_soul(name)
         .map_err(seat::seat_error)?;
-    rw_paths.push(soul);
-    Ok(SeatMounts {
-        ro_paths,
-        rw_paths,
-        mask_harness_personal: true,
-        overlays: runtime.overlays.clone(),
-        pi_memory_home: runtime
-            .pi_memory
-            .then(|| d.config().paths.seat_notes(name).join("pi-memory")),
-    })
+    paths.push(soul);
+    Ok(paths)
 }
 
 /// Runs the launcher on `spec` and reads its report. `folder`, the agent's, is already there. The launcher alone

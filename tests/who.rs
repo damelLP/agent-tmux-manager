@@ -79,6 +79,7 @@ impl Desk {
         let spec = Spec {
             dir: sb.dir.path().to_path_buf(),
             argv: argv.iter().map(|word| word.to_string()).collect(),
+            atm_core_home: None,
             input: sb.paths.input(&agent_id(id)),
             output: sb.paths.output(&agent_id(id)),
             grace_ms: 300,
@@ -117,6 +118,7 @@ impl Desk {
             output: spec.output,
             manage: false,
             sandbox: Default::default(),
+            unboxed: false,
             grants: Default::default(),
             seat: None,
             started_by: None,
@@ -225,6 +227,7 @@ fn a_reused_launcher_pid_is_not_the_agent() {
         output: desk.sb.paths.output(&agent_id("reviewer")),
         manage: false,
         sandbox: Default::default(),
+        unboxed: false,
         grants: Default::default(),
         seat: None,
         started_by: None,

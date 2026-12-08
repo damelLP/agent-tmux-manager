@@ -165,7 +165,8 @@ fn speaks_the_protocol() {
     assert_eq!(
         me,
         MeResult::Person {
-            address: "@tester".into()
+            address: "@tester".into(),
+            unboxed: false,
         }
     );
     assert_eq!(status(&s).agents.len(), 7);

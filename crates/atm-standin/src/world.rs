@@ -1262,6 +1262,7 @@ impl World {
             .collect();
         StatusLine {
             agents,
+            unboxed: false,
             section_names,
         }
     }

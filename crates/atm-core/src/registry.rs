@@ -27,6 +27,9 @@ pub struct Record {
     pub manage: bool,
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    /// Whether this generation started directly, independent of any later daemon config change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unboxed: bool,
     #[serde(default)]
     pub grants: EffectiveGrants,
     /// The seat this agent sits in; `None` for a throwaway.

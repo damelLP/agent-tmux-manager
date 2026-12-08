@@ -635,6 +635,7 @@ fn build_view(
     SeatView {
         name,
         running,
+        unboxed: false,
         summary: cfg.summary,
         lead: cfg.lead,
         section: cfg.section,

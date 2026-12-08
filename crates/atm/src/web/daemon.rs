@@ -74,7 +74,7 @@ impl Daemon {
     pub fn owner(&self) -> Result<String, Fault> {
         let result = client::call(&self.socket, "me", json!({}), WAIT)?;
         match serde_json::from_value(result).map_err(|_| Fault::internal())? {
-            MeResult::Person { address } => Ok(address),
+            MeResult::Person { address, .. } => Ok(address),
             _ => Err(Fault(403, "atm web must run as a person".into())),
         }
     }

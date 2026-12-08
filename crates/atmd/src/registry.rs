@@ -148,6 +148,7 @@ mod tests {
             output: paths.output(&agent_id(id)),
             manage: false,
             sandbox: Default::default(),
+            unboxed: false,
             grants: Default::default(),
             seat: None,
             started_by: None,

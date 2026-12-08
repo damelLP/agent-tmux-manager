@@ -200,6 +200,7 @@ fn stale_entry_spares_the_stranger() {
         output: sb.paths.output(&agent_id("x")),
         manage: false,
         sandbox: Default::default(),
+        unboxed: false,
         grants: Default::default(),
         seat: None,
         started_by: None,

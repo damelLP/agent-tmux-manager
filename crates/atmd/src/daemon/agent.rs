@@ -948,6 +948,7 @@ impl Worker {
                         if let Err(error) = crate::images::show(
                             &self.ctx.paths,
                             &self.record.id,
+                            self.record.unboxed,
                             &message,
                             &mut text,
                         ) {

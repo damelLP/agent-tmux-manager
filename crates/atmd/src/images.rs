@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Imported {
     pub info: Image,
@@ -173,10 +173,11 @@ pub(crate) fn discard(folder: &Path, id: MessageId, images: &[Imported]) {
     }
 }
 
-/// Link originals into this run's read-only mount and add the paths to the delivered text, not the stored body.
+/// Add image paths to the delivered text, not the stored body. Only boxed runs need a separate read-only inbox.
 pub(crate) fn show(
     paths: &Paths,
     who: &AgentId,
+    unboxed: bool,
     message: &Message,
     text: &mut String,
 ) -> io::Result<()> {
@@ -185,19 +186,26 @@ pub(crate) fn show(
     }
     let archive = paths.message_images();
     let inbox = paths.image_inbox(who);
+    let dir = if unboxed {
+        std::path::absolute(&archive)?
+    } else {
+        PathBuf::from(atm_sandbox::BOX_IMAGES)
+    };
     for image in &message.images {
         let name = filename(message.id, image)?;
-        match fs::hard_link(archive.join(&name), inbox.join(&name)) {
-            Ok(()) => (),
-            // The same message can be delivered again after a daemon restart or an interrupt.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
+        if !unboxed {
+            match fs::hard_link(archive.join(&name), inbox.join(&name)) {
+                Ok(()) => (),
+                // The same message can be delivered again after a daemon restart or an interrupt.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(error) => return Err(error),
+            }
         }
-        let dir = atm_sandbox::BOX_IMAGES;
         let _ = write!(
             text,
-            "\n> [Image #{}: {dir}/{name}] (open it with your file-reading tool to see it)",
-            image.number
+            "\n> [Image #{}: {}/{name}] (open it with your file-reading tool to see it)",
+            image.number,
+            dir.display()
         );
     }
     Ok(())

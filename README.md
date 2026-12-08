@@ -33,6 +33,26 @@ without it, `atmd` warns once and takes a weaker hold when it accepts the connec
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
 
+## Running agents without a sandbox
+
+Agents use Bubblewrap by default. A missing or broken `bwrap` fails the start; it never disables isolation.
+To run agents directly as your login on a trusted machine, put this in the daemon's `~/.config/atm-core/config.toml`
+(or `$ATM_CORE_HOME/config.toml` when using a custom state directory), then restart `atmd`:
+
+```toml
+[sandbox]
+provider = "none" # default: "bwrap"
+```
+
+**There is no file or network isolation with `none`.** Agents inherit `atmd`'s environment, act as you, and can
+read and write anything you can, including credentials and ATM's state. Read-only/read-write grants, Git locks,
+and offline settings do not apply. Harnesses still use their usual ATM headless flags, including flags that
+bypass tool permission prompts. Start `atmd` from the environment you want the harnesses to inherit.
+
+Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
+Seat souls and notes paths still work where supported. Scheduled `--check` commands stay boxed and still need
+`bwrap`. This setting applies to new runs; stop existing agents before switching providers.
+
 ## Agent profiles in chat
 
 The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It

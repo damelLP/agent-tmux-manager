@@ -142,6 +142,8 @@ pub struct ResolvedMcp {
 pub struct SeatView {
     pub name: String,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unboxed: bool,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<AgentId>,
@@ -330,6 +332,7 @@ mod tests {
         let view = SeatView {
             name: "reviewer".into(),
             running: false,
+            unboxed: false,
             summary: "Reviews".into(),
             lead: None,
             section: None,

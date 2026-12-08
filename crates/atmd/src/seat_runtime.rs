@@ -66,6 +66,14 @@ pub fn bare_args(
     harness::bare_args(harness, &disabled)
 }
 
+/// An unboxed run needs no skill/MCP files; create runtime state only for a first-message soul.
+pub fn prepare_soul_only(runtime_dir: &Path, soul: &str) -> Result<(), String> {
+    reject_if_symlink(runtime_dir)?;
+    clean_runtime(runtime_dir).map_err(|e| path_err(runtime_dir, e))?;
+    ensure_dir_0700(runtime_dir)?;
+    save_fallback_soul(runtime_dir, soul).map_err(|e| path_err(runtime_dir, e))
+}
+
 /// Snapshots the fallback at launch, not first delivery. The runtime lives through daemon restarts.
 pub fn save_fallback_soul(runtime_dir: &Path, soul: &str) -> io::Result<()> {
     crate::fs_atomic::write_private(&runtime_dir.join("brief-soul.md"), soul.as_bytes())

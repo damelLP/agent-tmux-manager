@@ -28,6 +28,9 @@ pub struct Spec {
     pub dir: PathBuf,
     /// The agent's command line, wrapper included.
     pub argv: Vec<String>,
+    /// Direct launches inherit the owner's environment, with this daemon's state root overriding ATM_CORE_HOME.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atm_core_home: Option<PathBuf>,
     /// The FIFO that becomes the agent's stdin.
     pub input: PathBuf,
     /// The file that takes the agent's stdout and stderr.
@@ -204,6 +207,9 @@ fn start(spec: &Spec) -> Result<(ProcId, File), String> {
         .try_clone()
         .map_err(|err| named("share", &spec.input, err))?;
     command.args(args).current_dir(&spec.dir).stdin(stdin);
+    if let Some(root) = &spec.atm_core_home {
+        command.env("ATM_CORE_HOME", root);
+    }
     // SAFETY: the closure runs in the forked child before exec and makes only async-signal-safe calls.
     unsafe {
         command.pre_exec(move || {

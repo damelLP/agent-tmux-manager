@@ -171,6 +171,7 @@ mod tests {
             output: "/nonexistent/out".into(),
             manage: false,
             sandbox: Default::default(),
+            unboxed: false,
             grants: Default::default(),
             seat: None,
             started_by: None,

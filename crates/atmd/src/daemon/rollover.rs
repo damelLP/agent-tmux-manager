@@ -137,6 +137,9 @@ impl Logins {
 }
 
 pub(super) fn login(d: &Daemon, record: &Record) -> Option<PathBuf> {
+    if record.unboxed || d.unboxed() {
+        return None;
+    }
     record
         .grants
         .active_login
@@ -155,6 +158,11 @@ pub(super) fn login(d: &Daemon, record: &Record) -> Option<PathBuf> {
 /// We hold the name claim (not the routing gate) through the process change. The source
 /// record stays registered between generations so sends and stops still have an address.
 pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result<(), WireError> {
+    if d.unboxed() || source.unboxed {
+        return Err(super::refused(
+            "login rollover is not available without a sandbox",
+        ));
+    }
     if d.registry()
         .get(&source.id)
         .map_err(internal)?

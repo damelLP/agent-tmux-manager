@@ -275,6 +275,7 @@ mod tests {
         Box::new(SeatView {
             name: "chief".into(),
             running: true,
+            unboxed: false,
             summary: "Reviews pull requests for changes that might break existing tests".into(),
             lead: Some("core".parse().unwrap()),
             section: Some("not shown".into()),
@@ -330,6 +331,7 @@ mod tests {
         a.update(Update::Status(StatusLine {
             agents: vec![live],
             section_names: [("chief".into(), "not shown".into())].into(),
+            ..StatusLine::default()
         }));
         let p = Profile {
             home: Some("/home/tester".into()),
@@ -385,7 +387,7 @@ mod tests {
         live.summary = "From status".into();
         a.update(Update::Status(StatusLine {
             agents: vec![live],
-            section_names: Default::default(),
+            ..StatusLine::default()
         }));
         let mut s = seat();
         s.lead = None;

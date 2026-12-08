@@ -1389,6 +1389,7 @@ mod tests {
             output: d.config().paths.output(&id),
             manage: false,
             sandbox: Default::default(),
+            unboxed: false,
             grants: Default::default(),
             seat: Some("other".parse().unwrap()),
             started_by: None,

@@ -473,6 +473,7 @@ fn me_returns_person_throwaway_or_seat_with_own_paths() {
         me_person,
         MeResult::Person {
             address: person_address(),
+            unboxed: false,
         }
     );
 
@@ -486,6 +487,7 @@ fn me_returns_person_throwaway_or_seat_with_own_paths() {
         me_agent,
         MeResult::Agent {
             id: "temp".into(),
+            unboxed: false,
             context: None,
         }
     );

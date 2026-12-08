@@ -44,6 +44,7 @@ fn launch_holding(env: &[(&str, &str)], held: &[RawFd], edit: impl FnOnce(&mut S
     let mut spec = Spec {
         dir: root.join("work"),
         argv: vec![FAKE.to_string()],
+        atm_core_home: None,
         input: root.join("in"),
         output: root.join("out"),
         grace_ms: 300,

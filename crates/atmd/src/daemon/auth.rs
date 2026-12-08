@@ -134,6 +134,15 @@ impl Caller {
                 "only a person or a manage agent can read another agent's trace",
             ));
         }
+        if manager.unboxed {
+            return Ok(());
+        }
+        if target.unboxed {
+            return Err(refused(format!(
+                "you cannot read {}'s unboxed trace",
+                target.id
+            )));
+        }
         within(manager, target)
             .map_err(|why| refused(format!("you cannot read {}'s trace: {why}", target.id)))
     }

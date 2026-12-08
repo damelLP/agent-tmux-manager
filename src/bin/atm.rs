@@ -613,6 +613,9 @@ fn run(
                 &cwd,
             )?;
             let r: StartResult = call(paths, "start", &params, START_WAIT)?;
+            if r.unboxed {
+                eprintln!("UNBOXED (sandbox = none): using the owner's harness setup; no login selection, rollover, or seat skill/MCP injection");
+            }
             say(out, format!("{} started (pid {})", r.id, r.pid))?;
         }
         Command::Stop { id } => {
@@ -768,6 +771,13 @@ fn run(
             } else {
                 Vec::new()
             };
+            if status.unboxed {
+                if json {
+                    eprintln!("UNBOXED (sandbox = none)");
+                } else {
+                    say(out, "UNBOXED (sandbox = none)")?;
+                }
+            }
             if json {
                 for agent in &status.agents {
                     say(out, json_line(agent)?)?;
@@ -1484,9 +1494,22 @@ fn push_context(text: &mut String, context: Option<ContextUsage>) {
 /// own folders. An agent also gets its own context usage when known.
 fn me_lines(me: &MeResult, tty: bool) -> String {
     match me {
-        MeResult::Person { address } => line_shown(address, tty).into_owned(),
-        MeResult::Agent { id, context } => {
+        MeResult::Person { address, unboxed } => {
+            let mut text = line_shown(address, tty).into_owned();
+            if *unboxed {
+                text.push_str("\nsandbox: none (machine setting) — UNBOXED");
+            }
+            text
+        }
+        MeResult::Agent {
+            id,
+            context,
+            unboxed,
+        } => {
             let mut text = format!("{} (ephemeral)", line_shown(id, tty));
+            if *unboxed {
+                text.push_str("\nsandbox: none (machine setting) — UNBOXED");
+            }
             push_context(&mut text, *context);
             text
         }
@@ -1593,7 +1616,9 @@ fn seat_lines(v: &SeatView, tty: bool) -> String {
         let names: Vec<String> = s.env.keys().map(|k| one(k)).collect();
         sandbox.push(format!("env {}", names.join(", ")));
     }
-    lines.push(if sandbox.is_empty() {
+    lines.push(if v.unboxed {
+        "sandbox: none (machine setting) — UNBOXED".to_owned()
+    } else if sandbox.is_empty() {
         "sandbox: default".to_owned()
     } else {
         format!("sandbox: {}", sandbox.join("; "))
@@ -2481,6 +2506,7 @@ mod tests {
         SeatView {
             name: "reviewer".into(),
             running: true,
+            unboxed: false,
             summary: "Reviews\x1b[2J PRs\nfake  row".into(),
             responsibilities: "Owns review.\n\tTabbed\x07 line\n".into(),
             lead: None,
@@ -2578,7 +2604,8 @@ mod tests {
         assert_eq!(
             me(
                 MeResult::Person {
-                    address: "@ada".into()
+                    address: "@ada".into(),
+                    unboxed: false,
                 },
                 true
             ),
@@ -2588,6 +2615,7 @@ mod tests {
             me(
                 MeResult::Agent {
                     id: "claude-1".into(),
+                    unboxed: false,
                     context: None,
                 },
                 true

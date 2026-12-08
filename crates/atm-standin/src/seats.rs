@@ -119,6 +119,7 @@ fn view(name: &SeatName, cfg: SeatConfig, running: bool) -> SeatView {
     SeatView {
         name: name.to_string(),
         running,
+        unboxed: false,
         summary: cfg.summary,
         lead: cfg.lead,
         section: cfg.section,

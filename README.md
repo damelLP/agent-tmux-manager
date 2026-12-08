@@ -140,6 +140,8 @@ more later. Remove any picture from its chip before sending. A message can have 
 10 MB each and 20 MB together. If the daemon disconnects, the page keeps the draft and pictures; press Send
 again yourself when it reconnects.
 
+Spend two seconds at the end of a conversation to clear its unread count; the **new** line still marks where the unread messages began.
+
 **Pictures** in Details collects the pictures from the messages you have loaded. Scroll back in Talk to
 load older messages and their pictures. Open any thumbnail to swipe or step through the pictures. Use
 **Talk / Details** on a narrow screen; a wide window has a third column with a button to give Details more

@@ -85,6 +85,8 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .talk .scroll > :first-child { margin-top: auto; } /* a short conversation sits by the box */
 .day { display: flex; align-items: center; gap: 10px; color: var(--dim); font-size: 0.82em; padding: 10px 18px; }
 .day::before, .day::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.day.new { color: var(--blue); }
+.day.new::before, .day.new::after { border-top-color: currentColor; }
 .msg { margin: 2px 8px; padding: 7px 10px 8px 12px; border-radius: var(--radius); cursor: default; }
 @media (hover: hover) { .msg:hover { background: color-mix(in srgb, var(--raise) 60%, transparent); } }
 .msg.picked { background: var(--pick); outline: 1px solid var(--line); }

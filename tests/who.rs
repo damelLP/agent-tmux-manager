@@ -15,10 +15,10 @@ use atm_core::address::Address;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use atm_protocol::{code, WireError};
-use atmd::daemon::who::caller;
+use atmd::daemon::who::{caller, Accepted, Identity};
 use atmd::daemon::Caller;
 use atmd::launcher::{Report, Spec};
-use atmd::procid::{peer, stat, AcceptedAt, ProcIdExt};
+use atmd::procid::{peer, stat, ProcIdExt};
 use atmd::registry::Registry;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -34,6 +34,7 @@ struct Desk {
     sb: Sandbox,
     listener: UnixListener,
     registry: Registry,
+    identity: Identity,
 }
 
 impl Desk {
@@ -48,15 +49,19 @@ impl Desk {
             sb,
             listener,
             registry,
+            identity: Identity::probe(),
         }
     }
 
-    /// The next connection. Whoever made it is the caller from then on, whatever happens to it afterwards.
-    fn accept(&self) -> (UnixStream, AcceptedAt) {
+    /// The next connection. Retain the peer hold if the kernel needs the fallback.
+    fn accept(&self) -> (UnixStream, Accepted) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.listener.accept() {
-                Ok((stream, _)) => return (stream, AcceptedAt::now()),
+                Ok((stream, _)) => {
+                    let accepted = self.identity.accepted(&stream);
+                    return (stream, accepted);
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "nothing connected");
                     thread::sleep(Duration::from_millis(5));
@@ -153,10 +158,9 @@ fn a_plain_caller_is_the_person() {
     desk.launch("reviewer", &[&atm(), "stop", "nobody"]);
     // This test made both ends, and it is under no launcher.
     let (ours, _theirs) = UnixStream::pair().unwrap();
+    let accepted = desk.identity.accepted(&ours);
     assert_eq!(
-        caller(&desk.registry, &ours, AcceptedAt::now())
-            .unwrap()
-            .address(),
+        caller(&desk.registry, &ours, &accepted).unwrap().address(),
         me()
     );
 }
@@ -168,7 +172,9 @@ fn a_process_under_a_launcher_is_that_agent() {
     desk.launch("reviewer", &[&atm(), "stop", "nobody"]);
     let (stream, accepted) = desk.accept();
     assert_eq!(
-        caller(&desk.registry, &stream, accepted).unwrap().address(),
+        caller(&desk.registry, &stream, &accepted)
+            .unwrap()
+            .address(),
         Address::Agent("reviewer".into())
     );
 }
@@ -186,7 +192,9 @@ fn an_orphaned_grandchild_is_still_the_agent() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        caller(&desk.registry, &stream, accepted).unwrap().address(),
+        caller(&desk.registry, &stream, &accepted)
+            .unwrap()
+            .address(),
         Address::Agent("reviewer".into())
     );
 }
@@ -224,11 +232,11 @@ fn a_reused_launcher_pid_is_not_the_agent() {
         mcps: Vec::new(),
     };
     desk.registry.put(&record).unwrap();
-    let recorded = caller(&desk.registry, &stream, accepted);
+    let recorded = caller(&desk.registry, &stream, &accepted);
     // The record of an earlier process that had this pid.
     record.launcher.start += 1;
     desk.registry.put(&record).unwrap();
-    let reused = caller(&desk.registry, &stream, accepted);
+    let reused = caller(&desk.registry, &stream, &accepted);
     drop(stream);
     shell.wait().unwrap();
     assert_eq!(
@@ -245,13 +253,13 @@ fn an_unreadable_record_refuses_a_caller_with_no_launcher() {
     fs::write(desk.sb.paths.record(&agent_id("bad")), "{").unwrap();
     // That record might name a launcher above this caller. The refusal names it, so the owner can remove it.
     let (ours, _theirs) = UnixStream::pair().unwrap();
-    let accepted = AcceptedAt::now();
+    let accepted = desk.identity.accepted(&ours);
     let named = format!(
         "{UNKNOWN}: cannot read {} (EOF while parsing an object at line 1 column 1); remove that file",
         desk.sb.paths.record(&agent_id("bad")).display()
     );
     assert_eq!(
-        refusal(caller(&desk.registry, &ours, accepted)),
+        refusal(caller(&desk.registry, &ours, &accepted)),
         (code::REFUSED.to_owned(), named)
     );
 }
@@ -264,7 +272,9 @@ fn an_unreadable_record_does_not_hide_a_readable_launcher() {
     desk.launch("reviewer", &[&atm(), "stop", "nobody"]);
     let (stream, accepted) = desk.accept();
     assert_eq!(
-        caller(&desk.registry, &stream, accepted).unwrap().address(),
+        caller(&desk.registry, &stream, &accepted)
+            .unwrap()
+            .address(),
         Address::Agent("reviewer".into())
     );
 }
@@ -277,7 +287,7 @@ fn a_launcher_with_no_record_is_refused() {
     fs::remove_file(desk.sb.paths.record(&agent_id("reviewer"))).unwrap();
     let (stream, accepted) = desk.accept();
     assert_eq!(
-        refusal(caller(&desk.registry, &stream, accepted)),
+        refusal(caller(&desk.registry, &stream, &accepted)),
         (code::REFUSED.to_owned(), UNKNOWN.to_owned())
     );
 }
@@ -295,7 +305,7 @@ fn a_caller_that_has_exited_is_refused() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(
-        refusal(caller(&desk.registry, &stream, accepted)),
+        refusal(caller(&desk.registry, &stream, &accepted)),
         (code::REFUSED.to_owned(), UNKNOWN.to_owned())
     );
 }

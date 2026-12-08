@@ -16,6 +16,7 @@ use atm_core::registry::Record;
 use atm_protocol::WireError;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -28,19 +29,56 @@ const LAUNCHER: &str = "atm-launcher";
 /// Records keyed by verified launcher identity.
 type Launchers = HashMap<(u32, u64), Record>;
 
+/// The identity mode, probed once when the listener starts.
+pub struct Identity {
+    weaker: bool,
+}
+
+/// The weak hold (or refusal) taken at accept. The strong hold is deferred until the request arrives.
+pub struct Accepted(Option<Result<(u32, Held), WireError>>);
+
+impl Identity {
+    pub fn probe() -> Self {
+        let weaker = procid::lacks_peer_pidfd();
+        if weaker {
+            eprintln!(
+                "atmd: kernel lacks SO_PEERPIDFD; using weaker caller identity (SO_PEERCRED)"
+            );
+        }
+        Self { weaker }
+    }
+
+    pub fn accepted(&self, stream: &UnixStream) -> Accepted {
+        Accepted(self.weaker.then(|| {
+            let accepted = AcceptedAt::now();
+            checked_peer(stream, |pid| Held::connected_by_pid(pid, accepted.ticks()?))
+        }))
+    }
+}
+
+fn checked_peer(
+    stream: &UnixStream,
+    hold: impl FnOnce(u32) -> io::Result<Option<Held>>,
+) -> Result<(u32, Held), WireError> {
+    let peer = procid::peer(stream).map_err(|_| unknown())?;
+    require_owner(peer.uid)?;
+    let held = hold(peer.pid).ok().flatten().ok_or_else(unknown)?;
+    Ok((peer.uid, held))
+}
+
 pub fn caller(
     registry: &Registry,
     stream: &UnixStream,
-    accepted: AcceptedAt,
+    accepted: &Accepted,
 ) -> Result<Caller, WireError> {
-    let uid = procid::peer(stream).map_err(|_| unknown())?.uid;
-    require_owner(uid)?;
-    // A numeric pid alone is not enough: a caller that connects and exits could wait for a process outside
-    // its agent to take that pid before a request arrives. Held::connected checks the peer before the walk.
-    let held = Held::connected(stream, accepted)
-        .ok()
-        .flatten()
-        .ok_or_else(unknown)?;
+    let strong;
+    let (uid, held) = if let Some(weak) = &accepted.0 {
+        weak.as_ref().map_err(Clone::clone)?
+    } else {
+        strong = checked_peer(stream, |_| Held::connected(stream))?;
+        &strong
+    };
+    let uid = *uid;
     let mut launchers = Launchers::new();
     let mut unreadable = None;
     for record in registry.all() {

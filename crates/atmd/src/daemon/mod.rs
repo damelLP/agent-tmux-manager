@@ -22,7 +22,6 @@ mod view;
 mod watch;
 pub mod who;
 
-use crate::procid::AcceptedAt;
 pub use crate::pulse::Pulse;
 use atm_core::harness::Harness;
 use atm_core::limits::MAX_LINE;
@@ -233,6 +232,7 @@ fn serve(
     shutdown: &shutdown::Shutdown,
     daemon: &Arc<Daemon>,
 ) -> io::Result<()> {
+    let identity = who::Identity::probe();
     while shutdown.next(listener)? {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -246,7 +246,7 @@ fn serve(
             }
             Err(error) => return Err(error),
         };
-        let accepted = AcceptedAt::now();
+        let accepted = identity.accepted(&stream);
         let daemon = Arc::clone(daemon);
         let _ = thread::Builder::new().spawn(move || {
             let _ = handle(&daemon, stream, accepted);
@@ -255,7 +255,7 @@ fn serve(
     Ok(())
 }
 
-fn handle(daemon: &Arc<Daemon>, stream: UnixStream, accepted: AcceptedAt) -> io::Result<()> {
+fn handle(daemon: &Arc<Daemon>, stream: UnixStream, accepted: who::Accepted) -> io::Result<()> {
     let limit = Some(Duration::from_secs(5));
     stream.set_read_timeout(limit)?;
     let mut line = Vec::new();
@@ -281,11 +281,13 @@ fn dispatch(
     daemon: &Arc<Daemon>,
     request: Request,
     stream: &UnixStream,
-    accepted: AcceptedAt,
+    accepted: who::Accepted,
 ) -> io::Result<()> {
     let Request { id, method, params } = request;
     let mut out = Reply { stream, id };
-    let caller = match who::caller(daemon.registry(), stream, accepted) {
+    let caller = who::caller(daemon.registry(), stream, &accepted);
+    drop(accepted); // Do not retain the early pidfd for a streaming reply.
+    let caller = match caller {
         Ok(caller) => caller,
         Err(error) => return out.error(error),
     };

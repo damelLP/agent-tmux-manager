@@ -4,7 +4,8 @@
 
 mod support;
 
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -155,6 +156,29 @@ fn missing_peerpidfd_still_identifies_person_and_agent() {
 }
 
 #[test]
+fn fallback_holds_peers_before_they_send_a_request() {
+    let sb = Sandbox::new();
+    let daemon = sb.atmd_with(&[], |command| peerpidfd_error(command, libc::ENOPROTOOPT));
+    let idle: Vec<_> = (0..2)
+        .map(|_| UnixStream::connect(sb.paths.socket()).unwrap())
+        .collect();
+    // This later connection is behind both idle sockets in the listener's accept queue.
+    check_person(&sb);
+    let pid = std::process::id().to_string();
+    let holds = fs::read_dir(format!("/proc/{}/fdinfo", daemon.child.id()))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .filter(|info| {
+            info.lines()
+                .any(|line| line.strip_prefix("Pid:").is_some_and(|p| p.trim() == pid))
+        })
+        .count();
+    // At most one other hold on our pid could remain from the daemon startup readiness probe.
+    assert!(holds >= idle.len(), "only {holds} early peer holds");
+}
+
+#[test]
 fn unexpected_peerpidfd_error_refuses_the_request() {
     let sb = Sandbox::new();
     let _daemon = sb.atmd_with(&[], |command| peerpidfd_error(command, libc::EINVAL));
@@ -166,6 +190,12 @@ fn unexpected_peerpidfd_error_refuses_the_request() {
 #[test]
 fn peerpidfd_identifies_person_even_if_pidfd_open_is_denied() {
     if !has_peerpidfd() {
+        // Write directly so libtest's output capture does not hide a skip on success.
+        writeln!(
+            io::stderr(),
+            "skipping strong-path check: kernel lacks SO_PEERPIDFD"
+        )
+        .unwrap();
         return;
     }
     let sb = Sandbox::new();

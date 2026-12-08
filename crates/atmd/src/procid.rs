@@ -5,7 +5,6 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use atm_core::procid::ProcId;
@@ -53,6 +52,34 @@ pub fn peer(stream: &UnixStream) -> io::Result<Peer> {
         pid: cred.pid as u32,
         uid: cred.uid,
     })
+}
+
+/// Probe a socket we know has a live peer. Only an unsupported option should select the weaker identity.
+pub(crate) fn lacks_peer_pidfd() -> bool {
+    let Ok((stream, _peer)) = UnixStream::pair() else {
+        return false;
+    };
+    matches!(peer_pidfd(&stream), Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT))
+}
+
+fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
+    let mut fd: libc::c_int = -1;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` and `len` live past the call, and `len` is the size of `fd`.
+    let got = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&raw mut fd).cast(),
+            &mut len,
+        )
+    };
+    if got != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful SO_PEERPIDFD returns a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The login of the user running atmd: the person it knows first.
@@ -132,11 +159,10 @@ impl ProcIdExt for ProcId {
 }
 
 /// The boot clock sampled right after accept, before the daemon hands the socket to a worker.
-#[derive(Clone, Copy)]
-pub struct AcceptedAt(Option<libc::timespec>);
+pub(crate) struct AcceptedAt(Option<libc::timespec>);
 
 impl AcceptedAt {
-    pub fn now() -> Self {
+    pub(crate) fn now() -> Self {
         let mut time = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -146,7 +172,7 @@ impl AcceptedAt {
         Self((got == 0).then_some(time))
     }
 
-    fn ticks(self) -> io::Result<u64> {
+    pub(crate) fn ticks(self) -> io::Result<u64> {
         let time = self.0.ok_or_else(|| io::Error::other("no accept time"))?;
         // /proc stat's starttime is in USER_HZ ticks since boot. Since Linux 5.11 it applies the
         // reader's time namespace boot offset, just as CLOCK_BOOTTIME does. Earlier time
@@ -183,38 +209,14 @@ impl Held {
     /// Holds the process that connected `stream` (or made it, for a pair). `None` once it has exited.
     ///
     /// The kernel makes the pidfd for that very process (`SO_PEERPIDFD`, Linux 6.5), so a process that has taken
-    /// its pid since the connect is never held in its place. If the kernel lacks that option, hold the peer's
-    /// numeric pid and check its start time against the accept time instead.
-    pub fn connected(stream: &UnixStream, accepted: AcceptedAt) -> io::Result<Option<Held>> {
+    /// its pid since the connect is never held in its place.
+    pub fn connected(stream: &UnixStream) -> io::Result<Option<Held>> {
         let pid = peer(stream)?.pid;
-        let mut fd: libc::c_int = -1;
-        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: `fd` and `len` live past the call, and `len` is the size of `fd`.
-        let got = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERPIDFD,
-                (&raw mut fd).cast(),
-                &mut len,
-            )
+        let fd = match peer_pidfd(stream) {
+            Ok(fd) => fd,
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(err) => return Err(err),
         };
-        if got != 0 {
-            let err = io::Error::last_os_error();
-            return match err.raw_os_error() {
-                Some(libc::ESRCH) => Ok(None), // Exited and reaped.
-                Some(libc::ENOPROTOOPT) => {
-                    static WARN: Once = Once::new();
-                    WARN.call_once(|| {
-                        eprintln!("atmd: kernel lacks SO_PEERPIDFD; using weaker caller identity (SO_PEERCRED)");
-                    });
-                    Self::connected_by_pid(pid, accepted.ticks()?)
-                }
-                _ => Err(err),
-            };
-        }
-        // SAFETY: a successful SO_PEERPIDFD returns a new descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let Some(found) = stat(pid).filter(|found| !found.zombie) else {
             return Ok(None);
         };
@@ -227,12 +229,12 @@ impl Held {
         Ok((!held.exited(Duration::ZERO)?).then_some(held))
     }
 
-    fn connected_by_pid(pid: u32, accept_ticks: u64) -> io::Result<Option<Held>> {
+    pub(crate) fn connected_by_pid(pid: u32, accept_ticks: u64) -> io::Result<Option<Held>> {
         let Some((held, found)) = open_stat(pid)? else {
             return Ok(None);
         };
-        // This catches reuse after accept, except within the same clock tick. A pid reused between
-        // connect and accept can still name a different process here.
+        // Called as part of accept, before a peer can delay authentication by withholding its
+        // request. Reuse between connect and taking this hold at accept can still go undetected.
         Ok((found.start <= accept_ticks && !held.exited(Duration::ZERO)?).then_some(held))
     }
 
@@ -543,8 +545,11 @@ mod tests {
 
     #[test]
     fn connected_holds_whoever_made_the_socket() {
+        if lacks_peer_pidfd() {
+            return;
+        }
         let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let held = Held::connected(&ours, AcceptedAt::now()).unwrap().unwrap();
+        let held = Held::connected(&ours).unwrap().unwrap();
         assert_eq!(Some(held.id()), ProcId::me());
         assert!(!held.exited(Duration::ZERO).unwrap());
     }

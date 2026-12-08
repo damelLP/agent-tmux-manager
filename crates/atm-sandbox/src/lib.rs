@@ -3,6 +3,7 @@
 
 use atm_core::id::{AgentId, SeatName};
 pub use atm_core::sandbox::{EffectiveGrants, HarnessKind, SandboxConfig};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
@@ -174,22 +175,51 @@ pub enum SandboxError {
     #[error("privilege escalation refused: {0}")]
     Escalation(String),
     #[error("sandbox setup failed for {path}: {why}")]
-    Io { path: PathBuf, why: String },
+    Io {
+        path: PathBuf,
+        why: String,
+        errno: Option<i32>,
+    },
     /// A path-free diagnosis attached at a check-specific validation step.
-    #[error("{0}")]
-    CheckSetup(&'static str),
+    #[error("{reason}")]
+    CheckSetup {
+        reason: &'static str,
+        #[source]
+        cause: Box<Self>,
+    },
 }
 
-/// A check setup failure that can be sent to the seat. Unlike an agent's setup error, it
-/// deliberately omits paths and values: some login masks come from other seats.
+impl SandboxError {
+    fn io(path: &Path, err: io::Error) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            why: err.to_string(),
+            errno: err.raw_os_error(),
+        }
+    }
+}
+
+/// A check setup failure. Its display text omits paths and values (some login masks come from
+/// other seats); its cause is for the daemon's log only.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct CheckSetupError(&'static str);
+#[error("{reason}")]
+pub struct CheckSetupError {
+    reason: &'static str,
+    #[source]
+    cause: SandboxError,
+}
+
+impl CheckSetupError {
+    /// Full error, potentially containing private paths. Do not send it to the seat.
+    pub fn cause(&self) -> &SandboxError {
+        &self.cause
+    }
+}
 
 impl From<SandboxError> for CheckSetupError {
     fn from(err: SandboxError) -> Self {
-        Self(match err {
-            SandboxError::BadLogins(reason) | SandboxError::CheckSetup(reason) => reason,
+        let reason = match &err {
+            SandboxError::BadLogins(reason) | SandboxError::CheckSetup { reason, .. } => *reason,
             SandboxError::MissingDir { .. } => "a required folder is missing or inaccessible",
             SandboxError::MissingBinary { .. } => {
                 "a required executable is missing or inaccessible"
@@ -199,7 +229,23 @@ impl From<SandboxError> for CheckSetupError {
             SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
             SandboxError::Escalation(_) => "the check box would exceed the seat's grants",
             SandboxError::Io { .. } => "could not prepare the check box's mounts or scratch folder",
-        })
+        };
+        let cause = match err {
+            SandboxError::CheckSetup { cause, .. } => *cause,
+            other => other,
+        };
+        let reason = if matches!(
+            cause,
+            SandboxError::Io {
+                errno: Some(libc::EMFILE | libc::ENFILE),
+                ..
+            }
+        ) {
+            "too many open files"
+        } else {
+            reason
+        };
+        Self { reason, cause }
     }
 }
 
@@ -245,6 +291,25 @@ pub fn clean_scratch(scratch_dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn check_setup_reports_fd_exhaustion_without_the_private_path() {
+        let path = Path::new("/fixture/private-mount");
+        let cause = SandboxError::io(path, io::Error::from_raw_os_error(libc::EMFILE));
+        let err = CheckSetupError::from(SandboxError::CheckSetup {
+            reason: "a required mount could not be prepared for the check",
+            cause: Box::new(cause),
+        });
+        assert_eq!(err.to_string(), "too many open files");
+        assert!(err.cause().to_string().contains("/fixture/private-mount"));
+        assert!(matches!(
+            err.cause(),
+            SandboxError::Io {
+                errno: Some(libc::EMFILE),
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn sandbox_config_defaults_and_round_trip() {

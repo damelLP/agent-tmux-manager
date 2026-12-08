@@ -198,10 +198,7 @@ fn refuse_hidden_git(git: &Path, hidden: &[PathBuf]) -> Result<(), SandboxError>
 }
 
 fn io_err(path: &Path, err: io::Error) -> SandboxError {
-    SandboxError::Io {
-        path: path.to_path_buf(),
-        why: err.to_string(),
-    }
+    SandboxError::io(path, err)
 }
 
 fn forbidden(path: &Path, why: impl Into<String>) -> SandboxError {

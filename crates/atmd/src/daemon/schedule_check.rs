@@ -49,13 +49,19 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
         bwrap_program: c.bwrap_exe.clone(),
         host_home: c.host_home.clone(),
         state_root: c.paths.root.clone(),
-        seat,
+        seat: seat.clone(),
         dir,
         config: sandbox,
         known_logins,
         command,
     })
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| {
+        eprintln!(
+            "atmd: cannot prepare check for {seat}: {err}: {}",
+            err.cause()
+        );
+        err.to_string()
+    })?;
     run_box(prepared, TIMEOUT).map_err(|why| why.into())
 }
 

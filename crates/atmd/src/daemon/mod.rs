@@ -412,7 +412,7 @@ fn sandbox_error(error: SandboxError) -> WireError {
         | SandboxError::BadGitIdentity(_)
         | SandboxError::ReservedEnv(_) => code::INVALID_PARAMS,
         SandboxError::ForbiddenPath { .. } | SandboxError::Escalation(_) => code::REFUSED,
-        SandboxError::Io { .. } | SandboxError::CheckSetup(_) => code::INTERNAL,
+        SandboxError::Io { .. } | SandboxError::CheckSetup { .. } => code::INTERNAL,
     };
     WireError::new(code, error.to_string())
 }

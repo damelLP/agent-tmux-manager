@@ -77,14 +77,17 @@ impl<'a> From<&'a CheckSpec> for BoxSpec<'a> {
 }
 
 impl BoxSpec<'_> {
-    /// Keep the stage of a check failure, not its private host paths or configuration values.
+    /// Attach a public description of the stage, keeping the cause for the daemon's log.
     fn check_diagnostic<T>(
         &self,
         result: Result<T, SandboxError>,
         reason: impl FnOnce(&SandboxError) -> &'static str,
     ) -> Result<T, SandboxError> {
         if matches!(self.run, Run::Check(_)) {
-            result.map_err(|err| SandboxError::CheckSetup(reason(&err)))
+            result.map_err(|err| SandboxError::CheckSetup {
+                reason: reason(&err),
+                cause: Box::new(err),
+            })
         } else {
             result
         }
@@ -339,10 +342,7 @@ fn login_mask_root(path: PathBuf, home: &Path) -> Result<Option<PathBuf>, Sandbo
         Ok(root) if home.starts_with(&root) => Err(malformed()),
         Ok(root) => Ok(root.is_dir().then_some(root)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(SandboxError::Io {
-            path,
-            why: err.to_string(),
-        }),
+        Err(err) => Err(SandboxError::io(&path, err)),
     }
 }
 
@@ -581,10 +581,7 @@ pub(crate) fn prepare(
         if check.is_none() {
             return Ok(Some(Mount::new(Kind::RoBind, src, dst)));
         }
-        let target = fs::canonicalize(src).map_err(|err| SandboxError::Io {
-            path: src.to_path_buf(),
-            why: err.to_string(),
-        })?;
+        let target = fs::canonicalize(src).map_err(|err| SandboxError::io(src, err))?;
         // A redirected tool tree/cache may otherwise re-export a protected tree under a different
         // name, where the mask on the canonical path does not hide it.
         if target != dst
@@ -689,10 +686,7 @@ pub(crate) fn prepare(
         }) {
             continue;
         }
-        if p.try_exists().map_err(|e| SandboxError::Io {
-            path: p.clone(),
-            why: e.to_string(),
-        })? {
+        if p.try_exists().map_err(|err| SandboxError::io(p, err))? {
             push_unique(&mut all_masks, p.clone());
         }
     }
@@ -872,10 +866,7 @@ fn add_trace_env(a: &mut Args, spec: &SandboxSpec, harness_env: &[(String, Strin
 /// that object, whatever is renamed or linked in at `path`. The descriptor is close-on-exec and never 0, 1 or 2, which
 /// a launcher redirects.
 fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
-    let io_err = |err: io::Error| SandboxError::Io {
-        path: path.to_path_buf(),
-        why: err.to_string(),
-    };
+    let io_err = |err| SandboxError::io(path, err);
     let moved = |why: String| SandboxError::ForbiddenPath {
         path: path.to_path_buf(),
         why: format!("{why} after it was checked"),
@@ -903,12 +894,9 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 /// An inbox is new for each launch: a throwaway reusing an id must not see its predecessor's images.
 fn prepare_image_inbox(state: &Path, inbox: &Path) -> Result<PathBuf, SandboxError> {
     let archive = Paths::at(state).message_images();
-    let io_err = |path: &Path, error: io::Error| SandboxError::Io {
-        path: path.to_path_buf(),
-        why: error.to_string(),
-    };
-    let canonical_state = fs::canonicalize(state).map_err(|err| io_err(state, err))?;
-    let canonical_archive = fs::canonicalize(&archive).map_err(|err| io_err(&archive, err))?;
+    let canonical_state = fs::canonicalize(state).map_err(|err| SandboxError::io(state, err))?;
+    let canonical_archive =
+        fs::canonicalize(&archive).map_err(|err| SandboxError::io(&archive, err))?;
     let forbidden = || SandboxError::ForbiddenPath {
         path: inbox.to_path_buf(),
         why: "image inbox must be directly inside the image archive, through no links".into(),
@@ -919,11 +907,11 @@ fn prepare_image_inbox(state: &Path, inbox: &Path) -> Result<PathBuf, SandboxErr
         return Err(forbidden());
     }
     let inbox = canonical_archive.join(inbox.file_name().ok_or_else(forbidden)?);
-    clean_scratch(&inbox).map_err(|err| io_err(&inbox, err))?;
+    clean_scratch(&inbox).map_err(|err| SandboxError::io(&inbox, err))?;
     DirBuilder::new()
         .mode(0o700)
         .create(&inbox)
-        .map_err(|err| io_err(&inbox, err))?;
+        .map_err(|err| SandboxError::io(&inbox, err))?;
     Ok(inbox)
 }
 
@@ -937,16 +925,14 @@ pub(crate) fn clean_scratch(scratch_dir: &Path) -> io::Result<()> {
 
 /// Recreates `scratch_dir` empty (`0700`) with `tmp` and the `cargo-home` cache mountpoints inside.
 fn prepare_scratch(scratch_dir: &Path) -> Result<(), SandboxError> {
-    let io_err = |path: &Path, err: io::Error| SandboxError::Io {
-        path: path.to_path_buf(),
-        why: err.to_string(),
-    };
-    clean_scratch(scratch_dir).map_err(|err| io_err(scratch_dir, err))?;
+    clean_scratch(scratch_dir).map_err(|err| SandboxError::io(scratch_dir, err))?;
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(0o700);
     for sub in std::iter::once("").chain(SCRATCH_DIRS) {
         let path = scratch_dir.join(sub);
-        builder.create(&path).map_err(|err| io_err(&path, err))?;
+        builder
+            .create(&path)
+            .map_err(|err| SandboxError::io(&path, err))?;
     }
     Ok(())
 }
@@ -1223,10 +1209,7 @@ impl Args {
     /// that a box could edit holds it.
     /// Captured: bubblewrap 0.13.1, 2026-12-03 — `--ro-bind-data FD DEST`.
     fn data(&mut self, dst: &Path, text: &str, fds: &mut Vec<OwnedFd>) -> Result<(), SandboxError> {
-        let io_err = |err: io::Error| SandboxError::Io {
-            path: dst.to_path_buf(),
-            why: err.to_string(),
-        };
+        let io_err = |err| SandboxError::io(dst, err);
         // Far smaller than a pipe's buffer, so the write never waits for `bwrap` to read.
         let (reader, mut writer) = io::pipe().map_err(io_err)?;
         writer.write_all(text.as_bytes()).map_err(io_err)?;

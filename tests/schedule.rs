@@ -602,7 +602,7 @@ fn unusable_seat_folders_make_the_check_loud_without_exposing_the_path() {
 
 #[test]
 fn check_setup_distinguishes_a_missing_working_folder_from_a_missing_grant() {
-    let d = Desk::with(REAL_CHECKS);
+    let mut d = Desk::with(REAL_CHECKS);
     for (seat, change, text, reason) in [
         (
             "work",
@@ -648,6 +648,22 @@ fn check_setup_distinguishes_a_missing_working_folder_from_a_missing_grant() {
         assert!(!d.running(seat));
     }
     assert!(!d.sb.dir.path().join("ran").exists());
+
+    let mut daemon = d.daemon.take().unwrap();
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    let log = daemon.stderr();
+    for seat in ["work", "grant"] {
+        let path = d.sb.dir.path().join(format!("private-{seat}-path"));
+        assert!(
+            log.lines().any(|line| {
+                line.contains(&format!("cannot prepare check for {seat}:"))
+                    && line.contains(path.to_str().unwrap())
+                    && line.contains("No such file or directory (os error 2)")
+            }),
+            "missing private diagnostics for {seat}: {log}"
+        );
+    }
 }
 
 #[test]

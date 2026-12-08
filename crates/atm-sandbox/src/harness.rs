@@ -750,10 +750,7 @@ fn path_env(path: &Path) -> String {
 }
 
 fn io_err(path: &Path, e: io::Error) -> SandboxError {
-    SandboxError::Io {
-        path: path.to_path_buf(),
-        why: e.to_string(),
-    }
+    SandboxError::io(path, e)
 }
 
 #[cfg(test)]

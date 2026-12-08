@@ -163,7 +163,7 @@ impl App {
         let asset = assets::get(path);
         let wanted = match path {
             _ if asset.is_some() => Method::Get,
-            "/api/session" | "/api/status" => Method::Get,
+            "/api/session" | "/api/status" | "/api/usage" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
             _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
                 .into_iter()
@@ -218,6 +218,17 @@ impl App {
         }
         if path == "/api/status" {
             return Ok(Reply::Events(Event::Follow(Feed::Status), cookie));
+        }
+        if path == "/api/usage" {
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can read usage".into()));
+            }
+            // A cold read can start harnesses. Only this request's worker waits for it.
+            let report = self.daemon.usage();
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::Body(json_response(200, report?)));
         }
         if let Some(agent) = path.strip_prefix("/api/history/") {
             let last = match query {

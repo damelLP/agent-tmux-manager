@@ -1,5 +1,6 @@
 import { pictureViewer } from './viewer.js';
 import { tracePanel } from './trace.js';
+import { usagePanel } from './usage.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
@@ -465,6 +466,11 @@ function updatePictures() {
   viewer.show(pics[i], i, pics.length);
 }
 const trace = tracePanel($('#trace'), $('#trace-mark'), { follow, readEvents, get, esc, clock });
+const usage = usagePanel($('#usage-meter'), {
+  load: async signal => (await get('/api/usage', signal)).json(),
+  changed: () => { if (S.sheet?.kind === 'usage') drawSheet(); },
+  closeIcon: icon('x'), esc,
+});
 function watchTrace() {
   const active = S.detailView === 'trace';
   $('#trace').hidden = !active;
@@ -493,6 +499,14 @@ function turnPicture(by) {
 const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: turnPicture });
 
 function drawSheet() {
+  if (S.sheet?.kind === 'usage') {
+    const previous = $('.usage-sheet'), top = previous?.scrollTop;
+    const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.do : null;
+    $('#sheet').innerHTML = usage.markup();
+    if (top != null) $('.usage-sheet').scrollTop = top;
+    if (focus) [...$('.usage-sheet').querySelectorAll('button')].find(el => el.dataset.do === focus)?.focus({ preventScroll: true });
+    return;
+  }
   const stop = S.sheet?.kind === 'stop' ? S.sheet.id : null;
   $('#sheet').innerHTML = stop ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Stop ${esc(stop)}?</h2>
     <p>The agent stops now. Its conversation stays.</p><div class="btns"><button type="button" data-do="close">Cancel</button><button type="button" class="danger" data-do="stopped">Stop</button></div></section></div>`
@@ -544,6 +558,8 @@ const actions = {
     button.setAttribute('aria-label', label); button.setAttribute('aria-pressed', S.room);
   },
   help() { S.sheet = { kind: 'help' }; drawSheet(); checkEnd(); },
+  usage() { S.sheet = { kind: 'usage' }; drawSheet(); checkEnd(); usage.open(); },
+  refreshusage() { usage.refresh(); },
   close() { S.sheet = null; drawSheet(); },
   menu() { S.menu = !S.menu; drawTalkHead(); },
   stop() {
@@ -742,6 +758,8 @@ function showPairing(message = '') {
   clearTimeout(firstStatusTimer);
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
   unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchTrace();
+  if (S.sheet?.kind === 'usage') actions.close();
+  usage.clear();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
   S.viewer = null; viewer.show();
 }
@@ -750,7 +768,7 @@ async function session() {
   if (!response.ok) throw Error('This browser cannot access atm.');
   if (!await response.json()) { showPairing(); return false; }
   if (!S.paired) {
-    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus();
+    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus(); usage.start();
   }
   return true;
 }

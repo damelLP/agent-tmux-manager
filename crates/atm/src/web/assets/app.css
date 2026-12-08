@@ -72,6 +72,15 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .agent .work { grid-column: 2 / 4; color: var(--dim); font-size: 0.85em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent .work.blocked { color: var(--yellow); }
 .badge { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 6px; border-radius: 9px; background: var(--blue); color: var(--bg); font-size: 0.75em; font-weight: 700; text-align: center; }
+.agents header:has(.usage-meter:not([hidden])) #counts { white-space: normal; line-height: 1.15; text-wrap: balance; }
+.usage-meter.icon { display: inline-flex; flex: none; justify-content: center; gap: 5px; font-size: 0.85em; color: var(--usage-tone, var(--dim)); }
+.usage-meter .usage-bar { width: 25px; }
+.usage-meter[data-level="amber"], .usage-window.amber, .usage-bar.amber { --usage-tone: var(--yellow); }
+.usage-meter[data-level="red"], .usage-window.red, .usage-bar.red { --usage-tone: var(--red); }
+.usage-bar { appearance: none; vertical-align: middle; width: 100%; height: 5px; border: 0; border-radius: 3px; background: var(--line); overflow: hidden; }
+.usage-bar::-webkit-progress-bar { background: var(--line); }
+.usage-bar::-webkit-progress-value { background: var(--usage-tone, var(--dim)); }
+.usage-bar::-moz-progress-bar { background: var(--usage-tone, var(--dim)); }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--dim); }
 .dot.working { border-color: var(--green); background: linear-gradient(90deg, var(--green) 50%, transparent 50%); animation: turn 2.4s linear infinite; }
 .dot.blocked { border-color: var(--yellow); background: var(--yellow); }
@@ -183,6 +192,20 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .sheet dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
 .sheet dt { font-family: var(--mono); color: var(--text); white-space: nowrap; }
 .sheet dd { margin: 0; color: var(--dim); }
+.usage-sheet > header { display: flex; justify-content: space-between; align-items: center; }
+.usage-sheet h2 { margin: 0; }
+.usage-group { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.usage-group h3 { margin: 0 0 4px; font-size: 0.93em; font-weight: 650; overflow-wrap: anywhere; }
+.usage-group h3 span { color: var(--dim); font-weight: normal; }
+.usage-window { display: grid; grid-template-columns: minmax(0, 1fr) minmax(24px, 1fr) 7ch 9ch; align-items: center; gap: 7px; padding: 4px 0; font-size: 0.88em; }
+.usage-window > :first-child, .usage-error { overflow-wrap: anywhere; }
+.usage-percent, .usage-reset { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage-percent { color: var(--usage-tone, var(--text)); }
+.usage-reset, .usage-foot { color: var(--dim); }
+.usage-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 12px; font-size: 0.88em; }
+.usage-foot button { padding: 4px 12px; min-height: 36px; color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); }
+@media (hover: hover) { .usage-foot button:hover { background: var(--raise); } }
+.usage-foot button[aria-disabled="true"] { opacity: 0.65; cursor: default; }
 .menu { position: absolute; right: 10px; top: 44px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px; z-index: 5; min-width: 190px; box-shadow: 0 8px 24px rgba(0,0,0,.3); }
 .menu button { display: block; width: 100%; text-align: left; padding: 9px 12px; border-radius: calc(var(--radius) * 0.6); min-height: 40px; }
 @media (hover: hover) { .menu button:hover { background: var(--raise); } }
@@ -266,7 +289,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
   .group { padding: 16px 16px 4px; }
   .icon { min-width: 44px; height: 44px; }
   .composer .icon { width: 44px; height: 44px; }
-  .acts button, .sheet .btns button, .menu button, .seg button, .trace-result, .trace-earlier { min-height: 44px; }
+  .acts button, .sheet .btns button, .menu button, .seg button, .trace-result, .trace-earlier, .usage-foot button { min-height: 44px; }
   .acts button { padding: 8px 16px; }
   .hint, .acts kbd, .keysbtn { display: none; }
 }

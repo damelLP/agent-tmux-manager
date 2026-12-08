@@ -145,6 +145,7 @@ more later. Remove any picture from its chip before sending. A message can have 
 again yourself when it reconnects.
 
 Spend two seconds at the end of a conversation to clear its unread count; the **new** line still marks where the unread messages began.
+Tap the usage meter above the agents to see each login's subscription limits and reset times, or read them again with **Refresh**.
 
 **Pictures** in Details collects the pictures from the messages you have loaded. Scroll back in Talk to
 load older messages and their pictures. Open any thumbnail to swipe or step through the pictures. Use

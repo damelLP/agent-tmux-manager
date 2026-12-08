@@ -6,7 +6,7 @@ use std::{
     net::{Shutdown, TcpStream},
     os::unix::net::UnixListener,
     sync::{mpsc, Arc},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_http::Server;
 
@@ -266,6 +266,102 @@ fn tiny_http_flushes_small_events_before_the_daemon_stream_ends() {
     h.app.pairing.clear().unwrap();
     reader.read_to_string(&mut seen).unwrap();
     assert!(seen.ends_with("0\r\n\r\n"));
+}
+
+#[test]
+fn only_the_paired_owner_reads_usage_and_other_requests_keep_running() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let owner = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let other = format!("Tailscale-User-Login: other@example.test\r\nCookie: {cookie}\r\n");
+    for (headers, code) in [(LOGIN, 401), (&other, 403)] {
+        let response = h.raw("GET", "/api/usage", HOST, headers, "");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        assert!(!response.contains("\"rows\""));
+    }
+    assert!(h
+        .raw(
+            "POST",
+            "/api/usage",
+            HOST,
+            &format!("{POST}Cookie: {cookie}\r\n"),
+            ""
+        )
+        .starts_with("HTTP/1.1 405"));
+
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (entered, blocked) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let wait = Duration::from_secs(10);
+    let rows = json!([
+        {"harness":"claude","login":"~/fixture/first","window":"5h","used_percent":96.0,"resets_at":1796750000i64,"binding":true,"error":null},
+        {"harness":"openai","login":"~/fixture/missing","window":null,"used_percent":null,"resets_at":null,"binding":false,"error":"Login could not be read."},
+    ]);
+    let reply = rows.clone();
+    let fake = thread::spawn(move || {
+        let receive = |method| {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            (stream, request.id)
+        };
+        let send = |stream: &mut std::os::unix::net::UnixStream, id: &str, result| {
+            writeln!(stream, "{}", json!({"id": id, "result": result})).unwrap();
+        };
+        let person = || json!({"kind":"person", "address":"@fixture"});
+        let (mut me, id) = receive("me");
+        send(&mut me, &id, person());
+        let (mut status, id) = receive("status");
+        send(&mut status, &id, json!({"agents": []}));
+        let (mut me, me_id) = receive("me");
+        send(&mut me, &me_id, person());
+        let (mut usage, usage_id) = receive("usage");
+        entered.send(()).unwrap();
+        send(
+            &mut status,
+            &id,
+            json!({"agents":[{"id":"awake","harness":"claude","work":{"state":"idle"},"interrupt":true}]}),
+        );
+        hold.recv_timeout(wait).unwrap();
+        send(&mut usage, &usage_id, reply);
+    });
+    let mut status = BufReader::new(h.send("GET", "/api/status", HOST, &owner, ""));
+    let read_to = |stream: &mut BufReader<TcpStream>, needle| {
+        let mut text = String::new();
+        while !text.contains(needle) {
+            assert!(stream.read_line(&mut text).unwrap() > 0, "{text}");
+        }
+    };
+    read_to(&mut status, "event: status\n");
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now();
+    let mut usage = h.send("GET", "/api/usage", HOST, &owner, "");
+    blocked.recv_timeout(wait).unwrap();
+    assert!(h
+        .raw("GET", "/api/session", HOST, &owner, "")
+        .ends_with("\r\n\r\ntrue"));
+    read_to(&mut status, "\"id\":\"awake\"");
+    release.send(()).unwrap();
+    let mut response = String::new();
+    usage.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200") && headers.contains("Cache-Control: no-store"));
+    let answer: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(answer["rows"], rows);
+    assert!((before..=now()).contains(&answer["at"].as_u64().unwrap()));
+    fake.join().unwrap();
+    h.app.pairing.clear().unwrap();
+    status.read_to_string(&mut String::new()).unwrap();
 }
 
 #[test]

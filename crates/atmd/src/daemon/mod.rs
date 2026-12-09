@@ -5,6 +5,7 @@ pub use auth::Caller;
 pub mod agent;
 mod channel;
 mod config;
+mod file;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
@@ -358,6 +359,11 @@ fn dispatch(
         "history.image" => {
             return with_params(params, &mut out, |p, out| {
                 read::image(daemon, caller.address(), p, out)
+            })
+        }
+        "history.file" => {
+            return with_params(params, &mut out, |p, out| {
+                file::history_file(daemon, &caller, p, out)
             })
         }
         "trace" => {

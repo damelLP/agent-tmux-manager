@@ -538,6 +538,22 @@ pub enum HistoryImageLine {
     Chunk(String),
 }
 
+/// Parameters of `history.file`: a stored message and the exact absolute path in its `[file]` line.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HistoryFileParams {
+    pub id: MessageId,
+    pub path: String,
+}
+
+/// `history.file` replies once with `file`, then with successive `chunk` lines until close.
+/// Decode each chunk independently as standard padded base64. A complete reply has `bytes` decoded bytes.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryFileLine {
+    File { name: String, bytes: u64 },
+    Chunk(String),
+}
+
 /// Parameters of `list`. `all` adds stopped seats.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ListParams {

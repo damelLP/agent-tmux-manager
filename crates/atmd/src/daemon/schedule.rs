@@ -1348,18 +1348,20 @@ mod tests {
     fn a_skip_is_not_sent_to_a_setter_who_lost_reach() {
         let (home, scheduler, _) = scheduler(1);
         let due = now_ms().saturating_sub(1);
-        let guest = Address::Person("fixture-guest".into());
         std::fs::write(
             home.path().join("people.json"),
-            r#"{"fixture-guest":{"reach":["other"],"assistant":"assistant"}}"#,
+            r#"{
+                "fixture-setter":{"reach":["other"]},
+                "fixture-recipient":{"reach":["assistant","other"],"assistant":"other"}
+            }"#,
         )
         .unwrap();
         let id = {
             let mut state = scheduler.lock();
             let schedule = &mut state.diary.schedules[0];
             schedule.say = true;
-            schedule.for_ = guest.clone();
-            schedule.set_by = guest;
+            schedule.for_ = Address::Person("fixture-recipient".into());
+            schedule.set_by = Address::Person("fixture-setter".into());
             schedule.when = When::Once(due);
             schedule.next = Some(due);
             schedule.occurrence = None;
@@ -1388,6 +1390,43 @@ mod tests {
             0,
             "even the skip notice must respect reach"
         );
+    }
+
+    #[test]
+    fn paying_an_old_diary_still_checks_reach_for_a_skip() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("schedules.json");
+        std::fs::write(
+            home.path().join("people.json"),
+            r#"{
+            "fixture-setter":{"reach":["other"]},
+            "fixture-reachable":{"reach":["assistant"]}
+        }"#,
+        )
+        .unwrap();
+        // The preceding binary saved Skip notices without any discriminator beyond their shape and text.
+        std::fs::write(&path, r#"{"next_id":4,"schedules":[],"owed":[
+            {"from":"assistant","to":"@fixture-setter","body":"Skipped s1: policy changed"},
+            {"from":"assistant","to":"@fixture-reachable","body":"Skipped s2: policy changed"},
+            {"from":"assistant","to":"@fixture-setter","body":"Already-admitted turn notice"},
+            {"from":"assistant","to":"@fixture-reachable","body":"Skipped s4: literal text","say":true}
+        ]}"#).unwrap();
+        let s = Scheduler::open(path.clone(), GAP, GAP, GAP).unwrap();
+        let d = Arc::new(Daemon::for_test(home.path(), s));
+        d.schedules().look(&d);
+        let messages = d.store().after(0);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| (m.body.as_str(), m.notice))
+                .collect::<Vec<_>>(),
+            [
+                ("Skipped s2: policy changed", true),
+                ("Already-admitted turn notice", true),
+                ("Skipped s4: literal text", false),
+            ]
+        );
+        assert!(Diary::load(&path).unwrap().owed.is_empty());
     }
 
     #[test]

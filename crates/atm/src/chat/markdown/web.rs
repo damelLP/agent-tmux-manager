@@ -1,7 +1,9 @@
 //! HTML for the web conversation, from the terminal's Markdown tokens. Only fixed tags and
 //! checked, escaped link targets are markup; even within code and tables the body is text.
 
-use super::{aligns, blocks, cells, clean, links, styled, Align, Block, BOLD, CODE, ITALIC};
+use super::{
+    aligns, blocks, cells, clean, links, styled_with_math, Align, Block, Shown, BOLD, CODE, ITALIC,
+};
 use ratatui::style::{Modifier, Style};
 
 pub(crate) fn html(body: &str) -> String {
@@ -9,7 +11,8 @@ pub(crate) fn html(body: &str) -> String {
     let cleaned = clean(body);
     let mut code = false;
     let mut list = None;
-    for block in blocks(&cleaned) {
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    for block in blocks(&lines) {
         if code && !matches!(block, Block::Code(_)) {
             out.push_str("</code></pre>");
             code = false;
@@ -23,7 +26,7 @@ pub(crate) fn html(body: &str) -> String {
                         list = Some(kind);
                     }
                     out.push_str("<li>");
-                    inline(&mut out, text, style);
+                    inline(&mut out, text, style, false);
                     out.push_str("</li>");
                     continue;
                 }
@@ -32,15 +35,18 @@ pub(crate) fn html(body: &str) -> String {
         close_list(&mut out, &mut list);
         match block {
             Block::Text(line, style) if !line.is_empty() => {
-                out.push_str("<p>");
-                inline(&mut out, line, style);
-                out.push_str("</p>");
+                inline(&mut out, line, style, true);
             }
             Block::Text(..) => (),
             Block::Quote(line) => {
                 out.push_str("<blockquote>");
-                inline(&mut out, line, Style::new());
+                inline(&mut out, line, Style::new(), false);
                 out.push_str("</blockquote>");
+            }
+            Block::Math(lines) => {
+                out.push_str("<div class=\"math display\">");
+                escaped(&mut out, &lines.join("\n"));
+                out.push_str("</div>");
             }
             Block::Rule => out.push_str("<hr>"),
             Block::Table(lines) => table(&mut out, &lines),
@@ -104,7 +110,12 @@ fn table(out: &mut String, lines: &[&str]) {
                 Align::Right => " class=\"right\">",
                 Align::Left => ">",
             });
-            inline(out, cells.get(i).map_or("", String::as_str), Style::new());
+            inline(
+                out,
+                cells.get(i).map_or("", String::as_str),
+                Style::new(),
+                false,
+            );
             out.push_str(end);
         }
         out.push_str(if n == 0 { "</tr></thead>" } else { "</tr>" });
@@ -115,9 +126,53 @@ fn table(out: &mut String, lines: &[&str]) {
     out.push_str("</table>");
 }
 
-fn inline(out: &mut String, text: &str, base: Style) {
+fn inline(out: &mut String, text: &str, base: Style, paragraphs: bool) {
     let mut targets = Vec::new();
-    let tokens = styled(text, base, &mut targets);
+    let mut formulas = Vec::new();
+    let tokens = styled_with_math(text, base, &mut targets, &mut formulas);
+    let mut at = 0;
+    let mut paragraph = false;
+    for (span, kind) in formulas {
+        if let Some(before) = tokens.get(at..span.start).filter(|run| !run.is_empty()) {
+            open_paragraph(out, paragraphs, &mut paragraph);
+            runs(out, before, &targets);
+        }
+        let display = kind.display();
+        if display {
+            close_paragraph(out, &mut paragraph);
+            out.push_str("<div class=\"math display\">");
+        } else {
+            open_paragraph(out, paragraphs, &mut paragraph);
+            out.push_str("<span class=\"math\">");
+        }
+        at = span.end;
+        for &(c, ..) in tokens.get(span).into_iter().flatten() {
+            character(out, c);
+        }
+        out.push_str(if display { "</div>" } else { "</span>" });
+    }
+    if let Some(after) = tokens.get(at..).filter(|run| !run.is_empty()) {
+        open_paragraph(out, paragraphs, &mut paragraph);
+        runs(out, after, &targets);
+    }
+    close_paragraph(out, &mut paragraph);
+}
+
+fn open_paragraph(out: &mut String, paragraphs: bool, open: &mut bool) {
+    if paragraphs && !*open {
+        out.push_str("<p>");
+        *open = true;
+    }
+}
+
+fn close_paragraph(out: &mut String, open: &mut bool) {
+    if *open {
+        out.push_str("</p>");
+        *open = false;
+    }
+}
+
+fn runs(out: &mut String, tokens: &[Shown], targets: &[String]) {
     for link in tokens.chunk_by(|a, b| a.2 == b.2) {
         let href = link
             .first()
@@ -204,6 +259,66 @@ mod tests {
             );
         }
         assert!(!rendered.contains("href=\"javascript:"));
+    }
+
+    #[test]
+    fn maths_has_fixed_tags_and_escaped_literal_source() {
+        assert_eq!(
+            html(r"Let \(a_1 * b_2 \\ & < >\) and ($x^2$), [$y$] or {$z$}."),
+            r#"<p>Let <span class="math">\(a_1 * b_2 \\ &amp; &lt; &gt;\)</span> and (<span class="math">$x^2$</span>), [<span class="math">$y$</span>] or {<span class="math">$z$</span>}.</p>"#
+        );
+        assert_eq!(
+            html(r"$a$ $$b$$$$c$$ \[d\] after"),
+            r#"<p><span class="math">$a$</span> </p><div class="math display">$$b$$</div><div class="math display">$$c$$</div><p> </p><div class="math display">\[d\]</div><p> after</p>"#
+        );
+        for source in [
+            "$5 and $10",
+            "$HOME and $PATH",
+            "bin$BAR",
+            r"\$",
+            r"\$x$",
+            "$ x$",
+            "$x $",
+            "a$x$",
+            "1$x$",
+            "$x$1",
+            "$x$a",
+        ] {
+            assert_eq!(html(source), format!("<p>{source}</p>"));
+        }
+    }
+
+    #[test]
+    fn display_maths_spans_lines_but_cannot_use_a_closer_inside_code() {
+        for (open, close) in [("$$", "$$"), (r"\[", r"\]")] {
+            let source = format!("  {open}\n*literal* & _x_\n {close}");
+            assert_eq!(
+                html(&source),
+                format!(
+                    "<div class=\"math display\">  {open}\n*literal* &amp; _x_\n {close}</div>"
+                )
+            );
+        }
+        assert_eq!(
+            html("$$\n*not closed*"),
+            "<p>$$</p><p><em>not closed</em></p>"
+        );
+        assert_eq!(
+            html("$$\n```\n$$\n```"),
+            "<p>$$</p><pre><code>$$</code></pre>"
+        );
+        assert_eq!(
+            html("`$x$ \\(y\\)`\n~~~\n$$z$$\n\\[z\\]\n~~~"),
+            "<p><code>$x$ \\(y\\)</code></p><pre><code>$$z$$\n\\[z\\]</code></pre>"
+        );
+    }
+
+    #[test]
+    fn list_items_and_table_cells_can_contain_formulae() {
+        assert_eq!(
+            html("- $x$ then $$y$$\n\na|b\n-| -\n\\(a\\|b\\)|$z$"),
+            r#"<ul><li><span class="math">$x$</span> then <div class="math display">$$y$$</div></li></ul><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td><span class="math">\(a\|b\)</span></td><td><span class="math">$z$</span></td></tr></tbody></table>"#
+        );
     }
 
     #[test]

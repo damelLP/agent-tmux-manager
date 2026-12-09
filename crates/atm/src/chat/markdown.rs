@@ -8,7 +8,10 @@ use super::text::{clean, width, wrap, wrap_body};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::collections::HashMap;
+use std::ops::Range;
 
+mod math;
+use math::{Closers, Math};
 mod web;
 pub(crate) use web::html;
 
@@ -26,6 +29,7 @@ enum Block<'a> {
     Text(&'a str, Style),
     Quote(&'a str),
     Code(&'a str),
+    Math(&'a [&'a str]),
     Rule,
     /// A table's lines as typed: its header, its line of dashes, then its rows.
     Table(Vec<&'a str>),
@@ -38,23 +42,32 @@ enum Align {
     Right,
 }
 
+fn fence_marks(text: &str) -> (Option<u8>, usize, &str) {
+    let marker = text
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|c| matches!(c, b'`' | b'~'));
+    let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
+    (marker, marks, text.get(marks..).unwrap_or_default())
+}
+
+fn opens_fence((marker, marks, after): (Option<u8>, usize, &str)) -> bool {
+    marks >= 3 && (marker != Some(b'`') || !after.contains('`'))
+}
+
 /// Classifies lines and leaves out the fences. A fence closes only with the same marker and at least as many marks.
 /// A table is a line with a `|`, a line of dashes with as many cells, and the lines with a `|` that follow.
-fn blocks(body: &str) -> Vec<Block<'_>> {
-    let lines: Vec<&str> = body.split('\n').collect();
+fn blocks<'a>(lines: &'a [&'a str]) -> Vec<Block<'a>> {
     let mut out = Vec::new();
     let mut fence = None;
+    let mut no_dollar_end = 0;
+    let mut no_bracket_end = 0;
     let mut at = 0;
-    while let Some(&line) = lines.get(at) {
+    'blocks: while let Some(&line) = lines.get(at) {
         at += 1;
         let text = line.trim_start_matches(' ');
-        let marker = text
-            .as_bytes()
-            .first()
-            .copied()
-            .filter(|c| matches!(c, b'`' | b'~'));
-        let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
-        let after_marks = text.get(marks..).unwrap_or_default();
+        let (marker, marks, after_marks) = fence_marks(text);
         if let Some((open, count)) = fence {
             if marker == Some(open) && marks >= count && after_marks.trim().is_empty() {
                 fence = None;
@@ -63,15 +76,48 @@ fn blocks(body: &str) -> Vec<Block<'_>> {
             }
             continue;
         }
-        if marks >= 3 && (marker != Some(b'`') || !after_marks.contains('`')) {
+        if opens_fence((marker, marks, after_marks)) {
             fence = marker.map(|c| (c, marks));
             continue;
+        }
+        if let Some(kind) = Math::display_start(text) {
+            let no_end = if matches!(kind, Math::Brackets) {
+                &mut no_bracket_end
+            } else {
+                &mut no_dollar_end
+            };
+            let chars: Vec<_> = text.chars().collect();
+            if at > *no_end
+                && Closers::new(&chars)
+                    .formula(&chars, 0, chars.len())
+                    .is_none()
+            {
+                // Don't pair with a delimiter inside a fenced code block. Remember failed limits
+                // so several unclosed openers don't each look through the rest of the message.
+                for (i, &next) in lines.iter().enumerate().skip(at) {
+                    if opens_fence(fence_marks(next.trim_start_matches(' '))) {
+                        *no_end = i;
+                        break;
+                    }
+                    if kind.display_end(next) {
+                        if let Some(source) = lines.get(at - 1..=i) {
+                            out.push(Block::Math(source));
+                            at = i + 1;
+                            continue 'blocks;
+                        }
+                    }
+                    *no_end = i;
+                }
+            }
         }
         if line.contains('|') {
             if let Some((dashes, rest)) = lines.get(at..).and_then(|tail| tail.split_first()) {
                 if aligns(dashes).is_some_and(|d| d.len() == cells(line).len()) {
                     let mut table = vec![line, *dashes];
-                    table.extend(rest.iter().copied().take_while(|row| row.contains('|')));
+                    table.extend(rest.iter().copied().take_while(|row| {
+                        row.contains('|')
+                            && Math::display_start(row.trim_start_matches(' ')).is_none()
+                    }));
                     at += table.len() - 1;
                     out.push(Block::Table(table));
                     continue;
@@ -100,13 +146,41 @@ fn cells(line: &str) -> Vec<String> {
     let line = line.trim();
     let mut cells = Vec::new();
     let mut cell = String::new();
-    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<_> = line.strip_prefix('|').unwrap_or(line).chars().collect();
+    let ends = Closers::new(&chars);
+    let ticks = code_closers(&chars);
+    let mut code_end = 0;
+    let mut escaped_at = None;
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        if at >= code_end && escaped_at != Some(at) {
+            if let Some((_, end)) = ends.formula(&chars, at, chars.len()) {
+                cell.extend(chars.get(at..end).into_iter().flatten());
+                at = end;
+                continue;
+            }
+            if let Some(&end) = ticks.get(&at) {
+                let ticks = chars
+                    .get(end..)
+                    .into_iter()
+                    .flatten()
+                    .take_while(|&&c| c == '`');
+                code_end = end + ticks.count();
+            }
+            if c == '\\' && matches!(chars.get(at + 1), Some('\\' | '`')) {
+                escaped_at = Some(at + 1);
+            }
+        }
+        at += 1;
         match c {
-            '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
+            '\\' if chars.get(at) == Some(&'|') => {
+                cell.push('|');
+                at += 1;
+            }
             '|' => {
                 cells.push(cell.trim().to_owned());
                 cell.clear();
+                code_end = 0;
             }
             c => cell.push(c),
         }
@@ -278,7 +352,8 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
     let mut links = Vec::new();
     let cleaned = clean(body);
     // A table with no room for its columns is shown as typed, line by line.
-    let mut blocks = std::collections::VecDeque::from(blocks(&cleaned));
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    let mut blocks = std::collections::VecDeque::from(blocks(&lines));
     while let Some(block) = blocks.pop_front() {
         let (text, base, prefix) = match block {
             Block::Rule => {
@@ -291,6 +366,15 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 for (n, row) in chunks(line, max).into_iter().enumerate() {
                     out.push(vec![Span::styled(row, CODE)]);
                     kept.push(Some((0, if n == 0 { Join::Line } else { Join::Tight })));
+                }
+                continue;
+            }
+            Block::Math(lines) => {
+                for line in lines {
+                    let chars = literal(line, Style::new());
+                    let wrapped = wrap_body(line, max);
+                    kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
+                    out.extend(restyle(wrapped, &chars).0);
                 }
                 continue;
             }
@@ -383,7 +467,9 @@ fn joins(rows: &[String], chars: &[Shown]) -> Vec<(usize, Join)> {
 
 /// The first nonempty rendered line, without decoration, for one-line reply previews.
 pub fn preview(body: &str) -> String {
-    blocks(&clean(body))
+    let cleaned = clean(body);
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    blocks(&lines)
         .into_iter()
         .find_map(|line| {
             let text = match line {
@@ -391,6 +477,7 @@ pub fn preview(body: &str) -> String {
                     plain(&styled(text, Style::new(), &mut Vec::new()))
                 }
                 Block::Code(text) => text.to_owned(),
+                Block::Math(lines) => lines.first()?.to_string(),
                 Block::Rule => return None,
                 // A table by its header.
                 Block::Table(lines) => plain(&styled(
@@ -447,14 +534,28 @@ struct Token<'a> {
     close: Option<usize>,
     /// The link it is part of, as a place in the message's targets.
     link: Option<usize>,
+    math: Option<Math>,
 }
 
-/// Parse escapes, literal code and links first, then pair emphasis runs. Indexing the closers avoids repeatedly
-/// scanning the same line when many unmatched marks appear in a message. Each link's target is added to `targets`.
+fn literal(text: &str, base: Style) -> Vec<Shown> {
+    text.chars().map(|c| (c, base, None)).collect()
+}
+
 fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
+    styled_with_math(text, base, targets, &mut Vec::new())
+}
+
+/// Parse code, formulae, escapes and links before pairing emphasis runs. Each link's target is
+/// added to `targets`. Formula ranges are offsets into the final styled characters, for the web.
+fn styled_with_math(
+    text: &str,
+    base: Style,
+    targets: &mut Vec<String>,
+    formulas: &mut Vec<(Range<usize>, Math)>,
+) -> Vec<Shown> {
     // Most lines have no inline syntax.
-    if !text.contains(['\\', '`', '*', '_']) && !text.contains("http") {
-        return text.chars().map(|c| (c, base, None)).collect();
+    if !text.contains(['\\', '`', '*', '_', '$']) && !text.contains("http") {
+        return literal(text, base);
     }
     let chars: Vec<_> = text.chars().collect();
     let found = if text.contains("http") {
@@ -462,23 +563,16 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
     } else {
         HashMap::new()
     };
-    let mut ticks = HashMap::new();
-    if text.contains('`') {
-        // The next run of the same length can close inline code. Backslashes inside code are literal.
-        let mut next = HashMap::new();
-        let mut end = chars.len();
-        while let Some((last, before)) = chars.get(..end).and_then(|prefix| prefix.split_last()) {
-            if *last == '`' {
-                let count = 1 + before.iter().rev().take_while(|c| **c == '`').count();
-                if let Some(close) = next.insert(count, end - count) {
-                    ticks.insert(end - count, close);
-                }
-                end -= count;
-            } else {
-                end -= 1;
-            }
-        }
-    }
+    let ticks = if text.contains('`') {
+        code_closers(&chars)
+    } else {
+        HashMap::new()
+    };
+    let ends = if text.contains(['\\', '$']) {
+        Closers::new(&chars)
+    } else {
+        Closers::default()
+    };
     let mut tokens = Vec::new();
     let mut emphasis = Vec::new();
     let mut at = 0;
@@ -504,6 +598,7 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
                             style: Style::new(),
                             close: None,
                             link: Some(link_at),
+                            math: None,
                         });
                         at = link.next;
                     } else {
@@ -517,6 +612,19 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
         }
         // A run of marks or a code span ends with the link's text.
         let limit = inside.map_or(chars.len(), |(_, end, _)| end);
+        if let Some((kind, end)) = ends.formula(&chars, at, limit) {
+            if let Some(text) = chars.get(at..end) {
+                tokens.push(Token {
+                    text,
+                    style: Style::new(),
+                    close: None,
+                    link: inside.map(|(link, ..)| link),
+                    math: Some(kind),
+                });
+                at = end;
+                continue;
+            }
+        }
         let (start, end, next, style) = match c {
             '\\' if chars
                 .get(at + 1)
@@ -555,6 +663,7 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
             style,
             close: None,
             link: inside.map(|(link, ..)| link),
+            math: None,
         });
         at = next;
     }
@@ -590,6 +699,9 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
                 style = style.patch(ITALIC);
             }
         } else {
+            if let Some(kind) = token.math {
+                formulas.push((out.len()..out.len() + token.text.len(), kind));
+            }
             let style = style.patch(token.style);
             let style = if token.link.is_some() {
                 style.patch(LINK)
@@ -600,6 +712,25 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
         }
     }
     out
+}
+
+/// The next tick run of the same length can close inline code. Backslashes inside code are literal.
+fn code_closers(chars: &[char]) -> HashMap<usize, usize> {
+    let mut ticks = HashMap::new();
+    let mut next = HashMap::new();
+    let mut end = chars.len();
+    while let Some((last, before)) = chars.get(..end).and_then(|prefix| prefix.split_last()) {
+        if *last == '`' {
+            let count = 1 + before.iter().rev().take_while(|c| **c == '`').count();
+            if let Some(close) = next.insert(count, end - count) {
+                ticks.insert(end - count, close);
+            }
+            end -= count;
+        } else {
+            end -= 1;
+        }
+    }
+    ticks
 }
 
 /// The wrapped `rows` of a line with each character's style put back, and each stretch of a link in them.
@@ -874,6 +1005,19 @@ mod tests {
         );
         // Marks inside code are code.
         assert_eq!(shown("`a **b** _c_`", 60), ["[c]a **b** _c_[/]"]);
+    }
+
+    #[test]
+    fn maths_is_literal_in_rows_and_preview() {
+        let inline = r"\(a_1 * b_2 \\ & < >\)";
+        let source = format!("before {inline} and $x^2$.");
+        assert_eq!(shown(&source, 80), [source.as_str()]);
+        assert_eq!(preview(&source), source);
+        assert_eq!(shown(r"- \(a *b*\)", 6), [r"- \(a", r"  *b*\", "  )"]);
+        let display = "  \\[\n*a* + _b_ \\\\\n\\]";
+        assert_eq!(shown(display, 80), display.lines().collect::<Vec<_>>());
+        assert_eq!(preview(display), r"\[");
+        assert_eq!(shown("$$\n*not closed*", 80), ["$$", "[i]not closed[/]"]);
     }
 
     #[test]

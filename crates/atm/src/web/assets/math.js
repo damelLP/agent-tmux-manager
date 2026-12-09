@@ -38,18 +38,21 @@ export function typesetMath(rows, preserveScroll) {
     const source = el.textContent;
     const trimmed = source.trim();
     const edge = trimmed.startsWith('\\') || trimmed.startsWith('$$') ? 2 : 1;
-    sourceOf.set(el, source);
+    // KaTeX clears its target before parsing. A failed render must not touch the source.
+    const rendered = el.cloneNode(false);
     try {
-      window.katex.render(trimmed.slice(edge, -edge), el, {
+      window.katex.render(trimmed.slice(edge, -edge), rendered, {
         displayMode: el.classList.contains('display'),
         throwOnError: true,
         output: 'html',
         trust: false,
         strict: 'ignore',
       });
-      el.classList.add('typeset');
+      rendered.classList.add('typeset');
+      sourceOf.set(rendered, source);
+      el.replaceWith(rendered);
     } catch {
-      el.textContent = source;
+      sourceOf.set(el, source);
     }
   }
 }

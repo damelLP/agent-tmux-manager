@@ -12,6 +12,7 @@ use std::ops::Range;
 
 mod math;
 use math::{Closers, Math};
+mod tex;
 mod web;
 pub(crate) use web::{html, html_with_file_marks};
 
@@ -380,6 +381,11 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 continue;
             }
             Block::Math(lines) => {
+                let joined = lines.join(" ");
+                if let Some(drawn) = display_math(&joined) {
+                    push_formula(drawn, Style::new(), max, &mut out, &mut kept);
+                    continue;
+                }
                 for line in lines {
                     let chars = literal(line, Style::new());
                     let wrapped = wrap_body(line, max);
@@ -417,7 +423,13 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 continue;
             }
             Block::Quote(text) => (text, ITALIC, if max >= 4 { "│ " } else { "" }),
-            Block::Text(text, style) => (text, style, ""),
+            Block::Text(text, style) => {
+                if let Some(drawn) = display_math(text) {
+                    push_formula(drawn, style, max, &mut out, &mut kept);
+                    continue;
+                }
+                (text, style, "")
+            }
         };
         let chars = styled(text, base, &mut targets);
         let wrapped = wrap_body(&plain(&chars), max - width(prefix));
@@ -443,6 +455,41 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
         }
     }
     (out, links, kept)
+}
+
+/// Only a display delimiter pair that fills this line (or a joined display block).
+fn display_math(text: &str) -> Option<tex::Drawn> {
+    let text = text.trim();
+    let kind = Math::display_start(text)?;
+    let chars: Vec<_> = text.chars().collect();
+    let (_, end) = Closers::new(&chars).formula(&chars, 0, chars.len())?;
+    if end != chars.len() {
+        return None;
+    }
+    tex::draw(kind.source(text)?)
+}
+
+fn formula_chars(row: tex::Row, base: Style, link: Option<usize>) -> impl Iterator<Item = Shown> {
+    row.into_iter()
+        .map(move |(c, style)| (c, base.patch(style), link))
+}
+
+fn push_formula(
+    drawn: tex::Drawn,
+    base: Style,
+    max: usize,
+    out: &mut Vec<Vec<Span<'static>>>,
+    kept: &mut Vec<Kept>,
+) {
+    let wide = drawn.width > max;
+    if let Some(row) = drawn.into_line() {
+        let chars: Vec<_> = formula_chars(row, base, None).collect();
+        // A formula starting with a minus or number is not a Markdown list item.
+        let text = plain(&chars);
+        let wrapped = if wide { wrap(&text, max) } else { vec![text] };
+        kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
+        out.extend(restyle(wrapped, &chars).0);
+    }
 }
 
 /// For each of a line's wrapped `rows`: the columns of indent the wrap put before it, and how it joins the row
@@ -487,7 +534,10 @@ pub fn preview(body: &str) -> String {
                     plain(&styled(text, Style::new(), &mut Vec::new()))
                 }
                 Block::Code(text) => text.to_owned(),
-                Block::Math(lines) => lines.first()?.to_string(),
+                Block::Math(lines) => display_math(&lines.join(" "))
+                    .and_then(tex::Drawn::into_line)
+                    .map(|row| row.into_iter().map(|(c, _)| c).collect())
+                    .unwrap_or_else(|| lines.first().copied().unwrap_or_default().to_owned()),
                 Block::Rule => return None,
                 // A table by its header.
                 Block::Table(lines) => plain(&styled(
@@ -552,7 +602,35 @@ fn literal(text: &str, base: Style) -> Vec<Shown> {
 }
 
 fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
-    styled_with_math(text, base, targets, &mut Vec::new())
+    let mut formulas = Vec::new();
+    let chars = styled_with_math(text, base, targets, &mut formulas);
+    if formulas.is_empty() {
+        return chars;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (range, kind) in formulas {
+        out.extend(chars.get(at..range.start).into_iter().flatten().copied());
+        at = range.end;
+        let Some(formula) = chars.get(range) else {
+            continue;
+        };
+        let source: String = formula.iter().map(|(c, ..)| *c).collect();
+        match kind
+            .source(&source)
+            .and_then(tex::draw)
+            .and_then(tex::Drawn::into_line)
+        {
+            Some(row) => {
+                if let Some(&(_, style, link)) = formula.first() {
+                    out.extend(formula_chars(row, style, link));
+                }
+            }
+            None => out.extend_from_slice(formula),
+        }
+    }
+    out.extend(chars.get(at..).into_iter().flatten().copied());
+    out
 }
 
 /// Parse code, formulae, escapes and links before pairing emphasis runs. Each link's target is
@@ -1042,16 +1120,62 @@ mod tests {
     }
 
     #[test]
-    fn maths_is_literal_in_rows_and_preview() {
-        let inline = r"\(a_1 * b_2 \\ & < >\)";
-        let source = format!("before {inline} and $x^2$.");
-        assert_eq!(shown(&source, 80), [source.as_str()]);
-        assert_eq!(preview(&source), source);
-        assert_eq!(shown(r"- \(a *b*\)", 6), [r"- \(a", r"  *b*\", "  )"]);
+    fn maths_replaces_the_source_in_rows_and_preview() {
+        let sentence = r"Let \(f(x)=x^2\), so its derivative is $f'(x) = 2x$.";
+        let drawn = "Let f(x) = x², so its derivative is f'(x) = 2x.";
+        assert_eq!(shown(sentence, 80), [drawn]);
+        assert_eq!(preview(sentence), drawn);
+        let one_line = r"  \[\sum_{k=1}^{n} \frac{\sqrt{k^2+1}}{k+1} = \frac{\sqrt{2}}{2} + \cdots + \frac{\sqrt{n^2+1}}{n+1}\]";
+        let sum = "∑ₖ₌₁ⁿ √(k²+1)/(k+1) = √2/2 + ⋯ + √(n²+1)/(n+1)";
+        assert_eq!(shown(one_line, 80), [sum]);
+        assert_eq!(preview(one_line), sum);
+        let block = "$$\n x^2 +\n y^2 = z^2\n$$";
+        assert_eq!(shown(block, 80), ["x² + y² = z²"]);
+        assert_eq!(preview(block), "x² + y² = z²");
+    }
+
+    #[test]
+    fn an_unknown_formula_stays_whole_in_rows_and_preview() {
+        for same in [
+            r"before \(\underbrace{a+b}_{n} + x^2\) after",
+            r"before \(a_1 * b_2 \\ & < >\) after",
+            r"$$\frac{1}{$$",
+            "it costs $5 and $10",
+        ] {
+            assert_eq!(shown(same, 80), [same]);
+            assert_eq!(preview(same), same);
+        }
+        assert_eq!(
+            shown(r"- \(a \unknown\)", 8),
+            [r"- \(a", r"  \unkno", r"  wn\)"]
+        );
         let display = "  \\[\n*a* + _b_ \\\\\n\\]";
         assert_eq!(shown(display, 80), display.lines().collect::<Vec<_>>());
         assert_eq!(preview(display), r"\[");
         assert_eq!(shown("$$\n*not closed*", 80), ["$$", "[i]not closed[/]"]);
+    }
+
+    #[test]
+    fn maths_wraps_and_copy_joins_follow_the_drawing() {
+        let (drawn, _, kept) = rows_cut(r"\[x^2 + y^2 = z^2\]", 6);
+        let text: Vec<String> = drawn
+            .iter()
+            .map(|row| row.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["x² +", "y² =", "z²"]);
+        assert_eq!(
+            kept,
+            [
+                Some((0, Join::Line)),
+                Some((0, Join::Space)),
+                Some((0, Join::Space))
+            ]
+        );
+        assert_eq!(
+            shown(r"\(\|A\mathbf{x}\|_2 \leq \sigma_1 \|\mathbf{x}\|_2\)", 80),
+            ["‖A[b]x[/]‖₂ ≤ σ₁‖[b]x[/]‖₂"]
+        );
+        assert_eq!(shown(r"**a \(x^2\) b**", 80), ["[b]a x² b[/]"]);
     }
 
     #[test]

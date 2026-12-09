@@ -2477,6 +2477,20 @@ mod tests {
     }
 
     #[test]
+    fn y_copies_the_tex_that_was_written_not_the_drawing() {
+        let mut a = app(Kind::Talk);
+        let source = r"Let \(f(x)=x^2\).";
+        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", source)];
+        let term = drawn(&mut a, 24);
+        find(&term, "Let f(x) = x².");
+        pick_message(&mut a, "m1");
+        assert_eq!(
+            a.key(key(KeyCode::Char('y'))),
+            [Effect::Copy(source.into())]
+        );
+    }
+
+    #[test]
     fn links_are_reported_where_the_frame_shows_them() {
         let mut a = app(Kind::Talk);
         let address = "https://example.com/a-long-path/that-the-chat-has-to-wrap/numbers.html";

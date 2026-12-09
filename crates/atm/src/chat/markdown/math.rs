@@ -35,6 +35,17 @@ impl Math {
         .find_map(|(open, kind)| line.starts_with(open).then_some(kind))
     }
 
+    pub(super) fn source(self, formula: &str) -> Option<&str> {
+        let (open, close) = match self {
+            Self::Parentheses => (r"\(", r"\)"),
+            Self::Dollar => ("$", "$"),
+            Self::Brackets => (r"\[", r"\]"),
+            Self::DisplayDollars => ("$$", "$$"),
+            Self::Environment(_) => return Some(formula),
+        };
+        formula.strip_prefix(open)?.strip_suffix(close)
+    }
+
     pub(super) fn display_end(self, line: &str) -> bool {
         let close = match self {
             Self::Brackets => r"\]",

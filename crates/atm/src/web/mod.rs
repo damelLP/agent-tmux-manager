@@ -4,6 +4,7 @@ mod assets;
 mod config;
 mod daemon;
 mod events;
+mod files;
 mod pairing;
 mod private;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use std::{
     fs,
     io::{self, Read},
     net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -33,7 +35,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
 const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
@@ -82,6 +84,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     }
     let app = App {
         policy,
+        state,
         daemon: Daemon {
             socket: paths.socket(),
             uploads,
@@ -111,6 +114,7 @@ fn install_signals() -> io::Result<()> {
 
 struct App {
     policy: Policy,
+    state: PathBuf,
     daemon: Daemon,
     pairing: pairing::Pairing,
     pair_gate: Mutex<()>,
@@ -124,6 +128,9 @@ impl App {
         match result {
             Ok(Reply::Body(body)) => {
                 let _ = request.respond(body);
+            }
+            Ok(Reply::File(file)) => {
+                let _ = request.respond(file);
             }
             Ok(Reply::Events(feed, cookie)) => {
                 let Some(_stream_slot) = self.stream_slots.take() else {
@@ -141,9 +148,7 @@ impl App {
                     Event::Trace(params) => events::trace(request, &self.daemon, params, allowed),
                 };
             }
-            Err(Fault(status, message)) => {
-                let _ = request.respond(json_response(status, json!({"error": message})));
-            }
+            Err(fault) => respond_fault(request, fault),
         }
     }
 
@@ -165,6 +170,7 @@ impl App {
             _ if asset.is_some() => Method::Get,
             "/api/session" | "/api/status" | "/api/usage" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
+            _ if files::route(path).is_some() => Method::Get,
             _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
                 .into_iter()
                 .any(|prefix| path.starts_with(prefix)) =>
@@ -263,6 +269,16 @@ impl App {
             }
             return self.trace(path, query, cookie);
         }
+        if let Some(id) = files::route(path) {
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can read message files".into()));
+            }
+            let file = files::prepare(&self.daemon, &self.state, id, query);
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::File(file?));
+        }
         if let Some(path) = path.strip_prefix("/api/pictures/") {
             let (id, number) = path
                 .split_once('/')
@@ -353,6 +369,7 @@ type Body = Response<io::Cursor<Vec<u8>>>;
 
 enum Reply {
     Body(Body),
+    File(Response<fs::File>),
     Events(Event, Option<String>),
 }
 
@@ -409,6 +426,14 @@ fn response_with_cache(status: u16, mime: &str, body: Vec<u8>, cache: &str) -> R
         .with_header(http_header("Referrer-Policy", "no-referrer")?)
         .with_header(http_header("X-Content-Type-Options", "nosniff")?)
         .with_header(http_header("Content-Security-Policy", CSP)?))
+}
+
+fn respond_fault(request: Request, Fault(status, message): Fault) {
+    if files::is_request(&request) {
+        files::error(request, status, message);
+    } else {
+        let _ = request.respond(json_response(status, json!({"error": message})));
+    }
 }
 
 fn json_response(status: u16, value: impl Serialize) -> Body {

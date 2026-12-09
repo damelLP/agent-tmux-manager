@@ -30,6 +30,7 @@ impl Http {
         .unwrap();
         let app = Arc::new(App {
             policy: config.policy(port).unwrap(),
+            state: dir.path().to_owned(),
             daemon: Daemon {
                 socket: dir.path().join("daemon.sock"),
                 uploads: dir.path().to_owned(),
@@ -413,6 +414,171 @@ fn only_the_paired_owner_reads_usage_and_other_requests_keep_running() {
     fake.join().unwrap();
     h.app.pairing.clear().unwrap();
     status.read_to_string(&mut String::new()).unwrap();
+}
+
+#[test]
+fn file_answers_have_their_own_policy_and_require_the_paired_owner() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let owner = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let other = format!("Tailscale-User-Login: other@example.test\r\nCookie: {cookie}\r\n");
+    let route = "/api/files/m1?path=%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
+    let isolated = |response: &str| {
+        let headers = response.split_once("\r\n\r\n").unwrap().0;
+        for field in [
+            "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+        ] {
+            assert!(headers.lines().any(|line| line == field), "{headers}");
+        }
+    };
+    let page = h.raw("GET", "/", HOST, LOGIN, "");
+    assert!(page.lines().any(|line| line == "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'"));
+    for (headers, code) in [(LOGIN, 401), (&other, 403)] {
+        let response = h.raw("GET", route, HOST, headers, "");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        isolated(&response);
+        assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+    }
+    for bad in ["path=%GG", "path=%FF", "path=x&path=y", "path="] {
+        let response = h.raw("GET", &format!("/api/files/m1?{bad}"), HOST, &owner, "");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        isolated(&response);
+    }
+    let wrong_method = h.raw(
+        "POST",
+        route,
+        HOST,
+        &format!("{POST}Cookie: {cookie}\r\n"),
+        "",
+    );
+    assert!(wrong_method.starts_with("HTTP/1.1 405"));
+    isolated(&wrong_method);
+}
+
+#[test]
+fn file_responses_wait_for_the_exact_daemon_stream_and_encode_attachment_names() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let h = Http::new();
+    let owner = format!("{LOGIN}Cookie: {}\r\n", h.pair());
+    let route = "/api/files/m1?path=%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (written, staged) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let html = format!("<!doctype html><p>{}</p>", "x".repeat(70_000));
+    let body = html.clone();
+    let fake = thread::spawn(move || {
+        let receive = |method| {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            (stream, request)
+        };
+        let (start, end) = body.split_at(35_000);
+        for (name, bytes, parts) in [
+            ("report.HTML", body.len(), vec![start, end]),
+            ("quo\"te\né.zip", 7, vec!["content"]),
+            ("empty.txt", 0, vec![]),
+            ("cut.txt", 8, vec!["short"]),
+            ("excess.txt", 3, vec!["abc", "d"]),
+            ("refused.txt", 0, vec![]),
+        ] {
+            let (mut me, request) = receive("me");
+            writeln!(
+                me,
+                "{}",
+                json!({"id":request.id,"result":{"kind":"person","address":"@fixture"}})
+            )
+            .unwrap();
+            let (mut socket, request) = receive("history.file");
+            assert_eq!(
+                request.params,
+                json!({"id":"m1","path":"/demo/résumé &+.html"})
+            );
+            if name == "refused.txt" {
+                writeln!(
+                    socket,
+                    "{}",
+                    json!({"id":request.id,"error":{"code":"refused","message":"the file is gone"}})
+                )
+                .unwrap();
+                continue;
+            }
+            writeln!(
+                socket,
+                "{}",
+                json!({"id":request.id,"result":{"file":{"name":name,"bytes":bytes}}})
+            )
+            .unwrap();
+            for part in parts {
+                writeln!(
+                    socket,
+                    "{}",
+                    json!({"id":request.id,"result":{"chunk":STANDARD.encode(part)}})
+                )
+                .unwrap();
+            }
+            if name == "report.HTML" {
+                written.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+    });
+    let mut reply = h.send("GET", route, HOST, &owner, "");
+    staged.recv_timeout(Duration::from_secs(5)).unwrap();
+    reply
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    assert!(
+        matches!(reply.read(&mut [0]), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+        "HTTP started before the daemon closed"
+    );
+    release.send(()).unwrap();
+    reply
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut response = String::new();
+    reply.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(headers.contains(&format!("Content-Length: {}", html.len())));
+    assert!(!headers.contains("Transfer-Encoding:"));
+    assert!(headers.contains("Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'"));
+    assert_eq!(body, html);
+    let grab = || h.raw("GET", route, HOST, &owner, "");
+    let attachment = grab();
+    assert!(attachment.starts_with("HTTP/1.1 200"));
+    assert!(attachment.contains("Content-Type: application/octet-stream\r\n"));
+    assert!(attachment.contains("X-Content-Type-Options: nosniff\r\n"));
+    assert!(attachment.contains("Content-Disposition: attachment; filename*=UTF-8''%71%75%6F%22%74%65%0A%C3%A9%2E%7A%69%70\r\n"));
+    assert!(attachment.ends_with("\r\n\r\ncontent"));
+    let empty = grab();
+    assert!(empty.starts_with("HTTP/1.1 200"));
+    assert!(empty.contains("Content-Length: 0\r\n"));
+    for (code, reason) in [
+        (502, "atmd returned an incomplete or invalid file"),
+        (502, "atmd returned an incomplete or invalid file"),
+        (403, "the file is gone"),
+    ] {
+        let response = grab();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(response.contains("Content-Security-Policy: sandbox;"));
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, reason);
+    }
+    fake.join().unwrap();
 }
 
 #[test]

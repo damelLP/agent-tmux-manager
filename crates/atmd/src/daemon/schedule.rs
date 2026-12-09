@@ -130,12 +130,12 @@ impl Scheduler {
             reply_to: notice.reply_to,
             body: notice.body.clone(),
             say: false,
+            skip_notice: false,
         });
     }
 
-    /// Stores the owed messages in order, then drops those stored from the diary. Only the scheduler's thread
-    /// pays, and others only add to the end, so what it stored is the front of the list. A crash between the two
-    /// stores a message twice.
+    /// Stores the owed messages in order, except skips refused by reach, then drops them from the diary. Only
+    /// the scheduler's thread pays, and others only add to the end. A crash between the two stores a message twice.
     fn pay(&self, d: &Arc<Daemon>) {
         let owed = self.lock().diary.owed.clone();
         if owed.is_empty() {
@@ -144,8 +144,8 @@ impl Scheduler {
         let ctx = route::ctx(d);
         let mut paid = 0;
         for o in owed {
-            let result = if o.say {
-                route::scheduled_text(d, o.from, o.to, o.body)
+            let result = if o.say || o.skip_notice {
+                route::scheduled_message(d, o.from, o.to, o.body, o.skip_notice)
             } else {
                 let notice = FiringNotice {
                     to: o.to,
@@ -357,6 +357,7 @@ impl Scheduler {
             reply_to: None,
             body: format!("Skipped {}: {why}", todo.id),
             say: false,
+            skip_notice: true,
         });
         diary.save(&self.path)?;
         state.diary = diary;
@@ -375,7 +376,6 @@ impl Scheduler {
         }) {
             return;
         }
-        let checked = schedule.check.is_some();
         let body = schedule.check_result.as_ref().map_or_else(
             || todo.text.clone(),
             |result| render::checked_text(&todo.text, result),
@@ -387,14 +387,13 @@ impl Scheduler {
             reply_to: None,
             body,
             say: true,
+            skip_notice: false,
         });
         diary.sweep();
-        // A checked result must be durable before it is sent. Plain messages can still go out on a diary error.
+        // Leave the occurrence due unless the message is durably owed; otherwise a restart could resend it.
         if let Err(error) = diary.save(&self.path) {
             eprintln!("atmd: cannot save scheduled text for {}: {error}", todo.id);
-            if checked {
-                return;
-            }
+            return;
         }
         state.diary = diary;
     }

@@ -101,23 +101,33 @@ pub(super) fn ctx(d: &Arc<Daemon>) -> agent::Ctx {
     }
 }
 
-/// A no-turn schedule sends its text from its seat just as a final text would: the recipient can reply,
-/// but their automatic turn answer must not wake the seat.
-pub(super) fn scheduled_text(
+/// A no-turn schedule sends its text as a final answer so it cannot bounce. A skip is a new notice
+/// and must pass reach at delivery, including after a restart between the diary save and payment.
+pub(super) fn scheduled_message(
     d: &Daemon,
     from: Address,
     to: Address,
     body: String,
+    skip_notice: bool,
 ) -> io::Result<()> {
     d.router().synchronized(|| {
+        if skip_notice {
+            if let Err(error) = authorize_pair(d, &from, &to) {
+                eprintln!(
+                    "atmd: not delivering a schedule skip from {from} to {to}: {}",
+                    error.message
+                );
+                return Ok(());
+            }
+        }
         let message = d.store().append(Draft {
             from,
             to,
             body,
             reply_to: None,
             blocker: false,
-            notice: false,
-            final_text: true,
+            notice: skip_notice,
+            final_text: !skip_notice,
             firing: None,
             sent_at: None,
         })?;

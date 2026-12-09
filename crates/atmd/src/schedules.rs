@@ -181,6 +181,9 @@ pub struct Owed {
     /// A scheduled text, not a notice about a firing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub say: bool,
+    /// A skip is a new notice to the setter, not an answer admitted with the firing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_notice: bool,
 }
 
 /// Every schedule, the number of the last id given, and the messages owed.

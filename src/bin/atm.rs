@@ -2248,6 +2248,7 @@ mod tests {
             to: "@ada".parse().unwrap(),
             body: "ok\x1b[2J\n\tnext\x07".into(),
             reply_to: Some("m17".parse().unwrap()),
+            also_answers: Vec::new(),
             blocker: false,
             notice,
             final_text: false,

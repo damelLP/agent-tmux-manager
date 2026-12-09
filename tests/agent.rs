@@ -523,7 +523,11 @@ fn gone_tells_every_waiting_sender_once() {
     agent::gone(&b.ctx, &agent_id("x"), None, true);
     // Simulate recovery after notices were committed, but before the delivery file was removed.
     fs::write(&delivery, saved).unwrap();
-    agent::gone(&b.ctx, &agent_id("x"), None, true);
+    let recovered = Ctx {
+        store: Arc::new(Store::open(&b.ctx.paths.root).unwrap()),
+        ..b.ctx.clone()
+    };
+    agent::gone(&recovered, &agent_id("x"), None, true);
     let received: Vec<_> = b.delivered.try_iter().collect();
     assert_eq!(received.len(), 1, "{received:?}");
     let notice = &received[0];
@@ -544,7 +548,7 @@ fn gone_tells_every_waiting_sender_once() {
     );
     for original in [first, waiting, unseen] {
         assert!(
-            b.ctx.store.answered_by(&original.id, &notice.from),
+            recovered.store.answered_by(&original.id, &notice.from),
             "{}",
             original.id
         );

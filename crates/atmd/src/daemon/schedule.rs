@@ -1321,6 +1321,7 @@ mod tests {
             to: Address::Agent("assistant".into()),
             body: "check the oven".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             blocker: false,
             notice: false,
             final_text: false,

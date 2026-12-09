@@ -481,6 +481,7 @@ mod tests {
             to: Address::Agent("reviewer".into()),
             body: "Is the store done?".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             blocker: false,
             notice: false,
             final_text: false,

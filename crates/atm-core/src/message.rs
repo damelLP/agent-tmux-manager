@@ -13,6 +13,9 @@ pub struct Message {
     pub body: String,
     /// The id of an earlier message this one answers or follows up.
     pub reply_to: Option<MessageId>,
+    /// Other originals settled by the same stop notice; `reply_to` is still its conversation anchor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_answers: Vec<MessageId>,
     /// The earlier message this one replaces without delivering it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits: Option<MessageId>,
@@ -131,6 +134,11 @@ impl Message {
         self.id.number()
     }
 
+    /// Every original this answers or follows up, with the conversation anchor first.
+    pub fn answer_ids(&self) -> impl Iterator<Item = &MessageId> {
+        self.reply_to.iter().chain(&self.also_answers)
+    }
+
     /// True for a typed message: the turn it starts sends its final text back. A final text or a notice
     /// starting a turn sends nothing back, so nothing bounces between two agents by accident.
     pub fn wants_answer(&self) -> bool {
@@ -230,6 +238,7 @@ mod tests {
             to,
             body: "hi".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             edits: None,
             withdrawn: false,
             blocker: false,

@@ -47,25 +47,22 @@ impl Ctx {
     }
 }
 
-// A stop notice can settle waiters for additional messages without publishing another notice.
-type Publish = dyn Fn(&Message, &[MessageId]) + Send + Sync;
-
 /// Couples the routing gate with its delivery callback so workers publish a stored message
 /// in the same critical section that appends it.
 #[derive(Clone)]
 pub struct Delivery {
     gate: Arc<Mutex<()>>,
-    publish: Arc<Publish>,
+    publish: Arc<dyn Fn(&Message) + Send + Sync>,
 }
 
 impl Delivery {
     pub fn new(publish: impl Fn(&Message) + Send + Sync + 'static) -> Self {
-        Self::with_gate(Arc::default(), move |message, _| publish(message))
+        Self::with_gate(Arc::default(), publish)
     }
 
     pub(in crate::daemon) fn with_gate(
         gate: Arc<Mutex<()>>,
-        publish: impl Fn(&Message, &[MessageId]) + Send + Sync + 'static,
+        publish: impl Fn(&Message) + Send + Sync + 'static,
     ) -> Self {
         Self {
             gate,
@@ -82,7 +79,7 @@ impl Delivery {
     fn post(&self, append: impl FnOnce() -> io::Result<Option<Message>>) -> io::Result<()> {
         self.synchronized(|| {
             if let Some(message) = append()? {
-                (self.publish)(&message, &[]);
+                (self.publish)(&message);
             }
             Ok(())
         })
@@ -281,23 +278,27 @@ fn answer_owed(ctx: &Ctx, id: &str, path: &Path, firings: &mut Vec<MessageId>) -
                 body.push_str(": ");
                 body.push_str(&ids.join(", "));
             }
-            let notice = ctx.store.append(Draft {
-                firing: None,
-                from: me.clone(),
-                to,
-                body,
-                reply_to: Some(about),
-                blocker: false,
-                notice: true,
-                final_text: false,
-                sent_at: None,
-            })?;
-            let also: Vec<_> = messages
+            let also = messages
                 .into_iter()
                 .map(|(id, _)| id)
                 .filter(|id| *id != about)
                 .collect();
-            (ctx.delivery.publish)(&notice, &also);
+            if let Some(notice) = ctx.store.append_answer(
+                Draft {
+                    firing: None,
+                    from: me.clone(),
+                    to,
+                    body,
+                    reply_to: Some(about),
+                    blocker: false,
+                    notice: true,
+                    final_text: false,
+                    sent_at: None,
+                },
+                also,
+            )? {
+                (ctx.delivery.publish)(&notice);
+            }
         }
         Ok(())
     })

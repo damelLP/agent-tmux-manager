@@ -93,8 +93,8 @@ pub(super) fn ctx(d: &Arc<Daemon>) -> agent::Ctx {
         store: Arc::clone(d.store()),
         atm: d.config().atm_exe.clone(),
         timeout: d.config().limits.timeout,
-        delivery: agent::Delivery::with_gate(Arc::clone(&d.router().gate), move |message, also| {
-            route_with_other_replies(&daemon, message, also);
+        delivery: agent::Delivery::with_gate(Arc::clone(&d.router().gate), move |message| {
+            route(&daemon, message);
         }),
         changed: d.changed(),
         firings: Arc::clone(d.schedules()) as Arc<dyn agent::Firings>,
@@ -171,17 +171,17 @@ pub(super) fn detach(d: &Arc<Daemon>, id: &atm_core::id::AgentId, stopped: bool)
 /// Routes a message appended under the gate to a waiting sender or to its intended recipient.
 /// False means an agent recipient has no active delivery thread.
 fn route(d: &Daemon, message: &Message) -> bool {
-    route_with_other_replies(d, message, &[])
-}
-
-fn route_with_other_replies(d: &Daemon, message: &Message, also: &[MessageId]) -> bool {
     if let Some(asked) = message
         .reply_to
         .as_ref()
         .filter(|asked| answers(d, message, asked))
     {
         let original = d.store().original(*asked);
-        let others: Vec<_> = also.iter().map(|id| d.store().original(*id)).collect();
+        let others: Vec<_> = message
+            .also_answers
+            .iter()
+            .map(|id| d.store().original(*id))
+            .collect();
         // A waiting send takes its place away under this lock, so the answer is in its channel before it
         // leaves, or it finds no channel here. A stop notice can settle other sends from the same sender too.
         let mut waiters = d

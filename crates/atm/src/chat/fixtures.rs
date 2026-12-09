@@ -84,6 +84,7 @@ pub fn message(id: &str, from: &str, to: &str, body: &str) -> Message {
         to: to.parse().unwrap(),
         body: body.into(),
         reply_to: None,
+        also_answers: Vec::new(),
         blocker: false,
         notice: false,
         final_text: false,

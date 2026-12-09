@@ -1063,6 +1063,7 @@ mod tests {
             to: Address::Agent("reviewer".into()),
             body: "hi".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             blocker: false,
             notice: false,
             final_text: false,

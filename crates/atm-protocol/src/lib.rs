@@ -1212,6 +1212,7 @@ mod tests {
             to: "reviewer".parse().unwrap(),
             body: "hi".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             blocker: true,
             notice: false,
             final_text: false,

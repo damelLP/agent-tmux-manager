@@ -97,6 +97,7 @@ impl Store {
             draft,
             images,
             None,
+            Vec::new(),
         )?;
         self.changed.bump();
         Ok(message)
@@ -128,7 +129,7 @@ impl Store {
             firing: None,
             sent_at,
         };
-        let message = self.append_locked(&mut state, draft, &[], Some(id))?;
+        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new())?;
         if let Some(old) = state.messages.get_mut(index) {
             old.withdrawn = true;
         }
@@ -172,6 +173,15 @@ impl Store {
     /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
     /// under the store's one lock. An explicit reply does not replace final text to a person.
     pub fn append_unless_answered(&self, draft: Draft) -> io::Result<Option<Message>> {
+        self.append_answer(draft, Vec::new())
+    }
+
+    /// A stop notice records every unanswered ID in the same durable append.
+    pub(crate) fn append_answer(
+        &self,
+        draft: Draft,
+        also_answers: Vec<MessageId>,
+    ) -> io::Result<Option<Message>> {
         let id = draft.reply_to.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -180,10 +190,13 @@ impl Store {
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let include_explicit = !(draft.final_text && matches!(draft.to, Address::Person(_)));
-        if answered_by(&state.messages, id, &draft.from, include_explicit) {
+        if std::iter::once(id)
+            .chain(&also_answers)
+            .any(|id| answered_by(&state.messages, id, &draft.from, include_explicit))
+        {
             return Ok(None);
         }
-        let message = self.append_locked(&mut state, draft, &[], None)?;
+        let message = self.append_locked(&mut state, draft, &[], None, also_answers)?;
         drop(state);
         self.changed.bump();
         Ok(Some(message))
@@ -195,6 +208,7 @@ impl Store {
         draft: Draft,
         images: &[Imported],
         edits: Option<MessageId>,
+        also_answers: Vec<MessageId>,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -211,6 +225,7 @@ impl Store {
             body: draft.body,
             images: images.iter().map(|image| image.info.clone()).collect(),
             reply_to: draft.reply_to,
+            also_answers,
             edits,
             withdrawn: false,
             blocker: draft.blocker,
@@ -268,7 +283,7 @@ impl Store {
             .is_some_and(|m| m.firing.is_some())
     }
 
-    /// A message from `who` has `reply_to == id`.
+    /// A message from `who` answers or follows up `id`.
     pub fn answered_by(&self, id: &MessageId, who: &Address) -> bool {
         answered_by(
             &self
@@ -372,7 +387,7 @@ fn answered_by(
     messages.iter().any(|m| {
         !m.withdrawn
             && &m.from == who
-            && m.reply_to.as_ref() == Some(id)
+            && m.answer_ids().any(|asked| asked == id)
             && (include_explicit || m.notice || m.final_text)
     })
 }

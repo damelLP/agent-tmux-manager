@@ -1466,6 +1466,7 @@ fn history_json_line_format() {
         to: "reviewer".parse().unwrap(),
         body: "look\nat PR 12".into(),
         reply_to: None,
+        also_answers: Vec::new(),
         edits: None,
         withdrawn: false,
         blocker: false,

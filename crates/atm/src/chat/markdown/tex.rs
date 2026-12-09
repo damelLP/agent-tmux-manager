@@ -6,6 +6,7 @@ use ratatui::style::Style;
 use std::iter::Peekable;
 use std::str::Chars;
 
+mod matrix;
 mod symbols;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,10 @@ impl Drawn {
     }
 }
 
+fn ends_in_space(row: &Row) -> bool {
+    row.last().is_some_and(|&(c, _)| c == ' ')
+}
+
 fn columns(row: &Row) -> usize {
     row.iter()
         .map(|(c, _)| width(c.encode_utf8(&mut [0; 4])))
@@ -44,12 +49,30 @@ fn columns(row: &Row) -> usize {
 const DEPTH: usize = 32;
 
 pub(super) fn draw(source: &str) -> Option<Drawn> {
+    draw_line(&parse(source)?)
+}
+
+pub(super) fn draw_display(source: &str, max: usize) -> Option<Drawn> {
+    let expr = parse(source)?;
+    if expr
+        .iter()
+        .any(|atom| matches!(atom.node, Node::Matrix(..)))
+    {
+        if let Some(drawn) = matrix::display(&expr, max, source.len()) {
+            return Some(drawn);
+        }
+    }
+    draw_line(&expr)
+}
+
+fn parse(source: &str) -> Option<Vec<Atom>> {
     let mut parser = Parser(Lexer(source.chars().peekable()).peekable());
     let expr = parser.expr(DEPTH, false)?;
-    if parser.0.next().is_some() {
-        return None;
-    }
-    let row = Format::default().expr(&expr)?;
+    parser.0.next().is_none().then_some(expr)
+}
+
+fn draw_line(expr: &[Atom]) -> Option<Drawn> {
+    let row = Format::default().expr(expr)?;
     (!row.is_empty()).then(|| Drawn::line(row))
 }
 
@@ -67,6 +90,7 @@ enum Class {
     Close,
     Punct,
     Space,
+    Matrix,
 }
 
 use Class::{Bin, Close, Mod, Op, Open, Ord, Punct, Rel, ScriptedOp, Space};
@@ -147,6 +171,7 @@ enum Node {
     Root(char, Vec<Atom>),
     Binomial(Vec<Atom>, Vec<Atom>),
     Accent(char, Box<Node>),
+    Matrix(matrix::Matrix),
 }
 
 impl Node {
@@ -158,6 +183,7 @@ impl Node {
             }
             Self::Fraction(a, b) | Self::Binomial(a, b) => has(a) || has(b),
             Self::Accent(_, base) => base.has_script(),
+            Self::Matrix(matrix) => matrix.has_script(),
             _ => false,
         }
     }
@@ -239,13 +265,21 @@ impl Parser<'_> {
         }
     }
 
+    fn named(&mut self, command: &str) -> bool {
+        matches!(self.0.peek(), Some(Lex::Command(name)) if name == command)
+    }
+
     fn expr(&mut self, depth: usize, text: bool) -> Option<Vec<Atom>> {
         let mut items = Vec::new();
         loop {
             if !text {
                 self.ignored()?;
             }
-            if matches!(self.0.peek(), None | Some(Lex::Char('}'))) {
+            if matches!(
+                self.0.peek(),
+                None | Some(Lex::Char('}' | '&') | Lex::Escape('\\'))
+            ) || self.named("end")
+            {
                 return Some(items);
             }
             let node = self.node(depth, text)?;
@@ -395,6 +429,7 @@ impl Parser<'_> {
                 Node::Accent(mark, Box::new(self.node(depth.checked_sub(1)?, false)?))
             }
             "operatorname" => Node::Name(self.group(depth, true)?),
+            "begin" => Node::Matrix(self.matrix(depth.checked_sub(1)?)?),
             "pmod" => Node::Modulo(self.group(depth, false)?),
             "bmod" => Node::ModOp,
             "mathbb" | "mathcal" => {
@@ -432,7 +467,10 @@ fn gap(before: Option<Mark>, left: Mark, right: Mark, compact: bool, script: boo
     }
     if right.0 == Mod
         || left.0 == ScriptedOp
-        || matches!((left.0, right.0), (Class::WordBin, _) | (_, Class::WordBin))
+        || matches!(
+            (left.0, right.0),
+            (Class::WordBin | Class::Matrix, _) | (_, Class::WordBin | Class::Matrix)
+        )
     {
         return true;
     }
@@ -522,6 +560,7 @@ fn atoms(expr: &[Atom]) -> Option<usize> {
             }
             Node::Symbol(Mark(Ord, c)) if !matches!(c, '/' | '.') => (),
             Node::Root(..) | Node::Binomial(..) | Node::Accent(..) => (),
+            Node::Matrix(ref matrix) if !matrix.bare() => (),
             Node::Group(inner, Face { text: false, .. }) if atoms(inner) == Some(1) => (),
             _ => return None,
         }
@@ -598,15 +637,19 @@ impl Format {
 
     /// A group without a script is transparent to spacing and fraction adjacency, even when
     /// its contents are bold. A text group instead keeps its own spaces and acts as one atom.
-    fn flatten<'a>(self, expr: &'a [Atom], out: &mut Vec<(Mark, &'a Atom, Self)>) {
+    fn flatten<'a>(self, expr: &'a [Atom], stacked: bool, out: &mut Vec<(Mark, &'a Atom, Self)>) {
         for atom in expr {
             if let Node::Group(inner, face) = &atom.node {
                 if !atom.scripted() && face.text == self.text {
-                    self.group(face).flatten(inner, out);
+                    self.group(face).flatten(inner, stacked, out);
                     continue;
                 }
             }
-            let mark = atom.mark();
+            let mark = if stacked && matches!(atom.node, Node::Matrix(..)) {
+                Mark(Class::Matrix, '\0')
+            } else {
+                atom.mark()
+            };
             if mark.0 == Space && out.last().is_none_or(|(m, ..)| m.0 == Space) {
                 continue;
             }
@@ -615,12 +658,29 @@ impl Format {
     }
 
     fn expr(self, expr: &[Atom]) -> Option<Row> {
+        let mut row = Vec::new();
+        self.arrange(expr, false, |format, atom, space, left, right| {
+            let piece = format.atom(atom, left, right)?;
+            if space && !ends_in_space(&row) && !piece.first().is_some_and(|&(c, _)| c == ' ') {
+                row.push((' ', self.style));
+            }
+            row.extend(piece);
+            Some(())
+        })?;
+        Some(row)
+    }
+
+    fn arrange(
+        self,
+        expr: &[Atom],
+        stacked: bool,
+        mut append: impl FnMut(Self, &Atom, bool, Option<Mark>, Option<Mark>) -> Option<()>,
+    ) -> Option<()> {
         let mut flat = Vec::new();
-        self.flatten(expr, &mut flat);
+        self.flatten(expr, stacked, &mut flat);
         if flat.last().is_some_and(|(m, ..)| m.0 == Space) {
             flat.pop();
         }
-        let mut row = Vec::new();
         let (mut previous, mut left, mut operand) = (None, None, None);
         for (i, &(raw, atom, format)) in flat.iter().enumerate() {
             let mut ahead = flat.get(i + 1..)?.iter();
@@ -636,18 +696,15 @@ impl Format {
             } else {
                 raw
             };
-            if !self.text
-                && left.is_some_and(|m| gap(previous, m, mark, self.compact, self.in_script))
-            {
-                row.push((' ', self.style));
-            }
-            row.extend(format.atom(atom, left, right)?);
+            let space = !self.text
+                && left.is_some_and(|m| gap(previous, m, mark, self.compact, self.in_script));
+            append(format, atom, space, left, right)?;
             (previous, left) = (left, Some(mark));
             if raw.0 != Space {
                 operand = Some(raw);
             }
         }
-        Some(row)
+        Some(())
     }
 
     fn atom(self, atom: &Atom, before: Option<Mark>, after: Option<Mark>) -> Option<Row> {
@@ -754,6 +811,16 @@ impl Format {
                 row.extend(self.string(" choose "));
                 row.extend(self.argument(bottom)?);
                 self.parens(row)
+            }
+            Node::Matrix(matrix) => {
+                let row = matrix.one_row(self)?;
+                if matrix.bare()
+                    && (scripted || !fraction_edge(before, true) || !fraction_edge(after, false))
+                {
+                    self.parens(row)
+                } else {
+                    row
+                }
             }
             Node::Accent(mark, base) => {
                 let mut row = self.node(base, None, None, false)?;

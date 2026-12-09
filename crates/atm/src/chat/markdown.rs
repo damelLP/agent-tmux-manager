@@ -382,7 +382,9 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
             }
             Block::Math(lines) => {
                 let joined = lines.join(" ");
-                if let Some(drawn) = display_math(&joined) {
+                if let Some(drawn) =
+                    display_source(&joined).and_then(|source| tex::draw_display(source, max))
+                {
                     push_formula(drawn, Style::new(), max, &mut out, &mut kept);
                     continue;
                 }
@@ -424,9 +426,13 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
             }
             Block::Quote(text) => (text, ITALIC, if max >= 4 { "│ " } else { "" }),
             Block::Text(text, style) => {
-                if let Some(drawn) = display_math(text) {
-                    push_formula(drawn, style, max, &mut out, &mut kept);
-                    continue;
+                if style == Style::new() {
+                    if let Some(drawn) =
+                        display_source(text).and_then(|source| tex::draw_display(source, max))
+                    {
+                        push_formula(drawn, style, max, &mut out, &mut kept);
+                        continue;
+                    }
                 }
                 (text, style, "")
             }
@@ -458,7 +464,7 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
 }
 
 /// Only a display delimiter pair that fills this line (or a joined display block).
-fn display_math(text: &str) -> Option<tex::Drawn> {
+fn display_source(text: &str) -> Option<&str> {
     let text = text.trim();
     let kind = Math::display_start(text)?;
     let chars: Vec<_> = text.chars().collect();
@@ -466,7 +472,7 @@ fn display_math(text: &str) -> Option<tex::Drawn> {
     if end != chars.len() {
         return None;
     }
-    tex::draw(kind.source(text)?)
+    kind.source(text)
 }
 
 fn formula_chars(row: tex::Row, base: Style, link: Option<usize>) -> impl Iterator<Item = Shown> {
@@ -481,14 +487,20 @@ fn push_formula(
     out: &mut Vec<Vec<Span<'static>>>,
     kept: &mut Vec<Kept>,
 ) {
-    let wide = drawn.width > max;
-    if let Some(row) = drawn.into_line() {
+    let wrap_line = drawn.rows.len() == 1 && drawn.width > max;
+    for row in drawn.rows {
         let chars: Vec<_> = formula_chars(row, base, None).collect();
-        // A formula starting with a minus or number is not a Markdown list item.
         let text = plain(&chars);
-        let wrapped = if wide { wrap(&text, max) } else { vec![text] };
-        kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
-        out.extend(restyle(wrapped, &chars).0);
+        if wrap_line {
+            // A formula starting with a minus or number is not a Markdown list item.
+            let wrapped = wrap(&text, max);
+            kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
+            out.extend(restyle(wrapped, &chars).0);
+        } else {
+            // Each row of a box is its own line, with its middle-row alignment intact.
+            kept.push(Some((0, Join::Line)));
+            out.extend(restyle(vec![text], &chars).0);
+        }
     }
 }
 
@@ -530,13 +542,13 @@ pub fn preview(body: &str) -> String {
         .into_iter()
         .find_map(|line| {
             let text = match line {
+                Block::Text(text, style) if style == Style::new() => display_preview(text)
+                    .unwrap_or_else(|| plain(&styled(text, Style::new(), &mut Vec::new()))),
                 Block::Text(text, _) | Block::Quote(text) => {
                     plain(&styled(text, Style::new(), &mut Vec::new()))
                 }
                 Block::Code(text) => text.to_owned(),
-                Block::Math(lines) => display_math(&lines.join(" "))
-                    .and_then(tex::Drawn::into_line)
-                    .map(|row| row.into_iter().map(|(c, _)| c).collect())
+                Block::Math(lines) => display_preview(&lines.join(" "))
                     .unwrap_or_else(|| lines.first().copied().unwrap_or_default().to_owned()),
                 Block::Rule => return None,
                 // A table by its header.
@@ -550,6 +562,11 @@ pub fn preview(body: &str) -> String {
             (!text.is_empty()).then(|| text.to_owned())
         })
         .unwrap_or_default()
+}
+
+fn display_preview(text: &str) -> Option<String> {
+    let row = tex::draw(display_source(text)?)?.into_line()?;
+    Some(row.into_iter().map(|(c, _)| c).collect())
 }
 
 /// A line of three or more `-`, `*` or `_` and nothing else.
@@ -1176,6 +1193,47 @@ mod tests {
             ["‖A[b]x[/]‖₂ ≤ σ₁‖[b]x[/]‖₂"]
         );
         assert_eq!(shown(r"**a \(x^2\) b**", 80), ["[b]a x² b[/]"]);
+    }
+
+    #[test]
+    fn a_display_matrix_is_a_box_and_each_row_copies_as_its_own_line() {
+        let source = "$$\n\\begin{bmatrix} 1 & 2 \\\\\n3 & 4 \\end{bmatrix}\n$$";
+        assert_eq!(plain_rows(source, 80), ["┌ 1  2 ┐", "└ 3  4 ┘"]);
+        assert_eq!(
+            rows_cut(source, 80).2,
+            [Some((0, Join::Line)), Some((0, Join::Line))]
+        );
+        assert_eq!(preview(source), "[1 2; 3 4]");
+        let equation = r"\[A\mathbf{x} = \begin{bmatrix} 2 & -1 \\ -1 & 2 \end{bmatrix} \begin{bmatrix} x_1 \\ x_2 \end{bmatrix} = \lambda \mathbf{x}\]";
+        assert_eq!(
+            shown(equation, 80),
+            [
+                "A[b]x[/] = ┌  2  -1 ┐ ┌ x₁ ┐ = λ[b]x[/]",
+                "     └ -1   2 ┘ └ x₂ ┘     "
+            ]
+        );
+    }
+
+    #[test]
+    fn matrices_draw_on_one_row_when_inline_or_too_wide_to_stack() {
+        let matrix = r"\begin{bmatrix}1&200\\30&4\end{bmatrix}";
+        for (source, drawn) in [
+            (format!(r"a \({matrix}\)"), "a [1 200; 30 4]"),
+            (format!(r"a $${matrix}$$"), "a [1 200; 30 4]"),
+            (format!(r"\({matrix}\)"), "[1 200; 30 4]"),
+            (format!(r"$${matrix}$$ after"), "[1 200; 30 4] after"),
+        ] {
+            assert_eq!(plain_rows(&source, 80), [drawn]);
+        }
+        let standalone = format!(r"\[{matrix}\]");
+        assert_eq!(plain_rows(&standalone, 11), ["┌  1  200 ┐", "└ 30    4 ┘"]);
+        assert_eq!(plain_rows(&standalone, 10), ["[1 200; 30", "4]"]);
+        for env in ["cases", "aligned", "align", "array", "unknown"] {
+            let source = format!(r"\[\begin{{{env}}}x^2&1\\2&3\end{{{env}}}\]");
+            assert_eq!(plain_rows(&source, 80), [source.as_str()]);
+        }
+        let unclosed = r"\[\begin{bmatrix}1&2\\3&4 + x^2\]";
+        assert_eq!(plain_rows(unclosed, 80), [unclosed]);
     }
 
     #[test]

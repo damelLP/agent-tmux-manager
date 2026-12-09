@@ -2491,6 +2491,24 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_copies_display_matrix_rows_in_reading_order() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![message(
+            "m1",
+            "chief",
+            "@me",
+            r"\[v=\begin{bmatrix}x^2&1\\0&y^2\end{bmatrix}\]",
+        )];
+        let term = drawn(&mut a, 24);
+        let from = find(&term, "v = ┌");
+        let to = find(&term, "y² ┘");
+        assert_eq!(
+            drag(&mut a, 24, from, (to.0 + 3, to.1)),
+            [Effect::Copy("v = ┌ x²   1 ┐\n    └  0  y² ┘".into())]
+        );
+    }
+
+    #[test]
     fn links_are_reported_where_the_frame_shows_them() {
         let mut a = app(Kind::Talk);
         let address = "https://example.com/a-long-path/that-the-chat-has-to-wrap/numbers.html";

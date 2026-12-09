@@ -141,7 +141,8 @@ pub fn shown(
              them, with the @ of a person's name: atm wakes you then, and what you say goes to WHO. Add --say \
              to send the text as it is, from you, without being woken. Add --check CMD to run a command first: \
              if it exits 0 and prints nothing, nothing happens that time; otherwise you are woken with what it \
-             printed. Never promise to remember something for later without it, and never wait inside a turn.]\n\n"
+             printed. Never promise to remember something for later without it, and never wait inside a turn. \
+             To show a person a file, put a line [file] /absolute/path on its own in your message.]\n\n"
         );
         if let Some(brief) = view.seat {
             append_seat_brief(&mut text, brief, &atm);
@@ -800,7 +801,8 @@ mod tests {
              with the @ of a person's name: atm wakes you then, and what you say goes to WHO. Add --say to send \
              the text as it is, from you, without being woken. Add --check CMD to run a command first: \
              if it exits 0 and prints nothing, nothing happens that time; otherwise you are woken with what it \
-             printed. Never promise to remember something for later without it, and never wait inside a turn.]\n\
+             printed. Never promise to remember something for later without it, and never wait inside a turn. \
+             To show a person a file, put a line [file] /absolute/path on its own in your message.]\n\
              \n\
              [m17 from @ada, Sat 6 Dec 14:05]\n> Is the store done?"
         );

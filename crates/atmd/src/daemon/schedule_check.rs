@@ -1,12 +1,15 @@
 //! Runs a scheduled plain command as a direct child of atmd, never as an agent.
 
-use super::Daemon;
+use super::{
+    isolation::{Check, Job},
+    Daemon,
+};
 use crate::{launcher, seats::SeatStore};
 use atm_core::{
     id::SeatName,
     message::{CheckExit, CheckResult},
 };
-use atm_sandbox::{prepare_check, CheckSpec, PreparedSandbox};
+use atm_sandbox::PreparedSandbox;
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
@@ -45,23 +48,23 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
             .map_err(|_| "the seat's skills folder is not usable")?;
         (dir, cfg.sandbox, known_logins)
     };
-    let prepared = prepare_check(&CheckSpec {
-        bwrap_program: c.bwrap_exe.clone(),
-        host_home: c.host_home.clone(),
-        paths: c.paths.clone(),
-        seat: seat.clone(),
+    let job = Job::Check(Check {
+        seat,
         dir,
         config: sandbox,
         known_logins,
         command,
-    })
-    .map_err(|err| {
-        eprintln!(
-            "atmd: cannot prepare check for {seat}: {err}: {}",
-            err.cause()
-        );
-        err.to_string()
-    })?;
+    });
+    let ready = c
+        .isolation
+        .prepare(daemon, job)
+        .map_err(|err| err.message)?;
+    let prepared = PreparedSandbox {
+        argv: ready.argv,
+        dir: ready.dir,
+        grants: ready.grants,
+        fds: ready.fds,
+    };
     run_box(prepared, TIMEOUT).map_err(|why| why.into())
 }
 

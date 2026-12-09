@@ -9,8 +9,8 @@ use atm_core::{
 };
 use atm_protocol::WireError;
 use atm_sandbox::{
-    EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError, SandboxSpec,
-    SeatMounts,
+    CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
+    SandboxSpec, SeatMounts,
 };
 use serde::Deserialize;
 use std::{
@@ -39,6 +39,7 @@ struct Sandbox {
 /// What to run, and what it may touch.
 pub(super) enum Job<'a> {
     Agent(Agent<'a>),
+    Check(Check),
 }
 
 pub(super) struct Agent<'a> {
@@ -61,6 +62,17 @@ pub(super) struct Mounts {
     pub config: SandboxConfig,
     pub logins: Option<Vec<PathBuf>>,
     pub seat: Option<SeatMounts>,
+}
+
+/// A scheduled plain command, run for a seat with no harness, credentials, or daemon socket.
+pub(super) struct Check {
+    pub seat: SeatName,
+    pub dir: PathBuf,
+    pub config: SandboxConfig,
+    /// Other login roots known to the daemon: a check never sees their contents.
+    pub known_logins: Vec<PathBuf>,
+    /// Passed verbatim to `/bin/sh -c`.
+    pub command: String,
 }
 
 /// A command ready to spawn, stamped with the isolation it was built for.
@@ -99,6 +111,10 @@ impl Isolation {
         match (self, job) {
             (Self::Bwrap, Job::Agent(agent)) => boxed_agent(d, agent).map(|p| self.ready(p)),
             (Self::None, Job::Agent(agent)) => direct_agent(d, agent).map(|p| self.ready(p)),
+            // A check is boxed whatever the setting says, so the stamp is the box it got.
+            (Self::Bwrap | Self::None, Job::Check(check)) => {
+                boxed_check(d, check).map(|p| Self::Bwrap.ready(p))
+            }
         }
     }
 
@@ -235,4 +251,27 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
     }
     prepared.grants.logins = mounts.logins;
     Ok(prepared)
+}
+
+fn boxed_check(d: &Daemon, check: Check) -> Result<PreparedSandbox, WireError> {
+    let c = d.config();
+    let spec = CheckSpec {
+        bwrap_program: c.bwrap_exe.clone(),
+        host_home: c.host_home.clone(),
+        paths: c.paths.clone(),
+        seat: check.seat,
+        dir: check.dir,
+        config: check.config,
+        known_logins: check.known_logins,
+        command: check.command,
+    };
+    atm_sandbox::prepare_check(&spec).map_err(|err| {
+        // The cause may name private paths. It stays in the daemon's log; the seat gets the reason.
+        eprintln!(
+            "atmd: cannot prepare check for {}: {err}: {}",
+            spec.seat,
+            err.cause()
+        );
+        internal(err)
+    })
 }

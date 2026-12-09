@@ -147,7 +147,7 @@ impl People {
             .is_some_and(|entry| entry.can_reach(agent))
     }
 
-    /// Checks add-time eligibility and reads the listed person's zone from the same entry.
+    /// Checks schedule eligibility and reads the listed person's zone from the same entry.
     /// The owner has no reach restriction and keeps the machine default.
     pub(super) fn schedule_zone(
         &self,

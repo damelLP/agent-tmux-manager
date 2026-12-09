@@ -248,12 +248,27 @@ impl Scheduler {
             open.collect()
         };
         for todo in todo {
+            // The firing is admitted when it is stored, not when its turn eventually starts. Reuse the
+            // add-time check before storing each try or --say message, and before running its check command.
+            if matches!(
+                todo.occurrence.status,
+                Status::Checking | Status::Due { .. }
+            ) {
+                if let Address::Person(name) = &todo.for_ {
+                    if let Err(error) = d.people().schedule_zone(name, &todo.seat) {
+                        if let Err(save) = self.skip(&todo, &error.message) {
+                            eprintln!("atmd: cannot skip schedule {}: {save}", todo.id);
+                        }
+                        continue;
+                    }
+                }
+            }
             if todo.occurrence.status == Status::Checking {
                 self.start_check(d, todo);
                 continue;
             }
             if todo.say {
-                self.store_checked_text(&todo);
+                self.store_text(&todo);
                 continue;
             }
             if let Err(error) = self.see_to(d, &todo, now) {
@@ -319,8 +334,37 @@ impl Scheduler {
         }
     }
 
-    /// A loud check with `--say` owes a message instead of starting a turn.
-    fn store_checked_text(&self, todo: &Todo) {
+    /// Store the skip and what it owes the setter in the same diary write.
+    fn skip(&self, todo: &Todo, why: &str) -> io::Result<()> {
+        let mut state = self.lock();
+        let mut diary = state.diary.clone();
+        let Some(schedule) = diary.get_mut(todo.id).filter(|s| !s.paused) else {
+            return Ok(());
+        };
+        if !schedule
+            .open()
+            .is_some_and(|o| o.due == todo.occurrence.due && o.status == todo.occurrence.status)
+        {
+            return Ok(());
+        }
+        schedule.close(|late_ms| Status::Failed {
+            why: format!("skipped: {why}"),
+            late_ms,
+        });
+        diary.owed.push(Owed {
+            from: Address::Agent(todo.seat.clone()),
+            to: todo.set_by.clone(),
+            reply_to: None,
+            body: format!("Skipped {}: {why}", todo.id),
+            say: false,
+        });
+        diary.save(&self.path)?;
+        state.diary = diary;
+        Ok(())
+    }
+
+    /// `--say` owes a message instead of starting a turn; with a check, include its finding.
+    fn store_text(&self, todo: &Todo) {
         let mut state = self.lock();
         let mut diary = state.diary.clone();
         let Some(schedule) = diary.get_mut(todo.id).filter(|s| !s.paused) else {
@@ -331,6 +375,7 @@ impl Scheduler {
         }) {
             return;
         }
+        let checked = schedule.check.is_some();
         let body = schedule.check_result.as_ref().map_or_else(
             || todo.text.clone(),
             |result| render::checked_text(&todo.text, result),
@@ -344,11 +389,12 @@ impl Scheduler {
             say: true,
         });
         diary.sweep();
-        // Do not pay this checked message until it is owed on disk. If the write fails, leave
-        // the occurrence due with the same result, and let the ordinary messages go on.
+        // A checked result must be durable before it is sent. Plain messages can still go out on a diary error.
         if let Err(error) = diary.save(&self.path) {
-            eprintln!("atmd: cannot save checked text for {}: {error}", todo.id);
-            return;
+            eprintln!("atmd: cannot save scheduled text for {}: {error}", todo.id);
+            if checked {
+                return;
+            }
         }
         state.diary = diary;
     }
@@ -1309,6 +1355,7 @@ mod tests {
             let mut state = scheduler.lock();
             let plain = &mut state.diary.schedules[0];
             plain.say = true;
+            plain.for_ = Address::Agent("reader".into());
             plain.when = When::Once(due);
             plain.next = Some(due);
             plain.occurrence = None;

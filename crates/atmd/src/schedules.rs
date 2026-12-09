@@ -251,8 +251,8 @@ impl Diary {
         self.schedules.retain(|s| !s.done());
     }
 
-    /// Moves the diary on to `now`: an occasion that has come opens an occurrence (or owes its text without a
-    /// turn), and a try whose time has come begins. True if anything changed.
+    /// Moves the diary on to `now`: an occasion that has come opens an occurrence, and a try whose time
+    /// has come begins. True if anything changed.
     ///
     /// Occasions that passed unfired (an outage, a suspended machine) fire once, for the first of them, and the
     /// next occasion is worked out from now. While an occurrence is open, its schedule's occasions are skipped
@@ -282,15 +282,6 @@ impl Diary {
                 s.check_result = None;
                 let status = if s.check.is_some() {
                     Status::Checking
-                } else if s.say {
-                    self.owed.push(Owed {
-                        from: Address::Agent(s.seat.clone()),
-                        to: s.for_.clone(),
-                        reply_to: None,
-                        body: s.text.clone(),
-                        say: true,
-                    });
-                    Status::Done { late_ms: 0 }
                 } else {
                     Status::Due { number: 1 }
                 };

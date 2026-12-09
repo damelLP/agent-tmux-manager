@@ -96,7 +96,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .day::before, .day::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
 .day.new { color: var(--blue); }
 .day.new::before, .day.new::after { border-top-color: currentColor; }
-.msg { margin: 2px 8px; padding: 7px 10px 8px 12px; border-radius: var(--radius); cursor: default; }
+.msg { margin: 2px 8px; padding: 7px 10px 8px 12px; border-radius: var(--radius); cursor: default; counter-reset: katexEqnNo; }
 @media (hover: hover) { .msg:hover { background: color-mix(in srgb, var(--raise) 60%, transparent); } }
 .msg.picked { background: var(--pick); outline: 1px solid var(--line); }
 .msg .head { display: flex; gap: 8px; align-items: baseline; }
@@ -112,6 +112,8 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .msg .body .math.display { max-width: 100%; overflow-x: auto; }
 .msg .body .math.display:not(.typeset) { white-space: pre-wrap; }
 .msg .body .math.display > .katex-display { min-width: max-content; }
+/* KaTeX's negative margin makes its 2px spacer protrude from a right-aligned number. */
+.msg .body .math.display .katex-tag > .vlist-t2 { margin-right: 0; }
 .msg .body ol, .msg .body ul { margin: 3px 0; padding-left: 1.5em; }
 .msg .body pre { margin: 6px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow-x: auto; }
 .msg .body code { background: var(--panel); padding: 0 4px; border-radius: 4px; }

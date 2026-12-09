@@ -9,6 +9,7 @@ use atm_core::{
     render::{self, FiringNow},
 };
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -46,22 +47,25 @@ impl Ctx {
     }
 }
 
+// A stop notice can settle waiters for additional messages without publishing another notice.
+type Publish = dyn Fn(&Message, &[MessageId]) + Send + Sync;
+
 /// Couples the routing gate with its delivery callback so workers publish a stored message
 /// in the same critical section that appends it.
 #[derive(Clone)]
 pub struct Delivery {
     gate: Arc<Mutex<()>>,
-    publish: Arc<dyn Fn(&Message) + Send + Sync>,
+    publish: Arc<Publish>,
 }
 
 impl Delivery {
     pub fn new(publish: impl Fn(&Message) + Send + Sync + 'static) -> Self {
-        Self::with_gate(Arc::default(), publish)
+        Self::with_gate(Arc::default(), move |message, _| publish(message))
     }
 
     pub(in crate::daemon) fn with_gate(
         gate: Arc<Mutex<()>>,
-        publish: impl Fn(&Message) + Send + Sync + 'static,
+        publish: impl Fn(&Message, &[MessageId]) + Send + Sync + 'static,
     ) -> Self {
         Self {
             gate,
@@ -78,7 +82,7 @@ impl Delivery {
     fn post(&self, append: impl FnOnce() -> io::Result<Option<Message>>) -> io::Result<()> {
         self.synchronized(|| {
             if let Some(message) = append()? {
-                (self.publish)(&message);
+                (self.publish)(&message, &[]);
             }
             Ok(())
         })
@@ -237,21 +241,66 @@ fn answer_owed(ctx: &Ctx, id: &str, path: &Path, firings: &mut Vec<MessageId>) -
     let Some(saved) = load(path)? else {
         return Ok(());
     };
-    let facts = Inbox { ctx, me };
-    let unseen = ctx
-        .store
-        .after(saved.tracker.mark())
-        .into_iter()
-        .filter(|m| &m.to == me && m.wants_answer() && m.firing.is_none())
-        .map(|m| m.id);
-    for owed in saved.tracker.owed(&facts).into_iter().chain(unseen) {
-        if ctx.store.get(&owed).is_some_and(|m| m.firing.is_some()) {
-            firings.push(owed);
-        } else {
-            respond(ctx, me, &owed, render::stopped(id), true)?;
+    ctx.delivery.synchronized(|| {
+        let facts = Inbox { ctx, me };
+        let unseen = ctx
+            .store
+            .after(saved.tracker.mark())
+            .into_iter()
+            .filter(|m| {
+                &m.to == me && m.wants_answer() && m.firing.is_none() && !facts.answered(&m.id)
+            })
+            .map(|m| m.id);
+        let mut by_sender: HashMap<Address, Vec<(MessageId, bool)>> = HashMap::new();
+        for owed in saved.tracker.owed(&facts).into_iter().chain(unseen) {
+            if let Some(message) = ctx.store.get(&owed) {
+                if message.firing.is_some() {
+                    firings.push(owed);
+                } else {
+                    by_sender
+                        .entry(message.from)
+                        .or_default()
+                        .push((owed, message.blocker));
+                }
+            }
         }
-    }
-    Ok(())
+        for (to, mut messages) in by_sender {
+            messages.sort_unstable();
+            messages.dedup();
+            // If any of the originals was a blocker, keep the notice urgent without marking it as typed.
+            let Some(&(about, _)) = messages
+                .iter()
+                .find(|(_, blocker)| *blocker)
+                .or_else(|| messages.first())
+            else {
+                continue;
+            };
+            let mut body = render::stopped(id);
+            if messages.len() > 1 {
+                let ids: Vec<_> = messages.iter().map(|(id, _)| id.to_string()).collect();
+                body.push_str(": ");
+                body.push_str(&ids.join(", "));
+            }
+            let notice = ctx.store.append(Draft {
+                firing: None,
+                from: me.clone(),
+                to,
+                body,
+                reply_to: Some(about),
+                blocker: false,
+                notice: true,
+                final_text: false,
+                sent_at: None,
+            })?;
+            let also: Vec<_> = messages
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| *id != about)
+                .collect();
+            (ctx.delivery.publish)(&notice, &also);
+        }
+        Ok(())
+    })
 }
 
 /// Stores `notice` about a firing from `me`, and hands it on. Never the "already answered" rule of a final text: a

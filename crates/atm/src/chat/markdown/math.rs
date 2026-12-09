@@ -78,7 +78,7 @@ impl Closers {
             ('$', Some('$')) if before != Some('\\') => (Math::DisplayDollars, 2, &self.doubles),
             ('$', Some(after))
                 if !after.is_whitespace()
-                    && before.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{')) =>
+                    && before.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '\\' | '$')) =>
             {
                 (Math::Dollar, 1, &self.dollars)
             }
@@ -96,7 +96,7 @@ impl Closers {
             if close == start
                 || before.is_whitespace()
                 || after.is_some_and(|c| {
-                    c == '$'
+                    matches!(c, '$' | '(' | '{')
                         || !(c.is_whitespace()
                             || c.is_ascii_punctuation()
                             || matches!(c, '…' | '’' | '”' | '»' | '—' | '–' | '。' | '、'))

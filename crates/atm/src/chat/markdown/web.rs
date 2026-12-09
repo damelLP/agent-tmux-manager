@@ -137,19 +137,24 @@ fn inline(out: &mut String, text: &str, base: Style, paragraphs: bool) {
             open_paragraph(out, paragraphs, &mut paragraph);
             runs(out, before, &targets);
         }
-        let display = kind.display();
-        if display {
+        at = span.end;
+        let Some(formula) = tokens.get(span) else {
+            continue;
+        };
+        if kind.display() {
             close_paragraph(out, &mut paragraph);
             out.push_str("<div class=\"math display\">");
+            characters(out, formula);
+            out.push_str("</div>");
         } else {
             open_paragraph(out, paragraphs, &mut paragraph);
-            out.push_str("<span class=\"math\">");
+            let style = formula.first().map_or(base, |&(_, style, _)| style);
+            styled_run(out, style, |out| {
+                out.push_str("<span class=\"math\">");
+                characters(out, formula);
+                out.push_str("</span>");
+            });
         }
-        at = span.end;
-        for &(c, ..) in tokens.get(span).into_iter().flatten() {
-            character(out, c);
-        }
-        out.push_str(if display { "</div>" } else { "</span>" });
     }
     if let Some(after) = tokens.get(at..).filter(|run| !run.is_empty()) {
         open_paragraph(out, paragraphs, &mut paragraph);
@@ -188,34 +193,35 @@ fn runs(out: &mut String, tokens: &[Shown], targets: &[String]) {
             let Some(&(_, style, _)) = run.first() else {
                 continue;
             };
-            let bold = style.add_modifier.contains(Modifier::BOLD) || style == BOLD;
-            let italic = style.add_modifier.contains(Modifier::ITALIC) || style == ITALIC;
-            let code = style.fg == CODE.fg;
-            if bold {
-                out.push_str("<strong>");
-            }
-            if italic {
-                out.push_str("<em>");
-            }
-            if code {
-                out.push_str("<code>");
-            }
-            for &(c, ..) in run {
-                character(out, c);
-            }
-            if code {
-                out.push_str("</code>");
-            }
-            if italic {
-                out.push_str("</em>");
-            }
-            if bold {
-                out.push_str("</strong>");
-            }
+            styled_run(out, style, |out| characters(out, run));
         }
         if href.is_some() {
             out.push_str("</a>");
         }
+    }
+}
+
+fn styled_run(out: &mut String, style: Style, content: impl FnOnce(&mut String)) {
+    let bold = style.add_modifier.contains(Modifier::BOLD) || style == BOLD;
+    let italic = style.add_modifier.contains(Modifier::ITALIC) || style == ITALIC;
+    let code = style.fg == CODE.fg;
+    let tags = [
+        (bold, "<strong>", "</strong>"),
+        (italic, "<em>", "</em>"),
+        (code, "<code>", "</code>"),
+    ];
+    for (_, open, _) in tags.iter().filter(|tag| tag.0) {
+        out.push_str(open);
+    }
+    content(out);
+    for (_, _, close) in tags.iter().rev().filter(|tag| tag.0) {
+        out.push_str(close);
+    }
+}
+
+fn characters(out: &mut String, chars: &[Shown]) {
+    for &(c, ..) in chars {
+        character(out, c);
     }
 }
 
@@ -286,6 +292,33 @@ mod tests {
         ] {
             assert_eq!(html(source), format!("<p>{source}</p>"));
         }
+    }
+
+    #[test]
+    fn single_dollars_fit_punctuation_without_turning_prices_or_shell_into_maths() {
+        for (source, expected) in [
+            (
+                "rank-$k$ approximation",
+                r#"<p>rank-<span class="math">$k$</span> approximation</p>"#,
+            ),
+            (
+                "**$x$**",
+                r#"<p><strong><span class="math">$x$</span></strong></p>"#,
+            ),
+            ("“$x$”", r#"<p>“<span class="math">$x$</span>”</p>"#),
+        ] {
+            assert_eq!(html(source), expected);
+        }
+        for source in [
+            "$5-$10",
+            "price:$5, tax:$2",
+            "a=$b;c=$d",
+            "$(a)$(b)",
+            "${a}-${b}",
+        ] {
+            assert_eq!(html(source), format!("<p>{source}</p>"));
+        }
+        assert_eq!(html(r#""$x" "$y""#), "<p>&quot;$x&quot; &quot;$y&quot;</p>");
     }
 
     #[test]

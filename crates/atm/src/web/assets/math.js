@@ -1,6 +1,38 @@
 // The server marks formulas using the same Markdown parser as the terminal.
 const sourceOf = new WeakMap();
-let requested = false;
+let requested = false, warm = false, afterLoad;
+
+function warmFonts() {
+  for (const face of document.fonts) {
+    if (face.family.includes('KaTeX')) face.load().catch(() => {});
+  }
+}
+
+function loadKaTeX() {
+  if (requested) return;
+  requested = true;
+  const script = document.createElement('script');
+  script.src = '/katex-0.19.1/katex.min.js';
+  script.addEventListener('load', () => {
+    const draw = afterLoad;
+    afterLoad = undefined;
+    draw?.();
+    if (warm) warmFonts();
+  }, { once: true });
+  script.addEventListener('error', () => {
+    script.remove();
+    requested = false;
+    afterLoad = undefined;
+  }, { once: true });
+  document.head.append(script);
+}
+
+// Give the page time to start, then fill the cache even if no maths is visible yet.
+setTimeout(() => {
+  warm = true;
+  if (window.katex) warmFonts();
+  else loadKaTeX();
+}, 2000);
 
 // Keep the actual nodes, including failed renders, while their message stays in view.
 // Save horizontal scroll before moving a display formula into the inert template.
@@ -24,14 +56,8 @@ export function typesetMath(rows, preserveScroll) {
   const pending = [...rows.querySelectorAll('.math')].filter(el => !sourceOf.has(el));
   if (!pending.length) return;
   if (!window.katex) {
-    if (requested) return;
-    requested = true;
-    const script = document.createElement('script');
-    script.src = '/katex-0.19.1/katex.min.js';
-    script.addEventListener('load', () => {
-      preserveScroll(() => typesetMath(rows, preserveScroll));
-    }, { once: true });
-    document.head.append(script);
+    afterLoad = () => preserveScroll(() => typesetMath(rows, preserveScroll));
+    loadKaTeX();
     return;
   }
   for (const el of pending) {

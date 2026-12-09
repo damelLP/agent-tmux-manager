@@ -233,6 +233,34 @@ fn validate_logins(d: &Daemon, sandbox: &mut SandboxConfig) -> Result<(), WireEr
     Ok(())
 }
 
+/// A manager lacking a seat's MCP must not change how it runs or what it is told to do.
+fn metadata_only(params: &SeatUpdateParams) -> bool {
+    matches!(
+        params,
+        SeatUpdateParams {
+            name: _,
+            summary: _,
+            lead: _,
+            section: _,
+            voice: _,
+            responsibilities: None,
+            soul: None,
+            harness: None,
+            model: None,
+            effort: None,
+            dir: None,
+            skills: None,
+            mcps: None,
+            manage: None,
+            sandbox: None,
+            drop,
+            ro_add,
+            rw_add,
+            logins: None,
+        } if drop.is_empty() && ro_add.is_empty() && rw_add.is_empty()
+    )
+}
+
 pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<SeatView, WireError> {
     let caller = editor(from, &params.name)?;
     super::start::validate_model_effort(
@@ -249,6 +277,11 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
     let existing_cfg = load_for_mutation(&store, &params.name, caller.is_some())?;
+    let retained = if caller.is_some() && metadata_only(&params) {
+        existing_cfg.mcps.as_slice()
+    } else {
+        &[]
+    };
     if let Some(caller) = caller {
         check_below(&store, caller, &params.name)?;
         if let Some(lead) = &params.lead {
@@ -261,16 +294,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
                 return Err(super::refused("that lead would create a cycle"));
             }
         }
-        // Shared MCPs granted before the edit are not new privileges; still verify their definitions
-        // and all of the seat's other grants before accepting an update.
-        check_existing_seat_bounds(
-            d,
-            &store,
-            caller,
-            &params.name,
-            &existing_cfg,
-            &existing_cfg.mcps,
-        )?;
+        check_existing_seat_bounds(d, &store, caller, &params.name, &existing_cfg, retained)?;
         // A rollover reloads soul.md with the run's actual grants, which may be wider
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
@@ -288,7 +312,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         }
     }
     let old_list = existing_cfg.sandbox.logins.clone();
-    let retained = caller.map_or_else(Vec::new, |_| existing_cfg.mcps.clone());
+    let retained = retained.to_vec();
     let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
@@ -491,7 +515,7 @@ fn load_for_mutation(
         })
 }
 
-/// Checks existing grants before an update or removal. Only updates may retain owner-granted shared MCPs.
+/// Checks existing grants before mutation. A metadata-only patch can retain owner-granted shared MCPs.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,

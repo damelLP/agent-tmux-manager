@@ -275,6 +275,33 @@ fn start_refuses_a_saved_atm_config_login() {
 }
 
 #[test]
+fn web_pairing_refuses_a_boxed_agent_but_not_a_person() {
+    let d = Desk::new();
+    let code = d.atm(&["web", "pair"]);
+    assert_eq!(code.trim().len(), 9);
+    assert_eq!(code.bytes().filter(u8::is_ascii_digit).count(), 8);
+
+    d.start("reader", &[]);
+    d.probe(
+        "reader",
+        &d.work,
+        r#"
+unset ATM_AGENT
+for action in pair unpair; do
+    if atm web "$action" > .web-out 2> .web-err; then
+        echo "atm web $action succeeded inside the box"
+        exit 1
+    fi
+    grep -Fx 'atm: atm web must run outside an agent' .web-err
+    test ! -s .web-out
+done
+test ! -e "$HOME/.local/state/atm-web"
+"#,
+        "web refused",
+    );
+}
+
+#[test]
 fn seat_folder_patch_is_mounted_read_only_at_next_start() {
     let d = Desk::new();
     // The box hides home unless a path in it is explicitly mounted.

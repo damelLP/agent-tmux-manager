@@ -456,21 +456,29 @@ fn a_pre_update_page_can_send_text_or_a_single_picture() {
 }
 
 #[test]
-fn web_commands_refuse_agent_environment_and_wrong_private_folder_mode() {
+fn web_pairing_refuses_to_touch_state_without_atmd() {
     let sb = Sandbox::new();
+    let state = sb.user_home().join("state");
+    for action in ["pair", "unpair"] {
+        let refused = cmd(&sb, &state).args(["web", action]).output().unwrap();
+        assert!(
+            !refused.status.success(),
+            "atm web {action} succeeded without atmd"
+        );
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr)
+            .contains("atm web cannot verify caller identity: atmd is not running"));
+        assert!(!state.exists());
+    }
+}
+
+#[test]
+fn web_commands_refuse_wrong_private_folder_mode() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
     let state = &sb.user_home().join("state");
     fs::create_dir(state).unwrap();
     let path = state.join("atm-web");
-    for args in [&["web"][..], &["web", "pair"], &["web", "unpair"]] {
-        let refused = cmd(&sb, state)
-            .args(args)
-            .env("ATM_AGENT", "")
-            .output()
-            .unwrap();
-        assert!(!refused.status.success());
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("outside an agent"));
-    }
-    assert!(!path.exists());
     fs::create_dir(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     for args in [&["web"][..], &["web", "pair"], &["web", "unpair"]] {
@@ -483,6 +491,7 @@ fn web_commands_refuse_agent_environment_and_wrong_private_folder_mode() {
 #[test]
 fn the_canonical_web_state_must_be_strictly_inside_home() {
     let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
     let outside = tempfile::tempdir().unwrap();
     let local = sb.user_home().join(".local");
     fs::create_dir(&local).unwrap();

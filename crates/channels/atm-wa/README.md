@@ -105,9 +105,9 @@ Use the HTTP or HTTPS base URL of the speech server, with the same URL rules as 
 
 Optionally set `account_dir = "/absolute/path/to/profile-requests"` in `config.toml` and restart the bridge. Create that directory inside the agent's own folder. It must be a real directory, not a symlink. Without this setting the bridge does not watch for profile updates.
 
-The agent can put `name.txt` (display name), `about.txt` (About), or `picture.jpg` (profile picture) in that directory. To avoid a partial read, write to another filename first, then rename it to the request filename. Use UTF-8 text of up to 500 characters, or a JPEG up to 5 MB and 4096 × 4096 pixels. Prepare a square JPEG (640 × 640 pixels recommended); the bridge sends it without cropping or conversion. A `picture.png` request is rejected with `use JPEG`. Other files are ignored.
+The agent can put `name.txt` (display name), `about.txt` (About), or `picture.jpg` (profile picture) in that directory. To avoid a partial read, write to another filename first, then rename it to the request filename. Use UTF-8 text of up to 500 characters, or a JPEG up to 5 MB and 4096 × 4096 pixels. Prepare a square JPEG (640 × 640 pixels recommended); the bridge re-encodes it as a baseline JPEG, stripping comments and metadata without cropping or resizing. A `picture.png` request is rejected with `use JPEG`. Other files are ignored.
 
-While connected, the bridge checks every few seconds. It moves each processed request, including rejected inputs, to `done/` with a timestamp and appends an `ok` or `error` line to `result.txt`. Read that line before resubmitting a failed request. Only the linked account's display name, About, and picture can be changed this way.
+While connected, the bridge checks every few seconds. It moves each processed request, including rejected inputs, to `done/` with a timestamp and appends an `ok` or `error` line to `result.txt`. A picture refused by WhatsApp includes the server's code and any reason it returned. Read the line before resubmitting a failed request. Only the linked account's display name, About, and picture can be changed this way.
 
 ## Pair and run
 

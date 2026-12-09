@@ -1346,7 +1346,53 @@ mod tests {
     }
 
     #[test]
-    fn a_diary_save_error_defers_a_check_without_blocking_ordinary_messages() {
+    fn a_skip_is_not_sent_to_a_setter_who_lost_reach() {
+        let (home, scheduler, _) = scheduler(1);
+        let due = now_ms().saturating_sub(1);
+        let guest = Address::Person("fixture-guest".into());
+        std::fs::write(
+            home.path().join("people.json"),
+            r#"{"fixture-guest":{"reach":["other"],"assistant":"assistant"}}"#,
+        )
+        .unwrap();
+        let id = {
+            let mut state = scheduler.lock();
+            let schedule = &mut state.diary.schedules[0];
+            schedule.say = true;
+            schedule.for_ = guest.clone();
+            schedule.set_by = guest;
+            schedule.when = When::Once(due);
+            schedule.next = Some(due);
+            schedule.occurrence = None;
+            schedule.id
+        };
+        let d = Arc::new(Daemon::for_test(home.path(), scheduler));
+        d.schedules().look(&d);
+        let state = d.schedules().lock();
+        assert!(matches!(
+            state
+                .diary
+                .get(id)
+                .unwrap()
+                .occurrence
+                .as_ref()
+                .unwrap()
+                .status,
+            Status::Failed { .. }
+        ));
+        assert!(
+            state.diary.owed.is_empty(),
+            "the refused notice is not kept for later"
+        );
+        assert_eq!(
+            d.store().last_number(),
+            0,
+            "even the skip notice must respect reach"
+        );
+    }
+
+    #[test]
+    fn a_diary_save_error_defers_both_checks_and_plain_scheduled_text() {
         let (home, mut scheduler, _) = scheduler(1);
         let blocked = home.path().join("not-a-directory");
         std::fs::write(&blocked, "fixture").unwrap();
@@ -1379,8 +1425,23 @@ mod tests {
             state.diary.get(check).unwrap().open().unwrap().status,
             Status::Checking
         );
+        assert_eq!(
+            state
+                .diary
+                .get("s1".parse().unwrap())
+                .unwrap()
+                .open()
+                .unwrap()
+                .status,
+            Status::Due { number: 1 }
+        );
         assert!(state.diary.owed.is_empty());
         drop(state);
+        assert_eq!(d.store().last_number(), 0);
+
+        std::fs::remove_file(&blocked).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        d.schedules().look(&d);
         let message = d.store().get(&"m1".parse().unwrap()).unwrap();
         assert_eq!(message.body, "check the oven");
         assert!(message.final_text && message.firing.is_none());

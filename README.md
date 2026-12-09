@@ -62,8 +62,11 @@ Scheduled `--check` commands run unboxed too and need no `bwrap`:
 
 - A check runs as you, with `atmd`'s environment and none of its seat's grants. An `atm` command in it acts as
   you, not as the seat.
-- When a check times out, ATM kills its process group and nothing else: a child the check detached (with
-  `setsid`, for example) keeps running.
+- Nothing cleans up after a check: a background child it leaves behind keeps running once the check exits. A
+  timeout kills the check's process group only, so a child that left the group (with `setsid`, for example)
+  outlives that too.
+- A background job that keeps the check's output open holds the check until its 60-second timeout, which wakes
+  the seat. Redirect background jobs (`>/dev/null 2>&1`).
 
 With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be

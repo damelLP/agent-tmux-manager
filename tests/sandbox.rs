@@ -228,14 +228,14 @@ impl Desk {
     }
 }
 
-fn config_login_refused(out: Output, login: &Path) {
+fn config_mount_refused(out: Output, path: &Path) {
     assert!(!out.status.success(), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
         format!(
             "atm: forbidden mount path {}: the atm config folder, or a folder in or holding it, cannot be mounted\n",
-            login.display()
+            path.display()
         )
     );
 }
@@ -247,7 +247,7 @@ fn seat_update_refuses_atm_config_as_login() {
     let login = config.parent().unwrap();
     fs::create_dir_all(login).unwrap();
     d.atm(&["seat", "new", "reader", "--dir", "."]);
-    config_login_refused(
+    config_mount_refused(
         d.atm_output(&[
             "seat",
             "update",
@@ -270,7 +270,33 @@ fn start_refuses_a_saved_atm_config_login() {
     let saved = serde_json::from_value(json!({"name":"reader", "logins":[login]})).unwrap();
     SeatStore::new(d.paths.clone()).update(&saved).unwrap();
 
-    config_login_refused(d.atm_output(&["start", "--seat", "reader"]), login);
+    config_mount_refused(d.atm_output(&["start", "--seat", "reader"]), login);
+    assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
+}
+
+#[test]
+fn seat_update_refuses_a_grant_that_holds_atm_config() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    for grant in ["--rw", "--ro"] {
+        config_mount_refused(
+            d.atm_output(&["seat", "update", "reader", grant, folder.to_str().unwrap()]),
+            folder,
+        );
+    }
+}
+
+#[test]
+fn start_refuses_a_working_folder_that_holds_atm_config() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    config_mount_refused(
+        d.atm_output(&["start", "reader", "--dir", folder.to_str().unwrap()]),
+        folder,
+    );
     assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
 }
 

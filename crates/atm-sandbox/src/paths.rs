@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn login_and_package_refuse_resolved_config_locations() {
+    fn mount_checks_refuse_resolved_config_locations() {
         let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = temp.path().join("home");
         let xdg = temp.path().join("xdg");
@@ -440,8 +440,12 @@ mod tests {
         symlink(&xdg, &alias).unwrap();
         let paths = Paths::resolve(None, Some(home.clone().into()), Some(alias.into()));
         // The configured directory below XDG does not have to exist to protect its parent.
-        let err = check_login_dir(&xdg, &home, &paths).unwrap_err();
-        assert!(err.to_string().contains("atm config folder"), "{err}");
+        for err in [
+            check_login_dir(&xdg, &home, &paths).unwrap_err(),
+            check_grant_dir(&xdg, &home, &paths.root).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("atm config folder"), "{err}");
+        }
 
         let moved = temp.path().join("settings/atm");
         fs::create_dir_all(moved.join("child")).unwrap();

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 fn require_person(paths: &Paths) -> io::Result<()> {
     // Use atmd's peer identity, just as `atm me` does. Without it we can't distinguish a
     // person from an agent, so refuse before creating or modifying any web state.
+    // This CLI guard is advisory: selecting another socket does not grant access to the real
+    // daemon, which independently checks peer identity, or to files hidden by the sandbox.
     let caller: MeResult =
         crate::client::call(&paths.socket(), "me", serde_json::json!({}), super::CALL)
             .map_err(|e| e.to_string())

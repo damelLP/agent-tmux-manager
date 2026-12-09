@@ -526,7 +526,7 @@ fn check_folder_grants(d: &Daemon, ro: &[PathBuf], rw: &[PathBuf]) -> Result<(),
     }
     for path in ro.iter().chain(rw) {
         check_seat_path("sandbox path", path)?;
-        atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths.root)
+        atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths)
             .map_err(sandbox_error)?;
     }
     Ok(())

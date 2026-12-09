@@ -41,23 +41,23 @@ enum Mountable {
 
 /// Expands `~`, canonicalizes an existing directory and refuses forbidden roots for a grant.
 ///
-/// Refuses `/`, any folder that is or holds `host_home`, any folder that is, holds or sits under `state_root`,
-/// any `<host_home>/.*` dot path, `/var/tmp` and anything under it, and `/tmp` and anything under it.
+/// Refuses `/`, any folder that is or holds `host_home`, any folder that is, holds or sits under atm state or
+/// config, any `<host_home>/.*` dot path, `/var/tmp` and anything under it, and `/tmp` and anything under it.
 ///
 /// **Test exception:** when `host_home` itself lives strictly inside `/tmp` (e.g. `tempfile::tempdir()`
-/// test harnesses), subpaths strictly under `/tmp` that are outside `state_root`, `host_home`, and
-/// `host_home/.*` are allowed so temporary test workspaces work; `/tmp` itself, `/var/tmp`, and
-/// `state_root` remain refused.
+/// test harnesses), subpaths strictly under `/tmp` that pass the other checks are allowed so temporary test
+/// workspaces work; `/tmp` itself and `/var/tmp` remain refused.
 pub fn check_grant_dir(
     raw: &Path,
     host_home: &Path,
-    state_root: &Path,
+    paths: &Paths,
 ) -> Result<PathBuf, SandboxError> {
     let dir = existing_dir(&expand_tilde(raw, host_home))?;
-    match forbidden_root(&dir, host_home, state_root, Mountable::Grant) {
-        Some(why) => Err(forbidden(&dir, why)),
-        None => Ok(dir),
+    if let Some(why) = forbidden_root(&dir, host_home, &paths.root, Mountable::Grant) {
+        return Err(forbidden(&dir, why));
     }
+    check_config_dir(&dir, paths)?;
+    Ok(dir)
 }
 
 /// Expands `~`, canonicalizes an existing directory and refuses it as a login folder (`auth_dir`): it must be absolute
@@ -319,6 +319,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let state = tmp.path().join("state");
+        let paths = Paths::at(&state);
         let work = tmp.path().join("work");
         fs::create_dir_all(home.join(".ssh")).unwrap();
         fs::create_dir_all(home.join(".gnupg")).unwrap();
@@ -348,7 +349,7 @@ mod tests {
             state_link,
             tmp.path().to_path_buf(),
         ] {
-            let err = check_grant_dir(&forbidden, &home, &state).unwrap_err();
+            let err = check_grant_dir(&forbidden, &home, &paths).unwrap_err();
             assert!(
                 matches!(err, SandboxError::ForbiddenPath { .. }),
                 "expected ForbiddenPath for {}, got {err:?}",
@@ -358,7 +359,7 @@ mod tests {
 
         // Outside the test exception (host_home not under /tmp), /tmp subpaths are refused too.
         let real_style_home = Path::new("/home/atm-nonexistent-test-user");
-        let err = check_grant_dir(&work, real_style_home, &state).unwrap_err();
+        let err = check_grant_dir(&work, real_style_home, &paths).unwrap_err();
         assert!(
             matches!(err, SandboxError::ForbiddenPath { .. }),
             "expected ForbiddenPath for /tmp subpath with non-/tmp home, got {err:?}"
@@ -366,25 +367,25 @@ mod tests {
 
         // Missing path and regular file both fail with MissingDir.
         assert!(matches!(
-            check_grant_dir(&work.join("does-not-exist"), &home, &state),
+            check_grant_dir(&work.join("does-not-exist"), &home, &paths),
             Err(SandboxError::MissingDir { .. })
         ));
         assert!(matches!(
-            check_grant_dir(&work.join("plain-file"), &home, &state),
+            check_grant_dir(&work.join("plain-file"), &home, &paths),
             Err(SandboxError::MissingDir { .. })
         ));
 
         // Valid grants succeed and return canonical paths.
         assert_eq!(
-            check_grant_dir(Path::new("~/projects/repo"), &home, &state).unwrap(),
+            check_grant_dir(Path::new("~/projects/repo"), &home, &paths).unwrap(),
             fs::canonicalize(home.join("projects/repo")).unwrap()
         );
         assert_eq!(
-            check_grant_dir(&home.join("projects/repo/.worktrees/s2"), &home, &state).unwrap(),
+            check_grant_dir(&home.join("projects/repo/.worktrees/s2"), &home, &paths).unwrap(),
             fs::canonicalize(home.join("projects/repo/.worktrees/s2")).unwrap()
         );
         assert_eq!(
-            check_grant_dir(&work, &home, &state).unwrap(),
+            check_grant_dir(&work, &home, &paths).unwrap(),
             fs::canonicalize(&work).unwrap()
         );
     }
@@ -442,7 +443,7 @@ mod tests {
         // The configured directory below XDG does not have to exist to protect its parent.
         for err in [
             check_login_dir(&xdg, &home, &paths).unwrap_err(),
-            check_grant_dir(&xdg, &home, &paths.root).unwrap_err(),
+            check_grant_dir(&xdg, &home, &paths).unwrap_err(),
         ] {
             assert!(err.to_string().contains("atm config folder"), "{err}");
         }
@@ -458,6 +459,7 @@ mod tests {
             for err in [
                 check_login_dir(dir, &home, &paths).unwrap_err(),
                 check_package_dir(dir, &home, &paths).unwrap_err(),
+                check_grant_dir(dir, &home, &paths).unwrap_err(),
             ] {
                 assert!(err.to_string().contains("atm config folder"), "{err}");
             }

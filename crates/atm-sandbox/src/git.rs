@@ -4,6 +4,7 @@
 
 use crate::paths::check_grant_dir;
 use crate::SandboxError;
+use atm_core::paths::Paths;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -29,10 +30,10 @@ pub(crate) struct GitProtection {
 pub(crate) fn protect_git(
     writable_dir: &Path,
     host_home: &Path,
-    state_root: &Path,
+    paths: &Paths,
     hidden: &[PathBuf],
 ) -> Result<GitProtection, SandboxError> {
-    let Some(found) = find_git(writable_dir, host_home, state_root, hidden)? else {
+    let Some(found) = find_git(writable_dir, host_home, paths, hidden)? else {
         return Ok(GitProtection {
             extra_rw: Vec::new(),
             ro_locks: Vec::new(),
@@ -51,10 +52,10 @@ pub(crate) fn protect_git(
 pub(crate) fn backing_git_dirs(
     writable_dir: &Path,
     host_home: &Path,
-    state_root: &Path,
+    paths: &Paths,
     hidden: &[PathBuf],
 ) -> Result<Vec<PathBuf>, SandboxError> {
-    Ok(find_git(writable_dir, host_home, state_root, hidden)?
+    Ok(find_git(writable_dir, host_home, paths, hidden)?
         .map(|found| found.extra_rw)
         .unwrap_or_default())
 }
@@ -71,7 +72,7 @@ struct FoundGit {
 fn find_git(
     writable_dir: &Path,
     host_home: &Path,
-    state_root: &Path,
+    paths: &Paths,
     hidden: &[PathBuf],
 ) -> Result<Option<FoundGit>, SandboxError> {
     let dot_git = writable_dir.join(".git");
@@ -113,7 +114,7 @@ fn find_git(
     let gitdir_target = parse_gitfile(&dot_git)?;
     let worktree_gitdir = resolve_git_dir(&dot_git, &canonical_writable.join(gitdir_target))?;
     let common_gitdir = linked_worktree_common(&dot_git, &gitfile, &worktree_gitdir, hidden)?;
-    check_grant_dir(&common_gitdir, host_home, state_root)?;
+    check_grant_dir(&common_gitdir, host_home, paths)?;
 
     let extra_rw = if common_gitdir.starts_with(&canonical_writable) {
         Vec::new()
@@ -497,7 +498,7 @@ mod tests {
     use super::*;
 
     fn protect_git(dir: &Path, home: &Path, state: &Path) -> Result<GitProtection, SandboxError> {
-        super::protect_git(dir, home, state, &[])
+        super::protect_git(dir, home, &Paths::at(state), &[])
     }
     use std::fs;
     use std::os::unix::fs::symlink;

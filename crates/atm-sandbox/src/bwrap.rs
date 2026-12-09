@@ -142,7 +142,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         Run::Agent(agent) => Some(agent_state(spec, agent)?),
         Run::Check(_) => None,
     };
-    let dir = spec.check_diagnostic(check_grant_dir(spec.dir, home, state), |err| {
+    let dir = spec.check_diagnostic(check_grant_dir(spec.dir, home, spec.paths), |err| {
         if matches!(err, SandboxError::MissingDir { .. }) {
             "the seat's working folder is missing or inaccessible"
         } else {
@@ -152,7 +152,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
     let grant_dirs = |raw: &[PathBuf]| -> Result<Vec<PathBuf>, SandboxError> {
         let mut out = Vec::new();
         for path in raw {
-            let dir = spec.check_diagnostic(check_grant_dir(path, home, state), |err| {
+            let dir = spec.check_diagnostic(check_grant_dir(path, home, spec.paths), |err| {
                 if matches!(err, SandboxError::MissingDir { .. }) {
                     "a configured folder grant is missing or inaccessible"
                 } else {
@@ -297,11 +297,11 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
     let mut git_rw = Vec::new();
     for writable in std::iter::once(&dir).chain(&rw) {
         let backing = spec.check_diagnostic(
-            backing_git_dirs(writable, home, state, check_logins),
+            backing_git_dirs(writable, home, spec.paths, check_logins),
             |_| "a writable folder has Git metadata that cannot be used in a check",
         )?;
         for extra in backing {
-            push_unique(&mut git_rw, check_grant_dir(&extra, home, state)?);
+            push_unique(&mut git_rw, check_grant_dir(&extra, home, spec.paths)?);
         }
     }
 
@@ -587,10 +587,10 @@ pub(crate) fn prepare(
         &[]
     };
     for writable in std::iter::once(&dir).chain(&rw) {
-        let git = spec
-            .check_diagnostic(protect_git(writable, home, state, check_logins), |_| {
-                "a writable folder's Git metadata could not be protected"
-            })?;
+        let git = spec.check_diagnostic(
+            protect_git(writable, home, spec.paths, check_logins),
+            |_| "a writable folder's Git metadata could not be protected",
+        )?;
         if let Some(extra) = git.extra_rw.iter().find(|extra| !git_rw.contains(extra)) {
             return Err(changed(extra, "a backing git dir"));
         }

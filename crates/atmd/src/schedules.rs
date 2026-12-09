@@ -203,7 +203,22 @@ impl Diary {
             Ok(bytes) => {
                 let mut diary: Value = serde_json::from_slice(&bytes)?;
                 upgrade(&mut diary);
-                Ok(serde_json::from_value(diary)?)
+                let mut diary: Self = serde_json::from_value(diary)?;
+                for owed in &mut diary.owed {
+                    // In the previous format only the daemon's `Skipped sN: ...` notice identified this case.
+                    // Other notices can also lack a reply anchor, and scheduled text can use any wording.
+                    if !owed.say
+                        && owed.reply_to.is_none()
+                        && owed
+                            .body
+                            .strip_prefix("Skipped ")
+                            .and_then(|rest| rest.split_once(": "))
+                            .is_some_and(|(id, _)| id.parse::<ScheduleId>().is_ok())
+                    {
+                        owed.skip_notice = true;
+                    }
+                }
+                Ok(diary)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Diary::default()),
             Err(error) => Err(error),

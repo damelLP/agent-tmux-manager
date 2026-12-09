@@ -234,6 +234,7 @@ fn validate_logins(d: &Daemon, sandbox: &mut SandboxConfig) -> Result<(), WireEr
 }
 
 /// A manager lacking a seat's MCP must not change how it runs or what it is told to do.
+/// Summary and lead are deliberately treated as metadata here; lead changes still need the tree checks.
 fn metadata_only(params: &SeatUpdateParams) -> bool {
     matches!(
         params,

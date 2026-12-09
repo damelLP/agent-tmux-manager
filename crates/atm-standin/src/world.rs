@@ -624,8 +624,9 @@ impl World {
             None,
             true,
         );
-        self.store(
-            &Address::Agent("maths-tutor".into()),
+        let tutor = Address::Agent("maths-tutor".into());
+        let lesson = self.store(
+            &tutor,
             &to,
             r"Let \(f(x) = x^2\), so its derivative is $f'(x) = 2x$.
 
@@ -646,6 +647,39 @@ An unfinished fraction: $$\frac{1}{$$",
             None,
             false,
             ago(min),
+        );
+        self.mark_seen("maths-tutor", &lesson);
+        self.store(
+            &tutor,
+            &to,
+            r"A positive definite quadratic form has $x^\top S x > 0$ for all $x \neq 0$.
+
+\[
+\begin{pmatrix} 1 & 1 \\ 1 & 0 \end{pmatrix}^{n}
+= \begin{pmatrix} F_{n+1} & F_n \\ F_n & F_{n-1} \end{pmatrix}
+\]
+
+\[\begin{aligned}
+x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
+           &= \lambda_1 c_1^2 + \lambda_2 c_2^2
+\end{aligned}\]
+
+\[
+D_n = \begin{cases}
+1 & \text{if } n = 0, \\
+0 & \text{if } n = 1, \\
+(n-1)\,(D_{n-1} + D_{n-2}) & \text{if } n \ge 2.
+\end{cases}
+\]
+
+For a prime $p$, $a^{p-1} \equiv 1 \pmod{p}$ when $p$ does not divide $a$.
+
+\[\lim_{n\to\infty}\left(1+\frac{x}{n}\right)^{n} = e^{x}\]
+
+An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
+            None,
+            false,
+            ago(30_000),
         );
         self.version = 1;
     }
@@ -1708,12 +1742,18 @@ mod tests {
         let w = world();
         let history = w.history(&["maths-tutor".parse().unwrap()]);
         assert_eq!(agent(&w.status(), "maths-tutor").unseen, 1);
-        let [lesson] = history.as_slice() else {
-            panic!("expected one maths lesson");
+        let [first, second] = history.as_slice() else {
+            panic!("expected two maths lessons");
         };
-        assert!(lesson.body.contains(r"\begin{bmatrix}"));
-        assert!(lesson.body.contains("it costs $5 and $10"));
-        assert!(lesson.body.contains(r"$$\frac{1}{$$"));
+        assert!(first.body.contains(r"\begin{bmatrix}"));
+        assert!(first.body.contains("it costs $5 and $10"));
+        assert!(first.body.contains(r"$$\frac{1}{$$"));
+        assert_eq!(second.body.matches(r"\begin{pmatrix}").count(), 2);
+        assert!(second.body.contains(r"\begin{aligned}"));
+        assert!(second.body.contains(r"\begin{cases}"));
+        assert!(second.body.contains(r"\pmod{p}"));
+        assert!(second.body.contains(r"\lim_{n\to\infty}"));
+        assert!(second.body.contains(r"\underbrace{a+b}_{n} + x^2"));
     }
 
     #[test]

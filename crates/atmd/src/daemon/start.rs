@@ -18,14 +18,34 @@ use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
 use atm_sandbox::{HarnessKind, PreparedSandbox, SandboxConfig, SeatMounts};
-use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, BufReader};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
+
+/// Give explicit starts a short chance to catch a failed initialization after exec.
+const EARLY_EXIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+enum Startup<'a> {
+    Explicit,
+    Background,
+    Rollover(&'a Record, &'a Path),
+}
+
+impl<'a> Startup<'a> {
+    fn replacement(self) -> Option<(&'a Record, &'a Path)> {
+        match self {
+            Self::Rollover(record, login) => Some((record, login)),
+            _ => None,
+        }
+    }
+}
 
 /// A seat being started: its name, and the skills and MCPs its `seat.toml` resolved to.
 struct Seat {
@@ -36,7 +56,13 @@ struct Seat {
 
 /// Start on behalf of the authenticated caller. Agent starts are bounded by their record.
 pub fn start(d: &Arc<Daemon>, caller: &Caller, p: StartParams) -> Result<StartResult, WireError> {
-    start_when(d, caller.authorize_start(&p.args)?, p, &|| true)
+    start_while(
+        d,
+        caller.authorize_start(&p.args)?,
+        p,
+        &|| true,
+        Startup::Explicit,
+    )
 }
 
 /// Named settings are single values, never extra flags. The harness decides which words it accepts.
@@ -65,6 +91,16 @@ pub fn start_when(
     manager: Option<&Record>,
     p: StartParams,
     still: &dyn Fn() -> bool,
+) -> Result<StartResult, WireError> {
+    start_while(d, manager, p, still, Startup::Background)
+}
+
+fn start_while(
+    d: &Arc<Daemon>,
+    manager: Option<&Record>,
+    p: StartParams,
+    still: &dyn Fn() -> bool,
+    startup: Startup<'_>,
 ) -> Result<StartResult, WireError> {
     let name: Option<SeatName> = p
         .seat
@@ -106,7 +142,7 @@ pub fn start_when(
             format!("{id} is no longer wanted"),
         ));
     }
-    launch_claimed(d, id, manager, p, seat, None)
+    launch_claimed(d, id, manager, p, seat, startup)
 }
 
 /// Fresh start after an explicit restart, not a rollover: the old run's flags and grants are not inherited.
@@ -137,7 +173,15 @@ pub(super) fn restart_claimed(
     };
     let store = SeatStore::new(d.config().paths.clone());
     let seat = with_seat_config(d, &store, name, None, &mut p, cfg)?;
-    launch_claimed(d, source.id.clone(), None, p, Some(seat), None).map(drop)
+    launch_claimed(
+        d,
+        source.id.clone(),
+        None,
+        p,
+        Some(seat),
+        Startup::Background,
+    )
+    .map(drop)
 }
 
 pub(super) fn replacement(
@@ -192,7 +236,7 @@ pub(super) fn replacement(
         None,
         p,
         Some(seat),
-        Some((source, target)),
+        Startup::Rollover(source, target),
     )
     .map(drop)
 }
@@ -203,8 +247,9 @@ fn launch_claimed(
     manager: Option<&Record>,
     mut p: StartParams,
     seat: Option<Seat>,
-    replacement: Option<(&Record, &Path)>,
+    startup: Startup<'_>,
 ) -> Result<StartResult, WireError> {
+    let replacement = startup.replacement();
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness =
         Harness::parse(p.harness.as_deref().unwrap_or("claude")).map_err(super::invalid_params)?;
@@ -335,15 +380,7 @@ fn launch_claimed(
         replacement,
     )
     .inspect_err(clear_on_error)?;
-    launch_prepared(
-        d,
-        id,
-        manager,
-        p,
-        seat,
-        replacement.map(|(old, _)| old),
-        prepared,
-    )
+    launch_prepared(d, id, manager, p, seat, startup, prepared)
 }
 
 struct BoxConfig {
@@ -493,9 +530,10 @@ fn launch_prepared(
     manager: Option<&Record>,
     p: StartParams,
     seat: Option<Seat>,
-    replacement: Option<&Record>,
+    startup: Startup<'_>,
     prepared: PreparedSandbox,
 ) -> Result<StartResult, WireError> {
+    let replacement = startup.replacement().map(|(old, _)| old);
     let paths = &d.config().paths;
     let folder = paths.agent(&id);
     let discard = || discard(d, &id, replacement);
@@ -582,8 +620,12 @@ fn launch_prepared(
             .collect(),
     };
 
+    let wait = match startup {
+        Startup::Explicit => EARLY_EXIT,
+        _ => SETTLE,
+    };
     let settled = || match Held::open(launcher)? {
-        Some(held) => held.exited(SETTLE).map(|exited| !exited),
+        Some(held) => held.exited(wait).map(|exited| !exited),
         None => Ok(false),
     };
     let running = if replacement.is_some() {
@@ -604,13 +646,15 @@ fn launch_prepared(
         running.map_err(internal)?;
         cleaned.map_err(internal)?;
         removed.map_err(internal)?;
-        return Err(WireError::new(
-            code::REFUSED,
-            format!(
-                "{id} exited at once; its output is in {}",
-                record.output.display()
-            ),
-        ));
+        let mut reason = format!(
+            "{id} exited at once; its output is in {}",
+            record.output.display()
+        );
+        // Background start failures can become schedule notices. Keep raw diagnostics out of those.
+        if matches!(startup, Startup::Explicit) {
+            let _ = append_output_tail(&record.output, &mut reason);
+        }
+        return Err(WireError::new(code::REFUSED, reason));
     }
 
     if unboxed {
@@ -623,6 +667,33 @@ fn launch_prepared(
         pid: agent.pid,
         unboxed,
     })
+}
+
+/// Show a bounded, inert excerpt; a missing log must not obscure why the start failed.
+fn append_output_tail(path: &Path, reason: &mut String) -> io::Result<()> {
+    const TAIL_BYTES: u64 = 4096;
+    const TAIL_LINES: usize = 6;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL_BYTES)))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<_> = text.lines().rev().take(TAIL_LINES).collect();
+    if !lines.is_empty() {
+        reason.push_str("\nLast output:");
+        for line in lines.into_iter().rev() {
+            reason.push_str("\n  ");
+            reason.extend(line.escape_debug());
+        }
+    }
+    Ok(())
 }
 
 /// Renames the last run's output to `out.<n>`, one above the highest kept there (1 if none).

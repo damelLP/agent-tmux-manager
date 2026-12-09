@@ -729,10 +729,16 @@ impl Tracker {
                     })
                     .map(|id| Waiting::new(id, true, false));
                 self.waiting.splice(0..0, again);
-                // A turn the harness began itself answers nobody. A firing's end is passed on even after a reply the
-                // agent sent it in mid-turn: only the end settles the firing, and the answer is still stored once.
+                // A turn the harness began itself answers nobody. A firing's end always settles the firing.
+                // A person still gets successful final text after an explicit mid-turn reply.
+                let has_final = by.is_none() && error.is_none() && !text.trim().is_empty();
                 let ends = |id: &MessageId| {
-                    unanswered(id, facts) || facts.message(id).is_some_and(|m| m.firing.is_some())
+                    facts.message(id).is_some_and(|m| {
+                        m.firing.is_some()
+                            || (m.wants_answer()
+                                && ((has_final && matches!(m.from, Address::Person(_)))
+                                    || !facts.answered(id)))
+                    })
                 };
                 let Some(starter) = turn.starter.filter(ends) else {
                     return Vec::new();

@@ -170,7 +170,7 @@ impl Store {
     }
 
     /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
-    /// under the store's one lock.
+    /// under the store's one lock. An explicit reply does not replace final text to a person.
     pub fn append_unless_answered(&self, draft: Draft) -> io::Result<Option<Message>> {
         let id = draft.reply_to.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -179,7 +179,8 @@ impl Store {
             )
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if answered_by(&state.messages, id, &draft.from) {
+        let include_explicit = !(draft.final_text && matches!(draft.to, Address::Person(_)));
+        if answered_by(&state.messages, id, &draft.from, include_explicit) {
             return Ok(None);
         }
         let message = self.append_locked(&mut state, draft, &[], None)?;
@@ -277,6 +278,7 @@ impl Store {
                 .messages,
             id,
             who,
+            true,
         )
     }
 
@@ -361,10 +363,18 @@ fn index(id: MessageId) -> Option<usize> {
     usize::try_from(id.number() - 1).ok()
 }
 
-fn answered_by(messages: &[Message], id: &MessageId, who: &Address) -> bool {
-    messages
-        .iter()
-        .any(|m| !m.withdrawn && &m.from == who && m.reply_to.as_ref() == Some(id))
+fn answered_by(
+    messages: &[Message],
+    id: &MessageId,
+    who: &Address,
+    include_explicit: bool,
+) -> bool {
+    messages.iter().any(|m| {
+        !m.withdrawn
+            && &m.from == who
+            && m.reply_to.as_ref() == Some(id)
+            && (include_explicit || m.notice || m.final_text)
+    })
 }
 
 fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64)> {

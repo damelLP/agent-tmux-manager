@@ -18,6 +18,7 @@ use atm_core::registry::Record;
 use atm_protocol::{code, Answer, Sent};
 use atmd::procid::{descendants, stat, Held};
 use atmd::registry::Registry;
+use atmd::seats::SeatStore;
 use serde_json::{json, Value};
 use std::fs;
 use std::net::TcpListener;
@@ -35,6 +36,7 @@ const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-agent");
 enum StateLocation {
     Temp,
     Default,
+    XdgConfig,
     External,
     ExternalAlias,
 }
@@ -43,6 +45,7 @@ struct Desk {
     daemon: Option<Atmd>,
     fixture: tempfile::TempDir,
     state_override: Option<tempfile::TempDir>,
+    xdg_config: Option<tempfile::TempDir>,
     paths: Paths,
     home: PathBuf,
     work: PathBuf,
@@ -62,7 +65,9 @@ impl Desk {
                 tempfile::tempdir_in(temp),
                 Some(tempfile::tempdir_in("/tmp")),
             ),
-            StateLocation::Default => (tempfile::tempdir_in("/tmp"), None),
+            StateLocation::Default | StateLocation::XdgConfig => {
+                (tempfile::tempdir_in("/tmp"), None)
+            }
             // A sibling outside HOME and the box's other standard masks (e.g. /tmp).
             StateLocation::External => {
                 (tempfile::tempdir_in(temp), Some(tempfile::tempdir_in(temp)))
@@ -97,10 +102,14 @@ impl Desk {
                 dir.path().to_path_buf()
             }
         });
+        // Keep the XDG config separate from the short, private HOME under /tmp: login
+        // validation refuses shared temp folders regardless of the atm config check.
+        let xdg_config = matches!(location, StateLocation::XdgConfig)
+            .then(|| tempfile::tempdir_in(temp).unwrap());
         let paths = Paths::resolve(
             override_path.map(PathBuf::into_os_string),
             Some(home.clone().into()),
-            None,
+            xdg_config.as_ref().map(|dir| dir.path().into()),
         );
         if matches!(
             location,
@@ -120,6 +129,7 @@ impl Desk {
             daemon: None,
             fixture,
             state_override,
+            xdg_config,
             paths,
             home,
             work,
@@ -133,6 +143,9 @@ impl Desk {
         command.env_clear().env("HOME", &self.home);
         if self.state_override.is_some() {
             command.env("ATM_CORE_HOME", &self.paths.root);
+        }
+        if let Some(dir) = &self.xdg_config {
+            command.env("XDG_CONFIG_HOME", dir.path());
         }
         command
     }
@@ -169,16 +182,18 @@ impl Desk {
         self.daemon = Some(daemon);
     }
 
-    fn atm(&self, args: &[&str]) -> String {
-        let out = self
-            .command("/usr/bin/timeout")
+    fn atm_output(&self, args: &[&str]) -> Output {
+        self.command("/usr/bin/timeout")
             .args(["--kill-after=1s", "15s"])
             .arg(Path::new(ATMD).with_file_name("atm"))
             .args(args)
             .current_dir(&self.work)
             .output()
-            .unwrap();
-        success(&format!("atm {args:?}"), out)
+            .unwrap()
+    }
+
+    fn atm(&self, args: &[&str]) -> String {
+        success(&format!("atm {args:?}"), self.atm_output(args))
     }
 
     fn start(&self, id: &str, flags: &[&str]) -> Record {
@@ -211,6 +226,52 @@ impl Desk {
             fs::read_to_string(cwd.join(".probe-log")).unwrap_or_default()
         );
     }
+}
+
+fn config_login_refused(out: Output, login: &Path) {
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "atm: forbidden mount path {}: the atm config folder, or a folder in or holding it, cannot be mounted\n",
+            login.display()
+        )
+    );
+}
+
+#[test]
+fn seat_update_refuses_atm_config_as_login() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let login = config.parent().unwrap();
+    fs::create_dir_all(login).unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    config_login_refused(
+        d.atm_output(&[
+            "seat",
+            "update",
+            "reader",
+            "--login",
+            login.to_str().unwrap(),
+        ]),
+        login,
+    );
+}
+
+#[test]
+fn start_refuses_a_saved_atm_config_login() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let login = config.parent().unwrap();
+    fs::create_dir_all(login).unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    // Save the old setting directly: the daemon's seat-update validation is not involved.
+    let saved = serde_json::from_value(json!({"name":"reader", "logins":[login]})).unwrap();
+    SeatStore::new(d.paths.clone()).update(&saved).unwrap();
+
+    config_login_refused(d.atm_output(&["start", "--seat", "reader"]), login);
+    assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
 }
 
 #[test]

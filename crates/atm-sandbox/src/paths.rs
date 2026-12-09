@@ -347,6 +347,47 @@ mod tests {
     }
 
     #[test]
+    fn login_refuses_atm_config_folder_parent_and_child() {
+        // Login validation disallows shared temp folders; use a private fixture in the checkout.
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let paths = atm_core::paths::Paths::resolve(None, Some(home.clone().into()), None);
+        let config = paths.preferred_config();
+        let dir = config.parent().unwrap();
+        let child = dir.join("child");
+        fs::create_dir_all(&child).unwrap();
+        for login in [dir, dir.parent().unwrap(), &child] {
+            let err = check_login_dir(login, &home, &paths.root).unwrap_err();
+            assert!(err.to_string().contains("atm config folder"), "{err}");
+        }
+    }
+
+    #[test]
+    fn login_refuses_additional_credential_stores() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        for name in [
+            ".docker",
+            ".password-store",
+            ".local/share/keyrings",
+            ".mozilla",
+            ".thunderbird",
+            ".config/chromium",
+            ".config/google-chrome",
+        ] {
+            let login = home.join(name);
+            fs::create_dir_all(&login).unwrap();
+            let err = check_login_dir(&login, &home, &state).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("sensitive folder ~/{name}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn link_chain_lists_every_hop_and_the_canonical_target() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();

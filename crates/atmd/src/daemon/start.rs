@@ -260,13 +260,13 @@ fn launch_claimed(
             p.dir.display()
         )));
     }
-    if d.unboxed() && manager.is_some_and(|record| !record.unboxed) {
+    if !d.config().isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
         return Err(super::refused(
             "a boxed agent cannot start an unboxed agent",
         ));
     }
     // Before anything is written: a refused seat start leaves no trace.
-    if !d.unboxed() && seat.is_some() {
+    if d.config().isolation.confines() && seat.is_some() {
         seat::refuse_personal(&p.sandbox)?;
     }
     p.harness = Some(harness.id().into());
@@ -284,7 +284,10 @@ fn launch_claimed(
         .and_then(|text| harness::soul_delivery(harness, text));
     // A direct launch has no mount capability. Don't resolve logins, build overlays, or add the flags
     // that depend on them, regardless of which adapter supplies the command.
-    let box_config = (!d.unboxed())
+    let box_config = d
+        .config()
+        .isolation
+        .confines()
         .then(|| select_box_logins(d, manager, &mut p, seat.as_ref(), harness, replacement))
         .transpose()?;
     let paths = &d.config().paths;
@@ -809,7 +812,7 @@ fn with_seat_config(
     p: &mut StartParams,
     cfg: SeatConfig,
 ) -> Result<Seat, WireError> {
-    let (skills, mcps) = if d.unboxed() {
+    let (skills, mcps) = if !d.config().isolation.confines() {
         (Vec::new(), Vec::new())
     } else {
         let skills = store.resolve_skills(name, &cfg).map_err(seat::seat_error)?;

@@ -150,7 +150,7 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
     let seats = SeatStore::new(d.config().paths.clone());
     let mut records: Vec<Record> = d.registry().all().into_iter().flatten().collect();
     records.sort_by(|a, b| a.id.cmp(&b.id));
-    let unboxed = d.unboxed() || records.iter().any(|record| record.unboxed);
+    let unboxed = d.config().isolation.unboxed(&records);
     let full = caller.sees_full_status();
     let agents = records
         .into_iter()

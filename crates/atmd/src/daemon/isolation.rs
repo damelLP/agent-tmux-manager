@@ -107,6 +107,18 @@ impl Isolation {
         }
     }
 
+    /// Whether `runs` count as unboxed: nothing is confined now, or one of them started under
+    /// `none` and outlived a switch of the setting.
+    pub(super) fn unboxed<'a>(self, runs: impl IntoIterator<Item = &'a Record>) -> bool {
+        !self.confines() || runs.into_iter().any(|run| run.unboxed)
+    }
+
+    /// Whether `caller`'s grants bound nothing it asks for: it runs unconfined, and so would
+    /// whatever it starts.
+    pub(super) fn grants_bind_nothing(self, caller: &Record) -> bool {
+        !self.confines() && caller.unboxed
+    }
+
     pub(super) fn prepare(self, d: &Daemon, job: Job<'_>) -> Result<Ready, WireError> {
         match (self, job) {
             (Self::Bwrap, Job::Agent(agent)) => boxed_agent(d, agent).map(|p| self.ready(p)),
@@ -274,4 +286,35 @@ fn boxed_check(d: &Daemon, check: Check) -> Result<PreparedSandbox, WireError> {
         );
         internal(err)
     })
+}
+
+/// The grants a seat configured like this would run with in a box. Nothing is written or started.
+pub(super) fn seat_grants(
+    d: &Daemon,
+    harness: HarnessKind,
+    dir: PathBuf,
+    manage: bool,
+    config: &SandboxConfig,
+) -> Result<EffectiveGrants, SandboxError> {
+    let c = d.config();
+    let spec = SandboxSpec {
+        bwrap_program: c.bwrap_exe.clone(),
+        host_home: c.host_home.clone(),
+        paths: c.paths.clone(),
+        state_run: c.paths.run(),
+        scratch_dir: PathBuf::new(),
+        image_inbox: None,
+        atm_bin: c.atm_exe.clone(),
+        harness,
+        // Only grants are computed here; `atm_exe` avoids requiring the target harness binary to be on PATH.
+        harness_bin: c.atm_exe.clone(),
+        dir,
+        wrapper: Vec::new(),
+        harness_argv: Vec::new(),
+        manage,
+        config: config.clone(),
+        agent: None,
+        seat: None,
+    };
+    atm_sandbox::resolve(&spec).map(|resolved| resolved.grants().clone())
 }

@@ -104,9 +104,6 @@ impl Daemon {
     pub(super) fn config(&self) -> &DaemonConfig {
         &self.config
     }
-    pub(super) fn unboxed(&self) -> bool {
-        !self.config.isolation.confines()
-    }
 
     pub(super) fn registry(&self) -> &Registry {
         &self.registry

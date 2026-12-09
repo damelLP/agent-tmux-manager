@@ -10,7 +10,7 @@ use atm_protocol::{
     code, MeResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
     WireError,
 };
-use atm_sandbox::{SandboxConfig, SandboxSpec};
+use atm_sandbox::SandboxConfig;
 use std::path::{Path, PathBuf};
 
 /// A seat always hides the owner's personal setup (sandbox design, amended 3 Dec 2026), so `[sandbox].personal` is
@@ -99,7 +99,7 @@ fn check_seat_grants(
         }
     }
 
-    if d.unboxed() && caller.unboxed {
+    if d.config().isolation.grants_bind_nothing(caller) {
         return Ok(());
     }
     let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
@@ -117,27 +117,15 @@ fn check_seat_grants(
         check_seat_path("sandbox path", path)?;
     }
 
-    let spec = SandboxSpec {
-        bwrap_program: d.config().bwrap_exe.clone(),
-        host_home: d.config().host_home.clone(),
-        paths: d.config().paths.clone(),
-        state_run: d.config().paths.run(),
-        scratch_dir: PathBuf::new(),
-        image_inbox: None,
-        atm_bin: d.config().atm_exe.clone(),
-        harness: harness_kind(harness),
-        // Only grants are computed here; `atm_exe` avoids requiring the target harness binary to be on PATH.
-        harness_bin: d.config().atm_exe.clone(),
+    let grants = super::isolation::seat_grants(
+        d,
+        harness_kind(harness),
         dir,
-        wrapper: Vec::new(),
-        harness_argv: Vec::new(),
-        manage: target_cfg.manage,
-        config: target_cfg.sandbox.clone(),
-        agent: None,
-        seat: None,
-    };
-    let resolved = atm_sandbox::resolve(&spec).map_err(sandbox_error)?;
-    atm_sandbox::check_bounds(&caller.grants, resolved.grants()).map_err(sandbox_error)
+        target_cfg.manage,
+        &target_cfg.sandbox,
+    )
+    .map_err(sandbox_error)?;
+    atm_sandbox::check_bounds(&caller.grants, &grants).map_err(sandbox_error)
 }
 
 pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatView, WireError> {
@@ -148,7 +136,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
     super::start::validate_model_effort(params.model.as_deref(), params.effort.as_deref())?;
     let harness =
         Harness::parse(params.harness.as_deref().unwrap_or("claude")).map_err(invalid_params)?;
-    if !d.unboxed() {
+    if d.config().isolation.confines() {
         super::start::inherit_login(
             caller,
             harness_kind(harness),
@@ -300,7 +288,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
             if let Some(run) = d.registry().get(&(&params.name).into()).map_err(internal)? {
-                if !d.unboxed() || !caller.unboxed {
+                if !d.config().isolation.grants_bind_nothing(caller) {
                     atm_sandbox::check_bounds(&caller.grants, &run.grants)
                         .map_err(sandbox_error)?;
                 }
@@ -318,7 +306,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
     }
-    if !d.unboxed() {
+    if d.config().isolation.confines() {
         validate_logins(d, &mut merged_cfg.sandbox)?;
     }
     if let Some(caller) = caller {
@@ -344,7 +332,7 @@ pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatVie
     let store = SeatStore::new(d.config().paths.clone());
     let running = is_running(d, &params.name)?;
     let mut view = store.view(&params.name, running).map_err(seat_error)?;
-    view.unboxed = d.unboxed();
+    view.unboxed = d.config().isolation.unboxed(None);
     Ok(for_caller(from, view))
 }
 
@@ -426,7 +414,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
     match from {
         Caller::Person(_) => Ok(MeResult::Person {
             address: from.address().to_string(),
-            unboxed: d.unboxed(),
+            unboxed: d.config().isolation.unboxed(None),
         }),
         Caller::Agent(record) => match &record.seat {
             Some(seat) => {
@@ -434,7 +422,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
                 // Config may have changed since launch. Include only public fields as in seat.show. A read: no claim
                 // of the seat, which its own start still holds while a startup hook asks.
                 let mut view = for_caller(from, store.view(seat, true).map_err(seat_error)?);
-                view.unboxed = d.unboxed() || record.unboxed;
+                view.unboxed = d.config().isolation.unboxed([&**record]);
                 let schedules = d.schedules().live(seat);
                 let notes_dir = d.config().paths.seat_notes(seat);
                 let handover_path = notes_dir.join("handover.md");
@@ -451,7 +439,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
             }
             None => Ok(MeResult::Agent {
                 id: record.id.to_string(),
-                unboxed: d.unboxed() || record.unboxed,
+                unboxed: d.config().isolation.unboxed([&**record]),
                 context: super::view::own_context(d, record),
             }),
         },
@@ -572,7 +560,7 @@ fn is_running(d: &Daemon, name: &SeatName) -> Result<bool, WireError> {
 /// Person callers do not run `check_seat_escalation`, but new folder grants must
 /// still pass the same path rules used by sandbox resolution at start.
 fn check_folder_grants(d: &Daemon, ro: &[PathBuf], rw: &[PathBuf]) -> Result<(), WireError> {
-    if d.unboxed() {
+    if !d.config().isolation.confines() {
         return Ok(());
     }
     for path in ro.iter().chain(rw) {

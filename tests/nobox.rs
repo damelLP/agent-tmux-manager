@@ -8,7 +8,14 @@ use atm_cli::client::{self, CallError};
 use atm_core::{address::Address, registry::Record};
 use atm_protocol::{Answer, HistoryLine, Sent};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 use support::{agent_id, Sandbox};
 
 const WAIT: Duration = Duration::from_secs(40);
@@ -138,6 +145,50 @@ fn all_adapters_start_with_none() {
     }
     assert_eq!(sb.logged("argv").len(), 4);
     assert!(sb.logged("boxed").is_empty());
+}
+
+/// Nothing atmd runs under `none` needs bwrap, a scheduled check included: it runs as a plain
+/// command in the seat's folder.
+#[test]
+fn none_runs_a_scheduled_check_without_bwrap() {
+    let sb = Sandbox::new();
+    config(&sb, "[sandbox]\nprovider = 'none'\n");
+    let absent = sb.dir.path().join("missing-bwrap");
+    let _daemon = sb.atmd(&[
+        ("ATM_CORE_BWRAP", absent.to_str().unwrap()),
+        ("ATM_CORE_REPEAT_FLOOR_MS", "1000"),
+    ]);
+    sb.call("seat.new", json!({"name": "checker", "dir": sb.dir.path()}))
+        .unwrap();
+    let add = [
+        "schedule",
+        "add",
+        "--every",
+        "1s",
+        "--check",
+        "touch checked",
+    ];
+    success(
+        &sb,
+        &[add.as_slice(), &["checker", "must not wake"]].concat(),
+    );
+
+    // Wait for the check's verdict, whichever it is: quiet, or due with the result to report.
+    let diary = sb.paths.root.join("schedules.json");
+    let end = Instant::now() + WAIT;
+    let (status, diary) = loop {
+        let diary: Value = serde_json::from_slice(&fs::read(&diary).unwrap()).unwrap();
+        let status = diary["schedules"][0]["occurrence"]["status"]["kind"].clone();
+        if !status.is_null() && status != "checking" {
+            break (status, diary);
+        }
+        assert!(Instant::now() < end, "the check never ran: {diary}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let log = fs::read_to_string(sb.paths.log()).unwrap_or_default();
+    assert_eq!(status, "quiet", "{diary}\n{log}");
+    assert!(sb.dir.path().join("checked").is_file());
+    assert!(!sb.paths.record(&agent_id("checker")).exists());
 }
 
 /// A turn proves the caller's identity using actual atm processes descended from the launcher.

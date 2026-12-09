@@ -381,6 +381,89 @@ mod tests {
     }
 
     #[test]
+    fn bare_display_environments_keep_their_source() {
+        for name in ["equation", "align", "gather", "alignat"] {
+            for star in ["", "*"] {
+                let open = format!(r"\begin{{{name}{star}}}");
+                let close = format!(r"\end{{{name}{star}}}");
+                assert_eq!(
+                    html(&format!("  {open}{{2}}\n_x_ & < y \\\\\n {close}")),
+                    format!(
+                        "<div class=\"math display\">  {open}{{2}}\n_x_ &amp; &lt; y \\\\\n {close}</div>"
+                    )
+                );
+                let single = format!("{open}x{close}");
+                assert_eq!(
+                    html(&single),
+                    format!(r#"<div class="math display">{single}</div>"#)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bare_display_environments_need_a_matching_end_of_line() {
+        for source in [
+            "\\begin{align}\n_x_",
+            "\\begin{align}\n_x_\n\\end{gather}",
+            "\\begin{align}\n_x_\n\\end{align} then prose",
+            r"\begin{align} _x_ \end{align} then prose",
+            "\\begin{align*}\n_x_\n\\end{align}",
+            "\\begin{align}\n_x_\n\\end{align*}",
+            "\\begin{align}\n_x_\n\\\\end{align}",
+        ] {
+            let rendered = html(source);
+            assert!(!rendered.contains("class=\"math"), "{rendered}");
+            assert!(rendered.contains("<em>x</em>"), "{rendered}");
+        }
+        for name in ["bmatrix", "cases", "aligned", "equation**"] {
+            let source = format!(r"\begin{{{name}}} _x_ \end{{{name}}}");
+            let rendered = html(&source);
+            assert!(!rendered.contains("class=\"math"), "{rendered}");
+            assert!(rendered.contains("<em>x</em>"), "{rendered}");
+        }
+        assert_eq!(
+            html(r"$$\begin{bmatrix} x \end{bmatrix}$$"),
+            r#"<div class="math display">$$\begin{bmatrix} x \end{bmatrix}$$</div>"#
+        );
+    }
+
+    #[test]
+    fn bare_display_environments_respect_code_and_file_boundaries() {
+        assert_eq!(
+            html("`\\begin{gather} x \\end{gather}`\n\\begin{align}\n```tex\n\\end{align}\n\\begin{align*}\nx \\\\\n\\end{align*}\n```"),
+            "<p><code>\\begin{gather} x \\end{gather}</code></p><p>\\begin{align}</p><pre><code>\\end{align}\n\\begin{align*}\nx \\\\\n\\end{align*}</code></pre>"
+        );
+        let rendered = html_with_file_marks(
+            [Some("\\begin{align}\n"), None, Some(r"\end{align}")].into_iter(),
+        );
+        assert!(!rendered.contains("class=\"math"), "{rendered}");
+        assert!(rendered.contains("data-file-number=\"0\""), "{rendered}");
+    }
+
+    #[test]
+    fn a_table_leaves_display_environments_to_the_block_parser() {
+        let rendered = html(
+            "A | B\n-- | --\n1 | 2\n\\begin{equation} |x| \\end{equation}\n\\begin{gather}\n_y_ & z\n\\end{gather}",
+        );
+        assert!(rendered.ends_with(
+            "</table><div class=\"math display\">\\begin{equation} |x| \\end{equation}</div><div class=\"math display\">\\begin{gather}\n_y_ &amp; z\n\\end{gather}</div>"
+        ), "{rendered}");
+    }
+
+    #[test]
+    fn bare_display_environments_start_on_their_own_line_in_lists() {
+        assert_eq!(
+            html("- first\n  \\begin{equation}\n  x\n  \\end{equation}\n- last"),
+            "<ul><li>first</li></ul><div class=\"math display\">  \\begin{equation}\n  x\n  \\end{equation}</div><ul><li>last</li></ul>"
+        );
+        assert_eq!(
+            html(r"- \begin{equation} _x_ \end{equation}"),
+            r"<ul><li>\begin{equation} <em>x</em> \end{equation}</li></ul>"
+        );
+    }
+
+    #[test]
     fn list_items_and_table_cells_can_contain_formulae() {
         assert_eq!(
             html("- $x$ then $$y$$\n\na|b\n-| -\n\\(a\\|b\\)|$z$"),

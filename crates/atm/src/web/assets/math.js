@@ -64,10 +64,11 @@ export function typesetMath(rows, preserveScroll) {
     const source = el.textContent;
     const trimmed = source.trim();
     const edge = trimmed.startsWith('\\') || trimmed.startsWith('$$') ? 2 : 1;
+    const tex = trimmed.startsWith('\\begin{') ? source : trimmed.slice(edge, -edge);
     // KaTeX clears its target before parsing. A failed render must not touch the source.
     const rendered = el.cloneNode(false);
     try {
-      window.katex.render(trimmed.slice(edge, -edge), rendered, {
+      window.katex.render(tex, rendered, {
         displayMode: el.classList.contains('display'),
         throwOnError: true,
         output: 'html',

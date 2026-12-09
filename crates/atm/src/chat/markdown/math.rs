@@ -1,32 +1,45 @@
 //! Delimiter recognition only: no Markdown or TeX is interpreted inside a formula.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum Math {
     Parentheses,
     Dollar,
     Brackets,
     DisplayDollars,
+    Environment(&'static str),
 }
 
 impl Math {
     pub(super) fn display(self) -> bool {
-        matches!(self, Self::Brackets | Self::DisplayDollars)
+        matches!(
+            self,
+            Self::Brackets | Self::DisplayDollars | Self::Environment(_)
+        )
     }
 
     pub(super) fn display_start(line: &str) -> Option<Self> {
-        if line.starts_with("$$") {
-            Some(Self::DisplayDollars)
-        } else if line.starts_with(r"\[") {
-            Some(Self::Brackets)
-        } else {
-            None
-        }
+        // Only environments that stand on their own in LaTeX, as in KaTeX's auto-render.
+        [
+            ("$$", Self::DisplayDollars),
+            (r"\[", Self::Brackets),
+            (r"\begin{equation}", Self::Environment(r"\end{equation}")),
+            (r"\begin{equation*}", Self::Environment(r"\end{equation*}")),
+            (r"\begin{align}", Self::Environment(r"\end{align}")),
+            (r"\begin{align*}", Self::Environment(r"\end{align*}")),
+            (r"\begin{gather}", Self::Environment(r"\end{gather}")),
+            (r"\begin{gather*}", Self::Environment(r"\end{gather*}")),
+            (r"\begin{alignat}", Self::Environment(r"\end{alignat}")),
+            (r"\begin{alignat*}", Self::Environment(r"\end{alignat*}")),
+        ]
+        .into_iter()
+        .find_map(|(open, kind)| line.starts_with(open).then_some(kind))
     }
 
     pub(super) fn display_end(self, line: &str) -> bool {
         let close = match self {
             Self::Brackets => r"\]",
             Self::DisplayDollars => "$$",
+            Self::Environment(close) => close,
             _ => return false,
         };
         line.trim_end()

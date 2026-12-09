@@ -633,6 +633,11 @@ $$
 \begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}
 $$
 
+\begin{align*}
+\sum_{k=1}^{n} \frac{1}{k(k+1)} &= \sum_{k=1}^{n} \left( \frac{1}{k} - \frac{1}{k+1} \right) \\
+&= 1 - \frac{1}{n+1}
+\end{align*}
+
 \[\sum_{k=1}^{n} \frac{\sqrt{k^2+1}}{k+1} = \frac{\sqrt{2}}{2} + \frac{\sqrt{5}}{3} + \frac{\sqrt{10}}{4} + \cdots + \frac{\sqrt{n^2+1}}{n+1}\]
 
 it costs $5 and $10

@@ -68,10 +68,9 @@ fn blocks_with_boundary<'a>(
 ) -> Vec<Block<'a>> {
     let mut out = Vec::new();
     let mut fence = None;
-    let mut no_dollar_end = 0;
-    let mut no_bracket_end = 0;
+    let mut no_display_end = HashMap::new();
     let mut at = 0;
-    'blocks: while let Some(&line) = lines.get(at) {
+    'blocks: while let Some(line_ref @ &line) = lines.get(at) {
         at += 1;
         let text = line.trim_start_matches(' ');
         let (marker, marks, after_marks) = fence_marks(text);
@@ -88,16 +87,20 @@ fn blocks_with_boundary<'a>(
             continue;
         }
         if let Some(kind) = Math::display_start(text) {
-            let no_end = if matches!(kind, Math::Brackets) {
-                &mut no_bracket_end
-            } else {
-                &mut no_dollar_end
-            };
-            let chars: Vec<_> = text.chars().collect();
+            let bare = matches!(kind, Math::Environment(_));
+            if bare && kind.display_end(text) {
+                out.push(Block::Math(std::slice::from_ref(line_ref)));
+                continue;
+            }
+            let no_end = no_display_end.entry(kind).or_insert(0);
             if at > *no_end
-                && Closers::new(&chars)
-                    .formula(&chars, 0, chars.len())
-                    .is_none()
+                && (bare || {
+                    // A one-line delimited formula and any following text go to the inline parser.
+                    let chars: Vec<_> = text.chars().collect();
+                    Closers::new(&chars)
+                        .formula(&chars, 0, chars.len())
+                        .is_none()
+                })
             {
                 // Don't pair delimiters across code fences or explicit message-file lines.
                 // Remember failed limits so unclosed openers don't repeatedly scan to the end.
@@ -835,6 +838,30 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn bare_display_environment_is_literal_in_rows_and_preview() {
+        let source = "  \\begin{align*}\n_x_ &= *y* \\\\\n  &= z\n  \\end{align*}";
+        assert_eq!(shown(source, 80), source.lines().collect::<Vec<_>>());
+        assert_eq!(preview(source), r"\begin{align*}");
+    }
+
+    #[test]
+    fn unclosed_display_environments_only_look_ahead_once_per_kind() {
+        let mut lines = vec![r"\begin{align*}"; 100];
+        lines.extend([r"\begin{align}", "x", r"\end{align}"]);
+        let scanned = std::cell::Cell::new(0);
+        let blocks = blocks_with_boundary(&lines, |_| {
+            scanned.set(scanned.get() + 1);
+            false
+        });
+        assert_eq!(scanned.get(), lines.len() + 1);
+        assert_eq!(blocks.len(), 101);
+        assert!(matches!(
+            blocks.last(),
+            Some(Block::Math([r"\begin{align}", "x", r"\end{align}"]))
+        ));
     }
 
     #[test]

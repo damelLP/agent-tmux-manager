@@ -517,7 +517,12 @@ fn gone_tells_every_waiting_sender_once() {
     }
     // No `offer`: the store is the only copy of this message when the agent stops.
     let unseen = b.append("x", "say unseen", true);
-    agent::gone(&b.ctx, &agent_id("x"), Some(handle), true);
+    handle.halt();
+    let delivery = b.ctx.paths.delivery(&agent_id("x"));
+    let saved = fs::read(&delivery).unwrap();
+    agent::gone(&b.ctx, &agent_id("x"), None, true);
+    // Simulate recovery after notices were committed, but before the delivery file was removed.
+    fs::write(&delivery, saved).unwrap();
     agent::gone(&b.ctx, &agent_id("x"), None, true);
     let received: Vec<_> = b.delivered.try_iter().collect();
     assert_eq!(received.len(), 1, "{received:?}");
@@ -537,7 +542,14 @@ fn gone_tells_every_waiting_sender_once() {
             first.id, waiting.id, unseen.id
         )
     );
-    assert!(!b.ctx.paths.delivery(&agent_id("x")).exists());
+    for original in [first, waiting, unseen] {
+        assert!(
+            b.ctx.store.answered_by(&original.id, &notice.from),
+            "{}",
+            original.id
+        );
+    }
+    assert!(!delivery.exists());
 }
 
 #[test]

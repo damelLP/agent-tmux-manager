@@ -5,10 +5,10 @@ use crate::world::World;
 use atm_core::address::Address;
 use atm_core::limits::MAX_LINE;
 use atm_protocol::{
-    code, Answer, Body, HistoryImageLine, HistoryImageParams, HistoryLine, HistoryParams,
-    InterruptParams, MeResult, Request, Response, SeatShowParams, SeatUpdateParams, SeenParams,
-    SeenResult, SendParams, Sent, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams,
-    UsageRow, WireError,
+    code, Answer, Body, HistoryFileLine, HistoryFileParams, HistoryImageLine, HistoryImageParams,
+    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatShowParams,
+    SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StatusParams, StepBodyParams,
+    StopParams, TraceLine, TraceParams, UsageRow, WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -169,6 +169,21 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             })?;
             for chunk in picture.bytes.chunks(MAX_LINE / 4) {
                 out.result(&HistoryImageLine::Chunk(STANDARD.encode(chunk)))?;
+            }
+            Ok(())
+        }),
+        "history.file" => with(params, &mut out, |p: HistoryFileParams, out| {
+            let file = shared.lock().file(me, &p);
+            let (name, bytes) = match file {
+                Ok(file) => file,
+                Err(error) => return out.error(error),
+            };
+            out.result(&HistoryFileLine::File {
+                name: name.into(),
+                bytes: bytes.len() as u64,
+            })?;
+            for chunk in bytes.chunks(MAX_LINE / 4) {
+                out.result(&HistoryFileLine::Chunk(STANDARD.encode(chunk)))?;
             }
             Ok(())
         }),

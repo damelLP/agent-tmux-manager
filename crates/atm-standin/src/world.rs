@@ -10,8 +10,8 @@ use atm_core::paths::Paths;
 use atm_core::seat::{ListEntry, SeatConfig, SeatView};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
-    code, AgentStatus, Ended, Hold, Interrupted, ListResult, SendImage, SendParams, StatusLine,
-    StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
+    code, AgentStatus, Ended, HistoryFileParams, Hold, Interrupted, ListResult, SendImage,
+    SendParams, StatusLine, StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
@@ -22,6 +22,26 @@ pub(crate) struct Picture {
     pub info: Image,
     pub bytes: Arc<[u8]>,
 }
+
+const DEMO_FILES: [(&str, &[u8]); 4] = [
+    (
+        "/demo/build/report.html",
+        include_bytes!("demo-report.html"),
+    ),
+    (
+        "/demo/build/notes.md",
+        b"# Build notes\n\nThe sample builds passed.\n",
+    ),
+    // A valid empty ZIP archive: just the end-of-central-directory record.
+    (
+        "/demo/build/samples.zip",
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    ),
+    (
+        "/demo/build/badge.png",
+        include_bytes!("../../atm/src/web/assets/icon-192.png"),
+    ),
+];
 
 /// Read each picture before acknowledging a send, so the client can remove its temporary file.
 fn pictures(from: &Address, sent: &[SendImage]) -> Result<Vec<Picture>, WireError> {
@@ -262,6 +282,49 @@ impl World {
             message.images = pictures.iter().map(|p| p.info.clone()).collect();
             self.pictures.insert(id, pictures);
         }
+        let mut report = "Here are the sample build results:\n".to_owned();
+        for (path, _) in DEMO_FILES {
+            report.push_str(&format!("\n[file] {path}"));
+        }
+        self.store(
+            &Address::Agent("designer3".into()),
+            &me.to_string(),
+            &report,
+            None,
+            false,
+            now,
+        );
+    }
+
+    pub(crate) fn file(
+        &self,
+        from: &Address,
+        params: &HistoryFileParams,
+    ) -> Result<(&'static str, &'static [u8]), WireError> {
+        let refused = |text| WireError::new(code::REFUSED, text);
+        if !matches!(from, Address::Person(_)) {
+            return Err(refused("only a person can read message files"));
+        }
+        let message = self
+            .find(&params.id)
+            .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("no message {}", params.id)))?;
+        if !matches!(message.from, Address::Agent(_)) {
+            return Err(refused("only an agent message can name a file"));
+        }
+        if !message
+            .body
+            .lines()
+            .any(|line| line.strip_prefix("[file] ") == Some(&params.path))
+        {
+            return Err(refused("the message does not name that file"));
+        }
+        DEMO_FILES
+            .into_iter()
+            .find_map(|(path, bytes)| {
+                let (_, name) = path.rsplit_once('/')?;
+                (path == params.path).then_some((name, bytes))
+            })
+            .ok_or_else(|| refused("not a demo file"))
     }
 
     pub(crate) fn picture(

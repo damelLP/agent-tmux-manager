@@ -54,9 +54,16 @@ and offline settings do not apply. Harnesses still use their usual ATM headless 
 bypass tool permission prompts. Start `atmd` from the environment you want the harnesses to inherit.
 
 Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
-Seat souls and notes paths still work where supported. Scheduled `--check` commands stay boxed and still need
-`bwrap`. This setting applies to new runs: if you switch to `none`, a boxed agent comes back unboxed the next
-time it starts or restarts. Stop existing agents before switching providers.
+Seat souls and notes paths still work where supported. This setting applies to new runs: if you switch to
+`none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
+switching providers.
+
+Scheduled `--check` commands run unboxed too and need no `bwrap`:
+
+- A check runs as you, with `atmd`'s environment and none of its seat's grants. An `atm` command in it acts as
+  you, not as the seat.
+- When a check times out, ATM kills its process group and nothing else: a child the check detached (with
+  `setsid`, for example) keeps running.
 
 With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be

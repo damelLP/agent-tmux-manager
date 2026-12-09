@@ -64,7 +64,7 @@ pub(super) struct Mounts {
     pub seat: Option<SeatMounts>,
 }
 
-/// A scheduled plain command, run for a seat with no harness, credentials, or daemon socket.
+/// A scheduled plain command, run for a seat with no harness.
 pub(super) struct Check {
     pub seat: SeatName,
     pub dir: PathBuf,
@@ -84,6 +84,18 @@ pub(super) struct Ready {
     /// What `argv` must inherit: see [`PreparedSandbox::fds`].
     pub fds: Vec<OwnedFd>,
     pub isolation: Isolation,
+}
+
+impl Ready {
+    /// Whether `argv` is a bwrap command line. bwrap changes to `dir` itself and reports the boxed
+    /// command's exit code on `--json-status-fd`; a plain command is started in `dir` and its own
+    /// exit status is the result.
+    pub(super) fn boxed(&self) -> bool {
+        match self.isolation {
+            Isolation::Bwrap => true,
+            Isolation::None => false,
+        }
+    }
 }
 
 impl Isolation {
@@ -123,10 +135,15 @@ impl Isolation {
         match (self, job) {
             (Self::Bwrap, Job::Agent(agent)) => boxed_agent(d, agent).map(|p| self.ready(p)),
             (Self::None, Job::Agent(agent)) => direct_agent(d, agent).map(|p| self.ready(p)),
-            // A check is boxed whatever the setting says, so the stamp is the box it got.
-            (Self::Bwrap | Self::None, Job::Check(check)) => {
-                boxed_check(d, check).map(|p| Self::Bwrap.ready(p))
-            }
+            (Self::Bwrap, Job::Check(check)) => boxed_check(d, check).map(|p| self.ready(p)),
+            // As the owner, like an agent under this setting: atmd's environment, no grants.
+            (Self::None, Job::Check(check)) => Ok(Ready {
+                argv: vec!["/bin/sh".into(), "-c".into(), check.command],
+                dir: check.dir,
+                grants: EffectiveGrants::default(),
+                fds: Vec::new(),
+                isolation: self,
+            }),
         }
     }
 

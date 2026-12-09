@@ -2,20 +2,54 @@
 //! checked, escaped link targets are markup; even within code and tables the body is text.
 
 use super::{
-    aligns, blocks, cells, clean, links, styled_with_math, Align, Block, Shown, BOLD, CODE, ITALIC,
+    aligns, blocks_with_boundary, cells, clean, links, styled_with_math, Align, Block, Shown, BOLD,
+    CODE, ITALIC,
 };
 use ratatui::style::{Modifier, Style};
 
 pub(crate) fn html(body: &str) -> String {
+    render(&clean(body))
+}
+
+// None replaces an exact file line. Preserve the surrounding Markdown (including open fences).
+const FILE_MARK: &str = "\0"; // clean() cannot produce it from message text.
+
+pub(crate) fn html_with_file_marks<'a>(lines: impl Iterator<Item = Option<&'a str>>) -> String {
+    let mut prepared = String::new();
+    for line in lines {
+        match line {
+            Some(line) => prepared.push_str(&clean(line)),
+            None => {
+                prepared.push_str(FILE_MARK);
+                prepared.push('\n');
+            }
+        }
+    }
+    render(&prepared)
+}
+
+fn render(cleaned: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
-    let cleaned = clean(body);
     let mut code = false;
     let mut list = None;
+    let mut ordinal = 0;
     let lines: Vec<_> = cleaned.split('\n').collect();
-    for block in blocks(&lines) {
-        if code && !matches!(block, Block::Code(_)) {
+    for block in blocks_with_boundary(&lines, |line| line == FILE_MARK) {
+        let file = matches!(block, Block::Text(FILE_MARK, _) | Block::Code(FILE_MARK));
+        if code && (file || !matches!(block, Block::Code(_))) {
             out.push_str("</code></pre>");
             code = false;
+        }
+        if file {
+            close_list(&mut out, &mut list);
+            // Only the ordinal is markup. The browser sets the name and title as text.
+            let _ = write!(
+                out,
+                r#"<button type="button" class="msg-file" data-file-number="{ordinal}"></button>"#
+            );
+            ordinal += 1;
+            continue;
         }
         if let Block::Text(line, style) = block {
             if style == Style::new() {

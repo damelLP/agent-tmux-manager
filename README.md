@@ -161,6 +161,12 @@ screen), and `w` changes how much room it has on a wide screen.
 turns** to read back, and open a tool result to read its body. Only a paired session with the configured
 owner login can read Trace; the daemon applies the same rules as for the terminal trace pane.
 
+When an agent names a file on its own `[file] /absolute/path` line, tap its name in Talk. Named pictures
+join **Pictures**; other files appear under **Artifacts** (`4`), newest first among the loaded messages.
+Preview HTML or plain text in Details or open it in a tab; other files have a Download link. Previews do
+not run scripts or load remote resources. As with Trace, reading a file requires a paired session with
+the configured owner login, and the daemon checks that the file is in the sending agent's folders.
+
 To try it without your real agents, run `scripts/web-demo.sh` in a checkout with `ATM_WEB_DEMO_PUBLIC_URL`
 set to your Serve HTTPS origin and `ATM_WEB_DEMO_LOGIN` to your exact Tailscale login. Point Serve at the
 printed loopback backend, then open the HTTPS address and enter the code. Set `ATM_WEB_DEMO_PORT` if you need

@@ -1,7 +1,7 @@
 //! An HTTP event stream follows one daemon socket at a time. The browser can keep cached data
 //! across a reconnect, then merge the replayed messages by ID.
 
-use super::{daemon, json_response, STOP};
+use super::{daemon, files, json_response, STOP};
 use crate::client::CallError;
 use atm_core::id::AgentId;
 use atm_protocol::{HistoryLine, StatusLine, TraceLine, TraceParams};
@@ -159,20 +159,23 @@ fn event(
         Feed::History(..) => match serde_json::from_value::<HistoryLine>(data)? {
             HistoryLine::Message(message) => {
                 #[derive(Serialize)]
-                struct WebMessage {
+                struct WebMessage<'a> {
                     #[serde(flatten)]
-                    message: atm_core::message::Message,
+                    message: &'a atm_core::message::Message,
                     html: String,
                     preview: String,
+                    #[serde(skip_serializing_if = "Vec::is_empty")]
+                    files: Vec<files::Reference<'a>>,
                 }
-                let html = crate::chat::markdown::html(&message.body);
+                let (html, files) = files::message_body(&message);
                 let preview = crate::chat::markdown::preview(&message.body);
                 Some((
                     "message",
                     serde_json::to_value(WebMessage {
-                        message,
+                        message: &message,
                         html,
                         preview,
+                        files,
                     })?,
                 ))
             }

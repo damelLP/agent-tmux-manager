@@ -13,7 +13,7 @@ use std::ops::Range;
 mod math;
 use math::{Closers, Math};
 mod web;
-pub(crate) use web::html;
+pub(crate) use web::{html, html_with_file_marks};
 
 const ITALIC: Style = Style::new().add_modifier(Modifier::ITALIC);
 const CODE: Style = Style::new().fg(Color::Cyan);
@@ -59,6 +59,13 @@ fn opens_fence((marker, marks, after): (Option<u8>, usize, &str)) -> bool {
 /// Classifies lines and leaves out the fences. A fence closes only with the same marker and at least as many marks.
 /// A table is a line with a `|`, a line of dashes with as many cells, and the lines with a `|` that follow.
 fn blocks<'a>(lines: &'a [&'a str]) -> Vec<Block<'a>> {
+    blocks_with_boundary(lines, |_| false)
+}
+
+fn blocks_with_boundary<'a>(
+    lines: &'a [&'a str],
+    boundary: impl Fn(&str) -> bool,
+) -> Vec<Block<'a>> {
     let mut out = Vec::new();
     let mut fence = None;
     let mut no_dollar_end = 0;
@@ -92,10 +99,10 @@ fn blocks<'a>(lines: &'a [&'a str]) -> Vec<Block<'a>> {
                     .formula(&chars, 0, chars.len())
                     .is_none()
             {
-                // Don't pair with a delimiter inside a fenced code block. Remember failed limits
-                // so several unclosed openers don't each look through the rest of the message.
+                // Don't pair delimiters across code fences or explicit message-file lines.
+                // Remember failed limits so unclosed openers don't repeatedly scan to the end.
                 for (i, &next) in lines.iter().enumerate().skip(at) {
-                    if opens_fence(fence_marks(next.trim_start_matches(' '))) {
+                    if boundary(next) || opens_fence(fence_marks(next.trim_start_matches(' '))) {
                         *no_end = i;
                         break;
                     }

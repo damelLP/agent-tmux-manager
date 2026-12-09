@@ -62,12 +62,14 @@
         <div class="tabs" role="group" aria-label="Detail views">
           <button type="button" class="on" data-do="detailview" data-detail-view="trace" aria-pressed="true">Trace</button>
           <button type="button" data-do="detailview" data-detail-view="pictures" aria-pressed="false">Pictures <span class="n" id="picture-count"></span></button>
+          <button type="button" id="artifacts-tab" data-do="detailview" data-detail-view="artifacts" aria-pressed="false" hidden>Artifacts <span class="n" id="artifact-count"></span></button>
         </div>
         <span id="trace-mark" role="status"></span>
         <button type="button" class="icon widebtn" data-do="room" aria-label="Give the details more room" aria-pressed="false" title="Give the details more room">⇤</button>
       </div>
       <div class="scroll" id="trace"></div>
       <div class="scroll" id="gallery" hidden></div>
+      <div class="scroll" id="artifacts" hidden></div>
     </aside>
     <div id="sheet"></div>
   </div>

@@ -6,7 +6,7 @@ import { keepMath, typesetMath } from './math.js';
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
 const onePane = matchMedia('(width < 700px)'), threePanes = matchMedia('(width >= 1100px)'), touch = matchMedia('(pointer: coarse)');
-const gallery = $('#gallery');
+const gallery = $('#gallery'), artifacts = $('#artifacts');
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clock = ms => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
@@ -21,7 +21,7 @@ $('[data-do="send"]').innerHTML = icon('send', 3);
 $('.details .back').innerHTML = icon('back');
 
 const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: onePane.matches ? 'agents' : 'talk', picked: null,
-  details: true, room: false, detailView: 'trace', newMark: null,
+  details: true, room: false, detailView: 'trace', artifact: null, newMark: null,
   conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
 const PAGE = 50;
 const FIRST_STATUS_GRACE = 2000;
@@ -136,11 +136,11 @@ function startStatus() {
     }
     drawAgents(); drawTalkHead(); drawStatus();
     if (previous !== agent()?.untaken.join() || unreadBefore !== unread) queueMessages();
-    watchConversation(); watchTrace();
+    watchConversation(); watchDetails();
   }, () => connected(false));
 }
 function watchConversation(force = false) {
-  // Pictures use the same loaded history, even while Talk is off screen.
+  // Pictures and Artifacts use the same loaded history, even while Talk is off screen.
   const id = inConversation() && S.paired ? S.agent : null;
   if (watchId === id && !force) return;
   watchId = id;
@@ -200,7 +200,7 @@ function route() {
   }
   if (!open && st.d === 0 && location.hash !== '#/') history.replaceState(where(0), '', '#/');
   if (different || change) resetSight();
-  if (different) { S.agent = st.id; S.picked = null; S.newMark = null; }
+  if (different) { S.agent = st.id; S.picked = null; S.artifact = null; S.newMark = null; }
   S.screen = screen;
   if (different || !wasOpen) startNewMark();
   if (change && (onePane.matches || screen === 'details' || before === 'details')) {
@@ -227,7 +227,7 @@ function drawFocus() {
   app.classList.toggle('has-details', !!S.agent && S.details);
   app.classList.toggle('more-room', S.room);
   for (const pane of paneOrder) $(`.${pane}`).classList.toggle('focused', S.focus === pane);
-  watchTrace();
+  watchDetails();
 }
 function setDetails(show, focus = show ? 'details' : 'talk') {
   const place = scrollPlace() ?? lastScroll;
@@ -280,6 +280,14 @@ function drawStatus() {
 function attachments(m) {
   return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
     url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
+}
+function namedFiles(m) {
+  return (m.files || []).map((file, number) => {
+    const stamp = m.sent_at || m.at;
+    const meta = `${m.from} · ${day(stamp)} · ${clock(stamp)}`;
+    return { ...file, key: `${m.id}/file/${number}`, meta, label: `${file.name} · ${meta}`,
+      url: `/api/files/${encodeURIComponent(m.id)}?path=${encodeURIComponent(file.path)}` };
+  });
 }
 function thumbnail(p) {
   return `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`;
@@ -344,6 +352,13 @@ function drawMessages(place = scrollPlace()) {
     const image = existing.get(el.dataset.pic);
     if (image) el.replaceChildren(image);
   }
+  for (const el of layout.content.querySelectorAll('[data-file-number]')) {
+    const m = c.messages.get(el.closest('.msg').dataset.msg), n = el.dataset.fileNumber;
+    const file = m?.files?.[n];
+    if (!file) { el.remove(); continue; }
+    el.dataset.namedFile = `${m.id}/file/${n}`;
+    el.title = file.path; el.textContent = file.name;
+  }
   const restoreMathScroll = keepMath(msgs, layout.content);
   msgs.replaceChildren(layout.content);
   restoreMathScroll?.();
@@ -358,7 +373,7 @@ function drawMessages(place = scrollPlace()) {
 }
 function queueMessages() {
   if (queueMessages.pending) return;
-  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updatePictures(); });
+  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updatePictures(); watchDetails(); });
 }
 function reveal(picked = byMsg(S.picked)) {
   if (!picked) return;
@@ -454,7 +469,36 @@ async function send() {
   finally { c.sending = false; drawStatus(); }
 }
 
-function allPictures() { return messages().flatMap(attachments); }
+function allPictures() {
+  return messages().flatMap(m => [...attachments(m), ...namedFiles(m).filter(file => file.kind === 'picture')]);
+}
+function allArtifacts() {
+  return messages().reverse().flatMap(namedFiles).filter(file => file.kind !== 'picture');
+}
+const artifactLink = (file, label, extra = '') => `<a href="${esc(file.url)}" ${extra}>${label}</a>`;
+const artifactName = file => `<b title="${esc(file.path)}">${esc(file.name)}</b><span>${esc(file.meta)}</span>`;
+let artifactLayout;
+function drawArtifacts(items, shown) {
+  const picked = items.find(file => file.key === S.artifact);
+  const preview = picked?.kind === 'preview' ? picked : null;
+  const key = JSON.stringify([S.agent, shown ? picked?.key : null,
+    shown ? (preview ? [preview.key] : items.map(file => file.key)) : null]);
+  if (key === artifactLayout) return;
+  artifactLayout = key;
+  artifacts.classList.toggle('preview', shown && !!preview);
+  if (!shown) { artifacts.replaceChildren(); return; }
+  if (preview) {
+    artifacts.innerHTML = `<div class="arthead"><button type="button" data-do="artifactlist">‹ All</button><div>${artifactName(preview)}</div>${artifactLink(preview, 'Open in a tab', 'target="_blank" rel="noopener noreferrer"')}</div>
+      <iframe sandbox="" title="${esc(preview.name)}" src="${esc(preview.url)}"></iframe>`;
+    return;
+  }
+  const top = artifacts.scrollTop;
+  artifacts.innerHTML = items.map(file => file.kind === 'download'
+    ? `<div class="art download${file === picked ? ' on' : ''}"><div>${artifactName(file)}</div>${artifactLink(file, 'Download', 'download')}</div>`
+    : `<button type="button" class="art" data-named-file="${esc(file.key)}">${artifactName(file)}</button>`).join('');
+  artifacts.scrollTop = top;
+  $('.art.on', artifacts)?.scrollIntoView({ block: 'nearest' });
+}
 let galleryKeys, galleryAgent;
 function updatePictures() {
   const pics = allPictures(), keys = pics.map(p => p.key).join(' ');
@@ -480,17 +524,22 @@ const usage = usagePanel($('#usage-meter'), {
   changed: () => { if (S.sheet?.kind === 'usage') drawSheet(); },
   closeIcon: icon('x'), esc,
 });
-function watchTrace() {
+function watchDetails() {
+  const items = allArtifacts(), visible = threePanes.matches ? S.details : S.screen === 'details';
+  $('#artifacts-tab').hidden = !items.length;
+  $('#artifact-count').textContent = items.length || '';
+  if (!items.length && S.detailView === 'artifacts') S.detailView = 'trace';
   const active = S.detailView === 'trace';
   $('#trace').hidden = !active;
   $('#trace-mark').hidden = !active;
-  gallery.hidden = active;
+  gallery.hidden = S.detailView !== 'pictures';
+  artifacts.hidden = S.detailView !== 'artifacts';
+  drawArtifacts(items, S.paired && !artifacts.hidden && visible);
   for (const button of $('.tabs').querySelectorAll('[data-detail-view]')) {
     const selected = button.dataset.detailView === S.detailView;
     button.classList.toggle('on', selected);
     button.setAttribute('aria-pressed', selected);
   }
-  const visible = threePanes.matches ? S.details : S.screen === 'details';
   trace.watch(S.paired && active && visible ? S.agent : null, liveAgent());
 }
 function openPicture(key) {
@@ -523,7 +572,7 @@ function drawSheet() {
       <dt>h l</dt><dd>move between agents, conversation and details</dd><dt>j k</dt><dd>next and previous agent or message</dd>
       <dt>i Enter</dt><dd>write; Enter sends from the desktop box</dd><dt>Esc</dt><dd>leave the box, let go of a message, close this</dd>
       <dt>r y</dt><dd>reply to or copy the picked message</dd>
-      <dt>1 3</dt><dd>open Trace or Pictures</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
+      <dt>1 3 4</dt><dd>open Trace, Pictures or Artifacts</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
       <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
 }
@@ -555,6 +604,7 @@ const actions = {
     if (threePanes.matches) setDetails(true); else go(S.agent, 'details');
   },
   detailview(button) { showDetailView(button.dataset.detailView); },
+  artifactlist() { S.artifact = null; watchDetails(); },
   details() {
     if (!threePanes.matches) return actions.showdetails();
     if (S.agent) setDetails(!S.details, S.focus === 'details' ? 'talk' : S.focus);
@@ -598,15 +648,26 @@ const actions = {
     catch (_) { toast('Could not copy'); }
   },
 };
-function showDetailView(view) {
+function showDetailView(view, key = null) {
+  if (view === 'artifacts' && $('#artifacts-tab').hidden) return;
   S.detailView = view;
+  if (view === 'artifacts') S.artifact = key;
   actions.showdetails();
+}
+function openNamedFile(key) {
+  if (allArtifacts().some(file => file.key === key)) return showDetailView('artifacts', key);
+  if (allPictures().some(file => file.key === key)) {
+    showDetailView('pictures');
+    openPicture(key);
+  }
 }
 app.addEventListener('click', e => {
   const act = e.target.closest('[data-do]');
   if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do]?.(act); }
   const a = e.target.closest('[data-agent]');
   if (a) return pickAgent(a.dataset.agent);
+  const file = e.target.closest('[data-named-file]');
+  if (file) return openNamedFile(file.dataset.namedFile);
   const pic = e.target.closest('[data-pic]');
   if (pic) {
     if (pic.closest('.details')) S.focus = 'details';
@@ -642,7 +703,9 @@ addEventListener('keydown', e => {
     e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
   } else if (k === 'r' && inTalk()) actions.reply();
   else if (k === 'y' && inTalk()) actions.copy();
-  else if (k === '1' || k === '3') showDetailView(k === '1' ? 'trace' : 'pictures');
+  else if (k === '1') showDetailView('trace');
+  else if (k === '3') showDetailView('pictures');
+  else if (k === '4') showDetailView('artifacts');
   else if (k === 't') actions.details();
   else if (k === 'w') actions.room();
   else if (k === '?') actions.help();
@@ -766,7 +829,7 @@ function showPairing(message = '') {
   S.paired = false; connected(false);
   clearTimeout(firstStatusTimer);
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
-  unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchTrace();
+  unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchDetails();
   if (S.sheet?.kind === 'usage') actions.close();
   usage.clear();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;

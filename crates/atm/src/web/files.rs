@@ -1,13 +1,15 @@
 //! Message-named files have their own sandbox, including when opened as top-level documents.
 
 use super::{http_header, Daemon, Fault};
+use crate::chat::markdown;
+use atm_core::{address::Address, message::Message};
 use atm_protocol::{HistoryFileLine, HistoryFileParams};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
 use std::{
     fs::File,
     io::{Seek, Write},
-    path::Path,
+    path::{Component, Path},
     time::Duration,
 };
 use tiny_http::{Header, Request, Response, StatusCode};
@@ -137,7 +139,7 @@ pub(super) enum Kind {
     Download,
 }
 
-pub(super) fn media(name: &str) -> (&'static str, Kind) {
+fn media(name: &str) -> (&'static str, Kind) {
     let ext = name
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase());
@@ -151,5 +153,117 @@ pub(super) fn media(name: &str) -> (&'static str, Kind) {
             (TEXT, Kind::Preview)
         }
         _ => ("application/octet-stream", Kind::Download),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Reference<'a> {
+    path: &'a str,
+    name: &'a str,
+    kind: Kind,
+}
+
+fn reference(line: &str) -> Option<Reference<'_>> {
+    let path = line.strip_prefix("[file] ")?;
+    let parsed = Path::new(path);
+    let name = parsed.file_name()?.to_str()?;
+    if !parsed.is_absolute()
+        || path.ends_with('/')
+        || path.ends_with("/.")
+        || parsed.components().any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    Some(Reference {
+        path,
+        name,
+        kind: media(name).1,
+    })
+}
+
+pub(super) fn message_body(message: &Message) -> (String, Vec<Reference<'_>>) {
+    if !matches!(message.from, Address::Agent(_)) {
+        return (markdown::html(&message.body), Vec::new());
+    }
+    let mut refs = Vec::new();
+    let lines = message.body.split_inclusive('\n').map(|raw| {
+        // Match the daemon's exact lines, before Markdown strips formatting or whitespace.
+        if let Some(file) = raw.lines().next().and_then(reference) {
+            refs.push(file);
+            None
+        } else {
+            Some(raw)
+        }
+    });
+    (markdown::html_with_file_marks(lines), refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_lines_from_agents_make_file_buttons() {
+        let body = "Ordinary [file] /demo/inline.txt\n [file] /demo/indented.txt\n[file] ~/not-absolute\n[file] /demo/../parent.txt\n[file] /demo/dir/\n[file] /demo/dir/.\n> [file] /demo/quoted.txt\n\0\n```\nstill code\r\n[file] /demo/<file>\"&.HtM\r\nmore code\n```\n[file] /demo/chart.GIF";
+        let mut message: Message = serde_json::from_value(json!({
+            "id":"m1", "from":"writer", "to":"@reader", "body":body, "at":1,
+            "blocker":false, "notice":false,
+        }))
+        .unwrap();
+        let (html, files) = message_body(&message);
+        assert_eq!(
+            serde_json::to_value(files).unwrap(),
+            json!([
+                {"path":"/demo/<file>\"&.HtM", "name":"<file>\"&.HtM", "kind":"preview"},
+                {"path":"/demo/chart.GIF", "name":"chart.GIF", "kind":"picture"},
+            ])
+        );
+        assert_eq!(html.matches("data-file-number=").count(), 2);
+        assert!(!html.contains("<file>"));
+        assert!(html.contains("<pre><code>more code</code></pre>"));
+        for rejected in [
+            "inline.txt",
+            "indented.txt",
+            "~/not-absolute",
+            "../parent.txt",
+            "dir/",
+            "dir/.",
+            "quoted.txt",
+        ] {
+            assert!(html.contains(rejected), "{rejected} in {html}");
+        }
+        message.from = "@writer".parse().unwrap();
+        let (html, files) = message_body(&message);
+        assert!(files.is_empty());
+        assert!(!html.contains("data-file-number="));
+        assert!(html.contains("[file] /demo/chart.GIF"));
+    }
+
+    #[test]
+    fn files_and_formulas_in_one_message_keep_their_places() {
+        let message: Message = serde_json::from_value(json!({
+            "id":"m1", "from":"writer", "to":"@reader", "at":1,
+            "blocker":false, "notice":false,
+            "body":"Inline $x^2$ beside [file] /demo/just-text.txt\n[file] /demo/$name$.txt\n$$\ny^2\n$$\n[file] /demo/report.html",
+        })).unwrap();
+        let (html, refs) = message_body(&message);
+        assert_eq!(refs.len(), 2);
+        let (inline, rest) = html.split_once("data-file-number=\"0\"").unwrap();
+        let (display, _) = rest.split_once("data-file-number=\"1\"").unwrap();
+        assert!(
+            inline.contains(r#"<span class="math">$x^2$</span> beside [file] /demo/just-text.txt"#)
+        );
+        assert!(display.contains("<div class=\"math display\">$$\ny^2\n$$</div>"));
+        assert!(
+            !html.contains("$name$"),
+            "a file name is not formula markup"
+        );
+
+        // A display delimiter can't swallow a separately declared file line.
+        let mut message = message;
+        message.body = "$$\nx\n[file] /demo/boundary.txt\n$$".into();
+        let (html, refs) = message_body(&message);
+        assert_eq!(refs.len(), 1);
+        assert!(html.contains("data-file-number=\"0\""));
     }
 }

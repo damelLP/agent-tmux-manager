@@ -1,8 +1,9 @@
 //! Start an agent and register it once the launcher reports its identity.
 
 use super::{
-    harness_kind, internal, route, sandbox_error, sandbox_launch, seat, stop, watch, Caller, Claim,
-    Daemon,
+    harness_kind, internal,
+    isolation::{self, Job, Ready},
+    route, sandbox_error, seat, stop, watch, Caller, Claim, Daemon,
 };
 use crate::harness::{self, SoulDelivery};
 use crate::launcher::{self, Report, Spec};
@@ -17,7 +18,7 @@ use atm_core::paths::Paths;
 use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
-use atm_sandbox::{HarnessKind, PreparedSandbox, SandboxConfig, SeatMounts};
+use atm_sandbox::{HarnessKind, SandboxConfig, SeatMounts};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
@@ -350,7 +351,7 @@ fn launch_claimed(
                     }),
                     _ => None,
                 };
-                Ok(sandbox_launch::Mounts {
+                Ok(isolation::Mounts {
                     kind,
                     executable,
                     config,
@@ -365,21 +366,22 @@ fn launch_claimed(
     if let Some(name) = seat_name.filter(|_| mounts.is_none()) {
         ensure_seat_files(d, name).inspect_err(clear_on_error)?;
     }
-    let prepared = sandbox_launch::prepare(
-        d,
-        sandbox_launch::Command {
-            id: &id,
-            seat: seat_name,
-            dir: &p.dir,
-            wrapper: &p.wrapper,
-            argv,
-            manage: p.manage,
-        },
+    let job = Job::Agent(isolation::Agent {
+        id: &id,
+        seat: seat_name,
+        dir: &p.dir,
+        wrapper: &p.wrapper,
+        argv,
+        manage: p.manage,
         mounts,
         manager,
         replacement,
-    )
-    .inspect_err(clear_on_error)?;
+    });
+    let prepared = d
+        .config()
+        .isolation
+        .prepare(d, job)
+        .inspect_err(clear_on_error)?;
     launch_prepared(d, id, manager, p, seat, startup, prepared)
 }
 
@@ -531,13 +533,14 @@ fn launch_prepared(
     p: StartParams,
     seat: Option<Seat>,
     startup: Startup<'_>,
-    prepared: PreparedSandbox,
+    prepared: Ready,
 ) -> Result<StartResult, WireError> {
     let replacement = startup.replacement().map(|(old, _)| old);
     let paths = &d.config().paths;
     let folder = paths.agent(&id);
     let discard = || discard(d, &id, replacement);
-    let unboxed = d.unboxed();
+    // The run records what it was built for, not what the daemon would say if asked again.
+    let unboxed = !prepared.isolation.confines();
     let atm_core_home = unboxed
         .then(|| paths.root.canonicalize())
         .transpose()

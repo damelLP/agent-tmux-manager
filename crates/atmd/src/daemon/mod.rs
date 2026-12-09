@@ -4,8 +4,8 @@ mod auth;
 pub use auth::Caller;
 pub mod agent;
 mod channel;
-mod config;
 mod file;
+mod isolation;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
@@ -13,7 +13,6 @@ pub mod read;
 mod restart;
 mod rollover;
 pub mod route;
-mod sandbox_launch;
 pub mod schedule;
 mod schedule_check;
 pub mod seat;
@@ -172,22 +171,15 @@ pub fn run(
         eprintln!("atmd: cannot rotate the turn ledger: {error}");
     }
 
-    let sandbox_provider = config::sandbox_provider(&paths)?;
     let socket = paths.socket();
-    if sandbox_provider == config::SandboxProvider::None {
-        eprintln!("atmd: UNBOXED (sandbox = none): agents run as the owner with no file or network isolation");
-    } else {
-        // Boxes may hide the configured alias along with home or a system temp directory.
-        // Refer to the canonical tree in mounts, harness args and replies such as `atm me`.
-        paths.root = fs::canonicalize(&paths.root)?;
-    }
+    let isolation = isolation::Isolation::at_startup(&mut paths)?;
     let exe = std::env::current_exe()?;
     let daemon = Arc::new(Daemon::open(DaemonConfig {
         paths,
         launcher_exe: exe.with_file_name("atm-launcher"),
         atm_exe: exe.with_file_name("atm"),
         bwrap_exe,
-        sandbox_provider,
+        isolation,
         host_home,
         limits,
     })?);

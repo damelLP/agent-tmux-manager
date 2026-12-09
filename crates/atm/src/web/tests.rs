@@ -170,6 +170,7 @@ fn only_versioned_katex_assets_are_cacheable() {
         ("GET", "/", LOGIN, "200"),
         ("GET", "/app.js", LOGIN, "200"),
         ("GET", "/app.css", LOGIN, "200"),
+        ("GET", "/math.js", LOGIN, "200"),
         ("GET", "/api/session", LOGIN, "200"),
         ("GET", "/katex-0.19.1/fonts/not-a-font.woff2", LOGIN, "404"),
         ("GET", "/katex/katex.min.js", LOGIN, "404"),

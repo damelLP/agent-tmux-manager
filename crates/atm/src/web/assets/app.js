@@ -1,6 +1,7 @@
 import { pictureViewer } from './viewer.js';
 import { tracePanel } from './trace.js';
 import { usagePanel } from './usage.js';
+import { keepMath, typesetMath } from './math.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
@@ -343,7 +344,15 @@ function drawMessages(place = scrollPlace()) {
     const image = existing.get(el.dataset.pic);
     if (image) el.replaceChildren(image);
   }
+  const restoreMathScroll = keepMath(msgs, layout.content);
   msgs.replaceChildren(layout.content);
+  restoreMathScroll?.();
+  typesetMath(msgs, render => {
+    const place = scrollPlace();
+    render();
+    restoreScroll(place);
+    rememberScroll();
+  });
   restoreScroll(place);
   rememberScroll();
 }

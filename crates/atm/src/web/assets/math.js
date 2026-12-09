@@ -1,0 +1,55 @@
+// The server marks formulas using the same Markdown parser as the terminal.
+const sourceOf = new WeakMap();
+let requested = false;
+
+// Keep the actual nodes, including failed renders, while their message stays in view.
+// Save horizontal scroll before moving a display formula into the inert template.
+export function keepMath(rows, next) {
+  if (!next.querySelector('.math')) return;
+  const previous = new Map([...rows.querySelectorAll('.msg')].map(row => [row.dataset.msg, row]));
+  const scrolls = [];
+  for (const row of next.querySelectorAll('.msg')) {
+    const ready = previous.get(row.dataset.msg)?.querySelectorAll('.math');
+    row.querySelectorAll('.math').forEach((el, i) => {
+      const old = ready?.[i];
+      if (!old || sourceOf.get(old) !== el.textContent) return;
+      if (old.scrollLeft) scrolls.push([old, old.scrollLeft]);
+      el.replaceWith(old);
+    });
+  }
+  return () => { for (const [el, left] of scrolls) el.scrollLeft = left; };
+}
+
+export function typesetMath(rows, preserveScroll) {
+  const pending = [...rows.querySelectorAll('.math')].filter(el => !sourceOf.has(el));
+  if (!pending.length) return;
+  if (!window.katex) {
+    if (requested) return;
+    requested = true;
+    const script = document.createElement('script');
+    script.src = '/katex-0.19.1/katex.min.js';
+    script.addEventListener('load', () => {
+      preserveScroll(() => typesetMath(rows, preserveScroll));
+    }, { once: true });
+    document.head.append(script);
+    return;
+  }
+  for (const el of pending) {
+    const source = el.textContent;
+    const trimmed = source.trim();
+    const edge = trimmed.startsWith('\\') || trimmed.startsWith('$$') ? 2 : 1;
+    sourceOf.set(el, source);
+    try {
+      window.katex.render(trimmed.slice(edge, -edge), el, {
+        displayMode: el.classList.contains('display'),
+        throwOnError: true,
+        output: 'html',
+        trust: false,
+        strict: 'ignore',
+      });
+      el.classList.add('typeset');
+    } catch {
+      el.textContent = source;
+    }
+  }
+}

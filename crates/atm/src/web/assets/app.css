@@ -108,6 +108,10 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .msg .quote { color: var(--dim); font-size: 0.88em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px; }
 .msg .body { max-width: 82ch; }
 .msg .body p { margin: 3px 0; overflow-wrap: anywhere; }
+.msg .body .math { color: inherit; }
+.msg .body .math.display { max-width: 100%; overflow-x: auto; }
+.msg .body .math.display:not(.typeset) { white-space: pre-wrap; }
+.msg .body .math.display > .katex-display { min-width: max-content; }
 .msg .body ol, .msg .body ul { margin: 3px 0; padding-left: 1.5em; }
 .msg .body pre { margin: 6px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow-x: auto; }
 .msg .body code { background: var(--panel); padding: 0 4px; border-radius: 4px; }

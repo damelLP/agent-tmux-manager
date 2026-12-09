@@ -210,7 +210,7 @@ fn speaks_the_protocol() {
             unboxed: false,
         }
     );
-    assert_eq!(status(&s).agents.len(), 8);
+    assert_eq!(status(&s).agents.len(), 9);
 
     // A waiting send to an idle agent: the first line, then its final text.
     let mut lines = client::open(

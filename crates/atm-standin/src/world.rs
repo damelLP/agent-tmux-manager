@@ -553,6 +553,32 @@ impl World {
                 self.mark_seen("reporter", &id);
             }
         }
+        self.add(
+            "maths-tutor",
+            "pi",
+            Some("openai-codex/gpt-5.6-luna"),
+            "Tutors maths",
+            None,
+            true,
+        );
+        self.store(
+            &Address::Agent("maths-tutor".into()),
+            &to,
+            r"Let \(f(x) = x^2\), so its derivative is $f'(x) = 2x$.
+
+$$
+\begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}
+$$
+
+\[\sum_{k=1}^{n} \frac{\sqrt{k^2+1}}{k+1} = \frac{\sqrt{2}}{2} + \frac{\sqrt{5}}{3} + \frac{\sqrt{10}}{4} + \cdots + \frac{\sqrt{n^2+1}}{n+1}\]
+
+it costs $5 and $10
+
+An unfinished fraction: $$\frac{1}{$$",
+            None,
+            false,
+            ago(min),
+        );
         self.version = 1;
     }
 
@@ -1574,7 +1600,8 @@ mod tests {
                 "pi-1",
                 "core",
                 "ux",
-                "reporter"
+                "reporter",
+                "maths-tutor"
             ]
         );
         // Two teams for the agents pane's sections; chief and pi-1 report to nobody.
@@ -1601,6 +1628,19 @@ mod tests {
         assert_eq!(agent(&w.status(), "reporter").unseen, 40);
         let newest = history.last().unwrap().id.to_string();
         assert_eq!(w.seen("reporter", &newest).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_maths_tutor_has_one_unread_lesson() {
+        let w = world();
+        let history = w.history(&["maths-tutor".parse().unwrap()]);
+        assert_eq!(agent(&w.status(), "maths-tutor").unseen, 1);
+        let [lesson] = history.as_slice() else {
+            panic!("expected one maths lesson");
+        };
+        assert!(lesson.body.contains(r"\begin{bmatrix}"));
+        assert!(lesson.body.contains("it costs $5 and $10"));
+        assert!(lesson.body.contains(r"$$\frac{1}{$$"));
     }
 
     #[test]

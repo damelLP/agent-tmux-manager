@@ -905,19 +905,22 @@ fn done_12_stop_tells_senders_and_the_next_run_gets_nothing() {
             "send",
             "b",
             "--wait",
-            r#"run "$ATM" send a say from b ; say sent"#,
+            r#"run "$ATM" send a say from b ; run "$ATM" send a say more from b ; say sent"#,
         ]);
         d.atm(&["stop", "a"]);
+        let summary = "a stopped before answering: m1, m2";
+        let notices: Vec<_> = d.stored().into_iter().filter(|m| m.notice).collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        d.reply("m1", "a", &person(), summary, true);
         for (id, cmd) in [("m1", first), ("m2", queued)] {
             let output = cmd.output();
             assert_eq!(output.status.code(), Some(1));
             assert_eq!(
                 output.stdout,
-                format!("{id} sent to a\na stopped before answering\n").as_bytes()
+                format!("{id} sent to a\n{summary}\n").as_bytes()
             );
-            d.reply(id, "a", &person(), "a stopped before answering", true);
         }
-        let notice = d.reply("m4", "a", "b", "a stopped before answering", true);
+        let notice = d.reply("m4", "a", "b", "a stopped before answering: m4, m5", true);
         let header = format!(
             "[{}, a notice, {}, about your m4",
             notice.id,

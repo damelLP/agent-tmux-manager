@@ -494,7 +494,7 @@ fn gone_tells_every_waiting_sender_once() {
     let b = Bench::new(WAIT);
     let x = b.launch("x");
     let handle = b.spawn(&x, true);
-    let first = b.offer(&handle, "x", "work 3000 ; say eventual", false);
+    let first = b.offer(&handle, "x", "gate stopping ; say eventual", false);
     b.wait_for_turn("x", &first);
     let waiting = b.offer(&handle, "x", "say waiting", false);
     for notice in [false, true] {
@@ -519,17 +519,24 @@ fn gone_tells_every_waiting_sender_once() {
     let unseen = b.append("x", "say unseen", true);
     agent::gone(&b.ctx, &agent_id("x"), Some(handle), true);
     agent::gone(&b.ctx, &agent_id("x"), None, true);
-    let mut received: Vec<_> = b.delivered.try_iter().collect();
-    received.sort_by_key(|m| m.reply_to);
-    assert_eq!(received.len(), 3);
-    for (notice, original) in received.into_iter().zip([first, waiting, unseen]) {
-        assert!(notice.notice);
-        assert_eq!(notice.body, "x stopped before answering");
-        assert_eq!(notice.reply_to, Some(original.id));
-        assert!(!notice.blocker);
-        assert_eq!(notice.from, original.to);
-        assert_eq!(notice.to, original.from);
-    }
+    let received: Vec<_> = b.delivered.try_iter().collect();
+    assert_eq!(received.len(), 1, "{received:?}");
+    let notice = &received[0];
+    assert!(notice.notice && !notice.blocker);
+    assert_eq!(
+        notice.reply_to,
+        Some(unseen.id),
+        "keeps the blocker's urgency"
+    );
+    assert_eq!(notice.from, first.to);
+    assert_eq!(notice.to, first.from);
+    assert_eq!(
+        notice.body,
+        format!(
+            "x stopped before answering: {}, {}, {}",
+            first.id, waiting.id, unseen.id
+        )
+    );
     assert!(!b.ctx.paths.delivery(&agent_id("x")).exists());
 }
 

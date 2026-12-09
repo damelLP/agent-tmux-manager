@@ -727,25 +727,28 @@ fn an_agent_that_dies_tells_waiting_senders() {
 fn messages_do_not_reach_the_next_run_with_the_same_id() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let running = desk.post("a", "work 5000 ; say never");
-    until("a's turn", || desk.got().len() == 1);
+    let running = desk.post("a", "gate stopping ; say never");
+    until("a's turn to enter the gate", || {
+        desk.sb.dir.path().join("stopping.entered").exists()
+    });
     let waiting = desk.post("a", "say waiting");
     desk.atm(&["stop", "a"]);
-    for id in [&running.id, &waiting.id] {
-        let replies = desk.replies_to(id);
-        assert_eq!(replies.len(), 1, "{replies:?}");
-        assert!(replies[0].notice);
-        assert_eq!(replies[0].body, "a stopped before answering");
-    }
+    let replies = desk.replies_to(&running.id);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(replies[0].notice);
+    assert_eq!(
+        replies[0].body,
+        format!("a stopped before answering: {}, {}", running.id, waiting.id)
+    );
 
     desk.start("a");
     let (fresh, reply) = desk.ask("a", "say fresh");
     assert_eq!(reply.body, "fresh");
     // One line for the turn the first run took and one for this: nothing for the message that was waiting.
     assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
-    assert_eq!(desk.stored().len(), 6);
+    assert_eq!(desk.stored().len(), 5);
     assert_eq!(desk.replies_to(&fresh.id), [reply]);
-    assert_eq!(desk.replies_to(&waiting.id).len(), 1);
+    assert!(desk.replies_to(&waiting.id).is_empty());
 }
 
 #[test]

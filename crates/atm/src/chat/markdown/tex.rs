@@ -6,7 +6,9 @@ use ratatui::style::Style;
 use std::iter::Peekable;
 use std::str::Chars;
 
-mod matrix;
+mod grid;
+#[cfg(test)]
+mod samples;
 mod symbols;
 #[cfg(test)]
 mod tests;
@@ -53,16 +55,20 @@ pub(super) fn draw(source: &str) -> Option<Drawn> {
 }
 
 pub(super) fn draw_display(source: &str, max: usize) -> Option<Drawn> {
-    let expr = parse(source)?;
-    if expr
-        .iter()
-        .any(|atom| matches!(atom.node, Node::Matrix(..)))
-    {
-        if let Some(drawn) = matrix::display(&expr, max, source.len()) {
+    let parsed = parse(source)?;
+    let expr = match parsed.as_slice() {
+        [atom] if !atom.scripted() => match &atom.node {
+            Node::Equation(body) => body,
+            _ => &parsed,
+        },
+        _ => &parsed,
+    };
+    if expr.iter().any(Atom::has_grid) {
+        if let Some(drawn) = grid::display(expr, max, source.len()) {
             return Some(drawn);
         }
     }
-    draw_line(&expr)
+    draw_line(expr)
 }
 
 fn parse(source: &str) -> Option<Vec<Atom>> {
@@ -90,7 +96,7 @@ enum Class {
     Close,
     Punct,
     Space,
-    Matrix,
+    Grid,
 }
 
 use Class::{Bin, Close, Mod, Op, Open, Ord, Punct, Rel, ScriptedOp, Space};
@@ -128,6 +134,16 @@ struct Atom {
 impl Atom {
     fn scripted(&self) -> bool {
         self.scripts.sub.is_some() || self.scripts.sup.is_some()
+    }
+
+    fn has_grid(&self) -> bool {
+        match &self.node {
+            Node::Grid(_) => true,
+            Node::Group(body, face) if !face.text && !self.scripted() => {
+                body.iter().any(Self::has_grid)
+            }
+            _ => false,
+        }
     }
 
     fn mark(&self) -> Mark {
@@ -171,7 +187,8 @@ enum Node {
     Root(char, Vec<Atom>),
     Binomial(Vec<Atom>, Vec<Atom>),
     Accent(char, Box<Node>),
-    Matrix(matrix::Matrix),
+    Grid(grid::Grid),
+    Equation(Vec<Atom>),
 }
 
 impl Node {
@@ -183,7 +200,8 @@ impl Node {
             }
             Self::Fraction(a, b) | Self::Binomial(a, b) => has(a) || has(b),
             Self::Accent(_, base) => base.has_script(),
-            Self::Matrix(matrix) => matrix.has_script(),
+            Self::Grid(grid) => grid.has_script(),
+            Self::Equation(expr) => has(expr),
             _ => false,
         }
     }
@@ -429,7 +447,7 @@ impl Parser<'_> {
                 Node::Accent(mark, Box::new(self.node(depth.checked_sub(1)?, false)?))
             }
             "operatorname" => Node::Name(self.group(depth, true)?),
-            "begin" => Node::Matrix(self.matrix(depth.checked_sub(1)?)?),
+            "begin" => self.environment(depth.checked_sub(1)?)?,
             "pmod" => Node::Modulo(self.group(depth, false)?),
             "bmod" => Node::ModOp,
             "mathbb" | "mathcal" => {
@@ -469,7 +487,7 @@ fn gap(before: Option<Mark>, left: Mark, right: Mark, compact: bool, script: boo
         || left.0 == ScriptedOp
         || matches!(
             (left.0, right.0),
-            (Class::WordBin | Class::Matrix, _) | (_, Class::WordBin | Class::Matrix)
+            (Class::WordBin | Class::Grid, _) | (_, Class::WordBin | Class::Grid)
         )
     {
         return true;
@@ -560,7 +578,7 @@ fn atoms(expr: &[Atom]) -> Option<usize> {
             }
             Node::Symbol(Mark(Ord, c)) if !matches!(c, '/' | '.') => (),
             Node::Root(..) | Node::Binomial(..) | Node::Accent(..) => (),
-            Node::Matrix(ref matrix) if !matrix.bare() => (),
+            Node::Grid(ref grid) if !grid.bare() => (),
             Node::Group(inner, Face { text: false, .. }) if atoms(inner) == Some(1) => (),
             _ => return None,
         }
@@ -645,8 +663,8 @@ impl Format {
                     continue;
                 }
             }
-            let mark = if stacked && matches!(atom.node, Node::Matrix(..)) {
-                Mark(Class::Matrix, '\0')
+            let mark = if stacked && matches!(atom.node, Node::Grid(..)) {
+                Mark(Class::Grid, '\0')
             } else {
                 atom.mark()
             };
@@ -658,15 +676,24 @@ impl Format {
     }
 
     fn expr(self, expr: &[Atom]) -> Option<Row> {
+        self.cell(expr, false)
+    }
+
+    fn cell(self, expr: &[Atom], continued: bool) -> Option<Row> {
         let mut row = Vec::new();
-        self.arrange(expr, false, |format, atom, space, left, right| {
-            let piece = format.atom(atom, left, right)?;
-            if space && !ends_in_space(&row) && !piece.first().is_some_and(|&(c, _)| c == ' ') {
-                row.push((' ', self.style));
-            }
-            row.extend(piece);
-            Some(())
-        })?;
+        self.arrange(
+            expr,
+            false,
+            continued,
+            |format, atom, space, left, right| {
+                let piece = format.atom(atom, left, right)?;
+                if space && !ends_in_space(&row) && !piece.first().is_some_and(|&(c, _)| c == ' ') {
+                    row.push((' ', self.style));
+                }
+                row.extend(piece);
+                Some(())
+            },
+        )?;
         Some(row)
     }
 
@@ -674,6 +701,7 @@ impl Format {
         self,
         expr: &[Atom],
         stacked: bool,
+        continued: bool,
         mut append: impl FnMut(Self, &Atom, bool, Option<Mark>, Option<Mark>) -> Option<()>,
     ) -> Option<()> {
         let mut flat = Vec::new();
@@ -681,7 +709,7 @@ impl Format {
         if flat.last().is_some_and(|(m, ..)| m.0 == Space) {
             flat.pop();
         }
-        let (mut previous, mut left, mut operand) = (None, None, None);
+        let (mut previous, mut left, mut operand) = (None, None, continued.then(Mark::ordinary));
         for (i, &(raw, atom, format)) in flat.iter().enumerate() {
             let mut ahead = flat.get(i + 1..)?.iter();
             let right = ahead.next().map(|&(m, ..)| m);
@@ -812,11 +840,12 @@ impl Format {
                 row.extend(self.argument(bottom)?);
                 self.parens(row)
             }
-            Node::Matrix(matrix) => {
-                let row = matrix.one_row(self)?;
-                if matrix.bare()
-                    && (scripted || !fraction_edge(before, true) || !fraction_edge(after, false))
-                {
+            Node::Equation(_) => return None,
+            Node::Grid(grid) => {
+                let row = grid.one_row(self)?;
+                let isolated = (before.is_none() && after.is_none())
+                    || (before.is_some_and(|m| m.0 == Open) && after.is_some_and(|m| m.0 == Close));
+                if grid.bare() && (scripted || !isolated) {
                     self.parens(row)
                 } else {
                     row

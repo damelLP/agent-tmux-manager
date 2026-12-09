@@ -383,7 +383,7 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
             Block::Math(lines) => {
                 let joined = lines.join(" ");
                 if let Some(drawn) =
-                    display_source(&joined).and_then(|source| tex::draw_display(source, max))
+                    display_block_source(&joined).and_then(|source| tex::draw_display(source, max))
                 {
                     push_formula(drawn, Style::new(), max, &mut out, &mut kept);
                     continue;
@@ -475,6 +475,12 @@ fn display_source(text: &str) -> Option<&str> {
     kind.source(text)
 }
 
+// A Markdown display block may already be a bare environment; do not strip a delimiter it lacks.
+fn display_block_source(text: &str) -> Option<&str> {
+    let text = text.trim();
+    Math::display_start(text)?.source(text)
+}
+
 fn formula_chars(row: tex::Row, base: Style, link: Option<usize>) -> impl Iterator<Item = Shown> {
     row.into_iter()
         .map(move |(c, style)| (c, base.patch(style), link))
@@ -548,7 +554,8 @@ pub fn preview(body: &str) -> String {
                     plain(&styled(text, Style::new(), &mut Vec::new()))
                 }
                 Block::Code(text) => text.to_owned(),
-                Block::Math(lines) => display_preview(&lines.join(" "))
+                Block::Math(lines) => display_block_source(&lines.join(" "))
+                    .and_then(formula_preview)
                     .unwrap_or_else(|| lines.first().copied().unwrap_or_default().to_owned()),
                 Block::Rule => return None,
                 // A table by its header.
@@ -565,7 +572,11 @@ pub fn preview(body: &str) -> String {
 }
 
 fn display_preview(text: &str) -> Option<String> {
-    let row = tex::draw(display_source(text)?)?.into_line()?;
+    formula_preview(display_source(text)?)
+}
+
+fn formula_preview(source: &str) -> Option<String> {
+    let row = tex::draw_display(source, 0)?.into_line()?;
     Some(row.into_iter().map(|(c, _)| c).collect())
 }
 
@@ -1228,12 +1239,26 @@ mod tests {
         let standalone = format!(r"\[{matrix}\]");
         assert_eq!(plain_rows(&standalone, 11), ["┌  1  200 ┐", "└ 30    4 ┘"]);
         assert_eq!(plain_rows(&standalone, 10), ["[1 200; 30", "4]"]);
-        for env in ["cases", "aligned", "align", "array", "unknown"] {
+        for env in ["array", "gather", "unknown"] {
             let source = format!(r"\[\begin{{{env}}}x^2&1\\2&3\end{{{env}}}\]");
             assert_eq!(plain_rows(&source, 80), [source.as_str()]);
         }
         let unclosed = r"\[\begin{bmatrix}1&2\\3&4 + x^2\]";
         assert_eq!(plain_rows(unclosed, 80), [unclosed]);
+    }
+
+    #[test]
+    fn alignments_and_cases_stay_as_written_inline_or_when_too_wide() {
+        for source in [
+            r"\begin{align} xyz &= abc \\ &= d \end{align}",
+            r"\begin{cases} 12345 & \text{never} \\ 0 & \text{otherwise} \end{cases}",
+        ] {
+            let inline = format!(r"See \({source}\).");
+            assert_eq!(plain_rows(&inline, 80), [inline.as_str()]);
+            let display = format!(r"\[{source}\]");
+            assert_eq!(plain_rows(&display, 8), wrap_body(&display, 8));
+            assert_eq!(preview(&display), display);
+        }
     }
 
     #[test]

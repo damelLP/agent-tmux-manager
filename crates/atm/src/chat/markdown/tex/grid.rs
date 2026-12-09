@@ -1,7 +1,8 @@
-//! Matrix cells use the one-row renderer, either in a display box or a compact list of rows.
+//! Matrices, aligned equations and cases share a grid of one-row TeX cells.
 
 use super::{
-    atoms, columns, ends_in_space, symbol, Atom, Drawn, Format, Lex, Node, Parser, Row, Scripts,
+    atoms, closing, columns, ends_in_space, symbol, Atom, Drawn, Format, Lex, Node, Parser, Row,
+    Scripts,
 };
 use ratatui::style::Style;
 
@@ -12,16 +13,26 @@ enum Frame {
     Bar,
     DoubleBar,
     Bare,
+    Align,
+    Cases,
 }
 
-pub(super) struct Matrix {
+pub(super) struct Grid {
     frame: Frame,
     rows: Vec<Vec<Vec<Atom>>>,
 }
 
 impl Parser<'_> {
-    pub(super) fn matrix(&mut self, depth: usize) -> Option<Matrix> {
+    pub(super) fn environment(&mut self, depth: usize) -> Option<Node> {
         let name = self.environment_name()?;
+        if matches!(name.as_str(), "equation" | "equation*") {
+            let body = self.expr(depth, false)?;
+            if !self.named("end") {
+                return None;
+            }
+            self.0.next();
+            return (self.environment_name()? == name).then_some(Node::Equation(body));
+        }
         let frame = Frame::named(&name)?;
         let (mut rows, mut row) = (Vec::new(), Vec::new());
         loop {
@@ -47,7 +58,7 @@ impl Parser<'_> {
                 _ => return None,
             }
         }
-        (self.environment_name()? == name).then_some(Matrix { frame, rows })
+        (self.environment_name()? == name).then_some(Node::Grid(Grid { frame, rows }))
     }
 
     fn environment_name(&mut self) -> Option<String> {
@@ -59,6 +70,9 @@ impl Parser<'_> {
             .next_if(|t| matches!(t, Lex::Char(c) if c.is_ascii_alphabetic()))
         {
             name.push(c);
+        }
+        if self.0.next_if_eq(&Lex::Char('*')).is_some() {
+            name.push('*');
         }
         self.0.next_if_eq(&Lex::Char('}'))?;
         Some(name)
@@ -73,6 +87,8 @@ impl Frame {
             "vmatrix" => Self::Bar,
             "Vmatrix" => Self::DoubleBar,
             "matrix" | "smallmatrix" => Self::Bare,
+            "align" | "align*" | "aligned" => Self::Align,
+            "cases" => Self::Cases,
             _ => return None,
         })
     }
@@ -95,7 +111,7 @@ impl Frame {
             Self::Bar => ('│', '│'),
             Self::DoubleBar if height == 1 => ('‖', '‖'),
             Self::DoubleBar => ('║', '║'),
-            Self::Bare => return None,
+            Self::Bare | Self::Align | Self::Cases => return None,
         })
     }
 }
@@ -104,7 +120,23 @@ fn pad(row: &mut Row, count: usize) {
     row.extend(std::iter::repeat_n((' ', Style::new()), count));
 }
 
-impl Matrix {
+/// An unbracketed comma or semicolon inside a cell must not be mistaken for the next cell or row.
+fn protect_cell(format: Format, row: Row, simple: bool) -> Option<Row> {
+    let mut depth = 0usize;
+    let mut protect = false;
+    for &(c, _) in &row {
+        if closing(c).is_some() {
+            depth += 1;
+        } else if matches!(c, ')' | ']' | '}' | '⟩' | '⌋' | '⌉') {
+            depth = depth.checked_sub(1)?;
+        } else if depth == 0 && (c == ';' || (!simple && c == ',')) {
+            protect = true;
+        }
+    }
+    (depth == 0).then(|| if protect { format.parens(row) } else { row })
+}
+
+impl Grid {
     pub(super) fn bare(&self) -> bool {
         self.frame == Frame::Bare
     }
@@ -118,6 +150,9 @@ impl Matrix {
     }
 
     pub(super) fn one_row(&self, format: Format) -> Option<Row> {
+        if matches!(self.frame, Frame::Align | Frame::Cases) {
+            return None;
+        }
         let cols = self.rows.iter().map(Vec::len).max()?;
         let simple = self.rows.iter().all(|row| {
             row.len() == cols
@@ -147,7 +182,7 @@ impl Matrix {
                 if n > 0 {
                     row.extend(format.string(if simple { " " } else { ", " }));
                 }
-                row.extend(format.expr(cell)?);
+                row.extend(protect_cell(format, format.expr(cell)?, simple)?);
             }
         }
         if let Some((_, right)) = ends {
@@ -168,7 +203,7 @@ impl Matrix {
         for source in &self.rows {
             let mut cells = Vec::new();
             for (i, expr) in source.iter().enumerate() {
-                let row = format.expr(expr)?;
+                let row = format.cell(expr, self.frame == Frame::Align && i > 0)?;
                 let width = columns(&row);
                 if let Some(w) = widths.get_mut(i) {
                     *w = width.max(*w);
@@ -194,34 +229,57 @@ impl Matrix {
         } else {
             sub_width.max(sup_width)
         };
-        let frame = if self.frame == Frame::Bare { 0 } else { 4 };
+        let frame = match self.frame {
+            Frame::Bare | Frame::Align => 0,
+            Frame::Cases => 2,
+            _ => 4,
+        };
         // Without a closing bracket, a script would look attached to the last cell.
-        if frame == 0 && tail > 0 {
+        if frame < 4 && tail > 0 {
             return None;
         }
+        let gap = if self.frame == Frame::Align { 1 } else { 2 };
         let width =
-            widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) + frame + tail;
+            widths.iter().sum::<usize>() + gap * widths.len().saturating_sub(1) + frame + tail;
         if width == 0 || width > max {
             return None;
         }
         // Bound ragged-row expansion before filling in missing cells.
         *budget = budget.checked_sub(width.checked_mul(height)?)?;
         let mut out = Vec::new();
+        let middle = (height - 1) / 2;
         for (n, cells) in rows.into_iter().enumerate() {
             let mut line = Vec::new();
             let ends = self.frame.ends(n, height);
-            if let Some((left, _)) = ends {
+            if self.frame == Frame::Cases {
+                let brace = match (n, height) {
+                    (_, 1) => '{',
+                    (0, _) => '╭',
+                    (n, h) if n + 1 == h => '╰',
+                    (n, _) if n == middle => '┤',
+                    _ => '│',
+                };
+                line.push((brace, format.style));
+                pad(&mut line, 1);
+            } else if let Some((left, _)) = ends {
                 line.push((left, format.style));
                 pad(&mut line, 1);
             }
             let mut cells = cells.into_iter();
             for (i, &wide) in widths.iter().enumerate() {
                 if i > 0 {
-                    pad(&mut line, 2);
+                    pad(&mut line, gap);
                 }
                 if let Some((cell, used)) = cells.next() {
-                    pad(&mut line, wide - used);
-                    line.extend(cell);
+                    let right =
+                        self.frame != Frame::Cases && (self.frame != Frame::Align || i % 2 == 0);
+                    if right {
+                        pad(&mut line, wide - used);
+                        line.extend(cell);
+                    } else {
+                        line.extend(cell);
+                        pad(&mut line, wide - used);
+                    }
                 } else {
                     pad(&mut line, wide);
                 }
@@ -245,7 +303,7 @@ impl Matrix {
         Some(Drawn {
             rows: out,
             width,
-            middle: (height - 1) / 2,
+            middle,
         })
     }
 }
@@ -257,15 +315,15 @@ pub(super) fn display(expr: &[Atom], max: usize, source_bytes: usize) -> Option<
     let mut remaining = area;
     let mut row = Vec::new();
     let mut boxes = Vec::new();
-    Format::default().arrange(expr, true, |format, atom, gap, left, right| {
-        if let Node::Matrix(matrix) = &atom.node {
+    Format::default().arrange(expr, true, false, |format, atom, gap, left, right| {
+        if let Node::Grid(grid) = &atom.node {
             if gap && !ends_in_space(&row) {
                 pad(&mut row, 1);
             }
             if !row.is_empty() {
                 boxes.push(Drawn::line(std::mem::take(&mut row)));
             }
-            boxes.push(matrix.draw(format, &atom.scripts, max, &mut remaining)?);
+            boxes.push(grid.draw(format, &atom.scripts, max, &mut remaining)?);
         } else {
             let piece = format.atom(atom, left, right)?;
             if gap && !ends_in_space(&row) && !piece.first().is_some_and(|&(c, _)| c == ' ') {

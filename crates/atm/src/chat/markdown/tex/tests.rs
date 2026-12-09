@@ -273,6 +273,14 @@ fn a_matrix_has_a_one_row_form_in_nested_or_inline_maths() {
             "det(a b; c d) = ad - bc",
         ),
         (r"\begin{matrix}a&b\\c&d\end{matrix}", "a b; c d"),
+        (
+            r"A=\begin{matrix}a&b\\c&d\end{matrix}+B",
+            "A = (a b; c d) + B",
+        ),
+        (
+            r"\begin{bmatrix}a,b & c \\ d & e;f\end{bmatrix}",
+            "[(a, b), c; d, (e; f)]",
+        ),
         (r"\begin{bmatrix}a&&c\\d&e\end{bmatrix}", "[a, , c; d, e]"),
         (r"\sqrt{\begin{bmatrix}a\\b\end{bmatrix}}", "√[a; b]"),
         (r"x^{\begin{bmatrix}1\\2\end{bmatrix}}", "x^([1; 2])"),
@@ -292,6 +300,37 @@ fn quadratic_padding_uses_the_one_row_form() {
     assert!(draw_display(&wide, 512).is_some());
     let joined = tall + &wide;
     assert_eq!(draw_display(&joined, 512).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn an_alignment_cell_uses_the_operand_to_its_left() {
+    matrix_draws(&[
+        (
+            r"\begin{align} a&+ b &c&=d\\ z&- 1 & xyz&=2 \end{align}",
+            &["a + b   c = d", "z - 1 xyz = 2"],
+        ),
+        (
+            r"\begin{equation*}\begin{aligned} x &= 1 \\ &= 2 \end{aligned}\end{equation*}",
+            &["x = 1", "  = 2"],
+        ),
+    ]);
+}
+
+#[test]
+fn only_a_whole_outer_equation_can_be_unwrapped() {
+    matrix_draws(&[(
+        r"\begin{equation} f(x) = x^2 \end{equation}",
+        &["f(x) = x²"],
+    )]);
+    for source in [
+        r"x^2 + \begin{equation} y \end{equation}",
+        r"\begin{equation}x\end{equation*}",
+        r"\begin{equation*}x\end{equation*}^2",
+        r"\begin{gather} x \\ y \end{gather}",
+    ] {
+        assert!(draw_display(source, 80).is_none(), "{source}");
+    }
+    assert!(draw(r"\begin{equation}x\end{equation}").is_none());
 }
 
 fn matrix_draws(cases: &[(&str, &[&str])]) {

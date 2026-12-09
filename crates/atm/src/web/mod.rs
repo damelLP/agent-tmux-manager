@@ -33,7 +33,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
 const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
@@ -177,7 +177,17 @@ impl App {
             return Err(Fault(405, "method not allowed".into()));
         }
         if let Some((mime, bytes)) = asset {
-            return Ok(Reply::Body(response(200, mime, bytes.to_vec())?));
+            let cache = if path.starts_with(assets::KATEX) {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
+            return Ok(Reply::Body(response_with_cache(
+                200,
+                mime,
+                bytes.to_vec(),
+                cache,
+            )?));
         }
         let cookie = header(request, "Cookie")?.map(str::to_owned);
         if path == "/api/session" {
@@ -388,10 +398,14 @@ fn http_header(key: &str, value: &str) -> Result<Header, Fault> {
 }
 
 fn response(status: u16, mime: &str, body: Vec<u8>) -> Result<Body, Fault> {
+    response_with_cache(status, mime, body, "no-store")
+}
+
+fn response_with_cache(status: u16, mime: &str, body: Vec<u8>, cache: &str) -> Result<Body, Fault> {
     Ok(Response::from_data(body)
         .with_status_code(StatusCode(status))
         .with_header(http_header("Content-Type", mime)?)
-        .with_header(http_header("Cache-Control", "no-store")?)
+        .with_header(http_header("Cache-Control", cache)?)
         .with_header(http_header("Referrer-Policy", "no-referrer")?)
         .with_header(http_header("X-Content-Type-Options", "nosniff")?)
         .with_header(http_header("Content-Security-Policy", CSP)?))

@@ -138,6 +138,56 @@ fn http_refuses_foreign_host_origin_and_missing_or_different_login() {
 }
 
 #[test]
+fn only_versioned_katex_assets_are_cacheable() {
+    let h = Http::new();
+    for (file, mime, magic) in [
+        (
+            "katex.min.js",
+            "text/javascript; charset=utf-8",
+            b"".as_slice(),
+        ),
+        ("katex.min.css", "text/css; charset=utf-8", b"@font-face"),
+        ("fonts/KaTeX_Main-Regular.woff2", "font/woff2", b"wOF2"),
+    ] {
+        let path = format!("/katex-0.19.1/{file}");
+        let mut stream = h.send("GET", &path, HOST, LOGIN, "");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        let end = reply.windows(4).position(|a| a == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&reply[..end]).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(
+            headers.contains(&format!("Content-Type: {mime}")),
+            "{headers}"
+        );
+        assert!(headers.contains("Cache-Control: public, max-age=31536000, immutable"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(headers.contains("font-src 'self'"));
+        assert!(!headers.contains("'unsafe-inline'") && !headers.contains("no-store"));
+        assert!(!reply[end + 4..].is_empty() && reply[end + 4..].starts_with(magic));
+    }
+    for (method, path, login, status) in [
+        ("GET", "/", LOGIN, "200"),
+        ("GET", "/app.js", LOGIN, "200"),
+        ("GET", "/app.css", LOGIN, "200"),
+        ("GET", "/api/session", LOGIN, "200"),
+        ("GET", "/katex-0.19.1/fonts/not-a-font.woff2", LOGIN, "404"),
+        ("GET", "/katex/katex.min.js", LOGIN, "404"),
+        ("GET", "/katex-0.19.1/katex.min.js", "", "403"),
+        ("POST", "/katex-0.19.1/katex.min.js", POST, "405"),
+    ] {
+        let reply = h.raw(method, path, HOST, login, "");
+        let (headers, _) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status}")),
+            "{headers}"
+        );
+        assert!(headers.contains("Cache-Control: no-store") && !headers.contains("immutable"));
+        assert!(headers.contains("font-src 'self'") && !headers.contains("'unsafe-inline'"));
+    }
+}
+
+#[test]
 fn actions_require_post_with_same_origin_and_json() {
     let h = Http::new();
     let cookie = h.pair();

@@ -1249,6 +1249,31 @@ mod tests {
     }
 
     #[test]
+    fn alignment_separates_pairs_without_widening_the_gap_inside_a_pair() {
+        let source = r"\[\begin{aligned} a &= b & c &= d \\ e &= f \end{aligned}\]";
+        assert_eq!(plain_rows(source, 13), ["a = b   c = d", "e = f        "]);
+        assert_eq!(plain_rows(source, 12), wrap_body(source, 12));
+        let three = r"\[\begin{aligned} a &= b & c &= d & e &= f \end{aligned}\]";
+        assert_eq!(plain_rows(three, 80), ["a = b   c = d   e = f"]);
+    }
+
+    #[test]
+    fn a_formula_with_no_visible_drawing_stays_as_written() {
+        for same in [
+            r"\[\begin{aligned} & \\ & \end{aligned}\]",
+            r"\(\text{   }\)",
+        ] {
+            assert_eq!(plain_rows(same, 80), [same]);
+            assert_eq!(preview(same), same);
+        }
+        let empty_block = "\\[\n\\begin{aligned} & \\\\\n& \\end{aligned}\n\\]";
+        assert_eq!(
+            plain_rows(empty_block, 80),
+            empty_block.lines().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn alignments_and_cases_stay_as_written_inline_or_when_too_wide() {
         for source in [
             r"\begin{align} xyz &= abc \\ &= d \end{align}",

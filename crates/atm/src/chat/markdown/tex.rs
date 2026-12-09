@@ -31,6 +31,10 @@ impl Drawn {
         }
     }
 
+    fn visible(&self) -> bool {
+        self.rows.iter().any(row_has_ink)
+    }
+
     pub(super) fn into_line(mut self) -> Option<Row> {
         (self.rows.len() == 1 && self.middle == 0)
             .then(|| self.rows.pop())
@@ -50,6 +54,11 @@ fn append_scripts(row: &mut Row, sub: Row, sup: Row) {
 
 fn ends_in_space(row: &Row) -> bool {
     row.last().is_some_and(|&(c, _)| c == ' ')
+}
+
+fn row_has_ink(row: &Row) -> bool {
+    row.iter()
+        .any(|(c, _)| !c.is_whitespace() && width(c.encode_utf8(&mut [0; 4])) > 0)
 }
 
 fn columns(row: &Row) -> usize {
@@ -74,7 +83,7 @@ pub(super) fn draw_display(source: &str, max: usize) -> Option<Drawn> {
         _ => &parsed,
     };
     if expr.iter().any(Atom::has_grid) {
-        if let Some(drawn) = grid::display(expr, max, source.len()) {
+        if let Some(drawn) = grid::display(expr, max, source.len()).filter(Drawn::visible) {
             return Some(drawn);
         }
     }
@@ -89,7 +98,7 @@ fn parse(source: &str) -> Option<Vec<Atom>> {
 
 fn draw_line(expr: &[Atom]) -> Option<Drawn> {
     let row = Format::default().expr(expr)?;
-    (!row.is_empty()).then(|| Drawn::line(row))
+    row_has_ink(&row).then(|| Drawn::line(row))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -810,10 +819,7 @@ impl Format {
             Node::Group(expr, face) => {
                 if scripted {
                     let row = self.group(face).expr(expr)?;
-                    if row
-                        .iter()
-                        .all(|(c, _)| c.is_whitespace() || width(c.encode_utf8(&mut [0; 4])) == 0)
-                    {
+                    if !row_has_ink(&row) {
                         return None;
                     }
                     let atomic_base = matches!(expr.as_slice(), [a] if !a.scripted() && !matches!(&a.node, Node::Group(..) | Node::Root(..) | Node::Fraction(..)))

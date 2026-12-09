@@ -339,7 +339,7 @@ fn an_alignment_cell_uses_the_operand_to_its_left() {
     matrix_draws(&[
         (
             r"\begin{align} a&+ b &c&=d\\ z&- 1 & xyz&=2 \end{align}",
-            &["a + b   c = d", "z - 1 xyz = 2"],
+            &["a + b     c = d", "z - 1   xyz = 2"],
         ),
         (
             r"\begin{equation*}\begin{aligned} x &= 1 \\ &= 2 \end{aligned}\end{equation*}",

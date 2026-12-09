@@ -93,6 +93,15 @@ impl Frame {
         })
     }
 
+    fn gap_before(self, column: usize) -> usize {
+        match (self, column) {
+            (_, 0) => 0,
+            (Self::Align, c) if c.is_multiple_of(2) => 3,
+            (Self::Align, _) => 1,
+            _ => 2,
+        }
+    }
+
     fn ends(self, n: usize, height: usize) -> Option<(char, char)> {
         Some(match self {
             Self::Square => match (n, height) {
@@ -238,9 +247,13 @@ impl Grid {
         if frame < 4 && tail > 0 {
             return None;
         }
-        let gap = if self.frame == Frame::Align { 1 } else { 2 };
-        let width =
-            widths.iter().sum::<usize>() + gap * widths.len().saturating_sub(1) + frame + tail;
+        let width = widths
+            .iter()
+            .enumerate()
+            .map(|(i, w)| self.frame.gap_before(i) + w)
+            .sum::<usize>()
+            + frame
+            + tail;
         if width == 0 || width > max {
             return None;
         }
@@ -267,9 +280,7 @@ impl Grid {
             }
             let mut cells = cells.into_iter();
             for (i, &wide) in widths.iter().enumerate() {
-                if i > 0 {
-                    pad(&mut line, gap);
-                }
+                pad(&mut line, self.frame.gap_before(i));
                 if let Some((cell, used)) = cells.next() {
                     let right =
                         self.frame != Frame::Cases && (self.frame != Frame::Align || i % 2 == 0);

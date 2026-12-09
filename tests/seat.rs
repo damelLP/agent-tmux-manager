@@ -1224,6 +1224,64 @@ fn seat_update_refuses_forbidden_folder_grants_without_saving() {
 }
 
 #[test]
+fn manager_can_update_responsibilities_without_holding_a_retained_shared_mcp() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    for name in ["retained", "new-grant"] {
+        write_mcp(&sb.paths.shared_mcps(), name, r#"{"command":"test-mcp"}"#);
+    }
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "manage": true, "dir": sb.dir.path()}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "worker", "lead": "mgr", "mcps": ["retained"]}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+
+    let updated = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({
+            "name": "worker", "responsibilities": "Summarize the review."
+        }),
+    )
+    .unwrap();
+    assert_eq!(updated["responsibilities"], "Summarize the review.");
+    assert_eq!(updated["mcps"][0]["name"], "retained");
+
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({
+            "name": "worker", "mcps": ["retained", "new-grant"]
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(
+        err.message,
+        "privilege escalation refused: MCP 'new-grant' is not granted to caller"
+    );
+    assert_eq!(
+        agent_call(&sb, "mgr", "seat.show", json!({"name": "worker"})).unwrap(),
+        updated
+    );
+    assert_eq!(
+        agent_call(&sb, "mgr", "seat.rm", json!({"name": "worker"}))
+            .unwrap_err()
+            .code,
+        code::REFUSED
+    );
+}
+
+#[test]
 fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refused_escalation() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);

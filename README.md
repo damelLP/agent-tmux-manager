@@ -197,6 +197,7 @@ header. Use Serve on your tailnet, not Tailscale Funnel. **Serve only `atm web` 
 browser sends the pairing cookie to the same name even on another port or path. Neither `localhost` nor a
 loopback IP address can be the pairing origin; use the configured HTTPS address in the browser.
 
+`atm web`, `atm web pair`, and `atm web unpair` require a running `atmd` to verify that the caller is not an agent.
 Run `atm web pair` in your own terminal on the machine and enter its eight-digit code on the page. The code is
 single-use, lasts five minutes, and is cancelled after five wrong tries. Pair each browser or installed app
 separately. A pairing expires after 90 days; open the page and pair again. Run `atm web unpair` to forget every

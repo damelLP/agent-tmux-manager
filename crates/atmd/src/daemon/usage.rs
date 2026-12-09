@@ -7,7 +7,7 @@ mod probe;
 
 use super::{harness_kind, seat, Caller, Daemon};
 use crate::seats::SeatStore;
-use atm_core::{harness::Harness, seat::SeatConfig};
+use atm_core::{harness::Harness, paths::Paths, seat::SeatConfig};
 use atm_protocol::{UsageRow, WireError};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -82,7 +82,7 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
         let jobs: Vec<_> = providers
             .into_iter()
             .flat_map(|(harness, provider, read)| {
-                logins(harness, &seats, home, &config.paths.root)
+                logins(harness, &seats, home, &config.paths)
                     .into_iter()
                     .map(move |login| (provider, read, login))
             })
@@ -115,7 +115,7 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
     Ok(reports)
 }
 
-fn logins(harness: Harness, seats: &[SeatConfig], home: &Path, root: &Path) -> BTreeSet<PathBuf> {
+fn logins(harness: Harness, seats: &[SeatConfig], home: &Path, paths: &Paths) -> BTreeSet<PathBuf> {
     if harness == Harness::Agy {
         // `agy usage` can only read the default login under atmd's HOME.
         return BTreeSet::from([home.join(".gemini/antigravity-cli")]);
@@ -134,7 +134,7 @@ fn logins(harness: Harness, seats: &[SeatConfig], home: &Path, root: &Path) -> B
             .flatten()
             .chain(&cfg.sandbox.auth_dir)
         {
-            if let Ok(login) = atm_sandbox::check_login_dir(path, home, root) {
+            if let Ok(login) = atm_sandbox::check_login_dir(path, home, paths) {
                 logins.insert(login);
             }
         }

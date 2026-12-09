@@ -41,7 +41,7 @@ pub const BOX_IMAGES: &str = "/var/tmp/atm-images";
 pub(crate) struct BoxSpec<'a> {
     bwrap_program: &'a Path,
     host_home: &'a Path,
-    state_root: &'a Path,
+    paths: &'a Paths,
     dir: &'a Path,
     config: &'a SandboxConfig,
     run: Run<'a>,
@@ -58,7 +58,7 @@ impl<'a> From<&'a SandboxSpec> for BoxSpec<'a> {
         Self {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
-            state_root: &spec.state_root,
+            paths: &spec.paths,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Agent(spec),
@@ -71,7 +71,7 @@ impl<'a> From<&'a CheckSpec> for BoxSpec<'a> {
         Self {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
-            state_root: &spec.state_root,
+            paths: &spec.paths,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Check(spec),
@@ -127,7 +127,7 @@ pub(crate) struct Checked {
 /// [`crate::check_subgrant`] refuses leaves no placeholder in any host folder.
 pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
     let home = spec.host_home;
-    let state = spec.state_root;
+    let state = spec.paths.root.as_path();
 
     // Both boxes get only the validated seat configuration. Harness-generated variables and
     // reserved atm variables are added separately to agent boxes below.
@@ -194,7 +194,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             why: "not an existing file".into(),
         });
     }
-    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state));
+    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
         .transpose()?
@@ -220,12 +220,12 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         }
     }
     let bin_mounts = files.into_mounts();
-    let logins = crate::login_list(spec.config, home, state)?;
+    let logins = crate::login_list(spec.config, home, spec.paths)?;
     let auth_override = spec
         .config
         .auth_dir
         .as_deref()
-        .map(|raw| check_login_dir(raw, home, state))
+        .map(|raw| check_login_dir(raw, home, spec.paths))
         .transpose()?;
     let mut hidden_logins = logins.clone().unwrap_or_default();
     let custom_auth_dir = match spec.run {
@@ -428,7 +428,7 @@ fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, Sandb
 }
 
 fn check_mounts(spec: &BoxSpec<'_>, check: &CheckSpec) -> Result<CheckMounts, SandboxError> {
-    let paths = Paths::at(spec.state_root);
+    let paths = spec.paths;
     let state = spec.check_diagnostic(canonical_state(spec), |_| {
         "the daemon's state folder is inaccessible"
     })?;
@@ -448,8 +448,8 @@ fn check_mounts(spec: &BoxSpec<'_>, check: &CheckSpec) -> Result<CheckMounts, Sa
 }
 
 fn canonical_state(spec: &BoxSpec<'_>) -> Result<PathBuf, SandboxError> {
-    fs::canonicalize(spec.state_root).map_err(|err| SandboxError::MissingDir {
-        path: spec.state_root.to_path_buf(),
+    fs::canonicalize(&spec.paths.root).map_err(|err| SandboxError::MissingDir {
+        path: spec.paths.root.clone(),
         why: err.to_string(),
     })
 }
@@ -493,7 +493,7 @@ fn check_seat_path(
     let state = canonical_state(spec)?;
     let in_state = |p: &'_ Path| -> Option<PathBuf> {
         let rel = p
-            .strip_prefix(spec.state_root)
+            .strip_prefix(&spec.paths.root)
             .or_else(|_| p.strip_prefix(&state))
             .ok()?;
         rel.components()
@@ -536,7 +536,7 @@ pub(crate) fn prepare(
     checked: Checked,
 ) -> Result<PreparedSandbox, SandboxError> {
     let home = spec.host_home;
-    let state = spec.state_root;
+    let state = &spec.paths.root;
     let agent = match spec.run {
         Run::Agent(agent) => Some(agent),
         Run::Check(_) => None,
@@ -609,7 +609,7 @@ pub(crate) fn prepare(
                     .auth_dir
                     .as_deref()
                     .or_else(|| spec.config.logins.as_ref()?.first().map(PathBuf::as_path)),
-                agent_state.as_deref().unwrap_or(state),
+                spec.paths,
                 &dir,
                 agent
                     .seat
@@ -1103,16 +1103,18 @@ fn tool_trees(home: &Path) -> Vec<PathBuf> {
 struct FileMounts<'a> {
     home: &'a Path,
     state: &'a Path,
+    paths: &'a Paths,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,
     files: Vec<Mount>,
 }
 
 impl<'a> FileMounts<'a> {
-    fn new(home: &'a Path, state: &'a Path) -> Self {
+    fn new(home: &'a Path, state: &'a Path, paths: &'a Paths) -> Self {
         FileMounts {
             home,
             state,
+            paths,
             trees: tool_trees(home),
             links: Vec::new(),
             files: Vec::new(),
@@ -1149,7 +1151,7 @@ impl<'a> FileMounts<'a> {
         };
         if self.missing(&file) {
             if binary {
-                check_package_dir(&file, self.home, self.state)?;
+                check_package_dir(&file, self.home, self.paths)?;
             }
             // A package below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));

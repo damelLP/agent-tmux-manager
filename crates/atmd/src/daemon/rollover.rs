@@ -183,7 +183,7 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
     }
     if source.grants.custom_auth_dir.is_some() || source.grants.logins.is_some() {
         let canonical =
-            atm_sandbox::check_login_dir(target, &d.config().host_home, &d.config().paths.root)
+            atm_sandbox::check_login_dir(target, &d.config().host_home, &d.config().paths)
                 .map_err(super::sandbox_error)?;
         if canonical != target {
             return Err(super::refused("login folder changed since start"));

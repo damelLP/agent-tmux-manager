@@ -63,7 +63,7 @@ impl Host {
         SandboxSpec {
             bwrap_program: "/usr/bin/bwrap".into(),
             host_home: self.home.clone(),
-            state_root: self.state.clone(),
+            paths: Paths::at(&self.state),
             state_run: self.state.join("run"),
             scratch_dir: self.state.join("agents/a/scratch"),
             image_inbox: None,
@@ -101,8 +101,8 @@ fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
         ),
         (host.home.join(".claude"), "overlaps a harness mount"),
     ] {
-        spec.state_root = root.clone();
-        spec.state_run = root.join("run");
+        spec.paths = Paths::at(&root);
+        spec.state_run = spec.paths.run();
         if root.starts_with(&host.root) {
             fs::create_dir_all(&spec.state_run).unwrap();
         }
@@ -112,7 +112,7 @@ fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
         );
         assert!(!spec.scratch_dir.exists());
     }
-    spec.state_root = host.state.clone();
+    spec.paths = Paths::at(&host.state);
     spec.state_run = host.state.join("run");
     fs::remove_dir(&spec.state_run).unwrap();
     symlink(&host.state, &spec.state_run).unwrap();
@@ -122,8 +122,8 @@ fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
     );
     assert!(!spec.scratch_dir.exists());
 
-    spec.state_root = host.state.join("long".repeat(25));
-    spec.state_run = spec.state_root.join("run");
+    spec.paths = Paths::at(host.state.join("long".repeat(25)));
+    spec.state_run = spec.paths.run();
     fs::create_dir_all(&spec.state_run).unwrap();
     assert_eq!(
         prepare(&spec).err().unwrap().to_string(),
@@ -512,7 +512,7 @@ EOF
     let mut spec = CheckSpec {
         bwrap_program: "/usr/bin/bwrap".into(),
         host_home: host.home.clone(),
-        state_root: configured_state,
+        paths: Paths::at(configured_state),
         dir: project,
         seat: name,
         known_logins: vec![other_seat_login.clone()],
@@ -611,7 +611,7 @@ EOF
         done; exit 25",
         SandboxConfig::default(),
     );
-    agent.state_root = state.clone();
+    agent.paths = Paths::at(&state);
     agent.state_run = paths.run();
     agent.scratch_dir = state.join("agents/ordinary/scratch");
     let agent = prepare(&agent).unwrap();

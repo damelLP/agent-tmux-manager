@@ -1,8 +1,8 @@
 //! Per-harness `auth_dir` setup, `.claude.json` seed and read-only hook/settings locks (Task s3).
 
-use crate::paths::{check_login_dir, overlaps};
+use crate::paths::{check_config_dir, check_login_dir, overlaps};
 use crate::{HarnessKind, SandboxError};
-use atm_core::paths::expand_tilde;
+use atm_core::paths::{expand_tilde, Paths};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
@@ -48,22 +48,27 @@ pub(crate) fn prepare_harness(
     kind: HarnessKind,
     host_home: &Path,
     auth_override: Option<&Path>,
-    state_root: &Path,
+    paths: &Paths,
     dir: &Path,
     mask_personal: bool,
 ) -> Result<HarnessMounts, SandboxError> {
     let custom_auth_dir = auth_override
-        .map(|raw| check_login_dir(raw, host_home, state_root))
+        .map(|raw| check_login_dir(raw, host_home, paths))
         .transpose()?;
     let auth_dir = match &custom_auth_dir {
         Some(dir) => dir.clone(),
-        None => default_auth_dir(kind, host_home)?,
+        None => {
+            // Defaults bypass check_login_dir. Verify before creating login placeholders or mounting.
+            let dir = default_auth_dir(kind, host_home)?;
+            if overlaps(&dir, &paths.root)
+                || fs::canonicalize(&paths.root).is_ok_and(|state| overlaps(&dir, &state))
+            {
+                return Err(SandboxError::AgentState("overlaps a harness mount"));
+            }
+            check_config_dir(&dir, paths)?;
+            dir
+        }
     };
-    // The default login does not pass through check_login_dir. Refuse a conflicting
-    // directory before creating placeholders in it or binding it over the state mask.
-    if overlaps(&auth_dir, state_root) {
-        return Err(SandboxError::AgentState("overlaps a harness mount"));
-    }
     let mut m = HarnessMounts {
         active_login: auth_dir.clone(),
         custom_auth_dir,
@@ -792,6 +797,36 @@ mod tests {
             state,
             work,
         }
+    }
+
+    // Ordinary harness fixtures keep their settings in the state folder.
+    fn prepare_harness(
+        kind: HarnessKind,
+        home: &Path,
+        auth_override: Option<&Path>,
+        state: &Path,
+        dir: &Path,
+        mask_personal: bool,
+    ) -> Result<HarnessMounts, SandboxError> {
+        super::prepare_harness(
+            kind,
+            home,
+            auth_override,
+            &Paths::at(state),
+            dir,
+            mask_personal,
+        )
+    }
+
+    #[test]
+    fn default_login_may_not_contain_atm_config() {
+        let e = env();
+        let login = e.home.join(".claude");
+        fs::create_dir(&login).unwrap();
+        let paths = Paths::resolve(None, Some(e.home.clone().into()), Some(login.into()));
+        let err = super::prepare_harness(HarnessKind::Claude, &e.home, None, &paths, &e.work, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("atm config folder"), "{err}");
     }
 
     fn write(path: &Path, text: &str) {

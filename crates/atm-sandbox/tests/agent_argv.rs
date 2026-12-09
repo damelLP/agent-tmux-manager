@@ -7,6 +7,7 @@
     clippy::unwrap_used
 )]
 
+use atm_core::paths::Paths;
 use atm_sandbox::{prepare, HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
 use std::fs;
 use std::path::Path;
@@ -43,7 +44,7 @@ fn an_offline_seat_with_grants_and_logins_masks_state_in_bwrap_argv() {
     let prepared = prepare(&SandboxSpec {
         bwrap_program: "/usr/bin/bwrap".into(),
         host_home: home,
-        state_root: state.clone(),
+        paths: Paths::at(&state),
         state_run: state.join("run"),
         scratch_dir: state.join("agents/reviewer/scratch"),
         image_inbox: None,

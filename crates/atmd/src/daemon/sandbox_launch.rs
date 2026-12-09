@@ -65,7 +65,7 @@ pub(super) fn prepare(
     let spec = SandboxSpec {
         bwrap_program: c.bwrap_exe.clone(),
         host_home: c.host_home.clone(),
-        state_root: c.paths.root.clone(),
+        paths: c.paths.clone(),
         state_run: c.paths.run(),
         scratch_dir: c.paths.scratch(command.id),
         image_inbox: Some(c.paths.image_inbox(command.id)),

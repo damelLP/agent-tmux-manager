@@ -1,7 +1,7 @@
 //! `~/` expansion, canonicalization, forbidden-root checks and symlink target chains (Task s2).
 
 use crate::SandboxError;
-use atm_core::paths::expand_tilde;
+use atm_core::paths::{expand_tilde, Paths};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Host folders a login folder may never be, sit inside, or contain.
-const SENSITIVE: [&str; 9] = [
+const SENSITIVE: [&str; 16] = [
     ".ssh",
     ".gnupg",
     ".aws",
@@ -19,6 +19,13 @@ const SENSITIVE: [&str; 9] = [
     ".rustup",
     ".nvm",
     ".local/state",
+    ".docker",
+    ".password-store",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".thunderbird",
+    ".config/chromium",
+    ".config/google-chrome",
 ];
 
 /// What a checked folder will be mounted as.
@@ -46,39 +53,75 @@ pub fn check_grant_dir(
     host_home: &Path,
     state_root: &Path,
 ) -> Result<PathBuf, SandboxError> {
-    check_dir(raw, host_home, state_root, Mountable::Grant)
+    let dir = existing_dir(&expand_tilde(raw, host_home))?;
+    match forbidden_root(&dir, host_home, state_root, Mountable::Grant) {
+        Some(why) => Err(forbidden(&dir, why)),
+        None => Ok(dir),
+    }
 }
 
 /// Expands `~`, canonicalizes an existing directory and refuses it as a login folder (`auth_dir`): it must be absolute
-/// (or start with `~/`) and may not be, hold or sit under the home folder root, `<state>` or a sensitive dot-folder,
-/// or lie in a shared temp folder (no test exception).
+/// (or start with `~/`) and may not be, hold or sit under the home folder root, atm state, atm config or a sensitive
+/// dot-folder, or lie in a shared temp folder (no test exception).
 pub fn check_login_dir(
     raw: &Path,
     host_home: &Path,
-    state_root: &Path,
-) -> Result<PathBuf, SandboxError> {
-    if !expand_tilde(raw, host_home).is_absolute() {
-        return Err(forbidden(raw, "auth_dir must be absolute or start with ~/"));
-    }
-    check_dir(raw, host_home, state_root, Mountable::Login)
-}
-
-fn check_dir(
-    raw: &Path,
-    host_home: &Path,
-    state_root: &Path,
-    usage: Mountable,
+    paths: &Paths,
 ) -> Result<PathBuf, SandboxError> {
     let expanded = expand_tilde(raw, host_home);
-    let canonical = fs::canonicalize(&expanded).map_err(|e| missing_dir(&expanded, e))?;
+    if !expanded.is_absolute() {
+        return Err(forbidden(raw, "auth_dir must be absolute or start with ~/"));
+    }
+    let dir = existing_dir(&expanded)?;
+    check_config_dir(&dir, paths)?;
+    match forbidden_root(&dir, host_home, &paths.root, Mountable::Login) {
+        Some(why) => Err(forbidden(&dir, why)),
+        None => Ok(dir),
+    }
+}
+
+fn existing_dir(path: &Path) -> Result<PathBuf, SandboxError> {
+    let canonical = fs::canonicalize(path).map_err(|e| missing_dir(path, e))?;
     let meta = fs::metadata(&canonical).map_err(|e| missing_dir(&canonical, e))?;
     if !meta.is_dir() {
         return Err(missing_dir(&canonical, "not a directory"));
     }
-    match forbidden_root(&canonical, host_home, state_root, usage) {
-        Some(why) => Err(forbidden(&canonical, why)),
-        None => Ok(canonical),
+    Ok(canonical)
+}
+
+/// Protect the preferred settings folder even before it exists, and the current settings if they live elsewhere.
+pub(crate) fn check_config_dir(canonical: &Path, paths: &Paths) -> Result<(), SandboxError> {
+    for config in [paths.preferred_config(), paths.config()] {
+        let folder_overlaps = config.parent().is_some_and(|folder| {
+            folder.is_absolute() && overlaps(canonical, folder)
+                || canonical_prefix(folder).is_some_and(|resolved| overlaps(canonical, &resolved))
+        });
+        let target_overlaps = fs::canonicalize(config).is_ok_and(|target| {
+            target
+                .parent()
+                .is_some_and(|folder| overlaps(canonical, folder))
+        });
+        if folder_overlaps || target_overlaps {
+            return Err(forbidden(
+                canonical,
+                "the atm config folder, or a folder in or holding it, cannot be mounted",
+            ));
+        }
     }
+    Ok(())
+}
+
+/// Resolve symlinks in the existing part of a path whose final directory might not yet exist.
+fn canonical_prefix(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|prefix| {
+        let tail = path.strip_prefix(prefix).ok()?;
+        let base = if prefix.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            prefix
+        };
+        fs::canonicalize(base).ok().map(|p| p.join(tail))
+    })
 }
 
 /// Why `canonical` may not be mounted as `usage`, if it may not.
@@ -146,7 +189,7 @@ fn forbidden_root(
             let sensitive = SENSITIVE.iter().find(|name| {
                 [host_home, &canonical_home].iter().any(|home| {
                     let s = home.join(name);
-                    s.starts_with(canonical) || canonical.starts_with(&s)
+                    overlaps(canonical, &s)
                 })
             })?;
             Some(format!("sensitive folder ~/{sensitive}"))
@@ -248,15 +291,15 @@ pub(crate) fn package_dir(target: &Path) -> PathBuf {
 }
 
 /// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
-/// a folder that is or holds home, that is, holds or sits in `<state>`, or that is, holds or sits in a sensitive
-/// dot-folder (`~/.cargo` holds cargo's credentials and everything else the owner installed; `atm` itself is mounted
-/// there as one file, never by its folder).
+/// a folder that is or holds home, that is, holds or sits in atm state, atm config or a sensitive dot-folder
+/// (`~/.cargo` holds cargo's credentials; `atm` itself is mounted there as one file, never by its folder).
 pub(crate) fn check_package_dir(
     canonical: &Path,
     host_home: &Path,
-    state_root: &Path,
+    paths: &Paths,
 ) -> Result<(), SandboxError> {
-    match forbidden_root(canonical, host_home, state_root, Mountable::Package) {
+    check_config_dir(canonical, paths)?;
+    match forbidden_root(canonical, host_home, &paths.root, Mountable::Package) {
         Some(why) => Err(forbidden(
             canonical,
             format!("binary package folder: {why}"),
@@ -351,13 +394,13 @@ mod tests {
         // Login validation disallows shared temp folders; use a private fixture in the checkout.
         let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = temp.path().join("home");
-        let paths = atm_core::paths::Paths::resolve(None, Some(home.clone().into()), None);
+        let paths = Paths::resolve(None, Some(home.clone().into()), None);
         let config = paths.preferred_config();
         let dir = config.parent().unwrap();
         let child = dir.join("child");
         fs::create_dir_all(&child).unwrap();
         for login in [dir, dir.parent().unwrap(), &child] {
-            let err = check_login_dir(login, &home, &paths.root).unwrap_err();
+            let err = check_login_dir(login, &home, &paths).unwrap_err();
             assert!(err.to_string().contains("atm config folder"), "{err}");
         }
     }
@@ -366,7 +409,7 @@ mod tests {
     fn login_refuses_additional_credential_stores() {
         let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let home = temp.path().join("home");
-        let state = temp.path().join("state");
+        let paths = Paths::at(temp.path().join("state"));
         for name in [
             ".docker",
             ".password-store",
@@ -378,12 +421,42 @@ mod tests {
         ] {
             let login = home.join(name);
             fs::create_dir_all(&login).unwrap();
-            let err = check_login_dir(&login, &home, &state).unwrap_err();
+            let err = check_login_dir(&login, &home, &paths).unwrap_err();
             assert!(
                 err.to_string()
                     .contains(&format!("sensitive folder ~/{name}")),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn login_and_package_refuse_resolved_config_locations() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("xdg");
+        fs::create_dir(&xdg).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&xdg, &alias).unwrap();
+        let paths = Paths::resolve(None, Some(home.clone().into()), Some(alias.into()));
+        // The configured directory below XDG does not have to exist to protect its parent.
+        let err = check_login_dir(&xdg, &home, &paths).unwrap_err();
+        assert!(err.to_string().contains("atm config folder"), "{err}");
+
+        let moved = temp.path().join("settings/atm");
+        fs::create_dir_all(moved.join("child")).unwrap();
+        let target = moved.join("config.toml");
+        fs::write(&target, "").unwrap();
+        let config = paths.preferred_config();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        symlink(target, config).unwrap();
+        for dir in [moved.parent().unwrap(), &moved, &moved.join("child")] {
+            for err in [
+                check_login_dir(dir, &home, &paths).unwrap_err(),
+                check_package_dir(dir, &home, &paths).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("atm config folder"), "{err}");
+            }
         }
     }
 
@@ -493,6 +566,7 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let state = home.join(".local/state/atm-core");
+        let paths = Paths::at(&state);
         let ok = [
             home.join(".local/share/pi-versions/1.6.1"),
             home.join("git/new-atm/target/debug"),
@@ -500,7 +574,7 @@ mod tests {
         ];
         for dir in &ok {
             assert!(
-                check_package_dir(dir, &home, &state).is_ok(),
+                check_package_dir(dir, &home, &paths).is_ok(),
                 "{}",
                 dir.display()
             );
@@ -518,7 +592,7 @@ mod tests {
         for dir in &refused {
             assert!(
                 matches!(
-                    check_package_dir(dir, &home, &state),
+                    check_package_dir(dir, &home, &paths),
                     Err(SandboxError::ForbiddenPath { .. })
                 ),
                 "{}",

@@ -13,6 +13,7 @@ use atm_core::harness::Harness;
 use atm_core::id::AgentId;
 use atm_core::id::SeatName;
 use atm_core::limits::{GRACE, REPORT_WAIT, SETTLE};
+use atm_core::paths::Paths;
 use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
@@ -371,13 +372,13 @@ fn select_box_logins(
         seat::check_seat_escalation(d, manager, &asked, &seat.mcps)?;
     }
     let home = &d.config().host_home;
-    let root = &d.config().paths.root;
+    let paths = &d.config().paths;
     let kind = harness_kind(harness);
     let list = match replacement {
         Some((old, _)) => old.grants.logins.clone(),
         None => {
-            inherit_login(manager, kind, &mut p.sandbox, home, root)?;
-            atm_sandbox::login_list(&p.sandbox, home, root).map_err(sandbox_error)?
+            inherit_login(manager, kind, &mut p.sandbox, home, paths)?;
+            atm_sandbox::login_list(&p.sandbox, home, paths).map_err(sandbox_error)?
         }
     };
     if let Some(manager) = manager {
@@ -385,7 +386,7 @@ fn select_box_logins(
             .sandbox
             .auth_dir
             .as_deref()
-            .map(|path| atm_sandbox::check_login_dir(path, home, root))
+            .map(|path| atm_sandbox::check_login_dir(path, home, paths))
             .transpose()
             .map_err(sandbox_error)?;
         atm_sandbox::check_login_grants(
@@ -416,7 +417,7 @@ fn select_box_logins(
     } else if !(manager.is_none() && p.auth_explicit && mount.auth_dir.is_some()) {
         let actual = match &mount.auth_dir {
             Some(path) => {
-                Some(atm_sandbox::check_login_dir(path, home, root).map_err(sandbox_error)?)
+                Some(atm_sandbox::check_login_dir(path, home, paths).map_err(sandbox_error)?)
             }
             // A missing default cannot match an existing canonical login. Let ordinary
             // runtime/box validation report it in its usual order.
@@ -786,7 +787,7 @@ pub(super) fn inherit_login(
     kind: atm_sandbox::HarnessKind,
     cfg: &mut SandboxConfig,
     home: &Path,
-    root: &Path,
+    paths: &Paths,
 ) -> Result<(), WireError> {
     if let Some(parent) = manager
         .filter(|p| p.grants.harness == Some(kind))
@@ -795,7 +796,7 @@ pub(super) fn inherit_login(
         if cfg.logins.is_none() {
             cfg.logins = Some(match cfg.auth_dir.take() {
                 Some(p) => {
-                    vec![atm_sandbox::check_login_dir(&p, home, root).map_err(sandbox_error)?]
+                    vec![atm_sandbox::check_login_dir(&p, home, paths).map_err(sandbox_error)?]
                 }
                 None => parent.clone(),
             });

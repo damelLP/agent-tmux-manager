@@ -109,7 +109,7 @@ pub(crate) fn check_seat_escalation(
     let spec = SandboxSpec {
         bwrap_program: d.config().bwrap_exe.clone(),
         host_home: d.config().host_home.clone(),
-        state_root: d.config().paths.root.clone(),
+        paths: d.config().paths.clone(),
         state_run: d.config().paths.run(),
         scratch_dir: PathBuf::new(),
         image_inbox: None,
@@ -143,14 +143,9 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             harness_kind(harness),
             &mut params.sandbox,
             &d.config().host_home,
-            &d.config().paths.root,
+            &d.config().paths,
         )?;
-        params.sandbox.logins = atm_sandbox::login_list(
-            &params.sandbox,
-            &d.config().host_home,
-            &d.config().paths.root,
-        )
-        .map_err(sandbox_error)?;
+        validate_logins(d, &mut params.sandbox)?;
     }
     refuse_personal(&params.sandbox)?;
     let _claim = claim_seat(d, &params.name)?;
@@ -217,6 +212,16 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
     Ok(for_caller(from, view))
 }
 
+fn validate_logins(d: &Daemon, sandbox: &mut SandboxConfig) -> Result<(), WireError> {
+    let c = d.config();
+    sandbox.logins =
+        atm_sandbox::login_list(sandbox, &c.host_home, &c.paths).map_err(sandbox_error)?;
+    if let Some(dir) = &sandbox.auth_dir {
+        atm_sandbox::check_login_dir(dir, &c.host_home, &c.paths).map_err(sandbox_error)?;
+    }
+    Ok(())
+}
+
 pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<SeatView, WireError> {
     let caller = editor(from, &params.name)?;
     super::start::validate_model_effort(
@@ -268,12 +273,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         return Err(super::refused("agents cannot change a seat's login list"));
     }
     if !d.unboxed() {
-        merged_cfg.sandbox.logins = atm_sandbox::login_list(
-            &merged_cfg.sandbox,
-            &d.config().host_home,
-            &d.config().paths.root,
-        )
-        .map_err(sandbox_error)?;
+        validate_logins(d, &mut merged_cfg.sandbox)?;
     }
     if let Some(caller) = caller {
         check_requested_mcps(caller, &merged_cfg.mcps)?;

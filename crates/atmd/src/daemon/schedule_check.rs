@@ -48,7 +48,7 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
     let prepared = prepare_check(&CheckSpec {
         bwrap_program: c.bwrap_exe.clone(),
         host_home: c.host_home.clone(),
-        state_root: c.paths.root.clone(),
+        paths: c.paths.clone(),
         seat: seat.clone(),
         dir,
         config: sandbox,

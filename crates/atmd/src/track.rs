@@ -1647,8 +1647,11 @@ mod tests {
     }
 
     #[test]
-    fn a_starter_already_answered_gets_no_second_reply() {
-        let mut b = Bench::new(vec![plain(1)]);
+    fn an_agents_starter_already_answered_gets_no_second_reply() {
+        let mut b = Bench::new(vec![Message {
+            from: Address::Agent("writer".into()),
+            ..plain(1)
+        }]);
         b.open("m1");
         b.world.answered.insert("m1".parse().unwrap());
         assert_eq!(b.answered("as I said"), NOTHING);

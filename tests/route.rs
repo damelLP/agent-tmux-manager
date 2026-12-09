@@ -586,6 +586,25 @@ fn a_persons_urgent_message_slips_in_without_waiting() {
 }
 
 #[test]
+fn a_person_gets_the_final_text_after_a_mid_turn_reply() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, progress) = desk.ask("a", "run $ATM send --reply-to $ID progress ; say final");
+    assert_eq!(progress.body, "progress");
+    assert!(!progress.final_text);
+
+    // The next ordinary turn can only answer after the first turn has finished routing its answer.
+    assert_eq!(desk.ask("a", "say next").1.body, "next");
+    let replies = desk.replies_to(&sent.id);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0], progress);
+    let final_reply = &replies[1];
+    assert_eq!((&final_reply.from, &final_reply.to), (&agent("a"), &me()));
+    assert_eq!(final_reply.body, "final");
+    assert!(final_reply.final_text && !final_reply.notice);
+}
+
+#[test]
 fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
     let desk = Desk::new(&[]);
     desk.start("a");

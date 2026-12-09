@@ -520,6 +520,33 @@ mod tests {
     }
 
     #[test]
+    fn final_text_after_an_explicit_reply_is_still_appended_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let original = store.append(draft()).unwrap();
+        let reply = Draft {
+            from: original.to,
+            to: original.from,
+            reply_to: Some(original.id),
+            blocker: false,
+            body: "progress".into(),
+            ..draft()
+        };
+        store.append(reply.clone()).unwrap();
+        let final_reply = Draft {
+            final_text: true,
+            body: "done".into(),
+            ..reply
+        };
+        assert!(store
+            .append_unless_answered(final_reply.clone())
+            .unwrap()
+            .is_some());
+        assert!(store.append_unless_answered(final_reply).unwrap().is_none());
+        assert_eq!(store.last_number(), 3);
+    }
+
+    #[test]
     fn store_files_are_private() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path());

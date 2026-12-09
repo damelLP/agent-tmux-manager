@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_say_occasion_ends_ok_and_owes_its_text_across_a_restart() {
+    fn a_say_occasion_stays_due_until_the_scheduler_checks_its_recipient() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("schedules.json");
         let mut b = diary(vec![Schedule {
@@ -487,20 +487,11 @@ mod tests {
         }]);
         assert!(!b.advance(MIN - 1, &utc));
         assert!(b.advance(MIN, &utc));
-        assert_eq!(occurrence(&b, "s1").status, Status::Done { late_ms: 0 });
         b.save(&path).unwrap();
         let mut b = Diary::load(&path).unwrap();
         assert!(!b.advance(MIN, &utc));
-        assert_eq!(
-            b.owed,
-            [Owed {
-                from: Address::Agent("assistant".into()),
-                to: Address::Person("ada".into()),
-                body: "Remind Ada to take out the rubbish".into(),
-                reply_to: None,
-                say: true,
-            }]
-        );
+        assert_eq!(occurrence(&b, "s1").status, Status::Due { number: 1 });
+        assert!(b.owed.is_empty());
     }
 
     #[test]

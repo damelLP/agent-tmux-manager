@@ -1128,6 +1128,81 @@ fn listed_person_schedules_require_the_reachable_assistant_and_an_at_sign() {
 }
 
 #[test]
+fn a_due_schedule_rechecks_a_listed_persons_reach_and_assistant() {
+    let mut d = Desk::new();
+    d.seat("helper");
+    d.seat("other");
+    d.start("helper");
+    for name in ["ada", "bea"] {
+        d.atm(&[
+            "person",
+            "add",
+            name,
+            "--reach",
+            "helper",
+            "--reach",
+            "other",
+            "--assistant",
+            "helper",
+        ]);
+    }
+    d.atm(&[
+        "schedule",
+        "add",
+        "helper",
+        "--for",
+        "@ada",
+        "--in",
+        "1h",
+        "--say",
+        "private text",
+    ]);
+    let add = r#""$ATM" schedule add --for @bea --in 1h --check 'echo found | tee unauthorized-check' 'say private answer' 2>&1"#;
+    d.atm(&["send", "--wait", "helper", &format!("run {add} ; say set")]);
+    assert!(d.ran(add).contains(" -> 0: s2"), "{}", d.ran(add));
+
+    d.atm(&["person", "add", "ada", "--reach", "other"]);
+    d.atm(&["person", "assistant", "bea", "other"]);
+    d.daemon = None;
+    d.rewrite(|diary| {
+        let schedules = diary["schedules"].as_array_mut().unwrap();
+        assert_eq!(schedules.len(), 2);
+        for schedule in schedules {
+            schedule["next"] = json!(now_ms());
+        }
+    });
+    d.restart();
+
+    let owner = person();
+    let check_ran = d.sb.dir.path().join("unauthorized-check");
+    until("both denials or an unauthorized firing", || {
+        (!d.told("helper", &owner).is_empty() && !d.told("helper", "helper").is_empty())
+            || check_ran.exists()
+            || d.stored().iter().any(|m| m.body == "private text")
+    });
+    assert!(
+        !d.stored().iter().any(|m| m.body == "private text"),
+        "the no-turn firing sent despite revoked reach"
+    );
+    assert!(!check_ran.exists(), "the check ran for a former assistant");
+    assert!(d.firings("s2").is_empty());
+    let owner_notices = d.told("helper", &owner);
+    assert_eq!(owner_notices.len(), 1, "{owner_notices:?}");
+    assert!(
+        owner_notices[0].contains("Skipped s1")
+            && owner_notices[0].contains("helper may not reach @ada"),
+        "{owner_notices:?}"
+    );
+    let seat_notices = d.told("helper", "helper");
+    assert_eq!(seat_notices.len(), 1, "{seat_notices:?}");
+    assert!(
+        seat_notices[0].contains("Skipped s2")
+            && seat_notices[0].contains("helper is not @bea's assistant"),
+        "{seat_notices:?}"
+    );
+}
+
+#[test]
 fn schedule_zone_defaults_to_the_listed_persons_zone_then_the_machine() {
     let d = Desk::with(&[("TZ", "UTC")]);
     d.seat("helper");

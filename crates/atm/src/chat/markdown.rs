@@ -1166,6 +1166,7 @@ mod tests {
     fn an_unknown_formula_stays_whole_in_rows_and_preview() {
         for same in [
             r"before \(\underbrace{a+b}_{n} + x^2\) after",
+            r"before \({}^2x\) after",
             r"before \(a_1 * b_2 \\ & < >\) after",
             r"$$\frac{1}{$$",
             "it costs $5 and $10",

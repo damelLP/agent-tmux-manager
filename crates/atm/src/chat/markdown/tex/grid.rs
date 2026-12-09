@@ -1,8 +1,8 @@
 //! Matrices, aligned equations and cases share a grid of one-row TeX cells.
 
 use super::{
-    atoms, closing, columns, ends_in_space, symbol, Atom, Drawn, Format, Lex, Node, Parser, Row,
-    Scripts,
+    append_scripts, atoms, closing, columns, ends_in_space, symbol, Atom, Drawn, Format, Lex, Node,
+    Parser, Row, Scripts,
 };
 use ratatui::style::Style;
 
@@ -288,16 +288,24 @@ impl Grid {
                 pad(&mut line, 1);
                 line.push((right, format.style));
             }
-            let mut padded = tail;
-            if n + 1 == height {
-                line.append(&mut sub);
-                padded -= sub_width;
+            if height == 1 {
+                append_scripts(
+                    &mut line,
+                    std::mem::take(&mut sub),
+                    std::mem::take(&mut sup),
+                );
+            } else {
+                let mut padded = tail;
+                if n + 1 == height {
+                    line.append(&mut sub);
+                    padded -= sub_width;
+                }
+                if n == 0 {
+                    line.append(&mut sup);
+                    padded -= sup_width;
+                }
+                pad(&mut line, padded);
             }
-            if n == 0 {
-                line.append(&mut sup);
-                padded -= sup_width;
-            }
-            pad(&mut line, padded);
             out.push(line);
         }
         Some(Drawn {

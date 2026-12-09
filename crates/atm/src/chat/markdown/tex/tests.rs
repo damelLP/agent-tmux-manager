@@ -111,6 +111,37 @@ fn scripts_are_sub_then_super_unicode_only_if_every_character_fits() {
 }
 
 #[test]
+fn a_plain_subscript_does_not_steal_a_unicode_superscript() {
+    draws(&[
+        (r"a_b^c", "aᶜ_b"),
+        (r"\sigma^2_b", "σ²_b"),
+        (r"a_b^Q", "a_b^Q"),
+        (r"a_1^c", "a₁ᶜ"),
+    ]);
+}
+
+#[test]
+fn a_script_needs_a_visible_base() {
+    for source in [r"{}^2x", r"{{}}_1+x^2", r"{\quad}^2", r"\text{ }^2"] {
+        assert!(draw(source).is_none(), "{source}");
+    }
+    draws(&[(r"(x)^2", "(x)²"), (r"{}x^2", "x²")]);
+}
+
+#[test]
+fn radicals_group_an_exposed_superscript_but_not_a_subscript() {
+    draws(&[
+        (r"\sqrt{x^2}", "√(x²)"),
+        (r"\sqrt{x_1}", "√x₁"),
+        (r"\sqrt{x}^2", "(√x)²"),
+        (r"\sqrt{(x^2)}", "√(x²)"),
+        (r"\sqrt{{x^2}}", "√(x²)"),
+        (r"\sqrt{\partial x^2}", "√(∂x²)"),
+        (r"\sqrt{x_{i^2}}", "√x_(i²)"),
+    ]);
+}
+
+#[test]
 fn roots_group_more_than_an_atom() {
     draws(&[
         (r"\sqrt{123}\sqrt[3]{x'}\sqrt[4]{(a+b)}", "√123∛x'∜(a+b)"),
@@ -241,6 +272,7 @@ fn ragged_matrices_pad_empty_cells_and_scripts_use_the_top_and_bottom() {
             &["    1  2", "v = 3  4", "    5  6"],
         ),
         (r"\begin{bmatrix}a\end{bmatrix}^{-1}", &["[ a ]⁻¹"]),
+        (r"\begin{bmatrix}a\end{bmatrix}_b^2", &["[ a ]²_b"]),
     ]);
 }
 

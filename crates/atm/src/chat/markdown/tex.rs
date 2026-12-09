@@ -38,6 +38,16 @@ impl Drawn {
     }
 }
 
+fn append_scripts(row: &mut Row, sub: Row, sup: Row) {
+    // A raised glyph after a plain subscript looks like that subscript's power: a_bᶜ.
+    // Two marked scripts still read as scripts of the base: a_b^Q.
+    if sub.first().is_some_and(|&(c, _)| c == '_') && sup.first().is_some_and(|&(c, _)| c != '^') {
+        row.extend(sup.into_iter().chain(sub));
+    } else {
+        row.extend(sub.into_iter().chain(sup));
+    }
+}
+
 fn ends_in_space(row: &Row) -> bool {
     row.last().is_some_and(|&(c, _)| c == ' ')
 }
@@ -588,6 +598,27 @@ fn atoms(expr: &[Atom]) -> Option<usize> {
     Some(count)
 }
 
+/// Does a power still appear at the outside of this radicand, rather than inside an existing
+/// bracket pair or an already grouped script? `√x²` would give that power to the whole root.
+fn exposed_superscript(expr: &[Atom]) -> bool {
+    let mut inside = 0usize;
+    for atom in expr {
+        if matches!(atom.node, Node::Symbol(Mark(Close, _))) {
+            inside = inside.saturating_sub(1);
+        }
+        if inside == 0
+            && (atom.scripts.sup.is_some()
+                || matches!(&atom.node, Node::Group(inner, face) if !face.text && !atom.scripted() && exposed_superscript(inner)))
+        {
+            return true;
+        }
+        if matches!(atom.node, Node::Symbol(Mark(Open, _))) {
+            inside += 1;
+        }
+    }
+    false
+}
+
 fn symbol(atom: &Atom) -> Option<char> {
     match atom.node {
         Node::Symbol(Mark(_, c)) if !atom.scripted() => Some(c),
@@ -742,11 +773,13 @@ impl Format {
         if scripted && row.is_empty() {
             return None;
         }
-        if let Some(sub) = sub {
-            row.extend(self.script(sub, false)?);
-        }
-        if let Some(sup) = sup {
-            row.extend(self.script(sup, true)?);
+        match (sub, sup) {
+            (Some(sub), Some(sup)) => {
+                append_scripts(&mut row, self.script(sub, false)?, self.script(sup, true)?)
+            }
+            (Some(sub), None) => row.extend(self.script(sub, false)?),
+            (None, Some(sup)) => row.extend(self.script(sup, true)?),
+            (None, None) => (),
         }
         Some(row)
     }
@@ -777,6 +810,12 @@ impl Format {
             Node::Group(expr, face) => {
                 if scripted {
                     let row = self.group(face).expr(expr)?;
+                    if row
+                        .iter()
+                        .all(|(c, _)| c.is_whitespace() || width(c.encode_utf8(&mut [0; 4])) == 0)
+                    {
+                        return None;
+                    }
                     let atomic_base = matches!(expr.as_slice(), [a] if !a.scripted() && !matches!(&a.node, Node::Group(..) | Node::Root(..) | Node::Fraction(..)))
                         || matches!(expr.as_slice(), [a, .., b] if matches!(a.node, Node::Symbol(Mark(Open, _))) && matches!(b.node, Node::Symbol(Mark(Close, _))) && !b.scripted() && atoms(expr) == Some(1));
                     if atomic_base {
@@ -818,7 +857,7 @@ impl Format {
             Node::Root(root, expr) => {
                 let radicand = self.compact().argument(expr)?;
                 let mut row = vec![(*root, self.style)];
-                row.extend(if atoms(expr) == Some(1) {
+                row.extend(if atoms(expr) == Some(1) && !exposed_superscript(expr) {
                     radicand
                 } else {
                     self.parens(radicand)

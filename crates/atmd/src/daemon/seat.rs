@@ -61,6 +61,16 @@ pub(crate) fn check_seat_escalation(
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
 ) -> Result<(), WireError> {
+    check_seat_grants(d, caller, target_cfg, resolved_mcps, &[])
+}
+
+fn check_seat_grants(
+    d: &Daemon,
+    caller: &Record,
+    target_cfg: &SeatConfig,
+    resolved_mcps: &[ResolvedMcp],
+    retained: &[ValidId],
+) -> Result<(), WireError> {
     for mcp in resolved_mcps {
         if mcp.source == McpSource::Local {
             return Err(WireError::new(
@@ -73,10 +83,11 @@ pub(crate) fn check_seat_escalation(
         }
     }
     for mcp in resolved_mcps {
-        if !caller
-            .mcps
-            .iter()
-            .any(|granted| granted == mcp.name.as_str())
+        if !retained.contains(&mcp.name)
+            && !caller
+                .mcps
+                .iter()
+                .any(|granted| granted == mcp.name.as_str())
         {
             return Err(WireError::new(
                 code::REFUSED,
@@ -200,7 +211,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             manage: params.manage,
             sandbox: params.sandbox.clone(),
         };
-        check_requested_mcps(caller, &target_cfg.mcps)?;
+        check_requested_mcps(caller, &target_cfg.mcps, &[])?;
         let resolved_mcps = store
             .resolve_mcps(&params.name, &target_cfg)
             .map_err(seat_error)?;
@@ -250,7 +261,16 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
                 return Err(super::refused("that lead would create a cycle"));
             }
         }
-        check_existing_seat_bounds(d, &store, caller, &params.name, &existing_cfg)?;
+        // Shared MCPs granted before the edit are not new privileges; still verify their definitions
+        // and all of the seat's other grants before accepting an update.
+        check_existing_seat_bounds(
+            d,
+            &store,
+            caller,
+            &params.name,
+            &existing_cfg,
+            &existing_cfg.mcps,
+        )?;
         // A rollover reloads soul.md with the run's actual grants, which may be wider
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
@@ -268,6 +288,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         }
     }
     let old_list = existing_cfg.sandbox.logins.clone();
+    let retained = caller.map_or_else(Vec::new, |_| existing_cfg.mcps.clone());
     let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
@@ -276,11 +297,11 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         validate_logins(d, &mut merged_cfg.sandbox)?;
     }
     if let Some(caller) = caller {
-        check_requested_mcps(caller, &merged_cfg.mcps)?;
+        check_requested_mcps(caller, &merged_cfg.mcps, &retained)?;
         let merged_mcps = store
             .resolve_mcps(&params.name, &merged_cfg)
             .map_err(seat_error)?;
-        check_seat_escalation(d, caller, &merged_cfg, &merged_mcps)?;
+        check_seat_grants(d, caller, &merged_cfg, &merged_mcps, &retained)?;
     } else if params.sandbox.is_some() {
         check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
     } else {
@@ -423,7 +444,7 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     if let Some(caller) = caller {
         let cfg = load_for_mutation(&store, &params.name, true)?;
         check_below(&store, caller, &params.name)?;
-        check_existing_seat_bounds(d, &store, caller, &params.name, &cfg)?;
+        check_existing_seat_bounds(d, &store, caller, &params.name, &cfg, &[])?;
     }
     if let Some(record) = d.registry().get(&(&params.name).into()).map_err(internal)? {
         return Err(WireError::new(
@@ -470,22 +491,23 @@ fn load_for_mutation(
         })
 }
 
-/// Ensures an existing seat does not exceed `caller`'s bounds before an agent updates or removes it.
+/// Checks existing grants before an update or removal. Only updates may retain owner-granted shared MCPs.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,
     caller: &Record,
     name: &SeatName,
     cfg: &SeatConfig,
+    retained: &[ValidId],
 ) -> Result<(), WireError> {
-    check_requested_mcps(caller, &cfg.mcps)?;
+    check_requested_mcps(caller, &cfg.mcps, retained)?;
     let mcps = store.resolve_mcps(name, cfg).map_err(|err| {
         WireError::new(
             code::REFUSED,
             format!("cannot verify MCPs of seat '{name}': {err}"),
         )
     })?;
-    check_seat_escalation(d, caller, cfg, &mcps).map_err(|err| {
+    check_seat_grants(d, caller, cfg, &mcps, retained).map_err(|err| {
         if err.code == code::REFUSED {
             err
         } else {
@@ -497,9 +519,13 @@ fn check_existing_seat_bounds(
     })
 }
 
-fn check_requested_mcps(caller: &Record, requested: &[ValidId]) -> Result<(), WireError> {
+fn check_requested_mcps(
+    caller: &Record,
+    requested: &[ValidId],
+    retained: &[ValidId],
+) -> Result<(), WireError> {
     for name in requested {
-        if !caller.mcps.iter().any(|granted| granted == name.as_str()) {
+        if !retained.contains(name) && !caller.mcps.iter().any(|granted| granted == name.as_str()) {
             return Err(WireError::new(
                 code::REFUSED,
                 format!("privilege escalation refused: MCP '{name}' is not granted to caller"),

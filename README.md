@@ -42,6 +42,10 @@ Install `bubblewrap` and `tmux` using your system package manager. `nvim` 0.10 o
 the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the plain box. Make sure the install
 folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
 
+`atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
+scheduled check. A terminal or editor installed with Flatpak, or a `bwrap` wrapper of your own, is such a box
+too: run `atm` from a terminal outside it.
+
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero

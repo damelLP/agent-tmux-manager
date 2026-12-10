@@ -356,3 +356,19 @@ fn a_boxed_caller_with_no_launcher_is_refused() {
     child.wait().unwrap();
     assert_eq!(refusal(got), (code::REFUSED.to_owned(), BOXED.to_owned()));
 }
+
+#[test]
+fn a_boxed_process_under_a_launcher_is_still_that_agent() {
+    let desk = Desk::new();
+    let argv = boxed(&[&atm(), "stop", "nobody"]);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    // launcher -> bwrap -> bwrap -> atm: the recorded launcher above the box wins.
+    desk.launch("reviewer", &argv);
+    let (stream, accepted) = desk.accept();
+    assert_eq!(
+        caller(&desk.registry, &stream, &accepted)
+            .unwrap()
+            .address(),
+        Address::Agent("reviewer".into())
+    );
+}

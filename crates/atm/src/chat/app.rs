@@ -606,7 +606,7 @@ impl App {
             });
         let available = targets.clone().count();
         if available == 0 {
-            self.common.say("no other agent needs you");
+            self.common.said = Some(Ok("no other agent needs you".into()));
             return Vec::new();
         }
         let offset = self.count.unwrap_or(1).saturating_sub(1) % available;
@@ -2411,7 +2411,7 @@ mod tests {
         for c in ['n', 'N'] {
             assert!(a.key(key(KeyCode::Char(c))).is_empty());
             assert_eq!(a.common.agent(), Some("chief"));
-            assert_eq!(a.common.said, Some(Err("no other agent needs you".into())));
+            assert_eq!(a.common.said, Some(Ok("no other agent needs you".into())));
         }
     }
 

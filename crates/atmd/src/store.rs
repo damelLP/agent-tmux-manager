@@ -285,6 +285,18 @@ impl Store {
             .is_some_and(|m| m.firing.is_some())
     }
 
+    /// Whether this still-pending message can start a turn, without copying its body.
+    pub(crate) fn can_wake(&self, id: &MessageId) -> bool {
+        let Some(index) = index(*id) else {
+            return false;
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .messages
+            .get(index)
+            .is_some_and(|m| !m.fyi && !m.withdrawn)
+    }
+
     /// A message from `who` answers or follows up `id`.
     pub fn answered_by(&self, id: &MessageId, who: &Address) -> bool {
         answered_by(

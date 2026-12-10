@@ -418,7 +418,7 @@ impl Scheduler {
                         self.lock().offered.remove(&message.id);
                     }
                 }
-                (true, handle.busy_for(&message.id))
+                (true, handle.busy_for(&message.id, d.store()))
             }
             _ => (false, false),
         };

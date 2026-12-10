@@ -1,6 +1,6 @@
 //! The daemon's handle to one worker and its live status.
 use super::{now_ms, Ctx, Interrupting, Live, Note, Worker};
-use crate::turns::Trace;
+use crate::{store::Store, turns::Trace};
 use atm_core::{
     address::Address, harness::Dialect, id::MessageId, message::Message, procid::ProcId,
     registry::Record,
@@ -83,10 +83,12 @@ impl AgentRun {
     }
 
     /// Message `id` waits on something else: a turn, a hold after an interrupt, or another message not yet taken
-    /// (a line on its way in that will start a turn, or one that goes first).
-    pub fn busy_for(&self, id: &MessageId) -> bool {
+    /// (a line on its way in that will start a turn, or one that goes first). FYIs cannot hold it up.
+    pub fn busy_for(&self, id: &MessageId, store: &Store) -> bool {
         let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        live.trace.open().is_some() || live.hold.is_some() || live.untaken.iter().any(|u| u != id)
+        live.trace.open().is_some()
+            || live.hold.is_some()
+            || live.untaken.iter().any(|u| u != id && store.can_wake(u))
     }
 
     /// A firing the agent has been given and has not yet answered: its turn is the firing's.
@@ -242,5 +244,55 @@ pub(in crate::daemon) fn spawn_after(
             output: File::open(&record.output).ok().map(Arc::new),
             restarting: Arc::default(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atm_core::message::Draft;
+
+    #[test]
+    fn passive_messages_do_not_make_an_idle_handle_busy_for_a_firing() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::open(folder.path()).unwrap();
+        let send = |fyi| {
+            store
+                .append(Draft {
+                    from: Address::Person("sender".into()),
+                    to: Address::Agent("receiver".into()),
+                    body: "context".into(),
+                    reply_to: None,
+                    blocker: false,
+                    fyi,
+                    notice: false,
+                    final_text: false,
+                    firing: None,
+                    sent_at: None,
+                })
+                .unwrap()
+                .id
+        };
+        let fyi = send(true);
+        let firing = send(false);
+        let (notes, _received) = mpsc::channel();
+        let run = AgentRun {
+            notes,
+            live: Arc::new(Mutex::new(Live {
+                trace: Trace::default(),
+                hold: None,
+                interrupt: false,
+                context: None,
+                untaken: vec![fyi, firing],
+                gone: false,
+                firing: None,
+            })),
+            run: ProcId { pid: 1, start: 2 },
+            output: None,
+            restarting: Arc::default(),
+        };
+        assert!(!run.busy_for(&firing, &store));
+        run.live.lock().unwrap().untaken.push(send(false));
+        assert!(run.busy_for(&firing, &store));
     }
 }

@@ -151,6 +151,8 @@ impl App {
                 // The reverse of j and k, as vim's n and N.
                 KeyCode::Char('J') => self.agent_prev(),
                 KeyCode::Char('K') => self.agent_next(),
+                KeyCode::Char('n') if !alt => self.agent_needing_you(false),
+                KeyCode::Char('N') if !alt => self.agent_needing_you(true),
                 KeyCode::Char('#') => self.section_next(),
                 KeyCode::Char('/') => self.agent_jump(None),
                 KeyCode::Char(':') => self.command_line(None),

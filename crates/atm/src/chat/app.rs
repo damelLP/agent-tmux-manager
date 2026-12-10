@@ -592,6 +592,32 @@ impl App {
         self.change_agent(-1)
     }
 
+    /// The next (or previous) blocked or unread agent, skipping the window's selected agent.
+    pub fn agent_needing_you(&mut self, backwards: bool) -> Vec<Effect> {
+        let selected = self.common.focus.as_deref();
+        let all = &self.common.agents;
+        let at = all
+            .iter()
+            .position(|a| Some(a.id.as_str()) == selected)
+            .unwrap_or(0);
+        let mut targets =
+            all.iter().skip(at).chain(all.iter().take(at)).filter(|a| {
+                Some(a.id.as_str()) != selected && (agents::blocked(a) || a.unseen > 0)
+            });
+        let available = targets.clone().count();
+        if available == 0 {
+            self.common.say("no other agent needs you");
+            return Vec::new();
+        }
+        let offset = self.count.unwrap_or(1).saturating_sub(1) % available;
+        let to = if backwards {
+            targets.rev().nth(offset)
+        } else {
+            targets.nth(offset)
+        };
+        self.change_to(to.map(|a| a.id.clone()))
+    }
+
     /// The first agent of the next section of the list, wrapping round.
     pub fn section_next(&mut self) -> Vec<Effect> {
         let to = agents::next_section(&self.common, self.count.unwrap_or(1));
@@ -1751,6 +1777,7 @@ impl App {
     pub fn help_body(&self, width_: usize) -> Vec<Line<'static>> {
         let shared: &[(&str, &str)] = &[
             ("J K", "previous / next agent"),
+            ("n N", "next / previous agent that needs you"),
             ("#", "next section of the agents list"),
             ("3j", "a number before a moving key repeats it"),
             ("/", "jump to an agent by name"),
@@ -2334,6 +2361,81 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn n_and_shift_n_count_other_agents_that_need_you_in_drawn_order() {
+        let mut chief = status("chief", Work::Idle);
+        chief.unseen = 1;
+        let mut designer = status("designer3", Work::Idle);
+        designer.lead = Some("chief".into());
+        designer.blocked.push("m1".into());
+        let mut reviewer = status("reviewer", working(0, "reading"));
+        reviewer.lead = Some("chief".into());
+        let mut maths = status("maths-tutor", Work::Idle);
+        maths.unseen = 1;
+        let mut reporter = status("reporter", Work::Idle);
+        reporter.unseen = 40;
+        let statuses = [reviewer, designer, chief, maths, reporter];
+        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
+            let mut a = app(kind);
+            a.update(Update::Status(atm_protocol::StatusLine {
+                agents: statuses.to_vec(),
+                ..Default::default()
+            }));
+            // Drawn order: maths-tutor, reporter, chief, reviewer, designer3.
+            for (from, keys, to) in [
+                ("chief", "n", "designer3"),
+                ("chief", "N", "reporter"),
+                ("designer3", "n", "maths-tutor"),
+                ("maths-tutor", "N", "designer3"),
+                ("chief", "3n", "reporter"),
+                ("chief", "3N", "designer3"),
+                ("chief", "4n", "designer3"),
+            ] {
+                a.common.focus = Some(from.into());
+                let mut effects = Vec::new();
+                for c in keys.chars() {
+                    effects.extend(a.key(key(KeyCode::Char(c))));
+                }
+                assert_eq!(effects, [Effect::Focus(to.into())], "{kind:?}: {keys}");
+                assert_eq!(a.count, None);
+            }
+        }
+    }
+
+    #[test]
+    fn n_and_shift_n_say_when_only_the_selected_agent_needs_you() {
+        let mut a = app(Kind::Agents);
+        a.common.agents[0].unseen = 1;
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+            assert_eq!(a.common.agent(), Some("chief"));
+            assert_eq!(a.common.said, Some(Err("no other agent needs you".into())));
+        }
+    }
+
+    #[test]
+    fn attention_keys_follow_the_same_focus_path_as_j_and_k() {
+        let mut a = app(Kind::Talk);
+        a.common.agents[1].unseen = 1;
+        for (in_tmux, pin) in [
+            (true, Some("designer3")),
+            (false, None),
+            (false, Some("designer3")),
+        ] {
+            a.common.in_tmux = in_tmux;
+            a.common.pinned = pin.map(str::to_owned);
+            let expected = a.key(key(KeyCode::Char('K')));
+            let notice = a.common.said.clone();
+            assert_eq!(a.key(key(KeyCode::Char('n'))), expected);
+            assert_eq!(a.common.said, notice);
+        }
+        a.key(key(KeyCode::Char('/')));
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert_eq!(a.common.mode, Mode::Jump("nN".into()));
     }
 
     #[test]

@@ -922,6 +922,7 @@ impl Worker {
                         let line = match self.message_line(&marker, &message, how, intro) {
                             Ok(line) => line,
                             Err(error) => {
+                                self.state.tracker.return_unsent_fyis(&marker);
                                 self.track_event(Event::Refused {
                                     marker,
                                     why: format!("could not make the images readable: {error}"),
@@ -930,6 +931,7 @@ impl Worker {
                             }
                         };
                         if self.too_long(&line) {
+                            self.state.tracker.return_unsent_fyis(&marker);
                             self.track_event(Event::Refused {
                                 marker,
                                 why: "line is too long for the agent's pipe".into(),
@@ -1028,7 +1030,7 @@ impl Worker {
         let line = self.dialect.line(marker, &text, how == How::Slip);
         if batched && self.too_long(&line) {
             // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
-            self.state.tracker.defer_fyis(marker);
+            self.state.tracker.return_unsent_fyis(marker);
             let text = self.render_message(message, how, intro, brief.as_ref())?;
             Ok(self.dialect.line(marker, &text, false))
         } else {
@@ -1145,7 +1147,10 @@ impl Worker {
             ctx: &self.ctx,
             me: &self.me,
         };
-        self.state.tracker.rollover(&facts);
+        let pipe = &self.state.pipe;
+        self.state
+            .tracker
+            .rollover(&facts, |marker| pipe.is_unsent(marker));
         self.state.pipe = PipeWriter::default();
         self.state.asking = false;
         self.state.parked = Some(Parked {
@@ -1173,12 +1178,12 @@ impl Worker {
         if self.state.parked.is_none()
             && self.seat.is_some()
             && self.state.tracker.idle()
-            && self.state.tracker.untaken().into_iter().any(|id| {
-                self.ctx
-                    .store
-                    .get(&id)
-                    .is_some_and(|m| !m.fyi && !m.withdrawn)
-            })
+            && self
+                .state
+                .tracker
+                .untaken()
+                .into_iter()
+                .any(|id| self.ctx.store.can_wake(&id))
         {
             if let Some(login) = self.login.clone() {
                 // Only a login-wide mark parks other running seats. For a model mark this
@@ -1302,7 +1307,7 @@ impl Worker {
                 self.state
                     .pipe
                     .withdraw_unsent(&mut *self.dialect, |p| p.marker == marker);
-                self.state.tracker.withdraw(&marker);
+                self.state.tracker.withdraw_unsent(&marker);
                 self.trace.sync(&self.state.tracker, &self.ctx.store);
                 continue;
             }

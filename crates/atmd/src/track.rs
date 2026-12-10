@@ -466,8 +466,8 @@ impl Tracker {
             .flat_map(|w| w.fyis.iter().map(|fyi| fyi.id))
     }
 
-    /// When a combined frame cannot fit, the starter can still go out on its own.
-    pub(crate) fn defer_fyis(&mut self, marker: &str) {
+    /// Put back the FYIs of a frame that is still wholly inside atmd.
+    pub(crate) fn return_unsent_fyis(&mut self, marker: &str) {
         if let Some(w) = self.written.iter_mut().find(|w| w.marker == marker) {
             let fyis = std::mem::take(&mut w.fyis);
             self.restore_fyis(fyis, true);
@@ -872,7 +872,7 @@ impl Tracker {
         }
         // Every waiting message is looked up on every call: waiting lists are short. One the store does not
         // know is dropped here, and so is an unanswered slip the agent has answered since: no turn is spent on it.
-        let mut waiting: Vec<(Waiting, Message)> = std::mem::take(&mut self.waiting)
+        let waiting: Vec<(Waiting, Message)> = std::mem::take(&mut self.waiting)
             .into_iter()
             .filter(|entry| !(entry.again && facts.answered(&entry.id)))
             .filter_map(|entry| facts.message(&entry.id).map(|message| (entry, message)))
@@ -905,24 +905,29 @@ impl Tracker {
                     .or_else(|| candidates().find(|(_, (_, m))| m.firing.is_some()))
                     .or_else(|| candidates().next()),
             };
-            let Some((place, _)) = starter else {
+            let Some((place, (_, message))) = starter else {
                 self.waiting
                     .extend(waiting.into_iter().map(|(entry, _)| entry));
                 return Vec::new();
             };
             self.hold = None;
-            let (entry, message) = waiting.remove(place);
-            let command = facts.is_command(&message);
+            let command = facts.is_command(message);
+            let mut chosen = None;
             let mut fyis = Vec::new();
-            for (entry, message) in waiting {
-                if message.fyi && !command {
+            for (index, (entry, message)) in waiting.into_iter().enumerate() {
+                if index == place {
+                    chosen = Some(entry);
+                } else if message.fyi && !command {
                     fyis.push(entry);
                 } else {
                     self.waiting.push(entry);
                 }
             }
-            let how = if entry.again { How::Again } else { How::Start };
-            return vec![self.write(entry, how, command, fyis)];
+            if let Some(entry) = chosen {
+                let how = if entry.again { How::Again } else { How::Start };
+                return vec![self.write(entry, how, command, fyis)];
+            }
+            return Vec::new();
         }
         let mut actions = Vec::new();
         for (entry, message) in waiting {
@@ -962,7 +967,7 @@ impl Tracker {
     }
 
     /// Move delivery obligations, not pipe markers or harness state, into a fresh session.
-    pub(crate) fn rollover(&mut self, facts: &dyn Facts) {
+    pub(crate) fn rollover(&mut self, facts: &dyn Facts, unsent: impl Fn(&str) -> bool) {
         let starter = self.active_or_pending_starter().copied();
         let mut next = Self::fresh(self.mark);
         next.seq = self.seq;
@@ -987,8 +992,12 @@ impl Tracker {
             next.waiting.push(Waiting::new(id, false, false));
         }
         let mut fyis = Vec::new();
-        for mut w in self.written.drain(..) {
-            fyis.append(&mut w.fyis);
+        for w in self.written.drain(..) {
+            let unsent = unsent(&w.marker);
+            fyis.extend(w.fyis.into_iter().map(|mut fyi| {
+                fyi.editable &= unsent;
+                fyi
+            }));
             if next.waiting.iter().any(|e| e.id == w.id) || facts.answered(&w.id) {
                 continue;
             }
@@ -1000,7 +1009,7 @@ impl Tracker {
             });
         }
         next.waiting.append(&mut self.waiting);
-        next.restore_fyis(fyis, false);
+        next.restore_fyis(fyis, true);
         *self = next;
     }
 
@@ -1024,10 +1033,10 @@ impl Tracker {
         self.open() || !self.written.is_empty()
     }
 
-    /// A line written for a message atmd then would not give the harness: it is let go, and answered elsewhere.
+    /// A line atmd decided not to write: let the starter go, but keep its unsent context.
     pub fn forget(&mut self, marker: &str) {
         if let Some(entry) = self.unwrite(marker) {
-            self.restore_fyis(entry.fyis, false);
+            self.restore_fyis(entry.fyis, true);
         }
     }
 
@@ -1309,7 +1318,7 @@ mod tests {
             fyi: true,
             ..plain(number)
         };
-        let mut b = Bench::new(vec![fyi(1), fyi(2), command(3, "/clear"), plain(4)]);
+        let mut b = Bench::new(vec![fyi(1), fyi(2), command(3, "/clear"), plain(4), fyi(5)]);
         b.offer("m1");
         b.offer("m2");
         assert_eq!(b.due(TIMEOUT * 10), NOTHING);
@@ -1319,9 +1328,10 @@ mod tests {
         assert_eq!(b.tracker.fyis(&b.markers["m3"]).count(), 0);
         assert_eq!(b.answered("clear"), ["answer m3: clear"]);
         b.offer("m4");
+        b.offer("m5"); // Queued after the waking message, but still context for that turn.
         assert_eq!(b.due(0), ["start m4 intro"]);
         let marker = b.markers["m4"].clone();
-        let ids: Vec<MessageId> = ["m1", "m2"].map(|id| id.parse().unwrap()).into();
+        let ids: Vec<MessageId> = ["m1", "m2", "m5"].map(|id| id.parse().unwrap()).into();
         let saved = serde_json::to_vec(&b.tracker).unwrap();
         b.tracker = serde_json::from_slice(&saved).unwrap();
         assert_eq!(b.tracker.fyis(&marker).collect::<Vec<_>>(), ids);
@@ -1337,6 +1347,24 @@ mod tests {
     }
 
     #[test]
+    fn rollover_keeps_fyis_editable_only_when_their_frame_is_unsent() {
+        for unsent in [true, false] {
+            let fyi = Message {
+                fyi: true,
+                ..plain(1)
+            };
+            let id = fyi.id;
+            let mut b = Bench::new(vec![fyi, plain(2)]);
+            b.offer("m1");
+            b.offer("m2");
+            assert_eq!(b.due(0), ["start m2 intro"]);
+            b.tracker.rollover(&b.world, |_| unsent);
+            assert!(b.tracker.untaken().contains(&id));
+            assert_eq!(b.tracker.edit_place(id), unsent.then_some(None));
+        }
+    }
+
+    #[test]
     fn rollover_retries_unanswered_starter_first_and_preserves_untaken_messages() {
         for answered in [false, true] {
             let mut b = Bench::new(vec![plain(1), blocker(2), plain(3)]);
@@ -1347,7 +1375,7 @@ mod tests {
             if answered {
                 b.world.answered.insert("m1".parse().unwrap());
             }
-            b.tracker.rollover(&b.world);
+            b.tracker.rollover(&b.world, |_| false);
             if !answered {
                 assert_eq!(b.due(11), ["start m1 intro"]);
                 b.taken("m1");

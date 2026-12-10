@@ -721,6 +721,54 @@ fn agy_refuses_a_line_that_cannot_fit_without_poisoning_the_next_marker() {
 }
 
 #[test]
+fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
+    let fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    let fyi = offer_message(&mut w, "waiting context", false, true);
+    // Pictures that have disappeared before dispatch make the starter fail locally, before any write.
+    let src = fifo.paths.root.join("fixture.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n").unwrap();
+    let body = "[Image #1]";
+    let images = crate::images::read(
+        body,
+        &[atm_protocol::SendImage {
+            number: 1,
+            path: src.to_string_lossy().into_owned(),
+        }],
+    )
+    .unwrap();
+    let starter = w
+        .ctx
+        .store
+        .append_images(
+            Draft {
+                from: Address::Person("sender".into()),
+                to: w.me.clone(),
+                body: body.into(),
+                reply_to: None,
+                blocker: false,
+                fyi: false,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            &images,
+        )
+        .unwrap();
+    let saved = fifo
+        .paths
+        .message_images()
+        .join(format!("{}-1.png", starter.id));
+    fs::create_dir(fifo.paths.image_inbox(&w.record.id)).unwrap();
+    fs::remove_file(saved).unwrap();
+    w.state.tracker.offer(&starter);
+    w.dispatch(now_ms()).unwrap();
+    assert!(w.state.pipe.is_empty());
+    assert_eq!(w.edit_marker(fyi).unwrap(), None);
+}
+
+#[test]
 fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
     let mut fifo = Fifo::new();
     let mut w = fifo.agy(true);
@@ -1117,7 +1165,9 @@ fn a_firing_its_schedule_no_longer_wants_is_not_written_even_once_formatted() {
     let mut fifo = Fifo::new();
     let switch = Arc::new(Switch::default());
     let mut w = fifo.worker_firings(claude(), true, switch.clone());
+    let fyi = offer_message(&mut w, "waiting context", false, true);
     let id = pend_firing(&mut w);
+    assert!(w.state.pipe.pending[0].line.contains("waiting context"));
     switch.unwanted.store(true, Ordering::SeqCst);
     w.write_pending().unwrap();
     assert_eq!(fifo.read_pipe(), "");
@@ -1128,7 +1178,13 @@ fn a_firing_its_schedule_no_longer_wants_is_not_written_even_once_formatted() {
         me: &w.me,
     };
     assert!(w.state.tracker.due(u64::MAX / 2, 5_000, &facts).is_empty());
+    assert_eq!(w.state.tracker.untaken(), [fyi]);
     assert!(!w.state.tracker.untaken().contains(&id));
+    assert_eq!(
+        w.edit_marker(fyi).unwrap(),
+        None,
+        "the whole FYI was returned unsent"
+    );
 
     // Still wanted: it goes out.
     let mut fifo = Fifo::new();

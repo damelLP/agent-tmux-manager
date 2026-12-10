@@ -274,6 +274,11 @@ fn run(args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
+/// `display-popup -T` expands a tmux format; the caller supplies only literal text.
+fn literal_popup_title(title: &str) -> String {
+    title.replace('#', "##")
+}
+
 fn popup_result(out: Output) -> Result<bool, String> {
     if out.status.success() {
         return Ok(true);
@@ -381,8 +386,9 @@ impl Tmux {
         if usage.contains("[-t target-pane]") {
             args.extend(["-t", &self.pane]);
         }
+        let title = literal_popup_title(title);
         if usage.contains("[-T title]") {
-            args.extend(["-T", title]);
+            args.extend(["-T", &title]);
         }
         args.push(command);
         popup_result(output(&args)?)
@@ -569,6 +575,20 @@ mod tests {
             id: id.into(),
             part: part.into(),
             pin: pin.into(),
+        }
+    }
+
+    #[test]
+    fn popup_titles_escape_every_format_marker() {
+        for (literal, format) in [
+            ("#(", "##("),
+            ("#{", "##{"),
+            ("#[", "##["),
+            ("#", "##"),
+            ("##", "####"),
+            ("x#y %H:%M", "x##y %H:%M"),
+        ] {
+            assert_eq!(literal_popup_title(literal), format);
         }
     }
 

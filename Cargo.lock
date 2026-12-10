@@ -125,6 +125,7 @@ name = "atm-codex-adapter"
 version = "0.8.2"
 dependencies = [
  "atm-core",
+ "serde",
  "serde_json",
 ]
 

@@ -380,10 +380,27 @@ fn real_check_box_hides_external_state() {
 
 fn check_box(external: bool) {
     let host = Host::new();
-    // Outside /tmp and the fake home, so the root bind would expose these without masks.
-    let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    // Outside /tmp, /var/tmp (the box's scratch mount) and the fake home, so the root bind
+    // would expose these without masks. Keep it at the target dir root with short names so
+    // `<state>/run/atmd.sock` stays under Linux's 108-byte Unix socket limit in deep worktrees.
+    let target_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let outside = tempfile::Builder::new()
+        .prefix("b")
+        .rand_bytes(5)
+        .tempdir_in(target_root)
+        .unwrap();
+    let outside_canonical = fs::canonicalize(outside.path()).unwrap();
+    assert!(
+        !outside_canonical.starts_with(&host.home)
+            && !["/tmp", "/var/tmp", "/run", "/dev", "/proc"]
+                .iter()
+                .any(|root| outside_canonical.starts_with(root)),
+        "external fixture must be outside HOME and the box's standard masks: {outside_canonical:?}"
+    );
     let state = if external {
-        outside.path().join("state")
+        outside.path().join("s")
     } else {
         host.home.join(".local/state/atm-core")
     };

@@ -817,6 +817,52 @@ fn only_four_checks_run_and_atmd_restarts_unfinished_ones() {
 }
 
 #[test]
+fn a_waking_firing_carries_waiting_fyis_but_a_quiet_check_leaves_them_alone() {
+    let mut d = Desk::new();
+    // Exercise quiet/loud handling, not checked-command sandbox setup.
+    d.daemon = None;
+    fs::write(d.sb.paths.config(), "[sandbox]\nprovider = 'none'\n").unwrap();
+    d.restart();
+    d.seat("checker");
+    d.start("checker");
+    d.atm(&["send", "--fyi", "checker", "context held for a firing"]);
+    let fyi = d.stored().into_iter().find(|m| m.fyi).unwrap();
+    add_due_checks(&mut d, &[("must not wake", "true")]);
+    until("the quiet check finished", || status(&d, 0) == "quiet");
+    assert!(d.running("checker"));
+    assert!(d.firings("s1").is_empty());
+    assert!(d.sb.logged("text").is_empty());
+
+    d.atm(&[
+        "schedule",
+        "add",
+        "checker",
+        "--every",
+        "1h",
+        "say scheduled wake",
+    ]);
+    d.daemon = None;
+    d.rewrite(|diary| schedule(diary, "s2")["next"] = json!(now_ms()));
+    d.restart();
+    until("an answer to the waking firing", || {
+        d.firings("s2").iter().any(|m| !d.answers(&m.id).is_empty())
+    });
+    let firing = d.firings("s2").remove(0);
+    let prompts = d.sb.logged("text");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let prompt = &prompts[0];
+    let context = prompt
+        .find("FYI; no answer needed]\\n> context held for a firing")
+        .unwrap();
+    let wake = prompt
+        .find(&format!("[{}, schedule s2", firing.id))
+        .unwrap();
+    assert!(context < wake, "{prompt}");
+    assert!(d.answers(&fyi.id).is_empty());
+    assert_eq!(d.answers(&firing.id)[0].body, "scheduled wake");
+}
+
+#[test]
 fn done_1_a_one_off_fires_on_time_and_its_answer_goes_to_its_person() {
     let d = Desk::new();
     let me = person();

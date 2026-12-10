@@ -109,15 +109,13 @@ fn lead(a: &AgentStatus) -> Option<&str> {
         .filter(|lead| !lead.starts_with('@') && *lead != a.id)
 }
 
-/// The section an agent is listed in: its own when others report to it or it manages and has a lead,
-/// else its lead's. `None`: on top, in no section.
+/// Every managing seat heads a section, with or without a lead or reports. Other seats head one only when
+/// agents report to them; otherwise they join their lead's section, or sit at the top if they have no lead.
 pub(crate) fn section<'a>(a: &'a AgentStatus, all: &'a [AgentStatus]) -> Option<&'a str> {
-    let parent = lead(a);
-    if (a.manage && parent.is_some()) || all.iter().any(|other| lead(other) == Some(a.id.as_str()))
-    {
+    if a.manage || all.iter().any(|other| lead(other) == Some(a.id.as_str())) {
         Some(&a.id)
     } else {
-        parent
+        lead(a)
     }
 }
 
@@ -893,8 +891,8 @@ mod tests {
     }
 
     #[test]
-    fn a_managing_seat_with_a_lead_heads_its_own_section_even_without_reports() {
-        let a = listing(vec![
+    fn a_managing_seat_heads_its_own_section_with_or_without_a_lead() {
+        let mut a = listing(vec![
             status("chief", Work::Idle),
             AgentStatus {
                 manage: true,
@@ -905,14 +903,29 @@ mod tests {
                 manage: true,
                 ..status("solo", Work::Idle)
             },
+            status("loose", Work::Idle),
         ]);
-        assert_eq!(ids(&a), ["solo", "chief", "helper", "editor"]);
-        assert_eq!(section_members(&a.common, "solo"), None);
+        assert_eq!(ids(&a), ["loose", "chief", "helper", "editor", "solo"]);
+        assert_eq!(section_members(&a.common, "loose"), None);
+        assert_eq!(section_members(&a.common, "solo").unwrap(), ["solo"]);
         assert_eq!(
             section_members(&a.common, "helper").unwrap(),
             ["chief", "helper"]
         );
         assert_eq!(section_members(&a.common, "editor").unwrap(), ["editor"]);
+        a.common.focus = Some("solo".into());
+        assert!(body(&a.common, 30, 0)
+            .0
+            .iter()
+            .any(|row| text(&row.line).starts_with("solo ─")));
+        assert!(press(&mut a, "cs").is_empty());
+        assert_eq!(
+            a.common.mode,
+            Mode::RenameSection {
+                head: "solo".into(),
+                text: String::new()
+            }
+        );
     }
 
     #[test]

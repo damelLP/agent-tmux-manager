@@ -5,8 +5,8 @@ terminal client: in tmux, one window with the running agents, the selected agent
 and its trace. A red number counts unseen messages from that agent and clears after two seconds at the end of
 its conversation; the red `new` line marks where those messages began.
 
-The agents list groups seats by lead, and a managing seat that reports to another agent heads
-its own section even when nobody reports to it.
+The agents list groups seats by lead. A managing seat heads its own section even if it has no lead or
+reports; other seats head a section only if agents report to them.
 A managing agent can start only seats below it unless it sits in a seat with no lead, and throwaways it starts
 are listed under it.
 

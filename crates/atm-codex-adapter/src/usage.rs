@@ -2,7 +2,6 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub struct Window {
@@ -16,7 +15,8 @@ pub struct Window {
 #[serde(rename_all = "camelCase")]
 struct LimitsWire {
     rate_limits: SnapshotWire,
-    rate_limits_by_limit_id: Option<BTreeMap<String, SnapshotWire>>,
+    #[serde(default)]
+    rate_limits_by_limit_id: Value,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +44,12 @@ pub fn decode(result: Value) -> Result<Vec<Window>, String> {
         serde_json::from_value(result).map_err(|_| "unexpected Codex usage response")?;
     let main = &rates.rate_limits;
     let mut windows: Vec<_> = main.windows(None).collect();
-    for (id, bucket) in rates.rate_limits_by_limit_id.iter().flatten() {
+    // The optional map is best effort: do not lose valid windows because a bucket is malformed.
+    let extra = rates.rate_limits_by_limit_id.as_object();
+    for (id, value) in extra.into_iter().flatten() {
+        let Ok(bucket) = SnapshotWire::deserialize(value) else {
+            continue;
+        };
         // rateLimits is the legacy view of one of the buckets in the map.
         if main
             .limit_id
@@ -173,6 +178,24 @@ mod tests {
         let mut reply = fixture();
         reply["rateLimitsByLimitId"] = Value::Null;
         assert_eq!(decode(reply).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn malformed_optional_map_keeps_the_main_windows() {
+        let mut reply = fixture();
+        reply["rateLimitsByLimitId"] = json!(["not a map"]);
+        let windows = decode(reply).unwrap();
+        let names: Vec<_> = windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["5h", "7d"]);
+    }
+
+    #[test]
+    fn malformed_extra_bucket_does_not_hide_other_buckets() {
+        let mut reply = fixture();
+        reply["rateLimitsByLimitId"]["broken"] = json!({"secondary": {"usedPercent": "bad"}});
+        let windows = decode(reply).unwrap();
+        let names: Vec<_> = windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["5h", "7d", "7d Sample Model"]);
     }
 
     #[test]

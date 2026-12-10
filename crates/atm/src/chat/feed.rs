@@ -51,6 +51,8 @@ pub enum Update {
     Profile(u64, Seat),
     /// The editor closed; a successful save may invalidate a pending profile read.
     SeatEdited(SeatName, Result<seat_edit::Outcome, String>),
+    /// The name popup closed. A tmux error asks for the name in the footer instead.
+    SeatNamed(u64, Result<Option<SeatName>, String>),
     /// The requested defaults, tagged so a cancelled read cannot reopen a question.
     SeatDefaults(u64, Result<Box<seat_create::Proposal>, String>),
     /// A start succeeded, was refused, or was not attempted because the editor was cancelled.

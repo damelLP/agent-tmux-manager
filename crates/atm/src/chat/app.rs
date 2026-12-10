@@ -9,6 +9,7 @@ use super::command::{complete, parse};
 use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
+use super::name_popup::invalid_seat_name_hint;
 use super::profile::{self, Profile};
 use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
@@ -77,6 +78,7 @@ pub enum Mode {
         head: String,
         text: String,
     },
+    NamingSeat(u64, Box<Source>),
     NameSeat {
         source: Box<Source>,
         text: String,
@@ -131,6 +133,7 @@ pub enum Effect {
         text: String,
     },
     EditSeat(SeatName),
+    NamePopup(u64, String),
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
     BriefNewSeat(SeatName),
@@ -475,6 +478,7 @@ impl App {
                 }
                 self.common.said = Some(result.map(|done| done.notice().into()));
             }
+            Update::SeatNamed(request, result) => return self.seat_named(request, result),
             Update::SeatDefaults(request, result) => {
                 if self.common.mode == Mode::LoadSeat(request) {
                     match result {
@@ -781,15 +785,47 @@ impl App {
                 Some((head.parse().ok()?, title))
             })
         };
+        let source = Box::new(Source {
+            selected,
+            section,
+            new_section,
+        });
+        if self.common.in_tmux {
+            self.seat_requests = self.seat_requests.wrapping_add(1);
+            let title = source.title();
+            self.common.mode = Mode::NamingSeat(self.seat_requests, source);
+            vec![Effect::NamePopup(self.seat_requests, title)]
+        } else {
+            self.name_in_footer(source);
+            Vec::new()
+        }
+    }
+
+    fn name_in_footer(&mut self, source: Box<Source>) {
         self.common.mode = Mode::NameSeat {
-            source: Box::new(Source {
-                selected,
-                section,
-                new_section,
-            }),
+            source,
             text: String::new(),
             invalid: false,
         };
+    }
+
+    fn seat_named(
+        &mut self,
+        request: u64,
+        result: Result<Option<SeatName>, String>,
+    ) -> Vec<Effect> {
+        if !matches!(&self.common.mode, Mode::NamingSeat(current, _) if *current == request) {
+            return Vec::new();
+        }
+        let Mode::NamingSeat(_, source) = std::mem::replace(&mut self.common.mode, Mode::Normal)
+        else {
+            return Vec::new();
+        };
+        match result {
+            Ok(Some(name)) => return self.load_seat(name, source),
+            Ok(None) => (),
+            Err(_) => self.name_in_footer(source),
+        }
         Vec::new()
     }
 
@@ -810,6 +846,10 @@ impl App {
             };
             return Vec::new();
         };
+        self.load_seat(name, source)
+    }
+
+    fn load_seat(&mut self, name: SeatName, source: Box<Source>) -> Vec<Effect> {
         self.seat_requests = self.seat_requests.wrapping_add(1);
         self.common.mode = Mode::LoadSeat(self.seat_requests);
         vec![Effect::LoadSeat(self.seat_requests, name, source)]
@@ -1777,6 +1817,7 @@ impl App {
                     Some(cursor as u16),
                 );
             }
+            Mode::NamingSeat(..) => ("CREATE".into(), "naming…".into(), DIM),
             Mode::LoadSeat(_) => (
                 "CREATE".to_owned(),
                 "reading seat defaults…".to_owned(),
@@ -2032,24 +2073,8 @@ impl App {
     }
 }
 
-/// Give the shortest relevant rule after `SeatName` has refused the input.
-fn invalid_seat_name_hint(text: &str) -> &'static str {
-    let name = text.trim();
-    if !name
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-    {
-        "  start with A–Z/a–z/0–9"
-    } else if name.is_ascii() && name.len() > 64 {
-        "  at most 64 characters"
-    } else {
-        "  use A–Z, a–z, 0–9, ._-"
-    }
-}
-
 /// Keep the tail of a prompt in view and reserve one terminal cell for the cursor, even when unfocused.
-fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
+pub(super) fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
     let shown = clean(&format!("{prefix}{text}")).replace('\n', " ");
     let room = width_.saturating_sub(1);
     let mut used = 0;
@@ -2819,6 +2844,23 @@ mod tests {
         assert!(a.key(key(KeyCode::Char('w'))).is_empty(), "needs tmux");
     }
 
+    fn name_popup(a: &mut App, keychar: char, title: &str) -> u64 {
+        let effects = a.key(key(KeyCode::Char(keychar)));
+        let [Effect::NamePopup(request, shown)] = effects.as_slice() else {
+            panic!("expected name popup: {effects:?}");
+        };
+        assert_eq!(shown, title);
+        assert!(text(&a.footer(72).0).contains("naming…"));
+        *request
+    }
+
+    fn no_popup(a: &mut App, request: u64) {
+        assert!(a
+            .update(Update::SeatNamed(request, Err("no client".into())))
+            .is_empty());
+        assert_eq!(a.common.said, None);
+    }
+
     #[test]
     fn o_and_shift_o_ask_for_a_name_in_every_part() {
         for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
@@ -2829,20 +2871,22 @@ mod tests {
                 .insert("chief".into(), "design".into());
             // The lead itself and an ordinary member both place the new agent under the lead.
             for (id, c, prompt, lead) in [
-                ("chief", 'o', "new agent in design: ", Some("chief")),
-                ("designer3", 'o', "new agent in design: ", Some("chief")),
-                ("designer3", 'O', "new section: ", None),
-                ("reviewer", 'o', "new agent: ", None),
+                ("chief", 'o', "new agent in design", Some("chief")),
+                ("designer3", 'o', "new agent in design", Some("chief")),
+                ("designer3", 'O', "new section", None),
+                ("reviewer", 'o', "new agent", None),
             ] {
                 a.common.focus = Some(id.into());
-                assert!(a.key(key(KeyCode::Char(c))).is_empty());
-                assert!(text(&a.footer(72).0).starts_with(prompt));
+                let request = name_popup(&mut a, c, prompt);
+                no_popup(&mut a, request);
+                assert!(text(&a.footer(72).0).starts_with(&format!("{prompt}: ")));
                 a.paste("new agent");
                 assert!(a.key(key(KeyCode::Enter)).is_empty());
                 assert!(text(&a.footer(31).0).ends_with("use A–Z, a–z, 0–9, ._-"));
                 a.key(key(KeyCode::Esc));
                 assert_eq!(a.common.mode, Mode::Normal);
-                a.key(key(KeyCode::Char(c)));
+                let request = name_popup(&mut a, c, prompt);
+                no_popup(&mut a, request);
                 a.paste("new-agent");
                 let effects = a.key(key(KeyCode::Enter));
                 let [Effect::LoadSeat(_, name, source)] = effects.as_slice() else {
@@ -2854,10 +2898,39 @@ mod tests {
                 assert_eq!(source.new_section, c == 'O');
                 assert!(a.key(key(KeyCode::Esc)).is_empty());
             }
-            a.key(key(KeyCode::Char('O')));
+            let request = name_popup(&mut a, 'O', "new section");
+            no_popup(&mut a, request);
             assert!(a.key(key(KeyCode::Enter)).is_empty(), "empty cancels");
             assert_eq!(a.common.mode, Mode::Normal);
         }
+    }
+
+    #[test]
+    fn popup_accepts_on_the_original_source_and_ignores_late_results() {
+        let mut a = app(Kind::Agents);
+        a.common.focus = Some("reviewer".into());
+        let old = name_popup(&mut a, 'o', "new agent");
+        assert!(a.update(Update::SeatNamed(old, Ok(None))).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal, "popup cancelled");
+
+        let request = name_popup(&mut a, 'O', "new section");
+        a.common.focus = Some("chief".into());
+        let name: SeatName = "new-agent".parse().unwrap();
+        assert!(a
+            .update(Update::SeatNamed(old, Ok(Some(name.clone()))))
+            .is_empty());
+        let effects = a.update(Update::SeatNamed(request, Ok(Some(name.clone()))));
+        let [Effect::LoadSeat(load, accepted, source)] = effects.as_slice() else {
+            panic!("expected defaults lookup: {effects:?}");
+        };
+        assert_eq!(*accepted, name);
+        assert_eq!(source.selected.id, "reviewer");
+        assert!(source.new_section);
+        assert_eq!(a.common.mode, Mode::LoadSeat(*load));
+        assert!(a
+            .update(Update::SeatNamed(request, Err("late".into())))
+            .is_empty());
+        assert_eq!(a.common.mode, Mode::LoadSeat(*load));
     }
 
     #[test]
@@ -2867,7 +2940,8 @@ mod tests {
             ("_agent".to_owned(), "start with A–Z/a–z/0–9"),
             ("a".repeat(65), "at most 64 characters"),
         ] {
-            a.key(key(KeyCode::Char('O')));
+            let request = name_popup(&mut a, 'O', "new section");
+            no_popup(&mut a, request);
             a.paste(&name);
             assert!(a.key(key(KeyCode::Enter)).is_empty());
             let (footer, cursor) = a.footer(31); // one margin cell on each side

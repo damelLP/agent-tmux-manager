@@ -9,6 +9,7 @@ mod feed;
 mod keys;
 mod links;
 pub(crate) mod markdown;
+mod name_popup;
 mod nvim;
 mod panes;
 mod picture;
@@ -29,6 +30,7 @@ mod wav;
 mod fixtures;
 
 pub use app::Kind;
+pub use name_popup::run as name_seat;
 pub use panes::{focus, run_named, BUILT_IN};
 pub use run::{layout, part, person_only};
 pub use text::{clock, elapsed, messages, now_ms, size};

@@ -179,7 +179,7 @@ impl SeatPopup {
                 file.metadata()
             })
             .map_err(scratch_error)?;
-        if !tmux.popup(title, &self.command)? {
+        if !tmux.popup(title, &self.command, None)? {
             return Ok(None);
         }
         let after = snapshot(&self.copy).map_err(scratch_error)?;

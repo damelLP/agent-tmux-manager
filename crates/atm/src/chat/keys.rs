@@ -100,6 +100,8 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            Mode::NamingSeat(..) if key.code == KeyCode::Esc => self.leave(),
+            Mode::NamingSeat(..) => Vec::new(),
             Mode::LoadSeat(_) => self.leave(),
             Mode::ConfirmSeat(_) => match key.code {
                 KeyCode::Enter if !ctrl && !alt => self.create_seat(false),

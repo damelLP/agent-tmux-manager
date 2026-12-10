@@ -28,6 +28,11 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn title(&self) -> String {
+        let prompt = self.prompt(usize::MAX);
+        prompt.strip_suffix(": ").unwrap_or(&prompt).to_owned()
+    }
+
     pub fn prompt(&self, room: usize) -> String {
         if self.new_section {
             fit("new section: ", room)

@@ -314,6 +314,8 @@ enum ChatPart {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    NameSeat { result: PathBuf },
     /// NAME: a pane of your own, the program atm-chat-NAME from PATH
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -901,8 +903,18 @@ fn run(
             )?;
             say(out, format!("{} unseen from {with}", r.unseen))?;
         }
+        Command::Chat {
+            part: Some(ChatPart::NameSeat { result }),
+        } => {
+            // The private name reader needs just its tty and result file, not a daemon connection.
+            return match chat::name_seat(&result) {
+                Ok(true) => Ok(ExitCode::SUCCESS),
+                Ok(false) => Ok(ExitCode::FAILURE),
+                Err(e) => Err(e.to_string()),
+            };
+        }
         Command::Chat { part } => {
-            // Every chat command, the owner's own panes included, is for people.
+            // Every public chat command, the owner's own panes included, is for people.
             chat::person_only(&paths.socket())?;
             // For completing the `:` line.
             let commands: Vec<String> = Cli::command()
@@ -919,6 +931,7 @@ fn run(
                     chat::focus(paths, id, follow, json, out)?
                 }
                 Some(ChatPart::Other(args)) => chat::run_named(&args)?,
+                Some(ChatPart::NameSeat { .. }) => (),
             }
         }
         Command::Web { command } => match command {

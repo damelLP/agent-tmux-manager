@@ -10,7 +10,7 @@ use super::links::Marks;
 use super::panes::programs;
 use super::text::now_ms;
 use super::tmux::{classify, Launch, Tmux};
-use super::{picture, scratch, seat_create, seat_edit, voice};
+use super::{name_popup, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -411,6 +411,19 @@ impl Runner<'_> {
                     });
                 if let Err(why) = started {
                     self.app.update(Update::SeatEdited(name, Err(why)));
+                }
+            }
+            Effect::NamePopup(request, title) => {
+                let started = self
+                    .tmux
+                    .clone()
+                    .ok_or_else(|| "naming needs tmux".into())
+                    .and_then(|t| {
+                        name_popup::start(t, self.launch.clone(), request, title, tx)
+                            .map_err(|e| e.to_string())
+                    });
+                if let Err(why) = started {
+                    self.app.update(Update::SeatNamed(request, Err(why)));
                 }
             }
             Effect::LoadSeat(request, name, source) => {

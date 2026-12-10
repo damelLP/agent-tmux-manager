@@ -27,7 +27,8 @@ const STEPS: usize = 64;
 /// The file name of the launcher binary, as `atmd` runs it.
 const LAUNCHER: &str = "atm-launcher";
 
-/// The file name (and process name) of bubblewrap, the box of agents and schedule checks.
+/// The file name (and process name) of bubblewrap, the box of agents and schedule checks. Detection assumes the
+/// box binary is named this: `ATM_CORE_BWRAP` (a test knob) must name a file called `bwrap` for it to hold.
 const BWRAP: &str = "bwrap";
 
 /// Records keyed by verified launcher identity.

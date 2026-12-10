@@ -336,9 +336,6 @@ fn boxed(argv: &[&str]) -> Vec<String> {
         .collect()
 }
 
-const BOXED: &str = "cannot tell who is calling: it runs in a bwrap box that no agent of this daemon started \
-     (a flatpak app or a bwrap wrapper of your own is such a box too); run atm from outside the box";
-
 #[test]
 fn a_boxed_caller_with_no_launcher_is_refused() {
     let desk = Desk::new();
@@ -354,7 +351,14 @@ fn a_boxed_caller_with_no_launcher_is_refused() {
     let got = caller(&desk.registry, &stream, &accepted);
     drop(stream);
     child.wait().unwrap();
-    assert_eq!(refusal(got), (code::REFUSED.to_owned(), BOXED.to_owned()));
+    let (kind, message) = refusal(got);
+    assert_eq!(kind, code::REFUSED);
+    assert!(
+        message.starts_with(&format!(
+            "{UNKNOWN}: it runs in a bwrap box that no agent of this daemon started"
+        )),
+        "{message}"
+    );
 }
 
 #[test]

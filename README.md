@@ -43,8 +43,8 @@ the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the p
 folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
 
 `atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
-scheduled check. A terminal or editor installed with Flatpak, or a `bwrap` wrapper of your own, is such a box
-too: run `atm` from a terminal outside it.
+scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of
+your own is such a box too: run `atm` from a terminal outside it.
 
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between

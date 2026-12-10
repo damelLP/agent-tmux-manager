@@ -481,6 +481,8 @@ impl SendParams {
             Some("--fyi cannot use --reply-to; give a NAME instead or drop --fyi to reply")
         } else if self.edits.is_some() {
             Some("--edits keeps the original delivery mode; edit without --fyi")
+        } else if self.to.as_ref().is_some_and(|to| to.starts_with('@')) {
+            Some("--fyi is only for agents; send to a person without --fyi")
         } else if atm_core::message::slash_line(&self.body).is_some() {
             Some("--fyi cannot send a bare slash command; drop --fyi to run the command")
         } else {

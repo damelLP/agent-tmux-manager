@@ -1,5 +1,6 @@
 //! The text an agent is shown. The wording was tried on real models (messaging plan, Task 17 and "Facts checked").
 
+use crate::id::MessageId;
 use crate::limits::TRIES;
 use crate::message::{CheckExit, CheckResult, Firing, FiringCheck, Message};
 use crate::seat::SeatBrief;
@@ -426,6 +427,39 @@ fn append_marked_lines(text: &mut String, content: &str, marker: &str) {
 /// The notice for a message whose agent stopped before answering it.
 pub fn stopped(agent: &str) -> String {
     format!("{agent} stopped before answering")
+}
+
+/// One stop notice for a sender's unanswered requests and untaken FYIs.
+pub fn stopped_with_pending(agent: &str, unanswered: &[MessageId], fyis: &[MessageId]) -> String {
+    let join = |ids: &[MessageId]| {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut body = if unanswered.is_empty() {
+        format!("{agent} stopped: ")
+    } else {
+        stopped(agent)
+    };
+    if !unanswered.is_empty() {
+        if unanswered.len() > 1 || !fyis.is_empty() {
+            body.push_str(": ");
+            body.push_str(&join(unanswered));
+        }
+        if !fyis.is_empty() {
+            body.push_str("; ");
+        }
+    }
+    if !fyis.is_empty() {
+        let ids = join(fyis);
+        if fyis.len() == 1 {
+            body.push_str(&format!("FYI {ids} was not delivered"));
+        } else {
+            body.push_str(&format!("FYIs {ids} were not delivered"));
+        }
+    }
+    body
 }
 
 /// The notice for a turn that ended in an error or with no text.

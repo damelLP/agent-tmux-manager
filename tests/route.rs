@@ -302,6 +302,71 @@ fn fyi_stays_pending_across_daemon_restart() {
 }
 
 #[test]
+fn stopping_notifies_each_sender_once_about_undelivered_fyis() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+    desk.atm(&["send", "--fyi", "a", "context already seen"]);
+    let seen = desk.stored()[0].id;
+    desk.ask("a", "say context taken");
+
+    let (held, mut response) = desk.open("a", "gate held ; say never", true);
+    let held_id = held.id.to_string();
+    desk.status_when(
+        "a",
+        |a| matches!(&a.work, Work::Working { message: Some(id), .. } if id == &held_id),
+    );
+    desk.atm(&["send", "--fyi", "a", "queued one"]);
+    desk.atm(&["send", "--fyi", "a", "queued two"]);
+    desk.atm(&["send", "--fyi", "--as", "@visitor", "a", "visitor context"]);
+    let queued: Vec<_> = desk
+        .stored()
+        .into_iter()
+        .filter(|m| m.fyi && m.id != seen)
+        .collect();
+    assert_eq!(queued.len(), 3);
+    desk.atm(&["stop", "a"]);
+
+    let to_owner = answer(&mut response);
+    assert!(to_owner.notice);
+    assert_eq!(to_owner.to, me());
+    assert_eq!(to_owner.reply_to, Some(held.id));
+    assert_eq!(to_owner.also_answers, [queued[0].id, queued[1].id]);
+    assert_eq!(
+        to_owner.body,
+        format!(
+            "a stopped before answering: {}; FYIs {}, {} were not delivered",
+            held.id, queued[0].id, queued[1].id
+        )
+    );
+    let to_visitor = desk.replies_to(&queued[2].id);
+    assert_eq!(to_visitor.len(), 1);
+    assert!(to_visitor[0].notice);
+    assert_eq!(to_visitor[0].to.to_string(), "@visitor");
+    assert_eq!(
+        to_visitor[0].body,
+        format!("a stopped: FYI {} was not delivered", queued[2].id)
+    );
+    assert_eq!(desk.stored().iter().filter(|m| m.notice).count(), 2);
+    assert!(desk.replies_to(&seen).is_empty());
+}
+
+#[test]
+fn fyi_to_a_person_is_refused_but_an_ordinary_send_works() {
+    let desk = Desk::new(&[]);
+    desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+    let output = desk.sb.atm(&["send", "--fyi", "@visitor", "context"]);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "atm: --fyi is only for agents; send to a person without --fyi\n"
+    );
+    assert!(desk.stored().is_empty());
+    desk.post("@visitor", "context");
+    assert_eq!(desk.stored()[0].to.to_string(), "@visitor");
+}
+
+#[test]
 fn fyi_conflicts_print_one_line_with_an_alternative() {
     let desk = Desk::new(&[]);
     for (args, params, why) in [

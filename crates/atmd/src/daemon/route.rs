@@ -422,13 +422,19 @@ fn post<'a>(
     authorize_pair(d, &draft.from, &draft.to)?;
     let message = d.store().append_images(draft, images).map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
-    if !route(d, &message) && message.wants_answer() {
-        // The recipient's thread has ended since `recipient` looked, so nothing else will answer.
+    if !route(d, &message) {
+        // The recipient's thread ended since `recipient` looked: it cannot answer or take this FYI.
+        let recipient = message.to.to_string();
+        let body = if message.fyi {
+            render::stopped_with_pending(&recipient, &[], &[message.id])
+        } else {
+            render::stopped(&recipient)
+        };
         let notice = Draft {
             firing: None,
             from: message.to.clone(),
             to: message.from.clone(),
-            body: render::stopped(&message.to.to_string()),
+            body,
             reply_to: Some(message.id),
             blocker: false,
             fyi: false,

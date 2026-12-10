@@ -14,7 +14,7 @@ use atm_sandbox::{
     SandboxSpec, SeatMounts,
 };
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -683,6 +683,46 @@ done"#,
     assert!(!fs::read_to_string(repo.join(".git/config"))
         .unwrap()
         .contains('x'));
+}
+
+#[test]
+fn real_bwrap_worktree_prune_needs_the_host_but_not_a_stopped_box() {
+    let host = Host::new();
+    let repo = host.work("repo");
+    let wt = host.home.join("wt");
+    repo_with_worktree(&repo, &wt);
+    fs::remove_dir_all(wt).unwrap();
+
+    let script = r#"set -eu
+# Git reports a deletion failure without a nonzero exit status.
+LC_ALL=C git worktree prune --verbose --expire now >"$TMPDIR/prune.log" 2>&1
+cat "$TMPDIR/prune.log" >&2
+grep -Fq 'Device or resource busy' "$TMPDIR/prune.log"
+test -d .git/worktrees/wt
+printf 'ready\n'
+read -r unused || :
+test ! -e .git/worktrees/wt"#;
+    let prepared = prepare(&host.spec(&repo, script, SandboxConfig::default())).unwrap();
+    let mut command = Command::new(&prepared.argv[0]);
+    command
+        .args(&prepared.argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    keep_fds(&mut command, &prepared);
+    let mut child = command.spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    if ready == "ready\n" {
+        git(&repo, &["worktree", "prune", "--expire", "now"]);
+    }
+    // Closing stdin lets the shell check the host deletion and exit.
+    drop(child.stdin.take());
+    assert_ok(&child.wait_with_output().unwrap());
+    assert_eq!(ready, "ready\n");
+    assert!(!repo.join(".git/worktrees/wt").exists());
 }
 
 /// The rename bypass (chief, 3 Dec): `mv .git .git.old && mkdir -p .git/hooks` would leave the lock on the old name.

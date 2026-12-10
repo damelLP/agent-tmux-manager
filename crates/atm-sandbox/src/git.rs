@@ -333,7 +333,7 @@ fn lock_git_dir(
         let refuse = |why: &str| forbidden(&worktree, format!("linked worktree entry {why}"));
         if !fs::symlink_metadata(worktree.join("commondir")).is_ok_and(|meta| meta.is_file()) {
             return Err(refuse(
-                "has no commondir (remove it or run `git worktree prune`)",
+                "has no commondir (inspect it outside the box; use `git worktree prune` for stale entries)",
             ));
         }
         if resolve_common_dir(&worktree)? != git_dir {
@@ -719,7 +719,11 @@ mod tests {
         .unwrap();
         assert_refused(&wt, &home, &state, "other worktree's commondir rewritten");
         fs::remove_file(other.join("commondir")).unwrap();
-        assert_refused(&wt, &home, &state, "other worktree's commondir removed");
+        let err = protect_git(&wt, &home, &state).err().unwrap();
+        assert!(
+            matches!(&err, SandboxError::ForbiddenPath { why, .. } if why.contains("outside the box")),
+            "expected host-side cleanup guidance: {err}"
+        );
         fs::write(other.join("commondir"), saved).unwrap();
         protect_git(&wt, &home, &state).unwrap();
         symlink(&elsewhere, repo.join(".git/worktrees/planted")).unwrap();

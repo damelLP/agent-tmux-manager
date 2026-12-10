@@ -50,6 +50,9 @@ folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm
 scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of
 your own is such a box too: run `atm` from a terminal outside it.
 
+Git metadata locks can prevent `git worktree prune` and `git worktree remove` inside an agent's box. Run
+those commands from a host terminal; you don't need to stop a running box to prune stale entries.
+
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero

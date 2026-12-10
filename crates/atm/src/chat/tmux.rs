@@ -274,9 +274,11 @@ fn run(args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
-/// `display-popup -T` expands a tmux format; the caller supplies only literal text.
-fn literal_popup_title(title: &str) -> String {
-    title.replace('#', "##")
+/// Supply our title style as a tmux format, but never interpret the caller's text as one.
+fn popup_title(title: &str) -> String {
+    let title = title.replace('#', "##");
+    // `default` inherits the border's foreground; the title needs the terminal's foreground.
+    format!("#[fg=terminal,bold] {title} #[default]")
 }
 
 fn popup_result(out: Output) -> Result<bool, String> {
@@ -386,7 +388,16 @@ impl Tmux {
         if usage.contains("[-t target-pane]") {
             args.extend(["-t", &self.pane]);
         }
-        let title = literal_popup_title(title);
+        if usage.contains("[-S border-style]") {
+            args.extend(["-S", "fg=brightblack"]);
+        }
+        if usage.contains("[-s style]")
+            && run(&["show-options", "-gqv", "popup-style"])
+                .is_ok_and(|style| !matches!(style.as_str(), "" | "default"))
+        {
+            args.extend(["-s", "fg=terminal,bg=terminal"]);
+        }
+        let title = popup_title(title);
         if usage.contains("[-T title]") {
             args.extend(["-T", &title]);
         }
@@ -588,7 +599,10 @@ mod tests {
             ("##", "####"),
             ("x#y %H:%M", "x##y %H:%M"),
         ] {
-            assert_eq!(literal_popup_title(literal), format);
+            assert_eq!(
+                popup_title(literal),
+                format!("#[fg=terminal,bold] {format} #[default]")
+            );
         }
     }
 

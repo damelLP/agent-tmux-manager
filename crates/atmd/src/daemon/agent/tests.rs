@@ -769,6 +769,88 @@ fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
 }
 
 #[test]
+fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    let src = fifo.paths.root.join("fixture.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n").unwrap();
+    let body = "FYI context [Image #1]";
+    let images = crate::images::read(
+        body,
+        &[atm_protocol::SendImage {
+            number: 1,
+            path: src.to_string_lossy().into_owned(),
+        }],
+    )
+    .unwrap();
+    let fyi = w
+        .ctx
+        .store
+        .append_images(
+            Draft {
+                from: Address::Person("sender".into()),
+                to: w.me.clone(),
+                body: body.into(),
+                reply_to: None,
+                blocker: false,
+                fyi: true,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            &images,
+        )
+        .unwrap();
+    let saved = fifo
+        .paths
+        .message_images()
+        .join(format!("{}-1.png", fyi.id));
+    fs::create_dir(fifo.paths.image_inbox(&w.record.id)).unwrap();
+    fs::remove_file(saved).unwrap();
+
+    w.state.tracker.offer(&fyi);
+    w.dispatch(now_ms()).unwrap();
+    assert!(w.state.tracker.idle());
+    assert!(w.state.pipe.is_empty());
+
+    let wake = offer(&mut w, "please answer", false);
+    w.write_pending().unwrap();
+    let line = fifo.read_pipe();
+    let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let marker = frame["uuid"].as_str().unwrap();
+    let content = frame["message"]["content"].as_str().unwrap();
+    assert!(content.contains(body), "{content}");
+    assert!(
+        content.contains("\n> [FYI pictures unavailable]"),
+        "{content}"
+    );
+    assert!(content.contains("please answer"), "{content}");
+    assert!(!content.contains("[Image #1:"), "{content}");
+
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(&fifo.record.output)
+        .unwrap();
+    writeln!(
+        out,
+        "{}\n{}\n{}",
+        serde_json::json!({"type":"command_lifecycle","command_uuid":marker,"state":"queued"}),
+        serde_json::json!({"type":"command_lifecycle","command_uuid":marker,"state":"started"}),
+        serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":"done"})
+    )
+    .unwrap();
+    w.read_output(false).unwrap();
+    assert!(w.state.tracker.idle());
+    assert!(w.state.tracker.untaken().is_empty());
+    let replies = w.ctx.store.after(wake.number());
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].reply_to, Some(wake));
+    assert!(!replies[0].notice);
+    assert_eq!(replies[0].body, "done");
+}
+
+#[test]
 fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
     let mut fifo = Fifo::new();
     let mut w = fifo.agy(true);

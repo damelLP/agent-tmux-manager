@@ -1758,7 +1758,11 @@ impl App {
                 text,
                 invalid,
             } => {
-                let error = if *invalid { "  invalid seat name" } else { "" };
+                let error = if *invalid {
+                    invalid_seat_name_hint(text)
+                } else {
+                    ""
+                };
                 let room = width_.saturating_sub(width(error));
                 let label = source.prompt(room.saturating_sub(8));
                 let label_width = width(&label);
@@ -2025,6 +2029,22 @@ impl App {
             Some(Err(how)) => Line::styled(fit(how, width_), RED),
         });
         rows
+    }
+}
+
+/// Give the shortest relevant rule after `SeatName` has refused the input.
+fn invalid_seat_name_hint(text: &str) -> &'static str {
+    let name = text.trim();
+    if !name
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        "  start with A–Z/a–z/0–9"
+    } else if name.is_ascii() && name.len() > 64 {
+        "  at most 64 characters"
+    } else {
+        "  use A–Z, a–z, 0–9, ._-"
     }
 }
 
@@ -2819,7 +2839,7 @@ mod tests {
                 assert!(text(&a.footer(72).0).starts_with(prompt));
                 a.paste("new agent");
                 assert!(a.key(key(KeyCode::Enter)).is_empty());
-                assert!(text(&a.footer(33).0).contains("invalid seat name"));
+                assert!(text(&a.footer(31).0).ends_with("use A–Z, a–z, 0–9, ._-"));
                 a.key(key(KeyCode::Esc));
                 assert_eq!(a.common.mode, Mode::Normal);
                 a.key(key(KeyCode::Char(c)));
@@ -2837,6 +2857,25 @@ mod tests {
             a.key(key(KeyCode::Char('O')));
             assert!(a.key(key(KeyCode::Enter)).is_empty(), "empty cancels");
             assert_eq!(a.common.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn refused_seat_name_hints_fit_a_33_column_pane() {
+        let mut a = app(Kind::Agents);
+        for (name, hint) in [
+            ("_agent".to_owned(), "start with A–Z/a–z/0–9"),
+            ("a".repeat(65), "at most 64 characters"),
+        ] {
+            a.key(key(KeyCode::Char('O')));
+            a.paste(&name);
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            let (footer, cursor) = a.footer(31); // one margin cell on each side
+            let shown = text(&footer);
+            assert!(shown.ends_with(hint), "{shown:?}");
+            assert!(width(&shown) <= 31 && cursor.is_some_and(|col| col > 0));
+            assert!(matches!(&a.common.mode, Mode::NameSeat { text, .. } if text == &name));
+            a.key(key(KeyCode::Esc));
         }
     }
 

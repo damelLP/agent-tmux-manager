@@ -119,6 +119,40 @@ fn named_model(model: &str) -> Option<&str> {
     (!model.is_empty() && !model.starts_with('<')).then_some(model)
 }
 
+/// Allowlisted non-sensitive `rate_limit_info` fields for diagnostics (no tokens or account details).
+fn sanitized_rate_limit_info(info: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (key, value) in info.as_object().into_iter().flatten() {
+        let kept = match (key.as_str(), value) {
+            (
+                "status"
+                | "rateLimitType"
+                | "overageStatus"
+                | "overageDisabledReason"
+                | "limitScope"
+                | "errorCode"
+                | "model",
+                Value::String(s),
+            ) => Value::String(s.chars().take(128).collect()),
+            ("isUsingOverage" | "dailyCapPaused", Value::Bool(_))
+            | (
+                "resetsAt" | "overageResetsAt" | "utilization" | "surpassedThreshold",
+                Value::Number(_),
+            ) => value.clone(),
+            ("memberSpendLimit", v) if !v.is_null() => Value::String("<present>".into()),
+            _ => continue,
+        };
+        out.insert(key.clone(), kept);
+    }
+    Value::Object(out)
+}
+
+fn log_unknown_rate_limit(info: &Value) {
+    if let Ok(fields) = serde_json::to_string(&sanitized_rate_limit_info(info)) {
+        eprintln!("atm-claude-adapter: unrecognised rateLimitType in refusal: {fields}");
+    }
+}
+
 // Stream-json schema, Claude Code 2.1.337 (not a live limit capture). The same api_error
 // covers account-wide windows, model windows and spend caps.
 impl PlanLimit {
@@ -130,7 +164,10 @@ impl PlanLimit {
         {
             return None;
         }
-        let window = info["rateLimitType"].as_str()?;
+        let Some(window) = info["rateLimitType"].as_str() else {
+            log_unknown_rate_limit(info);
+            return None;
+        };
         let overage_unused = info["isUsingOverage"] == false;
         let reason = info["overageDisabledReason"].as_str();
         // In the captured refusals, denied overage is not the active limit: Claude explicitly
@@ -172,7 +209,10 @@ impl PlanLimit {
                     .map(str::to_owned),
                 )
             }
-            _ => return None,
+            _ => {
+                log_unknown_rate_limit(info);
+                return None;
+            }
         };
         Some(Self {
             session: v["session_id"].as_str()?.to_owned(),
@@ -1122,6 +1162,29 @@ mod tests {
             ordinary,
             "lost result between prompts"
         );
+    }
+
+    #[test]
+    fn sanitized_rate_limit_info_keeps_allowlisted_fields_and_drops_secrets() {
+        let info = json!({
+            "status": "rejected", "rateLimitType": "five_hour_overage_included",
+            "resetsAt": 1795986000u64, "overageStatus": "rejected",
+            "overageDisabledReason": "out_of_credits", "isUsingOverage": false,
+            "memberSpendLimit": {"memberId": "mem_private", "limitCents": 1234},
+            "access_token": "tok_private", "account_id": "acct_private",
+            "email": "ada@example.test", "message": "private free text",
+        });
+        assert_eq!(
+            sanitized_rate_limit_info(&info),
+            json!({
+                "status": "rejected", "rateLimitType": "five_hour_overage_included",
+                "resetsAt": 1795986000u64, "overageStatus": "rejected",
+                "overageDisabledReason": "out_of_credits", "isUsingOverage": false,
+                "memberSpendLimit": "<present>",
+            })
+        );
+        let wrong = json!({"status": ["x"], "isUsingOverage": "no", "resetsAt": "soon", "memberSpendLimit": null});
+        assert_eq!(sanitized_rate_limit_info(&wrong), json!({}));
     }
 
     #[test]

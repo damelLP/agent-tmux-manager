@@ -489,6 +489,53 @@ const AGY_THIRD: &str = concat!(
     r#"{"event":"result","result":{"status":"SUCCESS","response":"SECOND-TOOL\n"}}"#,
 );
 
+// Captured: agy 1.5.28, 2026-12-10. Fields not read by the dialect are omitted.
+const AGY_TOOL_ACTIVE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#;
+const AGY_TOOL_DONE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\nhello.txt  other.txt\r\n"}}}"#;
+const AGY_TOOL_TEXT: &str = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Two files.\n"}}"#;
+
+#[test]
+fn agy_steps_show_while_the_turn_runs_and_after_a_restart() {
+    let mut fifo = Fifo::new();
+    fifo.record.harness = "agy".into();
+    let steps = |w: &Worker| -> Vec<_> {
+        let lines = w.trace.lock().trace.lines(0, usize::MAX, 100);
+        lines
+            .into_iter()
+            .filter_map(|line| match line {
+                atm_protocol::TraceLine::Step(step) => Some((step.n, step.kind)),
+                _ => None,
+            })
+            .collect()
+    };
+    let call = StepKind::ToolCall {
+        tool: "run_command".into(),
+        label: "ls".into(),
+    };
+    let mut w = fifo.agy(true);
+    offer_blocker(&mut w, "list the folder");
+    w.write_pending().unwrap();
+    fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_TOOL_ACTIVE}"));
+    assert_eq!(steps(&w), [(1, call.clone())]);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // The trace is rebuilt from the output; the restored dialect goes on counting from the same number.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    fifo.agy_output(&mut w, &format!("{AGY_TOOL_DONE}\n{AGY_TOOL_TEXT}"));
+    let result = StepKind::ToolResult {
+        call: Some(1),
+        ok: true,
+        size: 67,
+    };
+    let text = StepKind::Text {
+        text: "Two files.\n".into(),
+    };
+    assert_eq!(steps(&w), [(1, call), (2, result), (3, text)]);
+    assert!(w.state.tracker.open());
+}
+
 #[test]
 fn agy_restart_never_rewrites_a_confirmed_whole_write() {
     let mut fifo = Fifo::new();

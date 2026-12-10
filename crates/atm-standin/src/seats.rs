@@ -5,7 +5,7 @@ use atm_core::paths::Paths;
 use atm_core::seat::{
     McpServer, McpSource, ResolvedMcp, ResolvedSkill, SeatConfig, SeatView, SkillSource,
 };
-use atm_protocol::{code, WireError};
+use atm_protocol::{code, SeatNewParams, WireError};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -35,6 +35,40 @@ impl Seats {
         }
         self.names.push(name);
         Ok(())
+    }
+
+    pub fn create(&mut self, params: SeatNewParams) -> Result<SeatView, WireError> {
+        let name = params.name;
+        let conflict = || WireError::new(code::CONFLICT, format!("seat '{name}' already exists"));
+        if self.names.contains(&name) {
+            return Err(conflict());
+        }
+        let cfg = SeatConfig {
+            summary: params.summary,
+            lead: params.lead,
+            voice: params.voice,
+            harness: params.harness,
+            model: params.model,
+            effort: params.effort,
+            dir: params.dir,
+            skills: params.skills,
+            mcps: params.mcps,
+            manage: params.manage,
+            sandbox: params.sandbox,
+            ..Default::default()
+        };
+        let path = self.paths.seat_config(&name);
+        fs::create_dir_all(self.paths.seat(&name)).map_err(internal)?;
+        serialize(&path, &cfg)
+            .map_err(internal)?
+            .persist_noclobber(path)
+            .map_err(|e| match e.error.kind() {
+                io::ErrorKind::AlreadyExists => conflict(),
+                _ => internal(e.error),
+            })?;
+        let view = view(&name, cfg, false);
+        self.names.push(name);
+        Ok(view)
     }
 
     pub fn configs(&self) -> BTreeMap<&str, SeatConfig> {

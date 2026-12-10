@@ -12,6 +12,9 @@ are listed under it.
 
 Press `cs` in the list to name the selected agent's section. Submit an empty name to restore the head's seat
 name. `atm seat update NAME --section TEXT` does the same.
+In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
+Name it, then press Enter to create and start with the shown defaults, `e` to edit them in a tmux popup
+(save to create and start), or Escape to cancel. `w` opens the list of custom panes.
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,

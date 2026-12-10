@@ -10,8 +10,9 @@ use atm_core::paths::Paths;
 use atm_core::seat::{ListEntry, SeatConfig, SeatView};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
-    code, AgentStatus, Ended, HistoryFileParams, Hold, Interrupted, ListResult, SendImage,
-    SendParams, StatusLine, StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
+    code, AgentStatus, Ended, HistoryFileParams, Hold, Interrupted, ListResult, SeatNewParams,
+    SendImage, SendParams, StartParams, StartResult, StatusLine, StepBody, StopResult, TraceLine,
+    TurnEnd, TurnStart, WireError, Work,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
@@ -140,8 +141,9 @@ pub struct World {
 
 struct Agent {
     id: String,
-    harness: &'static str,
+    harness: String,
     model: Option<String>,
+    dir: Option<PathBuf>,
     summary: String,
     context: Option<u8>,
     interrupt: bool,
@@ -687,7 +689,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
     fn add(
         &mut self,
         id: &str,
-        harness: &'static str,
+        harness: &str,
         model: Option<&str>,
         summary: &str,
         context: Option<u8>,
@@ -695,8 +697,9 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
     ) {
         self.agents.push(Agent {
             id: id.into(),
-            harness,
+            harness: harness.into(),
             model: model.map(str::to_owned),
+            dir: None,
             summary: summary.into(),
             context,
             interrupt,
@@ -1394,10 +1397,10 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 let seat = seats.get(a.id.as_str());
                 AgentStatus {
                     id: a.id.clone(),
-                    harness: a.harness.into(),
+                    harness: a.harness.clone(),
                     model: a.model.clone(),
                     // Every caller is the person here.
-                    dir: Some(self.work.join(&a.id)),
+                    dir: Some(a.dir.clone().unwrap_or_else(|| self.work.join(&a.id))),
                     summary: seat.map_or_else(|| a.summary.clone(), |cfg| cfg.summary.clone()),
                     work: match &a.running {
                         None => Work::Idle,
@@ -1439,6 +1442,56 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
     pub fn seat(&self, name: &SeatName) -> Result<SeatView, WireError> {
         self.seats
             .show(name, self.agents.iter().any(|a| a.id == name.as_str()))
+    }
+
+    pub fn create_seat(&mut self, params: SeatNewParams) -> Result<SeatView, WireError> {
+        self.room_for(&params.name)?;
+        let view = self.seats.create(params)?;
+        self.version += 1;
+        Ok(view)
+    }
+
+    /// The demo starts a new, idle actor on the spot. It never starts a harness or enters the seat's folder.
+    pub fn start_seat(&mut self, params: StartParams) -> Result<StartResult, WireError> {
+        let name = params
+            .seat
+            .ok_or_else(|| WireError::new(code::INVALID_PARAMS, "the stand-in starts seats only"))?
+            .parse()
+            .map_err(|e: BadId| WireError::new(code::INVALID_PARAMS, e.to_string()))?;
+        self.room_for(&name)?;
+        let view = self.seats.show(&name, false)?;
+        self.add(
+            name.as_str(),
+            view.harness.as_deref().unwrap_or("claude"),
+            view.model.as_deref(),
+            &view.summary,
+            None,
+            true,
+        );
+        if let Some(agent) = self.agents.last_mut() {
+            agent.dir = Some(if params.dir_explicit {
+                params.dir
+            } else {
+                view.dir.unwrap_or(params.dir)
+            });
+        }
+        self.version += 1;
+        Ok(StartResult {
+            id: name.to_string(),
+            pid: std::process::id(),
+            unboxed: false,
+        })
+    }
+
+    fn room_for(&self, name: &SeatName) -> Result<(), WireError> {
+        if self.agents.iter().any(|agent| agent.id == name.as_str()) {
+            Err(WireError::new(
+                code::CONFLICT,
+                format!("{name} is already running"),
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn name_section(
@@ -1595,7 +1648,7 @@ fn demo_seat(agent: &Agent, dir: PathBuf) -> Result<SeatConfig, BadId> {
         summary: agent.summary.clone(),
         lead: agent.lead.as_ref().and_then(|lead| lead.parse().ok()),
         section: (id == "ux").then(|| "design".into()),
-        harness: Some(agent.harness.into()),
+        harness: Some(agent.harness.clone()),
         model: agent.model.clone(),
         dir: Some(dir),
         manage: matches!(id, "chief" | "core" | "ux"),
@@ -1703,6 +1756,32 @@ mod tests {
             }
         }
         panic!("{id} never went idle");
+    }
+
+    #[test]
+    fn a_new_seat_is_saved_before_the_stand_in_starts_it() {
+        let mut w = world();
+        let new: SeatNewParams = serde_json::from_value(serde_json::json!({
+            "name": "new-reviewer", "lead": "core", "harness": "codex", "model": "gpt-demo",
+            "dir": "/work/review", "sandbox": {"logins": ["~/login-one", "~/login-two"]},
+        }))
+        .unwrap();
+        assert!(!w.create_seat(new.clone()).unwrap().running);
+        assert_eq!(w.create_seat(new.clone()).unwrap_err().code, code::CONFLICT);
+        let params: StartParams = serde_json::from_value(serde_json::json!({
+            "seat": "new-reviewer", "dir": "/work/fallback", "dir_explicit": false,
+        }))
+        .unwrap();
+        assert_eq!(w.start_seat(params).unwrap().id, "new-reviewer");
+        let view = w.seat(&new.name).unwrap();
+        assert!(view.running);
+        assert_eq!(view.sandbox.logins, new.sandbox.logins);
+        let status = w.status();
+        let a = agent(&status, "new-reviewer");
+        assert_eq!(a.lead.as_deref(), Some("core"));
+        assert_eq!(a.dir, new.dir);
+        assert_eq!(a.harness, "codex");
+        assert_eq!(a.work, Work::Idle);
     }
 
     #[test]

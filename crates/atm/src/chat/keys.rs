@@ -91,6 +91,23 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            Mode::NameSeat { .. } => match key.code {
+                KeyCode::Esc => self.leave(),
+                KeyCode::Enter if !ctrl && !alt => self.seat_name(),
+                _ if !ctrl && !alt => {
+                    self.type_prompt(key);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            Mode::LoadSeat(_) => self.leave(),
+            Mode::ConfirmSeat(_) => match key.code {
+                KeyCode::Enter if !ctrl && !alt => self.create_seat(false),
+                KeyCode::Char('e') if !ctrl && !alt => self.create_seat(true),
+                _ => self.leave(),
+            },
+            Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
+            Mode::CreatingSeat | Mode::FinishingSeat(_) => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),
@@ -164,7 +181,9 @@ impl App {
                 KeyCode::Char('t') => self.trace_toggle(),
                 KeyCode::Char('p') if !alt => self.profile_toggle(),
                 KeyCode::Char('=') => self.layout_default(),
-                KeyCode::Char('o') => self.open_pane(None),
+                KeyCode::Char('o') if !alt => self.new_seat(false),
+                KeyCode::Char('O') if !alt => self.new_seat(true),
+                KeyCode::Char('w') if !alt => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
                 KeyCode::Char('i') => self.write(),
                 KeyCode::Char('u') if !alt && self.kind() == Kind::Agents => self.read_usage(),

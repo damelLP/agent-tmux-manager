@@ -6,9 +6,9 @@ use atm_core::address::Address;
 use atm_core::limits::MAX_LINE;
 use atm_protocol::{
     code, Answer, Body, HistoryFileLine, HistoryFileParams, HistoryImageLine, HistoryImageParams,
-    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatShowParams,
-    SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StatusParams, StepBodyParams,
-    StopParams, TraceLine, TraceParams, UsageRow, WireError,
+    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatNewParams,
+    SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StartParams,
+    StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams, UsageRow, WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -134,6 +134,18 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             let seat = shared.lock().seat(&p.name);
             match seat {
                 Ok(view) => out.result(&view),
+                Err(e) => out.error(e),
+            }
+        }),
+        "seat.new" => with(params, &mut out, |p: SeatNewParams, out| {
+            match shared.change(|w, _| w.create_seat(p)) {
+                Ok(view) => out.result(&view),
+                Err(e) => out.error(e),
+            }
+        }),
+        "start" => with(params, &mut out, |p: StartParams, out| {
+            match shared.change(|w, _| w.start_seat(p)) {
+                Ok(started) => out.result(&started),
                 Err(e) => out.error(e),
             }
         }),

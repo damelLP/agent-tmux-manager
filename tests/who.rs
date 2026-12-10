@@ -312,3 +312,47 @@ fn a_caller_that_has_exited_is_refused() {
         (code::REFUSED.to_owned(), UNKNOWN.to_owned())
     );
 }
+
+/// A real `bwrap` box around `argv`, with the host's files and this desk's socket in view, as a schedule check
+/// box of another daemon has them when that daemon's socket is in a granted folder.
+fn boxed(argv: &[&str]) -> Vec<String> {
+    let flags = [
+        "/usr/bin/bwrap",
+        "--die-with-parent",
+        "--unshare-pid",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--",
+    ];
+    flags
+        .iter()
+        .chain(argv)
+        .map(|word| word.to_string())
+        .collect()
+}
+
+const BOXED: &str = "cannot tell who is calling: it runs in a bwrap box that no agent of this daemon started \
+     (a flatpak app or a bwrap wrapper of your own is such a box too); run atm from outside the box";
+
+#[test]
+fn a_boxed_caller_with_no_launcher_is_refused() {
+    let desk = Desk::new();
+    let argv = boxed(&[&atm(), "stop", "nobody"]);
+    // atmd -> bwrap -> command is how another daemon's schedule check runs: no launcher anywhere above it.
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("ATM_CORE_HOME", &desk.sb.paths.root)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (stream, accepted) = desk.accept();
+    let got = caller(&desk.registry, &stream, &accepted);
+    drop(stream);
+    child.wait().unwrap();
+    assert_eq!(refusal(got), (code::REFUSED.to_owned(), BOXED.to_owned()));
+}

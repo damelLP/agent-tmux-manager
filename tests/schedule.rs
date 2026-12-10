@@ -14,6 +14,7 @@ mod support;
 use support::agent_id;
 
 use atm_core::message::{CheckExit, Message};
+use atm_core::paths::Paths;
 use atmd::registry::Registry;
 use serde_json::{json, Value};
 use std::fs;
@@ -304,6 +305,38 @@ fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
     assert!(d.sb.dir.path().join("checked").is_file());
     assert!(!d.running("checker"));
     assert!(d.firings("s1").is_empty());
+}
+
+#[test]
+fn another_daemons_check_box_is_not_the_person() {
+    let d = Desk::with(REAL_CHECKS);
+    d.seat("checker");
+    // Daemon B keeps its state in the seat's granted folder, so A's check box can reach B's socket.
+    let mut b = Sandbox::new();
+    b.paths = Paths::at(d.sb.dir.path().join("b"));
+    let _b = b.atmd(&[]);
+    fs::copy(atm_exe(), d.sb.dir.path().join("bin/atm")).unwrap();
+    let cmd = format!(
+        "ATM_CORE_HOME='{}' ./bin/atm me >who.tmp 2>&1; mv who.tmp who.out",
+        b.paths.root.display()
+    );
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--check",
+        &cmd,
+        "checker",
+        "must not wake",
+    ]);
+    let out = d.sb.dir.path().join("who.out");
+    until("the check's answer from daemon B", || out.is_file());
+    let said = fs::read_to_string(out).unwrap();
+    assert!(
+        said.contains("cannot tell who is calling: it runs in a bwrap box"),
+        "{said}"
+    );
 }
 
 #[test]

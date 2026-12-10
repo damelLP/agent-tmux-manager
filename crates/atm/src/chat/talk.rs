@@ -687,6 +687,7 @@ impl Talk {
                 body: body.to_owned(),
                 blocker: false,
                 wait: false,
+                fyi: false,
                 images: Vec::new(),
             },
             None => send_params(c, &agent, body.to_owned(), hold, self.picked),
@@ -1529,6 +1530,7 @@ fn send_params(
         reply_to,
         body,
         wait: false,
+        fyi: false,
         images: Vec::new(),
     }
 }

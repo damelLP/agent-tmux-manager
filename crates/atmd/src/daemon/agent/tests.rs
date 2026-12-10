@@ -143,6 +143,10 @@ fn offer_blocker(w: &mut Worker, body: &str) -> MessageId {
 }
 
 fn offer(w: &mut Worker, body: &str, blocker: bool) -> MessageId {
+    offer_message(w, body, blocker, false)
+}
+
+fn offer_message(w: &mut Worker, body: &str, blocker: bool, fyi: bool) -> MessageId {
     let message = w
         .ctx
         .store
@@ -154,6 +158,7 @@ fn offer(w: &mut Worker, body: &str, blocker: bool) -> MessageId {
             body: body.into(),
             reply_to: None,
             blocker,
+            fyi,
             notice: false,
             final_text: false,
         })
@@ -434,6 +439,7 @@ fn a_reply_does_not_stand_for_an_owed_notice() {
         body: body.into(),
         reply_to: Some("m1".parse().unwrap()),
         blocker: false,
+        fyi: false,
         notice,
         final_text: false,
     };
@@ -572,6 +578,7 @@ fn pending_firing_is_visible_after_restart_and_clears_on_refusal() {
             body: "scheduled".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             firing: Some(atm_core::message::Firing {
@@ -711,6 +718,22 @@ fn agy_refuses_a_line_that_cannot_fit_without_poisoning_the_next_marker() {
     let reply = w.ctx.store.after(3).pop().unwrap();
     assert_eq!(reply.reply_to, Some(next));
     assert_eq!(reply.body, "FIRST-A\n");
+}
+
+#[test]
+fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.agy(true);
+    let too_long = "x".repeat(w.state.pipe.capacity);
+    let fyi = offer_message(&mut w, &too_long, false, true);
+    assert!(w.state.tracker.idle());
+    let wake = offer(&mut w, "wake without context", false);
+    w.write_pending().unwrap();
+    let line = fifo.read_pipe();
+    assert!(line.contains("wake without context") && !line.contains(&too_long));
+    fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_FIRST}"));
+    assert_eq!(w.state.tracker.untaken(), [fyi]);
+    assert_eq!(w.ctx.store.after(2).pop().unwrap().reply_to, Some(wake));
 }
 
 #[test]
@@ -893,6 +916,7 @@ fn a_paused_firing_is_withdrawn_before_the_first_byte_and_resumes_once() {
             body: "bake".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             firing: Some(atm_core::message::Firing {
@@ -1004,6 +1028,7 @@ fn pend_firing(w: &mut Worker) -> MessageId {
             body: "check the oven".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })

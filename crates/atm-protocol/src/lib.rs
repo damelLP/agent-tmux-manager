@@ -462,9 +462,31 @@ pub struct SendParams {
     pub blocker: bool,
     #[serde(default)]
     pub wait: bool,
+    /// Deliver with the recipient's next turn, without waking it or asking for a reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// Pictures to go with the message. From a person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SendImage>,
+}
+
+impl SendParams {
+    /// One-line refusal shared by the CLI and daemon, which also accepts direct wire requests.
+    pub fn fyi_conflict(&self) -> Option<&'static str> {
+        if !self.fyi {
+            None
+        } else if self.blocker || self.wait {
+            Some("--fyi cannot wait or interrupt; drop --fyi to use --blocker or --wait")
+        } else if self.reply_to.is_some() {
+            Some("--fyi cannot use --reply-to; give a NAME instead or drop --fyi to reply")
+        } else if self.edits.is_some() {
+            Some("--edits keeps the original delivery mode; edit without --fyi")
+        } else if atm_core::message::slash_line(&self.body).is_some() {
+            Some("--fyi cannot send a bare slash command; drop --fyi to run the command")
+        } else {
+            None
+        }
+    }
 }
 
 /// A picture to go with a `send`: a file the daemon reads and keeps its own copy of. Named by its path, not
@@ -1214,6 +1236,7 @@ mod tests {
             reply_to: None,
             also_answers: Vec::new(),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,

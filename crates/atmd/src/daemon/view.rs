@@ -534,6 +534,7 @@ mod tests {
             body: "x".into(),
             reply_to: reply_to.map(|id| id.parse().unwrap()),
             blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             sent_at: None,

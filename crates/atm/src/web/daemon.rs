@@ -177,6 +177,7 @@ impl Daemon {
             edits: None,
             blocker: false,
             wait: false,
+            fyi: false,
         };
         let result = self.action("send", json!(params), WAIT);
         drop(files);

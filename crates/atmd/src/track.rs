@@ -81,6 +81,9 @@ struct Written {
     id: MessageId,
     how: How,
     intro: bool,
+    /// Context in this frame that is only taken when the harness takes the starter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fyis: Vec<Waiting>,
     /// The harness has said it has the line, so a restart need not write it again.
     received: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,21 +433,45 @@ impl Tracker {
         let Some(entry) = self.unwrite(marker) else {
             return;
         };
-        let order = entry.order.unwrap_or(entry.id);
+        self.restore_fyis(entry.fyis, unsent);
+        self.reinsert(Waiting {
+            id: entry.id,
+            again: entry.how == How::Again,
+            order: entry.order,
+            editable: unsent && entry.editable,
+        });
+    }
+
+    fn reinsert(&mut self, entry: Waiting) {
         let place = self
             .waiting
             .iter()
-            .position(|waiting| waiting.order() > order)
+            .position(|waiting| waiting.order() > entry.order())
             .unwrap_or(self.waiting.len());
-        self.waiting.insert(
-            place,
-            Waiting {
-                id: entry.id,
-                again: entry.how == How::Again,
-                order: entry.order,
-                editable: unsent && entry.editable,
-            },
-        );
+        self.waiting.insert(place, entry);
+    }
+
+    fn restore_fyis(&mut self, fyis: Vec<Waiting>, unsent: bool) {
+        for mut fyi in fyis {
+            fyi.editable &= unsent;
+            self.reinsert(fyi);
+        }
+    }
+
+    pub(crate) fn fyis(&self, marker: &str) -> impl Iterator<Item = MessageId> + '_ {
+        self.written
+            .iter()
+            .find(|w| w.marker == marker)
+            .into_iter()
+            .flat_map(|w| w.fyis.iter().map(|fyi| fyi.id))
+    }
+
+    /// When a combined frame cannot fit, the starter can still go out on its own.
+    pub(crate) fn defer_fyis(&mut self, marker: &str) {
+        if let Some(w) = self.written.iter_mut().find(|w| w.marker == marker) {
+            let fyis = std::mem::take(&mut w.fyis);
+            self.restore_fyis(fyis, true);
+        }
     }
 
     /// An editable wait has no marker; a formatted line still needs the pipe's proof it is unsent.
@@ -458,14 +485,18 @@ impl Tracker {
         }
         self.written
             .iter()
-            .find(|w| w.id == id && w.editable && !w.received && w.how != How::Again)
+            .find(|w| {
+                !w.received
+                    && (w.id == id && w.editable && w.how != How::Again
+                        || w.fyis.iter().any(|fyi| fyi.id == id && fyi.editable))
+            })
             .map(|w| Some(w.marker.as_str()))
     }
 
     pub(crate) fn marker_for(&self, id: MessageId) -> Option<&str> {
         self.written
             .iter()
-            .find(|w| w.id == id)
+            .find(|w| w.id == id || w.fyis.iter().any(|fyi| fyi.id == id))
             .map(|w| w.marker.as_str())
     }
 
@@ -473,6 +504,9 @@ impl Tracker {
     pub(crate) fn disable_written_edits(&mut self) {
         for written in &mut self.written {
             written.editable = false;
+            for fyi in &mut written.fyis {
+                fyi.editable = false;
+            }
         }
     }
 
@@ -487,11 +521,13 @@ impl Tracker {
     /// The messages the harness has not taken in: written to it and not yet taken, or waiting. Not a slip that
     /// waits again after its turn ended unanswered, nor its writing again: the agent took that one in.
     pub fn untaken(&self) -> Vec<MessageId> {
-        let written = self
-            .written
-            .iter()
-            .filter(|entry| entry.how != How::Again)
-            .map(|entry| entry.id);
+        let written = self.written.iter().flat_map(|entry| {
+            entry
+                .fyis
+                .iter()
+                .map(|fyi| fyi.id)
+                .chain((entry.how != How::Again).then_some(entry.id))
+        });
         let waiting = self
             .waiting
             .iter()
@@ -778,6 +814,7 @@ impl Tracker {
                 let Some(entry) = self.unwrite(&marker) else {
                     return Vec::new();
                 };
+                self.restore_fyis(entry.fyis, false);
                 let count = self.refused.entry(entry.id).or_insert(0);
                 *count += 1;
                 if *count < REFUSALS {
@@ -835,7 +872,7 @@ impl Tracker {
         }
         // Every waiting message is looked up on every call: waiting lists are short. One the store does not
         // know is dropped here, and so is an unanswered slip the agent has answered since: no turn is spent on it.
-        let waiting: Vec<(Waiting, Message)> = std::mem::take(&mut self.waiting)
+        let mut waiting: Vec<(Waiting, Message)> = std::mem::take(&mut self.waiting)
             .into_iter()
             .filter(|entry| !(entry.again && facts.answered(&entry.id)))
             .filter_map(|entry| facts.message(&entry.id).map(|message| (entry, message)))
@@ -853,54 +890,58 @@ impl Tracker {
         // With no turn open one message starts the next: an unanswered slip, else a blocker, else a firing, else
         // the oldest. During a hold only the interrupter's message can, and it ends the hold: a firing set by the
         // interrupter is not their message.
-        let starter = match &self.hold {
-            Some(hold) => waiting.iter().position(|(entry, message)| {
-                message.from == hold.by
-                    && entry.order().number() > hold.after
-                    && message.firing.is_none()
-            }),
-            None => waiting
-                .iter()
-                .position(|(_, m)| Some(m.id) == self.retry_first)
-                .or_else(|| waiting.iter().position(|(entry, _)| entry.again))
-                .or_else(|| {
-                    waiting
-                        .iter()
-                        .position(|(_, message)| urgent(message, facts))
-                })
-                .or_else(|| {
-                    waiting
-                        .iter()
-                        .position(|(_, message)| message.firing.is_some())
-                })
-                .or((!waiting.is_empty()).then_some(0)),
-        };
-        if !open && starter.is_some() {
+        if !open {
+            let candidates = || waiting.iter().enumerate().filter(|(_, (_, m))| !m.fyi);
+            let starter = match &self.hold {
+                Some(hold) => candidates().find(|(_, (entry, message))| {
+                    message.from == hold.by
+                        && entry.order().number() > hold.after
+                        && message.firing.is_none()
+                }),
+                None => candidates()
+                    .find(|(_, (_, m))| Some(m.id) == self.retry_first)
+                    .or_else(|| candidates().find(|(_, (entry, _))| entry.again))
+                    .or_else(|| candidates().find(|(_, (_, m))| urgent(m, facts)))
+                    .or_else(|| candidates().find(|(_, (_, m))| m.firing.is_some()))
+                    .or_else(|| candidates().next()),
+            };
+            let Some((place, _)) = starter else {
+                self.waiting
+                    .extend(waiting.into_iter().map(|(entry, _)| entry));
+                return Vec::new();
+            };
             self.hold = None;
+            let (entry, message) = waiting.remove(place);
+            let command = facts.is_command(&message);
+            let mut fyis = Vec::new();
+            for (entry, message) in waiting {
+                if message.fyi && !command {
+                    fyis.push(entry);
+                } else {
+                    self.waiting.push(entry);
+                }
+            }
+            let how = if entry.again { How::Again } else { How::Start };
+            return vec![self.write(entry, how, command, fyis)];
         }
         let mut actions = Vec::new();
-        for (place, (entry, message)) in waiting.into_iter().enumerate() {
-            let command = facts.is_command(&message);
-            let how = if open {
-                // Editing does not reset how long the message has waited through quiet.
-                let since = entry
-                    .order
-                    .and_then(|id| facts.message(&id))
-                    .map_or(message.at, |old| old.at);
-                let forced = now >= since.saturating_add(timeout_ms);
-                // A person's command is never slipped in: it is a turn of its own.
-                (urgent(&message, facts) && !command && !entry.again && !shut && (!quiet || forced))
-                    .then_some(How::Slip)
-            } else if Some(place) != starter {
-                None
-            } else if entry.again {
-                Some(How::Again)
+        for (entry, message) in waiting {
+            // Editing does not reset how long the message has waited through quiet.
+            let since = entry
+                .order
+                .and_then(|id| facts.message(&id))
+                .map_or(message.at, |old| old.at);
+            let forced = now >= since.saturating_add(timeout_ms);
+            // A person's command is never slipped in: it is a turn of its own.
+            if urgent(&message, facts)
+                && !facts.is_command(&message)
+                && !entry.again
+                && !shut
+                && (!quiet || forced)
+            {
+                actions.push(self.write(entry, How::Slip, false, Vec::new()));
             } else {
-                Some(How::Start)
-            };
-            match how {
-                Some(how) => actions.push(self.write(entry, how, command)),
-                None => self.waiting.push(entry),
+                self.waiting.push(entry);
             }
         }
         actions
@@ -945,7 +986,9 @@ impl Tracker {
         {
             next.waiting.push(Waiting::new(id, false, false));
         }
-        for w in self.written.drain(..) {
+        let mut fyis = Vec::new();
+        for mut w in self.written.drain(..) {
+            fyis.append(&mut w.fyis);
             if next.waiting.iter().any(|e| e.id == w.id) || facts.answered(&w.id) {
                 continue;
             }
@@ -957,6 +1000,7 @@ impl Tracker {
             });
         }
         next.waiting.append(&mut self.waiting);
+        next.restore_fyis(fyis, false);
         *self = next;
     }
 
@@ -982,11 +1026,13 @@ impl Tracker {
 
     /// A line written for a message atmd then would not give the harness: it is let go, and answered elsewhere.
     pub fn forget(&mut self, marker: &str) {
-        self.unwrite(marker);
+        if let Some(entry) = self.unwrite(marker) {
+            self.restore_fyis(entry.fyis, false);
+        }
     }
 
     /// Record a write of message `id` under a new marker. A command goes as its bare text, so with no intro.
-    fn write(&mut self, entry: Waiting, how: How, command: bool) -> Action {
+    fn write(&mut self, entry: Waiting, how: How, command: bool, fyis: Vec<Waiting>) -> Action {
         let id = entry.id;
         let intro = how != How::Slip && !command && !self.introduced;
         self.seq += 1;
@@ -996,6 +1042,7 @@ impl Tracker {
             id,
             how,
             intro,
+            fyis,
             received: false,
             order: entry.order,
             editable: entry.editable,
@@ -1065,6 +1112,7 @@ mod tests {
             reply_to: None,
             also_answers: Vec::new(),
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,
@@ -1253,6 +1301,39 @@ mod tests {
         b.offer("m17");
         assert_eq!(b.due(0), ["start m17"]);
         assert_eq!(b.markers["m17"], "00000002-0000-4000-8000-000000000011");
+    }
+
+    #[test]
+    fn fyi_context_follows_the_start_frame_through_resume_and_withdrawal() {
+        let fyi = |number| Message {
+            fyi: true,
+            ..plain(number)
+        };
+        let mut b = Bench::new(vec![fyi(1), fyi(2), command(3, "/clear"), plain(4)]);
+        b.offer("m1");
+        b.offer("m2");
+        assert_eq!(b.due(TIMEOUT * 10), NOTHING);
+        assert!(b.tracker.idle());
+        assert!(b.tracker.owed(&b.world).is_empty());
+        b.open("m3");
+        assert_eq!(b.tracker.fyis(&b.markers["m3"]).count(), 0);
+        assert_eq!(b.answered("clear"), ["answer m3: clear"]);
+        b.offer("m4");
+        assert_eq!(b.due(0), ["start m4 intro"]);
+        let marker = b.markers["m4"].clone();
+        let ids: Vec<MessageId> = ["m1", "m2"].map(|id| id.parse().unwrap()).into();
+        let saved = serde_json::to_vec(&b.tracker).unwrap();
+        b.tracker = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(b.tracker.fyis(&marker).collect::<Vec<_>>(), ids);
+        let actions = b.tracker.resume();
+        assert_eq!(b.show(actions), ["start m4 intro"]);
+        b.tracker.withdraw_unsent(&marker);
+        assert_eq!(b.due(0), ["start m4 intro"]);
+        assert_eq!(b.tracker.fyis(&b.markers["m4"]).collect::<Vec<_>>(), ids);
+        b.taken("m4");
+        assert!(b.tracker.untaken().is_empty());
+        assert_eq!(b.answered("wake"), ["answer m4: wake"]);
+        assert_eq!(b.due(0), NOTHING);
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub struct Message {
     pub withdrawn: bool,
     /// Its sender typed --blocker. Lines stored before 3 Dec may also have it on an answer to a blocker.
     pub blocker: bool,
+    /// Waits for another message to start a turn and does not ask for an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// Written by atmd itself, about `from`.
     pub notice: bool,
     /// What `from` said at the end of a turn. Messages stored before this field read as typed.
@@ -139,32 +142,31 @@ impl Message {
         self.reply_to.iter().chain(&self.also_answers)
     }
 
-    /// True for a typed message: the turn it starts sends its final text back. A final text or a notice
-    /// starting a turn sends nothing back, so nothing bounces between two agents by accident.
+    /// A typed request can get a turn's final text back. FYIs, notices and final texts do not ask for one,
+    /// so nothing bounces between two agents by accident.
     pub fn wants_answer(&self) -> bool {
-        !self.notice && !self.final_text && !self.withdrawn
+        !self.fyi && !self.notice && !self.final_text && !self.withdrawn
     }
 
     /// Delivered as a blocker: its sender typed --blocker, or it answers a message whose sender did. `blocker`
     /// is only ever the sender's own, so one step back is the whole rule and urgency goes no further down a
     /// thread. `about`: the message `reply_to` names, if the store has it.
     pub fn urgent(&self, about: Option<&Message>) -> bool {
-        self.blocker
-            || (self.reply_to.is_some()
-                && about.is_some_and(|about| about.to == self.from && about.blocker))
+        !self.fyi
+            && (self.blocker
+                || (self.reply_to.is_some()
+                    && about.is_some_and(|about| about.to == self.from && about.blocker)))
     }
 
     /// A person's slash command (`/clear`, `/model sonnet`): no images, and the whole body, trimmed, is one line
     /// starting with `/`. It goes to the harness as its own turn, as the bare text. An agent's message is never one.
     pub fn command(&self) -> Option<&str> {
-        let body = self.body.trim();
-        let typed = self.wants_answer() && self.firing.is_none();
-        (typed
+        (self.wants_answer()
+            && self.firing.is_none()
             && self.images.is_empty()
-            && matches!(self.from, Address::Person(_))
-            && body.starts_with('/')
-            && !body.contains(['\n', '\r']))
-        .then_some(body)
+            && matches!(self.from, Address::Person(_)))
+        .then(|| slash_line(&self.body))
+        .flatten()
     }
 
     /// Who a turn this message starts answers, and who hears if it is never answered: the sender, or for a
@@ -208,6 +210,12 @@ impl Message {
     }
 }
 
+/// The shape of a bare slash command, independent of who sent it.
+pub fn slash_line(body: &str) -> Option<&str> {
+    let body = body.trim();
+    (body.starts_with('/') && !body.contains(['\n', '\r'])).then_some(body)
+}
+
 /// A message before the store gives it an id and an arrival time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
@@ -216,6 +224,7 @@ pub struct Draft {
     pub body: String,
     pub reply_to: Option<MessageId>,
     pub blocker: bool,
+    pub fyi: bool,
     pub notice: bool,
     pub final_text: bool,
     pub firing: Option<Firing>,
@@ -242,6 +251,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             images: Vec::new(),

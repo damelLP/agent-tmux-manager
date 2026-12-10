@@ -743,6 +743,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             reply_to,
             also_answers: Vec::new(),
             blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,
@@ -886,6 +887,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 reply_to: Some(m.id),
                 also_answers: Vec::new(),
                 blocker: false,
+                fyi: false,
                 notice: false,
                 final_text: false,
                 edits: None,
@@ -985,6 +987,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                     reply_to: Some(message),
                     also_answers: Vec::new(),
                     blocker: false,
+                    fyi: false,
                     notice,
                     final_text: !notice,
                     edits: None,
@@ -1059,6 +1062,12 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
 
     /// A message from `from`. Returns the stored message.
     pub fn send(&mut self, from: &Address, p: &SendParams, now: u64) -> Result<Message, WireError> {
+        if p.fyi {
+            return Err(WireError::new(
+                code::REFUSED,
+                "the stand-in does not support FYI sends",
+            ));
+        }
         let refused = |text: String| WireError::new(code::REFUSED, text);
         if p.sent_at.is_some() && !matches!(from, Address::Person(_)) {
             return Err(refused("only the owner can use --sent-at".into()));
@@ -1126,6 +1135,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             reply_to: about.as_ref().map(|m| m.id),
             also_answers: Vec::new(),
             blocker: p.blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,
@@ -1323,6 +1333,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 also_answers: Vec::new(),
                 notice: true,
                 blocker: false,
+                fyi: false,
                 final_text: false,
                 withdrawn: false,
                 edits: None,
@@ -1677,6 +1688,7 @@ mod tests {
             body: body.into(),
             blocker,
             wait: false,
+            fyi: false,
             images: Vec::new(),
         }
     }
@@ -1965,6 +1977,7 @@ mod tests {
             body: "stay as I left it".into(),
             blocker: false,
             wait: false,
+            fyi: false,
             images: Vec::new(),
         };
         w.send(&me(), &p, NOW).unwrap();

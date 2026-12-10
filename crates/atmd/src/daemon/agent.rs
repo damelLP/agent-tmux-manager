@@ -919,49 +919,17 @@ impl Worker {
                             self.state.pipe.enqueue(&mut *self.dialect, marker, line);
                             continue;
                         }
-                        let brief = if intro { self.brief() } else { None };
-                        let firing = message
-                            .firing
-                            .as_ref()
-                            .and_then(|_| self.ctx.firings.now(&message));
-                        let sender_time_zone = match &message.from {
-                            Address::Person(name) => self
-                                .ctx
-                                .daemon
-                                .upgrade()
-                                .and_then(|d| d.people().time_zone(name)),
-                            _ => None,
+                        let line = match self.message_line(&marker, &message, how, intro) {
+                            Ok(line) => line,
+                            Err(error) => {
+                                self.track_event(Event::Refused {
+                                    marker,
+                                    why: format!("could not make the images readable: {error}"),
+                                })?;
+                                continue;
+                            }
                         };
-                        let view = View {
-                            me: &self.id,
-                            atm: &self.ctx.atm.to_string_lossy(),
-                            time_zone: &TimeZone::system(),
-                            sender_time_zone: sender_time_zone.as_ref(),
-                            seat: brief.as_ref(),
-                            firing: firing.as_ref(),
-                        };
-                        let about = message
-                            .reply_to
-                            .as_ref()
-                            .and_then(|id| self.ctx.store.get(id));
-                        let mut text = render::shown(&message, about.as_ref(), how, intro, &view);
-                        if let Err(error) = crate::images::show(
-                            &self.ctx.paths,
-                            &self.record.id,
-                            self.record.unboxed,
-                            &message,
-                            &mut text,
-                        ) {
-                            self.track_event(Event::Refused {
-                                marker,
-                                why: format!("could not make the images readable: {error}"),
-                            })?;
-                            continue;
-                        }
-                        let line = self.dialect.line(&marker, &text, how == How::Slip);
-                        if self.dialect.write_policy() == WritePolicy::HoldUncertain
-                            && self.state.pipe.too_long(line.len())
-                        {
+                        if self.too_long(&line) {
                             self.track_event(Event::Refused {
                                 marker,
                                 why: "line is too long for the agent's pipe".into(),
@@ -1028,6 +996,97 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// The batch takes one harness input, receipt and turn, all owned by the starter's marker.
+    fn message_line(
+        &mut self,
+        marker: &str,
+        message: &Message,
+        how: How,
+        intro: bool,
+    ) -> io::Result<String> {
+        let brief = intro.then(|| self.brief()).flatten();
+        let mut text = String::new();
+        for fyi in self
+            .state
+            .tracker
+            .fyis(marker)
+            .filter_map(|id| self.ctx.store.get(&id))
+            .filter(|m| !m.withdrawn)
+        {
+            text.push_str(&self.render_message(
+                &fyi,
+                how,
+                intro && text.is_empty(),
+                brief.as_ref(),
+            )?);
+            text.push_str("\n\n");
+        }
+        let batched = !text.is_empty();
+        text.push_str(&self.render_message(message, how, intro && !batched, brief.as_ref())?);
+        let line = self.dialect.line(marker, &text, how == How::Slip);
+        if batched && self.too_long(&line) {
+            // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
+            self.state.tracker.defer_fyis(marker);
+            let text = self.render_message(message, how, intro, brief.as_ref())?;
+            Ok(self.dialect.line(marker, &text, false))
+        } else {
+            Ok(line)
+        }
+    }
+
+    fn too_long(&self, line: &str) -> bool {
+        self.dialect.write_policy() == WritePolicy::HoldUncertain
+            && self.state.pipe.too_long(line.len())
+    }
+
+    fn render_message(
+        &self,
+        message: &Message,
+        how: How,
+        intro: bool,
+        brief: Option<&SeatBrief>,
+    ) -> io::Result<String> {
+        let firing = message
+            .firing
+            .as_ref()
+            .and_then(|_| self.ctx.firings.now(message));
+        let sender_time_zone = match &message.from {
+            Address::Person(name) => self
+                .ctx
+                .daemon
+                .upgrade()
+                .and_then(|d| d.people().time_zone(name)),
+            _ => None,
+        };
+        let view = View {
+            me: &self.id,
+            atm: &self.ctx.atm.to_string_lossy(),
+            time_zone: &TimeZone::system(),
+            sender_time_zone: sender_time_zone.as_ref(),
+            seat: brief,
+            firing: firing.as_ref(),
+        };
+        let about = message
+            .reply_to
+            .as_ref()
+            .and_then(|id| self.ctx.store.get(id));
+        let mut text = render::shown(message, about.as_ref(), how, intro, &view);
+        if let Err(error) = crate::images::show(
+            &self.ctx.paths,
+            &self.record.id,
+            self.record.unboxed,
+            message,
+            &mut text,
+        ) {
+            if !message.fyi {
+                return Err(error);
+            }
+            // Missing FYI attachments must not stop someone else's turn starting.
+            text.push_str("\n> [FYI pictures unavailable]");
+        }
+        Ok(text)
     }
 
     /// Why the harness is not given `command`, a person's slash command, if it is not.
@@ -1114,7 +1173,12 @@ impl Worker {
         if self.state.parked.is_none()
             && self.seat.is_some()
             && self.state.tracker.idle()
-            && !self.state.tracker.untaken().is_empty()
+            && self.state.tracker.untaken().into_iter().any(|id| {
+                self.ctx
+                    .store
+                    .get(&id)
+                    .is_some_and(|m| !m.fyi && !m.withdrawn)
+            })
         {
             if let Some(login) = self.login.clone() {
                 // Only a login-wide mark parks other running seats. For a model mark this

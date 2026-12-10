@@ -34,6 +34,7 @@ fn seed(store: &Store, from: &str, body: String) -> MessageId {
             body,
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })

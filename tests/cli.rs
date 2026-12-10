@@ -1470,6 +1470,7 @@ fn history_json_line_format() {
         edits: None,
         withdrawn: false,
         blocker: false,
+        fyi: false,
         notice: false,
         final_text: false,
         firing: None,
@@ -1484,6 +1485,7 @@ fn history_json_line_format() {
         edits: Some(minimal.id),
         withdrawn: true,
         blocker: true,
+        fyi: false,
         notice: true,
         final_text: true,
         firing: Some(Firing {

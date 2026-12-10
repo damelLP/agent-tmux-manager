@@ -322,7 +322,7 @@ fn dispatch(
         "trace.step" => invoke(params, |p| view::step_body(daemon, &caller, p)),
         "interrupt" => invoke(params, |p| view::interrupt(daemon, &caller, p)),
         "seen" => invoke(params, |p| view::seen(daemon, &caller.address(), p)),
-        "send" | "send.as" => {
+        "send" | "send.as" | "send.fyi" => {
             let Some(fields) = params.as_object() else {
                 return out.error(invalid_params("Send parameters must be an object"));
             };
@@ -334,6 +334,9 @@ fn dispatch(
             return with_params(params, &mut out, |p: SendParams, out| {
                 if method == "send.as" && p.as_.is_none() {
                     return out.error(invalid_params("give --as @NAME"));
+                }
+                if method == "send.fyi" && !p.fyi {
+                    return out.error(invalid_params("give --fyi"));
                 }
                 route::send(daemon, &caller, p, out)
             });

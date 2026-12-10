@@ -86,6 +86,7 @@ pub fn message(id: &str, from: &str, to: &str, body: &str) -> Message {
         reply_to: None,
         also_answers: Vec::new(),
         blocker: false,
+        fyi: false,
         notice: false,
         final_text: false,
         edits: None,

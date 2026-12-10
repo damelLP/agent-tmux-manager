@@ -205,6 +205,7 @@ fn person_can_create_show_update_list_and_remove_seat() {
             body: "keep this history".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })

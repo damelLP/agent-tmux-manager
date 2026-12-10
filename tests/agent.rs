@@ -80,6 +80,7 @@ impl Bench {
                 body: body.into(),
                 reply_to: None,
                 blocker,
+                fyi: false,
                 notice: false,
                 final_text: false,
             })
@@ -218,6 +219,7 @@ fn a_slip_answered_by_reply_is_not_asked_again() {
             sent_at: None,
             reply_to: Some(slip.id),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: false,
         })
@@ -333,6 +335,7 @@ fn a_reply_consumed_during_the_grace_period_is_not_written() {
             sent_at: None,
             reply_to: Some("m999".parse().unwrap()),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: true,
         })
@@ -362,6 +365,7 @@ fn a_restored_message_is_written_after_its_skip() {
             sent_at: None,
             reply_to: Some("m999".parse().unwrap()),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: true,
         })
@@ -401,6 +405,7 @@ fn the_recovery_cut_cannot_split_append_from_skip() {
                 sent_at: None,
                 reply_to: Some("m999".parse().unwrap()),
                 blocker: true,
+                fyi: false,
                 notice: false,
                 final_text: true,
             })
@@ -509,6 +514,7 @@ fn gone_tells_every_waiting_sender_once() {
                 sent_at: None,
                 reply_to: Some("m999".parse().unwrap()),
                 blocker: false,
+                fyi: false,
                 notice,
                 final_text: !notice,
             })
@@ -611,6 +617,7 @@ for line in sys.stdin:
             body: "scheduled".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })

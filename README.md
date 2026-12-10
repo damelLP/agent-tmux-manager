@@ -17,6 +17,15 @@ Press `u` in the agents pane to see subscription usage by login; `r` refreshes i
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
 
+## Sending without waking an agent
+
+`atm send --fyi NAME "text"` saves a message for the next time a message or schedule wakes the agent.
+Waiting FYIs arrive in order before whatever wakes it and do not ask for a reply. To request an answer,
+leave off `--fyi`.
+Lone slash commands are separate turns: send them without `--fyi`. Use `--edits` on its own to revise an
+undelivered FYI without changing how it is delivered. If a batch cannot fit in a harness's input pipe,
+the waking message goes through on its own and the FYIs stay queued.
+
 ## Install
 
 On x86_64 Linux (glibc), install the latest release into `~/.local/bin` (override with `ATM_INSTALL_DIR`):

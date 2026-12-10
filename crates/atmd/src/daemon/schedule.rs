@@ -1322,6 +1322,7 @@ mod tests {
             reply_to: None,
             also_answers: Vec::new(),
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,

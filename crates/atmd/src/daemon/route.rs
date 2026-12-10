@@ -76,6 +76,7 @@ impl Router {
                 body: text,
                 reply_to: None,
                 blocker: false,
+                fyi: false,
                 notice: false,
                 final_text: false,
                 firing: Some(mark),
@@ -126,6 +127,7 @@ pub(super) fn scheduled_message(
             body,
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: skip_notice,
             final_text: !skip_notice,
             firing: None,
@@ -252,6 +254,9 @@ pub fn send(
     params: SendParams,
     out: &mut Reply,
 ) -> io::Result<()> {
+    if let Some(why) = params.fyi_conflict() {
+        return out.error(invalid_params(why));
+    }
     if params.sent_at.is_some() && !matches!(caller, Caller::Person(_)) {
         return out.error(refused("only the owner can use --sent-at"));
     }
@@ -290,6 +295,7 @@ pub fn send(
         reply_to: earlier.map(|earlier| earlier.id),
         // Only what its sender typed: an answer to a blocker is urgent at delivery (`Message::urgent`).
         blocker: params.blocker,
+        fyi: params.fyi,
         notice: false,
         final_text: false,
         sent_at: params.sent_at,
@@ -380,6 +386,11 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
+    if old.fyi && atm_core::message::slash_line(&edit.body).is_some() {
+        return Err(refused(
+            "an FYI edit cannot be a bare slash command; send the command separately without --fyi",
+        ));
+    }
     if old.notice || old.final_text || old.firing.is_some() {
         return Err(refused(format!(
             "{} was sent automatically and can't be edited",
@@ -411,7 +422,7 @@ fn post<'a>(
     authorize_pair(d, &draft.from, &draft.to)?;
     let message = d.store().append_images(draft, images).map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
-    if !route(d, &message) {
+    if !route(d, &message) && message.wants_answer() {
         // The recipient's thread has ended since `recipient` looked, so nothing else will answer.
         let notice = Draft {
             firing: None,
@@ -420,6 +431,7 @@ fn post<'a>(
             body: render::stopped(&message.to.to_string()),
             reply_to: Some(message.id),
             blocker: false,
+            fyi: false,
             notice: true,
             final_text: false,
             sent_at: None,

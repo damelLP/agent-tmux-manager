@@ -498,6 +498,9 @@ struct SendArgs {
     /// Wait for the answer and print it
     #[arg(long)]
     wait: bool,
+    /// Deliver with the recipient's next turn, without waking it or asking for a reply
+    #[arg(long)]
+    fyi: bool,
     /// The message: words joined by spaces, or with --reply-to/--edits one quoted argument [default: stdin]
     #[arg(value_name = "TEXT")]
     text: Vec<String>,
@@ -657,10 +660,16 @@ fn run(
                 blocker: s.blocker,
                 // A blocker's sender waits unless told not to; `wait` alone says so on the wire.
                 wait: s.wait || (s.blocker && !s.no_wait),
+                fyi: s.fyi,
                 images: Vec::new(),
             };
-            // An old daemon must refuse, not silently stamp a relayed message with the owner's login.
-            let method = if params.as_.is_some() {
+            if let Some(why) = params.fyi_conflict() {
+                return Err(why.to_owned());
+            }
+            // An old daemon must refuse, not silently wake the seat or use the owner's login.
+            let method = if params.fyi {
+                "send.fyi"
+            } else if params.as_.is_some() {
                 "send.as"
             } else {
                 "send"
@@ -2250,6 +2259,7 @@ mod tests {
             reply_to: Some("m17".parse().unwrap()),
             also_answers: Vec::new(),
             blocker: false,
+            fyi: false,
             notice,
             final_text: false,
             edits: None,

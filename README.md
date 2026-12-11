@@ -80,10 +80,13 @@ atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
 such as a schedule's `--check` or what a usage probe runs. A channel that acts as you, such as a WhatsApp bridge,
 is refused as well unless its table says `update = true`; that is meant for `atm web` alone, see
-[the button below](#the-update-button-in-atm-web). That last refusal stops only a command that stays
-below `atmd`: one that outlives the process that started it (`nohup`, a double fork) or that asks systemd to run
-something is no longer below `atmd`, and is taken for you. The box is the boundary: an agent in a box can do
-neither, and with `sandbox = "none"` an agent acts as you in this as in everything.
+[the button below](#the-update-button-in-atm-web).
+
+The refusal of what `atmd` started guards against a mistake, such as a check command that runs `atm update`
+without meaning to; it is not a boundary. It stops only a command that stays below `atmd`: one that leaves it
+(`setsid -f`, `nohup`, a double fork) or that asks systemd to run something is no longer below `atmd`, and is
+taken for you. The box is the boundary: an agent in a box can do neither, and with `sandbox = "none"` an agent
+acts as you in this as in everything.
 
 The id must be all forty hex digits, and the commit must be `main` or an earlier commit of it; exactly that
 commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in
@@ -121,6 +124,11 @@ cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s session
 commit's build scripts and tests can read it. tmux's socket folder and the runtime folder are their own as well,
 so a test that starts tmux without naming a socket cannot reach your tmux server.
 
+Agents can write the checkout, so `git` is never run inside it: `main` is fetched from it into a repository
+of `atmd`'s own, and read there. The fetch still runs git's serving side on the checkout, with settings of its
+own in place of the checkout's, and every `git` started for an update may use 4 GiB of memory and write files
+of 2 GiB at most: a checkout made to be heavy fails to be fetched instead of filling the machine.
+
 `git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. Channel bridges such as `atm-wa`
 are separate installs and are not updated. A state folder under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`)
 cannot update: the build happens inside it, and the test suite's boxes refuse folders there.
@@ -155,8 +163,10 @@ installed here; an earlier commit stays a job for `atm update`.
 
 After the tap the sheet follows the update: the step it is at, then the same line you are sent, with the reason
 if it did not go live. `atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it
-keeps asking. If the updater's unit could not be started, the page says why; if it was started and nothing is
-seen of it, the page says that and names `journalctl --user -u atm-update`, where the unit's own words are.
+keeps asking. If the updater's unit could not be started, the page says why. If it was started and its updater
+has not shown itself after a minute and a half, the update counts as interrupted, and the reason names
+`journalctl --user -u atm-update`, where the unit's own words are. While an update is on its way or at work,
+`main` is not looked at: the sheet shows the update, and a second one is refused.
 
 As with Trace, the button needs a paired browser with the configured owner login, and the page of another site
 cannot press it.

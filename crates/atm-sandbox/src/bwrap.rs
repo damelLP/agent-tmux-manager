@@ -13,7 +13,9 @@
 
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
-use crate::harness::{default_auth_dir, default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN};
+use crate::harness::{
+    boxed_login, default_auth_dir, default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN,
+};
 use crate::paths::{
     check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
     overlaps, package_dir, venv_root,
@@ -238,11 +240,15 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         }
     };
     let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
-    // The login folder this box will be given: a package folder inside it shows the box nothing new. The same value
-    // the start checks again once the login is mounted.
-    files.own_login = agent.and_then(|agent| match &custom_auth_dir {
-        Some(dir) => Some(dir.clone()),
-        None => default_auth_dir(agent.harness, home).ok(),
+    // The login folder this box will be given, canonical as package folders are, and the same value the start checks
+    // again once the login is mounted. Only when the box sees that folder where it is on the host: mounted
+    // elsewhere, what is locked and hidden there would be open at the package folder's own path.
+    files.own_login = agent.and_then(|agent| {
+        let dir = match &custom_auth_dir {
+            Some(dir) => dir.clone(),
+            None => default_auth_dir(agent.harness, home).ok()?,
+        };
+        (boxed_login(agent.harness, &dir, home) == dir).then_some(dir)
     });
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))

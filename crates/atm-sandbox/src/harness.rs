@@ -111,11 +111,7 @@ pub(crate) fn prepare_harness(
         HarnessKind::Freehand => freehand(&mut m, &auth_dir, host_home)?,
     }
     if mask_personal {
-        // pi's login folder is mounted at `~/.pi` whatever its host path; the others where they are.
-        let boxed = match kind {
-            HarnessKind::Pi => host_home.join(".pi"),
-            _ => auth_dir.clone(),
-        };
+        let boxed = boxed_login(kind, &auth_dir, host_home);
         hide_personal(&mut m, &auth_dir, &boxed, &personal(kind))?;
         if kind == HarnessKind::Agy {
             hide_agy_personal(&mut m, host_home)?;
@@ -780,6 +776,14 @@ fn ensure(path: &Path, file: Option<&str>) -> Result<(), SandboxError> {
     match made {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(io_err(path, e)),
         _ => Ok(()),
+    }
+}
+
+/// Where a box sees its login folder: pi's at `~/.pi` whatever its host path; the others where they are.
+pub(crate) fn boxed_login(kind: HarnessKind, auth_dir: &Path, host_home: &Path) -> PathBuf {
+    match kind {
+        HarnessKind::Pi => host_home.join(".pi"),
+        _ => auth_dir.to_path_buf(),
     }
 }
 

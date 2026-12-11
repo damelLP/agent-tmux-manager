@@ -1454,6 +1454,41 @@ fn real_bwrap_runs_a_harness_installed_inside_the_login_folder_its_box_has() {
     }
 }
 
+/// pi's login folder is mounted at `~/.pi` wherever it is kept, and locked and hidden there. Kept elsewhere, a package
+/// folder inside it would be mounted at its own path, where none of that covers it.
+#[test]
+fn a_harness_installed_inside_its_login_folder_is_refused_when_the_box_sees_that_folder_elsewhere()
+{
+    let host = Host::new();
+    let dir = host.work("proj");
+    let login = host.home.join(".pi");
+    fs::create_dir_all(login.join("agent")).unwrap();
+    let tool = login.join("agent/tool");
+    fs::write(&tool, format!("#!{SH}\n")).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = host.home.join(".local/bin/tool");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    symlink(&tool, &bin).unwrap();
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness = HarnessKind::Pi;
+    spec.harness_bin = bin.clone();
+    spec.harness_argv = vec![bin.to_str().unwrap().to_owned()];
+    atm_sandbox::resolve(&spec).unwrap();
+
+    let kept = host.home.join("dotfiles/pi");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::rename(&login, &kept).unwrap();
+    symlink(&kept, &login).unwrap();
+    match atm_sandbox::resolve(&spec) {
+        Err(atm_sandbox::SandboxError::ForbiddenPath { path, why }) => {
+            assert_eq!(path, kept.join("agent"));
+            assert!(why.contains("harness login folder ~/.pi"), "{why}");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("a folder of the login was accepted at a path the box does not lock"),
+    }
+}
+
 /// The real thing, as Freehand's installer does it (`uv tool install --python 3.12`), with uv's own interpreter
 /// whatever the system has. Needs `uv` and the network, and downloads about 150 MB: run with
 /// `cargo test -p atm-sandbox --test bwrap -- --ignored real_uv_tool_install`.

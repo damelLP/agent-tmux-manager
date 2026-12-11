@@ -34,6 +34,10 @@ pub(super) struct Spec {
     /// list is empty; without it, the channel acts as the owner.
     #[serde(default)]
     pub(super) people: Option<Vec<ValidId>>,
+    /// Whether this channel may have `atmd` update itself. Only for a channel that acts as the owner, and
+    /// only when its settings say so: no other bridge can install anything.
+    #[serde(default)]
+    pub(super) update: bool,
 }
 
 #[derive(Deserialize)]
@@ -466,6 +470,15 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                 ),
             ));
         }
+        if spec.update && spec.people.is_some() {
+            return Err(at(
+                path,
+                format!(
+                    "{name}: update = true is for a channel that acts as the owner; one with a people line \
+                     cannot update atm"
+                ),
+            ));
+        }
         if specs.insert(name.clone(), spec).is_some() {
             return Err(at(path, format!("duplicate channel '{name}'")));
         }
@@ -619,6 +632,33 @@ mod tests {
             "people = true\n",
         ] {
             assert!(people(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_channel_that_acts_as_the_owner_can_be_marked_for_updates() {
+        let mark = |line: &str| {
+            let config = format!("{RELAY}{line}");
+            load(Some(&config), None).map(|specs| specs.values().next().unwrap().update)
+        };
+        // Not unless its settings say so.
+        assert!(!mark("").unwrap());
+        assert!(!mark("update = false\n").unwrap());
+        assert!(mark("update = true\n").unwrap());
+        assert!(mark("update = 'yes'\n").is_err());
+        // A channel held to people is not the owner: with any people line, also an empty one.
+        for people in ["people = ['grace']\n", "people = []\n"] {
+            let error = mark(&format!("{people}update = true\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with(
+                    "relay: update = true is for a channel that acts as the owner; one with a people line \
+                     cannot update atm"
+                ),
+                "{error}"
+            );
+            assert!(!mark(&format!("{people}update = false\n")).unwrap());
         }
     }
 

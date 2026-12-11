@@ -8,6 +8,7 @@
 //!
 //! Everything an update writes is under [`Layout`], in the state folder, which no box can write.
 
+pub(crate) mod mirror;
 mod run;
 
 use crate::fs_atomic;
@@ -183,6 +184,18 @@ impl Layout {
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+
+    /// [`Self::try_lock`], tried again for up to `within`: a holder that only looks lets go at once.
+    pub fn lock_within(&self, within: Duration) -> io::Result<Option<File>> {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.try_lock()? {
+                Some(lock) => return Ok(Some(lock)),
+                None if Instant::now() >= deadline => return Ok(None),
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
 }
 
 /// What one run of the updater is to do. It travels as the updater's arguments, each of which the daemon has
@@ -350,6 +363,10 @@ pub(crate) fn ended_by(child: &mut Child, deadline: Instant) -> io::Result<Optio
     }
 }
 
+/// How long a new updater waits for the lock. The daemon holds it for a moment when it looks at how the last
+/// update ended; another updater is not the holder, since systemd runs one unit of the updater's name.
+const LOCK_WITHIN: Duration = Duration::from_secs(10);
+
 /// How long the steps before the swap may take in all: the copy, the download, the checks and the build. A step
 /// that hangs would otherwise hold the lock, and so every later update, for good.
 const PREPARE_WITHIN: Duration = Duration::from_secs(2 * 60 * 60);
@@ -364,7 +381,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let layout = Layout::new(&job.state);
     layout.create().map_err(|e| e.to_string())?;
     // Held to the end of the run. Nothing is written before it is held: the files are the holder's.
-    let Some(_lock) = layout.try_lock().map_err(|e| e.to_string())? else {
+    let Some(_lock) = layout.lock_within(LOCK_WITHIN).map_err(|e| e.to_string())? else {
         return Err("another update is running".to_owned());
     };
     let mut log = run::Log::open(&layout.log(&job.commit)).map_err(|e| e.to_string())?;
@@ -478,6 +495,23 @@ mod tests {
         layout.create().unwrap();
         assert_eq!(mode(layout.dir()), 0o700);
         assert_eq!(mode(&layout.dir().join("logs")), 0o700);
+    }
+
+    #[test]
+    fn a_lock_that_is_held_is_waited_for_and_then_given_up_on() {
+        let state = tempfile::tempdir().unwrap();
+        let layout = Layout::new(state.path());
+        layout.create().unwrap();
+        // Free: taken at once, however long the wait may be.
+        let held = layout.lock_within(Duration::from_secs(3600)).unwrap();
+        assert!(held.is_some());
+        // Held for good: given up on when the wait is over.
+        assert!(layout
+            .lock_within(Duration::from_millis(60))
+            .unwrap()
+            .is_none());
+        drop(held);
+        assert!(layout.lock_within(Duration::ZERO).unwrap().is_some());
     }
 
     #[test]

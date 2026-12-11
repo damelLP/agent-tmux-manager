@@ -55,8 +55,12 @@ enum Phase {
 
 /// What a live keeper of this daemon stands for.
 pub(super) enum Keeper {
-    /// A channel with no `people` line: its bridge acts as the owner.
-    Owner,
+    /// A channel with no `people` line: its bridge acts as the owner. `update`: its settings let it have the
+    /// daemon update itself, which no other channel may.
+    Owner {
+        name: ValidId,
+        update: bool,
+    },
     Scoped(Scoped),
 }
 
@@ -158,7 +162,10 @@ impl Channels {
                     return None;
                 };
                 let keeper = match &entry.spec.people {
-                    None => Keeper::Owner,
+                    None => Keeper::Owner {
+                        name: name.clone(),
+                        update: entry.spec.update,
+                    },
                     Some(people) => Keeper::Scoped(Scoped {
                         name: name.clone(),
                         people: people.clone(),

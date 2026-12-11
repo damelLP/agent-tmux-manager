@@ -145,6 +145,61 @@ pub struct UpdateInstallParams {
     /// Agents and people who are sent the outcome with its reason and log path. The owner is always told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notify: Vec<String>,
+    /// Install only if the commit is, at this moment, the head of main and is not what is live: what a page
+    /// that showed the head asks for, so a tap on a page that has gone stale installs nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head: bool,
+}
+
+/// Reply to `update.status`: what is live, whether an updater is at work, and how the last update ended.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStatus {
+    /// The version and commit of the daemon that answers, as `version` gives them.
+    pub version: String,
+    pub commit: Option<String>,
+    /// The update an updater is working on now.
+    pub running: Option<UpdateRunning>,
+    /// The last update that ended, or that died before it could.
+    pub last: Option<UpdateEnded>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRunning {
+    pub commit: String,
+    /// The step it is at: `snapshot`, `fetch`, `checks`, `build`, `keep`, `swap`, `restart`, `health`,
+    /// `rollback`.
+    pub step: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateEnded {
+    pub commit: String,
+    /// The owner's one line: `atm 0.9.0 (0123456789ab) live`, `rolled back`, `not installed` or
+    /// `update interrupted`.
+    pub line: String,
+    /// Why it did not go live.
+    pub reason: Option<String>,
+    pub log: String,
+}
+
+/// Reply to `update.candidate`: the head of main in the owner's checkout, as `atmd` itself has just fetched it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCandidate {
+    #[serde(flatten)]
+    pub status: UpdateStatus,
+    /// The head of main. Absent while an updater is at work: nothing is fetched then.
+    pub head: Option<UpdateHead>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateHead {
+    /// The full id of the commit.
+    pub commit: String,
+    /// The first line of its message, as the commit itself holds it.
+    pub subject: String,
+    /// How many commits it is after the live one. Absent when the two cannot be compared: the daemon does not
+    /// say what it was built from, or that commit is not behind this one on main.
+    pub ahead: Option<u64>,
 }
 
 /// The update was started. Its outcome arrives later as a message.

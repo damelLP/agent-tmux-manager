@@ -1,14 +1,23 @@
-//! `update.install`: the owner has this daemon install one commit of main.
+//! The requests that update atm: `update.install` has this daemon install one commit of main,
+//! `update.candidate` shows which commit that would be now, `update.status` says what is live and how the
+//! last update ended, and `update.report` is the updater's word that it is done.
 //!
-//! Only the owner may ask. An agent is refused before anything of its request is checked or acted on, whatever
-//! it may manage: what `atmd` runs decides what every box is, so no grant reaches it. A scoped channel never
-//! arrives here: its table of requests in `channel.rs` does not name this one. A channel with no `people` line
-//! is the owner, here as everywhere.
+//! Only the owner may ask any of them, and only in one of two ways ([`allowed`]): himself, or through a
+//! channel that his settings mark for it (`update = true`), which is how a tap in `atm web` arrives. An agent
+//! is refused before anything of its request is checked or acted on, whatever it may manage: what `atmd` runs
+//! decides what every box is, so no grant reaches it. A scoped channel never arrives here: its table of
+//! requests in `channel.rs` names none of these. A channel with no `people` line is the owner everywhere
+//! else; here it is refused unless it has the mark, so a chat bridge cannot install anything.
 //!
 //! What this daemon starts itself (a schedule's check command under `sandbox = none`, a usage probe and
 //! whatever that runs) has the owner's login and no launcher above it, so everywhere else it is the owner. Here
 //! it is refused: the owner did not type it. This holds for what stays below the daemon. A process that leaves
 //! it, or an agent with no box that asks systemd itself to run something, is the owner's like any other.
+//!
+//! What the owner is shown before he says yes is read from the updater's own repository after a fetch of main
+//! (`crate::update::mirror`): the commit's full id and its own subject, never text that came with a request.
+//! A yes from a page carries `head`: it installs only what is still the head of main, so a page that has gone
+//! stale installs nothing.
 //!
 //! The request names one commit by its full id and nothing else about the build: the checkout is the one in the
 //! owner's settings, never one the caller picks. The work is done by the updater (`crate::update`), started in a
@@ -18,20 +27,25 @@
 //! a daemon that starts looks for an outcome nobody was told. So the owner hears of an update whose updater
 //! died, and of one that ended while no daemon was there to ask.
 
+use super::who::Via;
 use super::{internal, invalid_params, refused, route, Caller, Daemon};
+use crate::update::mirror::{self, Mirror};
 use crate::update::{
     ended_by, short, Commit, Job, Layout, Outcome, State, SERVICE, UNIT, UNIT_MAX_SECS,
 };
 use atm_core::address::Address;
 use atm_core::message::Draft;
 use atm_core::paths::Paths;
-use atm_protocol::{code, UpdateInstallParams, UpdateStarted, WireError};
+use atm_protocol::{
+    code, UpdateCandidate, UpdateEnded, UpdateHead, UpdateInstallParams, UpdateRunning,
+    UpdateStarted, UpdateStatus, WireError,
+};
 use serde::Deserialize;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -42,42 +56,70 @@ const STARTED_HERE: &str =
 /// claim that keeps a second update out.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
+/// How long one git command of the daemon's has: the fetch of main, and the few questions after it.
+const GIT_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long the daemon waits for the lock when something of its own only looks at it.
+const LOCK_WITHIN: Duration = Duration::from_secs(2);
+
 /// The `[update]` table of the owner's settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     /// The checkout whose main is installed.
     repo: PathBuf,
+    /// Who is sent the outcome of an update whose request names nobody.
+    #[serde(default)]
+    notify: Vec<String>,
+}
+
+/// Whether this caller may have atm updated, or be shown what an update would install. The owner, when he
+/// asks himself or through a channel his settings mark for it. Everything else that has his login is refused:
+/// what the daemon started, and every other channel.
+fn allowed(caller: &Caller, via: &Via) -> Result<(), WireError> {
+    let Caller::Person(_) = caller else {
+        return Err(refused("only the owner can update atm"));
+    };
+    match via {
+        Via::Owner | Via::Channel { update: true, .. } => Ok(()),
+        Via::Daemon => Err(refused(STARTED_HERE)),
+        Via::Channel { name, .. } => Err(refused(format!(
+            "only the owner can update atm: channel '{name}' is not marked for it (update = true in its \
+             [[channel]] table)"
+        ))),
+    }
 }
 
 pub(super) fn install(
     d: &Daemon,
     caller: &Caller,
-    started_here: bool,
+    via: &Via,
     p: UpdateInstallParams,
 ) -> Result<UpdateStarted, WireError> {
-    let Caller::Person(_) = caller else {
-        return Err(refused("only the owner can update atm"));
-    };
-    if started_here {
-        return Err(refused(STARTED_HERE));
-    }
+    allowed(caller, via)?;
     let commit: Commit = p.commit.parse().map_err(invalid_params)?;
-    let notify = (p.notify.iter())
+    let named = (p.notify.iter())
         .map(|name| told(name))
         .collect::<Result<Vec<_>, _>>()?;
     // One request at a time through the checks below; the updater's own lock covers the run.
     let _claim = d.claim("update").ok_or_else(running)?;
     let paths = &d.config().paths;
-    let repo = repo(paths)?;
+    let (repo, settled) = settings(paths)?;
+    let notify = if named.is_empty() { settled } else { named };
     // Before anything is started: a daemon that is not the service must never restart the one that is.
     require_service()?;
     let state = fs::canonicalize(&paths.root).map_err(internal)?;
     let layout = Layout::new(&state);
     layout.create().map_err(internal)?;
-    match layout.try_lock().map_err(internal)? {
-        // Released at once: the updater takes it for the whole run.
-        Some(lock) => drop(lock),
+    match layout.lock_within(LOCK_WITHIN).map_err(internal)? {
+        // Released at the end of this arm: the updater takes it for the whole run.
+        Some(_lock) if p.head => {
+            let head = look(&layout, &repo, atm_core::build::commit()).map_err(internal)?;
+            if let Some(why) = stale(&commit, &head, atm_core::build::commit()) {
+                return Err(WireError::new(code::CONFLICT, why));
+            }
+        }
+        Some(_lock) => (),
         None => return Err(running()),
     }
     // The new run writes over the last one's outcome: say first how that ended, if nobody was told.
@@ -109,8 +151,9 @@ fn told(name: &str) -> Result<Address, WireError> {
     }
 }
 
-/// The checkout named in the owner's settings. Read at each request, so setting it needs no restart.
-fn repo(paths: &Paths) -> Result<PathBuf, WireError> {
+/// The checkout named in the owner's settings, and whom they say to tell. Read at each request, so setting
+/// them needs no restart.
+fn settings(paths: &Paths) -> Result<(PathBuf, Vec<Address>), WireError> {
     let path = paths.config();
     let unset = || {
         refused(format!(
@@ -129,16 +172,170 @@ fn repo(paths: &Paths) -> Result<PathBuf, WireError> {
     let Some(update) = config.remove("update") else {
         return Err(unset());
     };
-    let settings: Settings = update
-        .try_into()
-        .map_err(|_| invalid("invalid [update]: it takes one line, repo = \"...\","))?;
+    let settings: Settings = update.try_into().map_err(|_| {
+        invalid("invalid [update]: it takes repo = \"...\" and notify = [\"...\"],")
+    })?;
     if !settings.repo.is_absolute() {
         return Err(invalid("[update].repo must be an absolute path"));
     }
-    fs::canonicalize(&settings.repo)
+    let notify = (settings.notify.iter())
+        .map(|name| told(name))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("[update].notify takes agents and people,"))?;
+    let repo = fs::canonicalize(&settings.repo)
         .ok()
         .filter(|repo| repo.is_dir())
-        .ok_or_else(|| invalid("[update].repo is not a folder"))
+        .ok_or_else(|| invalid("[update].repo is not a folder"))?;
+    Ok((repo, notify))
+}
+
+/// `update.candidate`: what an update would install now, for the owner to look at before he says yes. The head
+/// of main is fetched from his checkout into the updater's own repository and read there: nothing an agent
+/// wrote anywhere else is shown.
+pub(super) fn candidate(
+    d: &Daemon,
+    caller: &Caller,
+    via: &Via,
+) -> Result<UpdateCandidate, WireError> {
+    allowed(caller, via)?;
+    let busy = || WireError::new(code::CONFLICT, "atm is busy with another update request");
+    let _claim = d.claim("update").ok_or_else(busy)?;
+    let paths = &d.config().paths;
+    let (repo, _) = settings(paths)?;
+    let layout = Layout::new(&fs::canonicalize(&paths.root).map_err(internal)?);
+    layout.create().map_err(internal)?;
+    // An updater at work holds the lock, and fetches and reads the repository itself: nothing is fetched then.
+    let lock = layout.lock_within(LOCK_WITHIN).map_err(internal)?;
+    let head = match &lock {
+        Some(_) => Some(look(&layout, &repo, atm_core::build::commit()).map_err(internal)?),
+        None => None,
+    };
+    Ok(UpdateCandidate {
+        status: state_of(&layout, lock.is_none()),
+        head,
+    })
+}
+
+/// `update.status`: what is live, whether an updater is at work, and how the last update ended. Nothing is
+/// fetched and nobody is told.
+pub(super) fn status(d: &Daemon, caller: &Caller, via: &Via) -> Result<UpdateStatus, WireError> {
+    allowed(caller, via)?;
+    let layout = Layout::new(&d.config().paths.root);
+    // Let go at once. With no update folder yet there is no lock, and no updater.
+    let at_work = matches!(layout.try_lock(), Ok(None));
+    Ok(state_of(&layout, at_work))
+}
+
+/// `at_work`: an updater holds the lock.
+fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
+    // An outcome that cannot be read is told of when the next update is asked for: here it is no outcome.
+    let outcome = Outcome::load(layout).ok().flatten();
+    let (running, last) = match outcome {
+        Some(outcome) if at_work && outcome.state == State::Started => (
+            Some(UpdateRunning {
+                commit: outcome.commit,
+                step: outcome.step,
+            }),
+            None,
+        ),
+        Some(outcome) => {
+            let (line, _) = words(&outcome, layout);
+            let reason = match outcome.state {
+                State::Started => Some(format!("it stopped at step '{}'", outcome.step)),
+                _ => outcome.reason,
+            };
+            let ended = UpdateEnded {
+                commit: outcome.commit,
+                line,
+                reason,
+                log: outcome.log.display().to_string(),
+            };
+            (None, Some(ended))
+        }
+        None => (None, None),
+    };
+    UpdateStatus {
+        version: atm_core::build::VERSION.to_owned(),
+        commit: atm_core::build::commit().map(str::to_owned),
+        running,
+        last,
+    }
+}
+
+/// The head of main in `checkout`, fetched into the updater's own repository and read there. `live`: the
+/// commit this daemon was built from.
+fn look(layout: &Layout, checkout: &Path, live: Option<&str>) -> Result<UpdateHead, String> {
+    let path = std::env::var_os("PATH").ok_or("atmd has no PATH")?;
+    let mirror = Mirror::find(&path, layout).ok_or("git is not on atmd's PATH")?;
+    let run = |what: &str, mut git: Command| -> Result<String, String> {
+        git.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let done = answer(git, GIT_WITHIN).map_err(|error| format!("{what}: {error}"))?;
+        if done.status.success() {
+            Ok(String::from_utf8_lossy(&done.stdout).trim_end().to_owned())
+        } else {
+            let why = String::from_utf8_lossy(&done.stderr);
+            let why = why.lines().next().unwrap_or("no reason given");
+            Err(format!("{what} failed: {why}"))
+        }
+    };
+    let read = |what: &str, args: &[&str]| {
+        let mut git = mirror.git();
+        git.args(args);
+        run(what, git)
+    };
+    if let Some(init) = mirror.init() {
+        run("git init", init)?;
+    }
+    run(
+        "the fetch of main from the checkout",
+        mirror.fetch(checkout),
+    )?;
+    let commit = read("git rev-parse", &["rev-parse", "--verify", mirror::MAIN])?;
+    // A commit itself: a main that names a tag is fetched like any other, and is nothing to install.
+    let no_commit = || "main of the checkout does not name a commit".to_owned();
+    commit.parse::<Commit>().map_err(|_| no_commit())?;
+    if read("git cat-file", &["cat-file", "-t", &commit])? != "commit" {
+        return Err(no_commit());
+    }
+    let subject = clean(&read("git log", &["log", "-1", "--format=%s", &commit])?);
+    // Only when the live commit is behind this one on main: otherwise the two are not in one line.
+    let ahead = live
+        .filter(|live| live.parse::<Commit>().is_ok())
+        .filter(|live| read("", &["merge-base", "--is-ancestor", live, &commit]).is_ok())
+        .and_then(|live| read("", &["rev-list", "--count", &format!("{live}..{commit}")]).ok())
+        .and_then(|count| count.parse().ok());
+    Ok(UpdateHead {
+        commit,
+        subject,
+        ahead,
+    })
+}
+
+/// A commit's subject as it is shown: one line of plain text of a bounded length. What is dropped is what
+/// could make the line read as something else: control characters, and those that change the direction of
+/// the text around them.
+fn clean(subject: &str) -> String {
+    const TURNS: [char; 12] = [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+    (subject.chars())
+        .filter(|c| !c.is_control() && !TURNS.contains(c))
+        .take(200)
+        .collect()
+}
+
+/// Why `commit` is not what a look at main would offer now. `None`: it is the head of main, and not live.
+fn stale(commit: &Commit, head: &UpdateHead, live: Option<&str>) -> Option<String> {
+    if live == Some(commit.as_str()) {
+        return Some(format!("{} is already live", short(commit.as_str())));
+    }
+    (head.commit != commit.as_str()).then(|| {
+        format!(
+            "main has moved to {} ({}): look again",
+            head.commit, head.subject
+        )
+    })
 }
 
 /// This daemon is the main process of the daemon's systemd user unit. A daemon run by hand or by a test is not,
@@ -260,13 +457,8 @@ fn start(job: &Job) -> Result<(), WireError> {
 }
 
 /// `update.report`: the updater has ended and asks the daemon to say so.
-pub(super) fn report(d: &Daemon, caller: &Caller, started_here: bool) -> Result<(), WireError> {
-    let Caller::Person(_) = caller else {
-        return Err(refused("only the owner can update atm"));
-    };
-    if started_here {
-        return Err(refused(STARTED_HERE));
-    }
+pub(super) fn report(d: &Daemon, caller: &Caller, via: &Via) -> Result<(), WireError> {
+    allowed(caller, via)?;
     tell(d).map_err(internal)
 }
 
@@ -389,6 +581,7 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -486,6 +679,245 @@ mod tests {
             fs::read_to_string(Outcome::aside(&layout)).unwrap(),
             "not an outcome"
         );
+    }
+
+    /// A checkout with two commits on main, and its two ids, oldest first.
+    fn checkout(dir: &Path) -> (PathBuf, [String; 2]) {
+        let checkout = dir.join("check out");
+        fs::create_dir(&checkout).unwrap();
+        let ids = [commit(&checkout, "one"), commit(&checkout, "two: the head")];
+        (checkout, ids)
+    }
+
+    fn git(checkout: &Path, args: &[&str]) -> String {
+        let done = Command::new("git")
+            .current_dir(checkout)
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    }
+
+    /// One more commit on main with this subject; its id.
+    fn commit(checkout: &Path, subject: &str) -> String {
+        if !checkout.join(".git").exists() {
+            git(checkout, &["init", "--quiet", "--initial-branch=main"]);
+        }
+        fs::write(checkout.join("file"), subject).unwrap();
+        git(checkout, &["add", "."]);
+        git(checkout, &["commit", "--quiet", "-m", subject]);
+        git(checkout, &["rev-parse", "HEAD"])
+    }
+
+    fn private_layout(dir: &Path) -> Layout {
+        let layout = Layout::new(&dir.join("state"));
+        layout.create().unwrap();
+        layout
+    }
+
+    #[test]
+    fn a_look_names_the_head_of_main_as_the_updaters_own_repository_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        let (checkout, [first, second]) = checkout(dir.path());
+        let head = |live: Option<&str>| look(&layout, &checkout, live).unwrap();
+        // With the live commit one behind on main, the same, unknown, and not said.
+        let seen = head(Some(&first));
+        assert_eq!(
+            seen,
+            UpdateHead {
+                commit: second.clone(),
+                subject: "two: the head".to_owned(),
+                ahead: Some(1),
+            }
+        );
+        assert_eq!(head(Some(&second)).ahead, Some(0));
+        assert_eq!(head(Some(ID)).ahead, None);
+        assert_eq!(head(Some("main")).ahead, None);
+        assert_eq!(head(None).ahead, None);
+
+        // What the checkout's folder shows is not what is read: another branch is checked out there, with a
+        // file changed and not committed. Main is still what it was.
+        git(&checkout, &["checkout", "--quiet", "-b", "side"]);
+        let side = commit(&checkout, "on a side branch");
+        fs::write(checkout.join("file"), "not committed").unwrap();
+        assert_eq!(head(None).commit, second);
+        // A live commit that main does not hold cannot be compared.
+        assert_eq!(head(Some(&side)).ahead, None);
+
+        // Main moves on: the next look says so, and the first commit is now two behind.
+        git(&checkout, &["checkout", "--quiet", "--force", "main"]);
+        let third = commit(&checkout, "three");
+        let seen = head(Some(&first));
+        assert_eq!((seen.commit, seen.ahead), (third.clone(), Some(2)));
+        // Main is moved back: the head is the older commit again, and the newer one is not behind it.
+        git(&checkout, &["reset", "--quiet", "--hard", &second]);
+        let seen = head(Some(&third));
+        assert_eq!((seen.commit, seen.ahead), (second.clone(), None));
+
+        // A main that names a tag of a commit is nothing to install.
+        git(
+            &checkout,
+            &["tag", "-a", "release", "-m", "release", &second],
+        );
+        let tag = git(&checkout, &["rev-parse", "release"]);
+        fs::write(checkout.join(".git/refs/heads/main"), format!("{tag}\n")).unwrap();
+        assert_eq!(
+            look(&layout, &checkout, None).unwrap_err(),
+            "main of the checkout does not name a commit"
+        );
+        // A checkout that is none says so in git's words.
+        let none = look(&layout, dir.path(), None).unwrap_err();
+        assert!(
+            none.starts_with("the fetch of main from the checkout failed: "),
+            "{none}"
+        );
+    }
+
+    /// git runs its serving side in the checkout, which agents can write. Nothing they can set there, and
+    /// nothing a built commit's code can leave in the updater's home, names a command that the fetch runs.
+    #[test]
+    fn settings_in_the_checkout_or_in_the_updaters_home_run_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        let (checkout, [_, second]) = checkout(dir.path());
+        let ran = dir.path().join("ran");
+        let hook = dir.path().join("hook.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\necho ran >> '{}'\nexec \"$@\"\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let hook = hook.display().to_string();
+        for key in [
+            "uploadpack.packObjectsHook",
+            "core.fsmonitor",
+            "core.alternateRefsCommand",
+            "core.sshCommand",
+            "core.pager",
+            "credential.helper",
+        ] {
+            git(&checkout, &["config", key, &hook]);
+        }
+        // The same setting where git does heed it for any user: in the home this git is given.
+        let home = layout.dir().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[uploadpack]\n\tpackObjectsHook = {hook}\n"),
+        )
+        .unwrap();
+        assert_eq!(look(&layout, &checkout, None).unwrap().commit, second);
+        assert!(!ran.exists(), "{}", fs::read_to_string(&ran).unwrap());
+    }
+
+    #[test]
+    fn a_subject_is_shown_as_one_plain_bounded_line() {
+        assert_eq!(
+            clean("fix(atmd): say it plainly"),
+            "fix(atmd): say it plainly"
+        );
+        assert_eq!(clean("a\u{1b}[31mred\u{7}\tb"), "a[31mredb");
+        // Text that would turn the line around is dropped: what follows reads as it is written.
+        assert_eq!(clean("safe \u{202e}evil\u{2066} end"), "safe evil end");
+        let long = "x".repeat(500);
+        assert_eq!(clean(&long).chars().count(), 200);
+        assert_eq!(clean("größer als ü"), "größer als ü");
+    }
+
+    #[test]
+    fn a_tap_installs_only_the_head_of_main_that_is_not_live() {
+        let commit: Commit = ID.parse().unwrap();
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        let head = |id: &str| UpdateHead {
+            commit: id.to_owned(),
+            subject: "the subject".to_owned(),
+            ahead: None,
+        };
+        assert_eq!(stale(&commit, &head(ID), None), None);
+        assert_eq!(stale(&commit, &head(ID), Some(other)), None);
+        assert_eq!(
+            stale(&commit, &head(other), None).unwrap(),
+            format!("main has moved to {other} (the subject): look again")
+        );
+        assert_eq!(
+            stale(&commit, &head(ID), Some(ID)).unwrap(),
+            "0123456789ab is already live"
+        );
+    }
+
+    #[test]
+    fn only_the_owner_himself_or_a_channel_marked_for_it_may_update() {
+        let owner = Caller::Person("ada".parse().unwrap());
+        let channel = |update| Via::Channel {
+            name: "relay".parse().unwrap(),
+            update,
+        };
+        assert!(allowed(&owner, &Via::Owner).is_ok());
+        assert!(allowed(&owner, &channel(true)).is_ok());
+        let refusal = |via: &Via| {
+            let error = allowed(&owner, via).unwrap_err();
+            assert_eq!(error.code, code::REFUSED);
+            error.message
+        };
+        assert_eq!(refusal(&Via::Daemon), STARTED_HERE);
+        assert_eq!(
+            refusal(&channel(false)),
+            "only the owner can update atm: channel 'relay' is not marked for it (update = true in its \
+             [[channel]] table)"
+        );
+    }
+
+    #[test]
+    fn the_state_says_what_runs_and_how_the_last_update_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        // No update yet.
+        let none = state_of(&layout, false);
+        assert_eq!((none.running, none.last), (None, None));
+        assert_eq!(none.version, atm_core::build::VERSION);
+
+        // An updater is at work.
+        outcome(State::Started).save(&layout).unwrap();
+        let at_work = state_of(&layout, true);
+        assert_eq!(
+            at_work.running,
+            Some(UpdateRunning {
+                commit: ID.to_owned(),
+                step: "health".to_owned()
+            })
+        );
+        assert_eq!(at_work.last, None);
+        // The same outcome with no updater: it died there.
+        let died = state_of(&layout, false);
+        assert_eq!(died.running, None);
+        let last = died.last.unwrap();
+        assert_eq!(last.line, "atm 1.2.3 (0123456789ab) update interrupted");
+        assert_eq!(last.reason.as_deref(), Some("it stopped at step 'health'"));
+
+        // One that ended, also while the lock is held by something that only looks.
+        let mut failed = outcome(State::RolledBack);
+        failed.reason = Some("it did not come up".to_owned());
+        failed.save(&layout).unwrap();
+        for at_work in [false, true] {
+            let ended = state_of(&layout, at_work);
+            assert_eq!(ended.running, None);
+            assert_eq!(
+                ended.last,
+                Some(UpdateEnded {
+                    commit: ID.to_owned(),
+                    line: "atm 1.2.3 (0123456789ab) rolled back".to_owned(),
+                    reason: Some("it did not come up".to_owned()),
+                    log: "/state/update/logs/x.log".to_owned(),
+                })
+            );
+        }
+        // An outcome that cannot be read is none here.
+        fs::write(layout.dir().join("outcome.json"), "{").unwrap();
+        assert_eq!(state_of(&layout, false).last, None);
     }
 
     #[test]

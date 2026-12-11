@@ -184,7 +184,8 @@ const RAW_REQUEST: &str = r#"
 import os, socket, sys
 s = socket.socket(socket.AF_UNIX)
 s.connect(os.environ["ATM_CORE_HOME"] + "/run/atmd.sock")
-s.sendall(('{"id":"1","method":"%s","params":{}}\n' % sys.argv[1]).encode())
+params = sys.argv[2] if len(sys.argv) > 2 else "{}"
+s.sendall(('{"id":"1","method":"%s","params":%s}\n' % (sys.argv[1], params)).encode())
 print(s.makefile().readline().strip())
 "#;
 
@@ -194,6 +195,40 @@ fn set_repo(sb: &Sandbox, repo: &str) {
         format!("[update]\nrepo = {}\n", json!(repo)),
     )
     .unwrap();
+}
+
+/// One more commit on main of the checkout at `repo`, with this subject; its id.
+fn commit(repo: &Path, subject: &str) -> String {
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .current_dir(repo)
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    if !repo.join(".git").exists() {
+        git(&["init", "--quiet", "--initial-branch=main"]);
+    }
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"9.9.9\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("subject"), subject).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", subject]);
+    git(&["rev-parse", "HEAD"])
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn canonical(path: &Path) -> String {
@@ -325,11 +360,7 @@ fn a_command_the_daemon_started_itself_is_refused() {
     assert!(added.status.success(), "{added:?}");
 
     let answer = work.join("answer");
-    let end = Instant::now() + Duration::from_secs(60);
-    while !answer.is_file() {
-        assert!(Instant::now() < end, "the check never ran");
-        thread::sleep(Duration::from_millis(20));
-    }
+    until("the check never ran", || answer.is_file());
     let refusal =
         "only the owner can update atm: this request comes from a command that atmd started itself";
     assert_eq!(
@@ -343,6 +374,199 @@ fn a_command_the_daemon_started_itself_is_refused() {
     assert_eq!(sb.logged("systemd-run"), [""; 0]);
     // The same request typed by the owner is taken.
     rig.install(json!({"commit": ID})).unwrap();
+}
+
+/// What the owner is shown before he says yes comes from the daemon's own fetch of main, and a yes to what is
+/// no longer the head of main installs nothing.
+#[test]
+fn the_head_of_main_is_shown_and_only_it_is_installed_on_a_tap() {
+    let rig = Rig::new();
+    let first = commit(&rig.repo, "one");
+    let second = commit(&rig.repo, "two: the head");
+    let state = canonical(&rig.sb.paths.root);
+
+    let seen = rig.sb.call("update.candidate", json!({})).unwrap();
+    // The test's daemon was built with no commit stamp, so nothing can be said of the distance.
+    assert_eq!(
+        seen,
+        json!({
+            "version": env!("CARGO_PKG_VERSION"), "commit": null, "running": null, "last": null,
+            "head": {"commit": second, "subject": "two: the head", "ahead": null},
+        })
+    );
+    assert_eq!(
+        rig.sb.call("update.status", json!({})).unwrap(),
+        json!({"version": env!("CARGO_PKG_VERSION"), "commit": null, "running": null, "last": null})
+    );
+    // Looking starts nothing and asks systemd nothing.
+    assert_eq!(rig.sb.logged("systemd-run"), [""; 0]);
+    assert_eq!(rig.sb.logged("systemctl"), [""; 0]);
+
+    // Main moves on after he looked: the tap on what he saw is refused, and says where main is.
+    let third = commit(&rig.repo, "three");
+    rig.refused(
+        json!({"commit": second, "head": true}),
+        "conflict",
+        &format!("main has moved to {third} (three): look again"),
+    );
+    // So is a tap on a commit that never was the head he could have been shown.
+    rig.refused(
+        json!({"commit": first, "head": true}),
+        "conflict",
+        "main has moved to",
+    );
+    // The head itself is installed, as exactly that commit.
+    rig.install(json!({"commit": third, "head": true})).unwrap();
+    let asked = rig.sb.logged("systemd-run");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].ends_with(&format!(
+            " [--update-run] [{third}] [{state}] [{}]",
+            canonical(&rig.repo)
+        )),
+        "{asked:?}"
+    );
+    // A command still names any commit of main: only a tap is held to the head.
+    rig.install(json!({"commit": first})).unwrap();
+
+    // While an updater is at work nothing is fetched: the answer says what it is working on.
+    let mut running = outcome(&rig.sb, State::Started, &[]);
+    running.commit = third.clone();
+    running.step = "checks".to_owned();
+    let layout = left_by_an_updater(&rig.sb, &running);
+    let held = layout.try_lock().unwrap().expect("the lock is free");
+    commit(&rig.repo, "four");
+    let seen = rig.sb.call("update.candidate", json!({})).unwrap();
+    assert_eq!(seen["head"], Value::Null);
+    assert_eq!(seen["running"], json!({"commit": third, "step": "checks"}));
+    drop(held);
+    // It ended: the state says how, in the owner's line.
+    let mut ended = outcome(&rig.sb, State::RolledBack, &[]);
+    ended.commit = third.clone();
+    left_by_an_updater(&rig.sb, &ended);
+    let status = rig.sb.call("update.status", json!({})).unwrap();
+    assert_eq!(status["running"], Value::Null);
+    assert_eq!(
+        status["last"]["line"],
+        format!("atm 1.2.3 ({}) rolled back", atmd::update::short(&third))
+    );
+    assert_eq!(status["last"]["reason"], "it did not come up");
+}
+
+/// Only a channel whose settings mark it may update: every other bridge that acts as the owner is refused all
+/// four requests, as a WhatsApp bridge would be.
+#[test]
+fn a_channel_updates_only_if_its_settings_mark_it() {
+    let sb = Sandbox::new();
+    let dir = sb.dir.path().to_path_buf();
+    let rig = Rig::started(sb, true, |sb| {
+        // Each bridge asks the four requests, writes the answers down, and then idles as a bridge does.
+        let raw = dir.join("raw.py");
+        fs::write(&raw, RAW_REQUEST).unwrap();
+        let bridge = dir.join("bridge.sh");
+        let script = format!(
+            "out={dir}/$1.answers\n\
+             for method in update.candidate update.status update.report; do python3 {raw} $method; done \
+             > $out.part 2>&1\n\
+             python3 {raw} update.install \"{{\\\"commit\\\":\\\"$(cat {dir}/head)\\\",\\\"head\\\":true}}\" \
+             >> $out.part 2>&1\n\
+             mv $out.part $out\nexec tail -f /dev/null\n",
+            dir = dir.display(),
+            raw = raw.display()
+        );
+        fs::write(&bridge, script).unwrap();
+        let config = sb.paths.root.join("config.toml");
+        let update = fs::read_to_string(&config).unwrap();
+        let channel = |name: &str, mark: &str| {
+            format!(
+                "[[channel]]\nname = '{name}'\ncommand = '/bin/sh'\nargs = ['{}', '{name}']\n{mark}",
+                bridge.display()
+            )
+        };
+        fs::write(
+            &config,
+            format!(
+                "{update}{}{}",
+                channel("web", "update = true\n"),
+                channel("relay", "")
+            ),
+        )
+        .unwrap();
+        // Both channels start with the daemon: what they are to ask about is there before it.
+        fs::write(dir.join("head"), commit(&dir.join("checkout"), "the head")).unwrap();
+        sb.atmd(&[])
+    });
+    let head = fs::read_to_string(dir.join("head")).unwrap();
+    let answers = |name: &str| {
+        let file = dir.join(format!("{name}.answers"));
+        until("the bridge never asked", || file.is_file());
+        let stopped = rig.sb.atm(&["channel", "stop", name]);
+        assert!(stopped.status.success(), "{stopped:?}");
+        let text = fs::read_to_string(file).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{text}")))
+            .collect();
+        lines
+    };
+
+    // A bridge like any other: it acts as the owner everywhere else, and here it is refused.
+    let refused = answers("relay");
+    assert_eq!(refused.len(), 4, "{refused:?}");
+    for answer in &refused {
+        assert_eq!(
+            answer["error"],
+            json!({
+                "code": "refused",
+                "message": "only the owner can update atm: channel 'relay' is not marked for it \
+                            (update = true in its [[channel]] table)"
+            })
+        );
+    }
+
+    // The one the owner marked: it is shown the head, and its tap starts the updater for exactly that commit.
+    let taken = answers("web");
+    assert_eq!(taken.len(), 4, "{taken:?}");
+    assert_eq!(taken[0]["result"]["head"]["commit"], head, "{taken:?}");
+    assert_eq!(taken[0]["result"]["head"]["subject"], "the head");
+    assert_eq!(taken[1]["result"]["running"], Value::Null, "{taken:?}");
+    assert_eq!(taken[2]["result"], Value::Null, "{taken:?}");
+    assert!(taken[2].get("error").is_none(), "{taken:?}");
+    assert_eq!(taken[3]["result"]["commit"], head, "{taken:?}");
+    // One updater in all: the marked channel's.
+    let asked = rig.sb.logged("systemd-run");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains(&format!(" [--update-run] [{head}] ")),
+        "{asked:?}"
+    );
+}
+
+/// Whom to tell can stand in the owner's settings, for a request that names nobody: a tap in a browser.
+#[test]
+fn those_named_in_the_settings_are_told_when_the_request_names_nobody() {
+    let rig = Rig::new();
+    let config = rig.sb.paths.root.join("config.toml");
+    let repo = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{repo}notify = ['lead', '@ada']\n")).unwrap();
+    rig.install(json!({"commit": ID})).unwrap();
+    rig.install(json!({"commit": ID, "notify": ["reviewer"]}))
+        .unwrap();
+    let asked = rig.sb.logged("systemd-run");
+    assert!(asked[0].ends_with(" [lead] [@ada]"), "{asked:?}");
+    assert!(
+        asked[1].ends_with(&format!(" [{}] [reviewer]", canonical(&rig.repo))),
+        "{asked:?}"
+    );
+
+    fs::write(&config, format!("{repo}notify = ['#everyone']\n")).unwrap();
+    rig.sb.logged("systemd-run");
+    let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+    assert_eq!(code, "refused", "{message}");
+    assert!(
+        message.starts_with("[update].notify takes agents and people, in "),
+        "{message}"
+    );
 }
 
 #[test]

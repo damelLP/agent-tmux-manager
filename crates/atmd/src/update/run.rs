@@ -24,12 +24,13 @@
 //! build by hand does, so a commit that adds a dependency still installs. Every step after it, the commit's
 //! tests among them, runs with cargo told to stay offline.
 
+use super::mirror::{self, Mirror};
 use super::{ended_by, Job, Layout, Outcome, State, SERVICE};
 use atm_protocol::{Body, Request, Response, VersionResult};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -67,14 +68,7 @@ impl Tools {
     }
 
     fn find_one(path: &OsStr, name: &str) -> Step<PathBuf> {
-        std::env::split_paths(path)
-            .map(|dir| dir.join(name))
-            .find(|file| {
-                file.is_absolute()
-                    && fs::metadata(file)
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            })
-            .ok_or_else(|| format!("{name} is not on the updater's PATH"))
+        mirror::on_path(path, name).ok_or_else(|| format!("{name} is not on the updater's PATH"))
     }
 }
 
@@ -293,40 +287,30 @@ impl Updater {
 
     /// Main fetched into the updater's own repository, the commit checked to be on it, and written out.
     fn snapshot(&mut self) -> Step {
-        let repo = self.layout.repo();
-        if !repo.join("HEAD").is_file() {
-            let mut init = self.git();
-            init.args(["init", "--quiet", "--bare"]).arg(&repo);
+        let mirror = Mirror::new(
+            self.tools.git.clone(),
+            self.path.clone(),
+            self.layout.clone(),
+        );
+        if let Some(init) = mirror.init() {
             self.log.run("git init", init)?;
         }
-        let git_dir = || {
-            let mut arg = OsString::from("--git-dir=");
-            arg.push(&repo);
-            arg
-        };
-        let mut fetch = self.git();
-        fetch
-            .arg(git_dir())
-            .args(["fetch", "--quiet", "--no-tags", "--force"])
-            .arg(file_url(&self.job.repo))
-            .arg("+refs/heads/main:refs/update/main");
-        self.log.run("git fetch of main", fetch)?;
+        self.log
+            .run("git fetch of main", mirror.fetch(&self.job.repo))?;
 
         let commit = self.job.commit.to_string();
         let not_on_main = || format!("{commit} is not a commit on main");
         // A commit itself, not a tag that names one: agents can write the checkout, and a main that names a
         // tag is fetched like any other.
-        let mut kind = self.git();
-        kind.arg(git_dir()).args(["cat-file", "-t", &commit]);
+        let mut kind = mirror.git();
+        kind.args(["cat-file", "-t", &commit]);
         if self.log.output(kind).map_err(|_| not_on_main())?.trim() != "commit" {
             return Err(not_on_main());
         }
         // Only main's history was fetched, so the id of a commit on another branch or of anything else in the
         // checkout names nothing here; a commit main no longer holds is known and is no ancestor.
-        let mut on_main = self.git();
-        on_main
-            .arg(git_dir())
-            .args(["merge-base", "--is-ancestor", &commit, "refs/update/main"]);
+        let mut on_main = mirror.git();
+        on_main.args(["merge-base", "--is-ancestor", &commit, mirror::MAIN]);
         self.log
             .run("git merge-base", on_main)
             .map_err(|_| not_on_main())?;
@@ -335,15 +319,14 @@ impl Updater {
         remove_dir(&src)?;
         private_dir(&src)?;
         // No index of an earlier run: every file of the commit is written, and nothing else.
-        match fs::remove_file(repo.join("index")) {
+        match fs::remove_file(self.layout.repo().join("index")) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
             _ => (),
         }
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&src);
-        let mut export = self.git();
+        let mut export = mirror.git();
         export
-            .arg(git_dir())
             .arg(work_tree)
             .args(["checkout", "--quiet", "--force", &commit, "--", "."]);
         self.log.run("git checkout of the commit", export)
@@ -384,18 +367,6 @@ impl Updater {
             .env("CARGO_TARGET_DIR", self.layout.target())
             .env("CARGO_NET_OFFLINE", "true");
         command
-    }
-
-    /// Git on the updater's own repository, never inside the checkout, never asking for a password, and with
-    /// none of the owner's git settings: the empty home has none.
-    fn git(&self) -> Command {
-        let mut git = Command::new(&self.tools.git);
-        git.current_dir(self.layout.dir())
-            .env_clear()
-            .env("HOME", self.layout.home())
-            .env("PATH", &self.path)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        git
     }
 
     /// Replaces each live binary by the one of that name in `from`, by rename: a running one keeps its file.
@@ -499,23 +470,6 @@ pub(super) fn finish(layout: &Layout, log: &mut Log, outcome: &Outcome) {
         Ok(Body::Error(error)) => log.say(&format!("not reported: {}", error.message)),
         Err(error) => log.say(&format!("not reported: {error}")),
     }
-}
-
-/// `path` as a `file://` address, which git treats as a remote like any other: the objects come through its
-/// transfer and are named by what they hold on arrival, whatever the checkout's own store borrows or points
-/// to. git reads `%41` in such an address as `A`, so every byte that is not plainly part of a path is written
-/// that way.
-fn file_url(path: &Path) -> OsString {
-    use std::os::unix::ffi::OsStrExt;
-    let mut url = String::from("file://");
-    for &byte in path.as_os_str().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url.into()
 }
 
 /// The version of the commit: its workspace's, as its manifest says.
@@ -683,6 +637,7 @@ impl Log {
 mod tests {
     use super::*;
     use crate::update::Commit;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex};
 
@@ -1133,14 +1088,6 @@ esac
             assert!(rig.log(commit).contains("the check's own words"));
             assert_eq!(*rig.reports.lock().unwrap(), 1);
         }
-    }
-
-    #[test]
-    fn a_checkout_is_named_as_an_address_git_reads_back_as_the_same_path() {
-        assert_eq!(
-            file_url(Path::new("/home/ada/check out%41/a-b_c.d~")),
-            "file:///home/ada/check%20out%2541/a-b_c.d~"
-        );
     }
 
     #[test]

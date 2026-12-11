@@ -989,7 +989,12 @@ fn run(
             say(out, me_lines(&me, tty))?;
         }
         Command::Update { commit, notify } => {
-            let params = UpdateInstallParams { commit, notify };
+            let params = UpdateInstallParams {
+                commit,
+                notify,
+                // A command names its commit itself: main's head or any commit before it.
+                head: false,
+            };
             let r: UpdateStarted = call(paths, "update.install", &params, FIRST_LINE_WAIT)?;
             say(
                 out,

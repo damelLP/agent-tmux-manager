@@ -11,11 +11,14 @@
 mod support;
 
 use atm_cli::client::CallError;
-use atmd::update::Layout;
+use atm_core::address::Address;
+use atm_core::message::Message;
+use atmd::update::{Layout, Outcome, State};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use support::{Atmd, Sandbox};
 
 const ID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -33,10 +36,30 @@ const SYSTEMD_RUN: &str = r#"#!/bin/sh
 exit 0
 "#;
 
+/// Runs what it is asked to run, there and then, so the request returns when the updater has ended.
+const SYSTEMD_RUN_NOW: &str = r#"#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+shift
+"$@" > "$FAKE_LOG.updater" 2>&1
+exit 0
+"#;
+
+/// Cargo's stand-in for a commit whose first check fails.
+const CARGO_FAILS: &str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/../cargo.log"
+exit 1
+"#;
+
 struct Rig {
     sb: Sandbox,
     _daemon: Atmd,
     repo: PathBuf,
+}
+
+fn stand_in(sb: &Sandbox, name: &str, script: &str) {
+    let path = sb.dir.path().join("bin").join(name);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 impl Rig {
@@ -46,18 +69,20 @@ impl Rig {
     }
 
     fn with(sb: Sandbox, repo_set: bool) -> Self {
-        for (name, script) in [("systemctl", SYSTEMCTL), ("systemd-run", SYSTEMD_RUN)] {
-            let path = sb.dir.path().join("bin").join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        Self::started(sb, repo_set, |sb| sb.atmd(&[]))
+    }
+
+    /// `start` starts the daemon once the stand-ins, the checkout and the settings are in place.
+    fn started(sb: Sandbox, repo_set: bool, start: impl FnOnce(&Sandbox) -> Atmd) -> Self {
+        stand_in(&sb, "systemctl", SYSTEMCTL);
+        stand_in(&sb, "systemd-run", SYSTEMD_RUN);
         let repo = sb.dir.path().join("checkout");
         fs::create_dir(&repo).unwrap();
         fs::create_dir_all(&sb.paths.root).unwrap();
         if repo_set {
             set_repo(&sb, &repo.display().to_string());
         }
-        let daemon = sb.atmd(&[]);
+        let daemon = start(&sb);
         let rig = Self {
             sb,
             _daemon: daemon,
@@ -90,7 +115,57 @@ impl Rig {
             "an updater was started"
         );
     }
+
+    /// Every stored message, oldest first.
+    fn history(&self) -> Vec<Message> {
+        let printed = self.sb.atm(&["history", "--json"]);
+        assert!(printed.status.success(), "{printed:?}");
+        String::from_utf8(printed.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
 }
+
+fn owner() -> Address {
+    Address::Person(atmd::procid::own_login().unwrap())
+}
+
+fn agent(name: &str) -> Address {
+    Address::Agent(name.to_owned())
+}
+
+/// An outcome as an updater leaves it.
+fn outcome(sb: &Sandbox, state: State, notify: &[&str]) -> Outcome {
+    Outcome {
+        commit: ID.to_owned(),
+        state,
+        step: "health".to_owned(),
+        version: Some("1.2.3".to_owned()),
+        reason: Some("it did not come up".to_owned()),
+        swapped: false,
+        log: sb.paths.root.join("update/logs/x.log"),
+        notify: notify.iter().map(|name| name.parse().unwrap()).collect(),
+        told: false,
+    }
+}
+
+fn left_by_an_updater(sb: &Sandbox, outcome: &Outcome) -> Layout {
+    let layout = Layout::new(&sb.paths.root);
+    layout.create().unwrap();
+    outcome.save(&layout).unwrap();
+    layout
+}
+
+/// What an agent's raw request for `method` is answered, as one line.
+const RAW_REQUEST: &str = r#"
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["ATM_CORE_HOME"] + "/run/atmd.sock")
+s.sendall(('{"id":"1","method":"%s","params":{}}\n' % sys.argv[1]).encode())
+print(s.makefile().readline().strip())
+"#;
 
 fn set_repo(sb: &Sandbox, repo: &str) {
     fs::write(
@@ -165,16 +240,24 @@ fn an_agent_is_refused_whatever_it_may_manage() {
     assert_eq!(record["manage"], true, "{record}");
     assert_eq!(record["grants"]["manage"], true, "{record}");
 
+    let raw = dir.join("raw.py");
+    fs::write(&raw, RAW_REQUEST).unwrap();
     for agent in ["worker", "mgr"] {
-        let script = format!("run $ATM update {ID} 2>&1 ; say done");
+        let script = format!(
+            "run $ATM update {ID} 2>&1 ; run python3 {} update.report ; say done",
+            raw.display()
+        );
         let sent = sb.atm(&["send", "--wait", agent, &script]);
         assert!(sent.status.success(), "{sent:?}");
     }
     let ran = sb.logged("ran");
-    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert_eq!(ran.len(), 4, "{ran:?}");
     for result in ran {
         assert!(
-            result.ends_with(" -> 1: atm: only the owner can update atm"),
+            result.ends_with(" -> 1: atm: only the owner can update atm")
+                || result.ends_with(
+                    r#" -> 0: {"id":"1","error":{"code":"refused","message":"only the owner can update atm"}}"#
+                ),
             "{result}"
         );
     }
@@ -267,4 +350,168 @@ fn only_agents_and_people_can_be_told() {
         "invalid_params",
         "bad address",
     );
+}
+
+#[test]
+fn the_daemon_says_once_how_an_update_ended() {
+    let rig = Rig::new();
+    let dir = rig.sb.dir.path();
+    rig.sb
+        .call("start", json!({"id": "lead", "dir": dir}))
+        .unwrap();
+    let layout = left_by_an_updater(
+        &rig.sb,
+        &outcome(&rig.sb, State::RolledBack, &["lead", "absent"]),
+    );
+    assert_eq!(
+        rig.sb.call("update.report", json!({})).unwrap(),
+        Value::Null
+    );
+
+    let told = rig.history();
+    let said: Vec<_> = told
+        .iter()
+        .map(|m| (m.from.clone(), m.to.clone(), m.notice, m.body.as_str()))
+        .collect();
+    let details = format!(
+        "atm update to {ID}: rolled back\nit did not come up\nlog: {}\n\
+         Channel bridges such as atm-wa were not updated.",
+        rig.sb.paths.root.join("update/logs/x.log").display()
+    );
+    // One plain line to the owner, in the name of the first agent named; the reason and the log to those named.
+    // An agent that is not running cannot be told, and that keeps nobody else from hearing.
+    assert_eq!(
+        said,
+        [
+            (
+                agent("lead"),
+                owner(),
+                true,
+                "atm 1.2.3 (0123456789ab) rolled back"
+            ),
+            (owner(), agent("lead"), true, details.as_str()),
+            (owner(), agent("absent"), true, details.as_str()),
+            (
+                agent("absent"),
+                owner(),
+                true,
+                "absent stopped before answering"
+            ),
+        ]
+    );
+    assert!(Outcome::load(&layout).unwrap().unwrap().told);
+
+    // Asked again, or started again, it says nothing more.
+    rig.sb.call("update.report", json!({})).unwrap();
+    assert_eq!(rig.history().len(), 4);
+}
+
+#[test]
+fn a_daemon_that_starts_tells_of_an_update_that_ended_or_died_without_it() {
+    // The updater died: its outcome still says started, and nothing holds the lock.
+    let died = Rig::started(Sandbox::new(), true, |sb| {
+        left_by_an_updater(sb, &outcome(sb, State::Started, &[]));
+        sb.atmd(&[])
+    });
+    let told = died.history();
+    assert_eq!(told.len(), 1, "{told:?}");
+    // Nobody was named, so the line is the owner's own note.
+    assert_eq!((&told[0].from, &told[0].to), (&owner(), &owner()));
+    assert_eq!(told[0].body, "atm 1.2.3 (0123456789ab) update interrupted");
+
+    // The updater is at work across the restart it asked for: it holds the lock, and the daemon waits for it.
+    let mut held = None;
+    let working = Rig::started(Sandbox::new(), true, |sb| {
+        let layout = left_by_an_updater(sb, &outcome(sb, State::Started, &[]));
+        held = layout.try_lock().unwrap();
+        sb.atmd(&[])
+    });
+    assert!(held.is_some());
+    working.sb.call("update.report", json!({})).unwrap();
+    assert_eq!(working.history().len(), 0);
+    // It ends, and asks.
+    left_by_an_updater(&working.sb, &outcome(&working.sb, State::Live, &[]));
+    working.sb.call("update.report", json!({})).unwrap();
+    let told = working.history();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].body, "atm 1.2.3 (0123456789ab) live");
+    drop(held);
+}
+
+/// The whole path through the real binaries, short of a build: the request, the updater as its own process, real
+/// git on a real checkout, a first check that fails, and the daemon telling. The daemon and the updater run from
+/// a private install folder: an updater replaces the binaries beside its own.
+#[test]
+fn a_commit_whose_check_fails_is_not_installed_and_the_owner_is_told() {
+    let sb = Sandbox::new();
+    let install = sb.dir.path().join("install");
+    fs::create_dir(&install).unwrap();
+    let built = Path::new(env!("CARGO_BIN_EXE_atmd")).parent().unwrap();
+    for name in ["atm", "atmd", "atm-launcher"] {
+        fs::copy(built.join(name), install.join(name)).unwrap();
+    }
+    let rig = Rig::started(sb, true, |sb| {
+        stand_in(sb, "systemd-run", SYSTEMD_RUN_NOW);
+        stand_in(sb, "cargo", CARGO_FAILS);
+        sb.atmd_from(&install.join("atmd"), &[])
+    });
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .current_dir(&rig.repo)
+            .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    fs::write(
+        rig.repo.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"9.9.9\"\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    rig.sb
+        .call("start", json!({"id": "lead", "dir": rig.sb.dir.path()}))
+        .unwrap();
+
+    rig.install(json!({"commit": commit, "notify": ["lead"]}))
+        .unwrap();
+
+    let updater = fs::read_to_string(rig.sb.log.with_added_extension("updater")).unwrap();
+    let told = rig.history();
+    assert_eq!(told.len(), 2, "{told:?}\n{updater}");
+    assert_eq!((&told[0].from, &told[0].to), (&agent("lead"), &owner()));
+    assert_eq!(
+        told[0].body,
+        format!("atm 9.9.9 ({}) not installed", atmd::update::short(&commit))
+    );
+    assert_eq!((&told[1].from, &told[1].to), (&owner(), &agent("lead")));
+    assert!(
+        told[1].body.starts_with(&format!(
+            "atm update to {commit}: not installed\ncargo fmt failed (exit status: 1)\nlog: "
+        )),
+        "{}",
+        told[1].body
+    );
+    assert!(updater.contains(&format!("{commit} not installed: cargo fmt failed")));
+    // The first check failed, so nothing after it ran and nothing was replaced or restarted.
+    assert_eq!(
+        fs::read_to_string(rig.sb.dir.path().join("cargo.log")).unwrap(),
+        "fmt --all --check\n"
+    );
+    for name in ["atm", "atmd", "atm-launcher"] {
+        assert_eq!(
+            fs::read(install.join(name)).unwrap(),
+            fs::read(built.join(name)).unwrap()
+        );
+    }
+    assert!(!rig
+        .sb
+        .logged("systemctl")
+        .iter()
+        .any(|asked| asked.contains("restart")));
 }

@@ -8,10 +8,15 @@
 //! The request names one commit by its full id and nothing else about the build: the checkout is the one in the
 //! owner's settings, never one the caller picks. The work is done by the updater (`crate::update`), started in a
 //! systemd user unit of its own so that restarting this daemon does not stop it.
+//!
+//! The daemon, not the updater, says how an update ended ([`tell`]): the updater asks it to when it is done, and
+//! a daemon that starts looks for an outcome nobody was told. So the owner hears of an update whose updater
+//! died, and of one that ended while no daemon was there to ask.
 
-use super::{internal, invalid_params, refused, Caller, Daemon};
-use crate::update::{Commit, Job, Layout, SERVICE, UNIT};
+use super::{internal, invalid_params, refused, route, Caller, Daemon};
+use crate::update::{short, Commit, Job, Layout, Outcome, State, SERVICE, UNIT};
 use atm_core::address::Address;
+use atm_core::message::Draft;
 use atm_core::paths::Paths;
 use atm_protocol::{code, UpdateInstallParams, UpdateStarted, WireError};
 use serde::Deserialize;
@@ -54,6 +59,8 @@ pub(super) fn install(
         Some(lock) => drop(lock),
         None => return Err(running()),
     }
+    // The new run writes over the last one's outcome: say first how that ended, if nobody was told.
+    tell(d).map_err(internal)?;
     let log = layout.log(&commit);
     let job = Job {
         commit,
@@ -168,4 +175,167 @@ fn start(job: &Job) -> Result<(), WireError> {
         code::CONFLICT,
         format!("cannot start the updater: {why}"),
     ))
+}
+
+/// `update.report`: the updater has ended and asks the daemon to say so.
+pub(super) fn report(d: &Daemon, caller: &Caller) -> Result<(), WireError> {
+    let Caller::Person(_) = caller else {
+        return Err(refused("only the owner can update atm"));
+    };
+    tell(d).map_err(internal)
+}
+
+/// Says how the last update ended, once: one plain line to the owner, and the reason and the log to those the
+/// request named. Nothing while an updater is still at work, and nothing a second time.
+pub(super) fn tell(d: &Daemon) -> io::Result<()> {
+    // One teller at a time: a report and a new request can meet here.
+    let Some(_claim) = d.claim("update.tell") else {
+        return Ok(());
+    };
+    let layout = Layout::new(&d.config().paths.root);
+    let Some(mut outcome) = Outcome::load(&layout)? else {
+        return Ok(());
+    };
+    if outcome.told {
+        return Ok(());
+    }
+    // Held while telling, so no updater starts and writes over what is being told.
+    let _lock = match (outcome.state, layout.try_lock()?) {
+        // The updater holds the lock: it is at work and will ask when it is done.
+        (State::Started, None) => return Ok(()),
+        (_, lock) => lock,
+    };
+    let owner = crate::procid::own_login()
+        .map(Address::Person)
+        .ok_or_else(|| io::Error::other("the owner has no login name"))?;
+    let (line, details) = words(&outcome, &layout);
+    // In the name of the first agent told, as a stop notice is in its agent's: the line then stands in the
+    // conversation the owner said yes in. With no agent named, it is the owner's own note.
+    let speaker = (outcome.notify.iter())
+        .find(|to| matches!(to, Address::Agent(_)))
+        .unwrap_or(&owner);
+    let notice = |from: &Address, to: &Address, body: String| Draft {
+        firing: None,
+        from: from.clone(),
+        to: to.clone(),
+        body,
+        reply_to: None,
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        sent_at: None,
+    };
+    let mut drafts = vec![notice(speaker, &owner, line)];
+    drafts.extend((outcome.notify.iter()).map(|to| notice(&owner, to, details.clone())));
+    for draft in drafts {
+        let to = draft.to.clone();
+        // One that cannot be told (an agent that is not running) does not keep the others from hearing.
+        if let Err(error) = route::tell(d, draft) {
+            eprintln!("atmd: cannot tell {to} of the update: {}", error.message);
+        }
+    }
+    outcome.told = true;
+    outcome.save(&layout)
+}
+
+/// The owner's one line, and what those named are sent.
+fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
+    // An outcome still marked as started, with no updater at work: it died at the step it names.
+    let state = match outcome.state {
+        State::Started => "update interrupted",
+        state => state.words(),
+    };
+    let id = short(&outcome.commit);
+    let line = match &outcome.version {
+        Some(version) => format!("atm {version} ({id}) {state}"),
+        None => format!("atm ({id}) {state}"),
+    };
+    let mut details = format!("atm update to {}: {state}", outcome.commit);
+    if outcome.state == State::Started {
+        details.push_str(&format!(" at step '{}'", outcome.step));
+    }
+    if let Some(reason) = &outcome.reason {
+        details.push_str(&format!("\n{reason}"));
+    }
+    if outcome.swapped && outcome.state != State::Live {
+        details.push_str(&format!(
+            "\nThe installed binaries may be the new ones. The ones that were live are kept under {}",
+            layout.dir().join("kept").display()
+        ));
+    }
+    details.push_str(&format!("\nlog: {}", outcome.log.display()));
+    details.push_str("\nChannel bridges such as atm-wa were not updated.");
+    (line, details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn outcome(state: State) -> Outcome {
+        Outcome {
+            commit: ID.to_owned(),
+            state,
+            step: "health".to_owned(),
+            version: Some("1.2.3".to_owned()),
+            reason: None,
+            swapped: false,
+            log: "/state/update/logs/x.log".into(),
+            notify: Vec::new(),
+            told: false,
+        }
+    }
+
+    #[test]
+    fn the_owners_line_is_the_version_and_how_it_ended() {
+        let layout = Layout::new(Path::new("/state"));
+        let line = |outcome: &Outcome| words(outcome, &layout).0;
+        assert_eq!(line(&outcome(State::Live)), "atm 1.2.3 (0123456789ab) live");
+        assert_eq!(
+            line(&outcome(State::RolledBack)),
+            "atm 1.2.3 (0123456789ab) rolled back"
+        );
+        assert_eq!(
+            line(&outcome(State::NotInstalled)),
+            "atm 1.2.3 (0123456789ab) not installed"
+        );
+        assert_eq!(
+            line(&outcome(State::Started)),
+            "atm 1.2.3 (0123456789ab) update interrupted"
+        );
+        // Stopped before the commit was written out: its version is not known.
+        let mut early = outcome(State::NotInstalled);
+        early.version = None;
+        assert_eq!(line(&early), "atm (0123456789ab) not installed");
+    }
+
+    #[test]
+    fn those_named_get_the_reason_the_log_and_what_is_on_disk() {
+        let layout = Layout::new(Path::new("/state"));
+        let mut failed = outcome(State::RolledBack);
+        failed.reason = Some("it did not come up".to_owned());
+        assert_eq!(
+            words(&failed, &layout).1,
+            format!(
+                "atm update to {ID}: rolled back\nit did not come up\nlog: /state/update/logs/x.log\n\
+                 Channel bridges such as atm-wa were not updated."
+            )
+        );
+        // An updater that died after it began to replace the binaries: say so, and where the old ones are.
+        let mut died = outcome(State::Started);
+        died.swapped = true;
+        assert_eq!(
+            words(&died, &layout).1,
+            format!(
+                "atm update to {ID}: update interrupted at step 'health'\n\
+                 The installed binaries may be the new ones. The ones that were live are kept under \
+                 /state/update/kept\nlog: /state/update/logs/x.log\n\
+                 Channel bridges such as atm-wa were not updated."
+            )
+        );
+    }
 }

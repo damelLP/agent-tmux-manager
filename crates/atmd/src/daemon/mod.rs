@@ -197,6 +197,10 @@ pub fn run(
     // After the runs are back, so a firing is handed to the run that holds it.
     schedule::run(&daemon);
     daemon.channels().run()?;
+    // An update that ended, or died, while no daemon was there to say so.
+    if let Err(error) = update::tell(&daemon) {
+        eprintln!("atmd: cannot say how the last update ended: {error}");
+    }
 
     // `lock` stays in this scope through shutdown.
     let result = serve(&listener, &shutdown, &daemon);
@@ -324,6 +328,7 @@ fn dispatch(
         "schedule.pause" => invoke(params, |p| daemon.schedules().pause(daemon, &caller, p)),
         "schedule.resume" => invoke(params, |p| daemon.schedules().resume(daemon, &caller, p)),
         "update.install" => invoke(params, |p| update::install(daemon, &caller, p)),
+        "update.report" => to_value(update::report(daemon, &caller)),
         "usage" => to_value(usage::list(daemon, &caller)),
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.
         "version" => to_value(Ok(VersionResult {

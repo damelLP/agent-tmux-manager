@@ -513,6 +513,11 @@ fn post<'a>(
     Ok((message, waiter))
 }
 
+/// Stores and hands on a message the daemon writes itself, under the same rules as any other.
+pub(super) fn tell(d: &Daemon, draft: Draft) -> Result<Message, WireError> {
+    post(d, draft, false, &[]).map(|(message, _)| message)
+}
+
 fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {
     let Some(as_) = as_ else {
         return Ok(caller.address());

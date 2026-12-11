@@ -1375,6 +1375,38 @@ fn a_uv_tool_whose_interpreter_sits_directly_in_home_is_refused() {
     assert!(!spec.scratch_dir.exists());
 }
 
+/// A box that can write the venv its launch script sits in could re-point `bin/python` at a file in a login folder
+/// it is not given, and the next start would mount that folder as the "interpreter's". The plain package rule has
+/// the same door: a launch link pointing into a login folder. Both are refused.
+#[test]
+fn a_launch_binary_or_interpreter_that_leads_into_a_harness_login_is_refused() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    let own = host.home.join(".freehand");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("auth.json"), "secret\n").unwrap();
+    let transcripts = host.home.join(".codex/sessions");
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(transcripts.join("tool"), format!("#!{SH}\n")).unwrap();
+
+    let (venv_tool, _) = uv_tool(&host, &own.join("auth.json"));
+    let plain = host.home.join("links/tool");
+    fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    symlink(transcripts.join("tool"), &plain).unwrap();
+    for (bin, login) in [(venv_tool, own), (plain, transcripts)] {
+        let mut spec = host.spec(&dir, "", SandboxConfig::default());
+        spec.harness_bin = bin;
+        match atm_sandbox::resolve(&spec) {
+            Err(atm_sandbox::SandboxError::ForbiddenPath { path, why }) => {
+                assert_eq!(path, login);
+                assert!(why.contains("harness login folder"), "{why}");
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("{} was accepted as a package folder", login.display()),
+        }
+    }
+}
+
 /// The real thing, as Freehand's installer does it (`uv tool install --python 3.12`), with uv's own interpreter
 /// whatever the system has. Needs `uv` and the network, and downloads about 150 MB: run with
 /// `cargo test -p atm-sandbox --test bwrap -- --ignored real_uv_tool_install`.

@@ -28,6 +28,18 @@ const SENSITIVE: [&str; 16] = [
     ".config/google-chrome",
 ];
 
+/// Where harness logins live by default (under home), with atm's shared box logins: sign-ins, transcripts, and for
+/// Freehand a local server's token. A box gets the one it runs on through its login mount and no other, so none may
+/// come in as a binary's package folder. `.gemini` whole: agy's login is a folder in it and its config beside that.
+const LOGINS: [&str; 6] = [
+    ".claude",
+    ".pi",
+    ".codex",
+    ".gemini",
+    ".freehand",
+    ".local/share/atm-sandbox/shared",
+];
+
 /// What a checked folder will be mounted as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mountable {
@@ -35,7 +47,8 @@ enum Mountable {
     Grant,
     /// A harness `auth_dir`: a `~/.*` folder is fine unless it is, holds or sits in a [`SENSITIVE`] one.
     Login,
-    /// A binary's package folder, read-only: as `Login`, but a folder under `/tmp` is fine (wrappers may live there).
+    /// A binary's package folder, read-only: as `Login`, but a folder under `/tmp` is fine (wrappers may live there)
+    /// and one that is, holds or sits in a harness login folder ([`LOGINS`]) is not.
     Package,
 }
 
@@ -191,8 +204,24 @@ fn forbidden_root(
                     let s = home.join(name);
                     overlaps(canonical, &s)
                 })
-            })?;
-            Some(format!("sensitive folder ~/{sensitive}"))
+            });
+            if let Some(sensitive) = sensitive {
+                return Some(format!("sensitive folder ~/{sensitive}"));
+            }
+            // A launch link, or a venv's `python`, that leads into a login folder would have it mounted as the
+            // binary's package: readable in a box that was never given that login. A login kept elsewhere
+            // behind a link is the same login.
+            let login = LOGINS
+                .iter()
+                .filter(|_| usage == Mountable::Package)
+                .find(|name| {
+                    [host_home, &canonical_home].iter().any(|home| {
+                        let login = home.join(name);
+                        overlaps(canonical, &login)
+                            || fs::canonicalize(&login).is_ok_and(|real| overlaps(canonical, &real))
+                    })
+                })?;
+            Some(format!("harness login folder ~/{login}"))
         }
     }
 }
@@ -710,6 +739,53 @@ mod tests {
                     check_package_dir(dir, &home, &paths),
                     Err(SandboxError::ForbiddenPath { .. })
                 ),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn check_package_dir_refuses_every_harness_login_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let paths = Paths::at(home.join(".local/state/atm-core"));
+        // One login is a link out of home, as an owner may keep it: its real folder is a login all the same.
+        let elsewhere = root.join("accounts/codex");
+        fs::create_dir_all(elsewhere.join("sessions")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        symlink(&elsewhere, home.join(".codex")).unwrap();
+        let refused = [
+            home.join(".claude"),
+            home.join(".claude/projects/p"),
+            home.join(".pi/agent"),
+            home.join(".gemini"),
+            home.join(".gemini/antigravity-cli"),
+            home.join(".freehand"),
+            home.join(".freehand/sessions"),
+            home.join(".local/share/atm-sandbox/shared/pi-auth"),
+            home.join(".local/share/atm-sandbox/shared/freehand-auth"),
+            // A folder holding one shows it too.
+            home.join(".local/share/atm-sandbox"),
+            elsewhere.clone(),
+            elsewhere.join("sessions"),
+        ];
+        for dir in &refused {
+            match check_package_dir(dir, &home, &paths) {
+                Err(SandboxError::ForbiddenPath { why, .. }) => {
+                    assert!(why.contains("harness login folder"), "{why}")
+                }
+                other => panic!("{}: {other:?}", dir.display()),
+            }
+        }
+        for dir in [
+            home.join(".local/share/claude/versions"),
+            home.join(".local/share/uv/tools/freehand-ai"),
+            root.join("accounts/other"),
+        ] {
+            assert!(
+                check_package_dir(&dir, &home, &paths).is_ok(),
                 "{}",
                 dir.display()
             );

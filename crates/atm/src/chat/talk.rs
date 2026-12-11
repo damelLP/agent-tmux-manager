@@ -838,7 +838,7 @@ impl Talk {
     }
 
     pub(super) fn picked_offer(&self, c: &Common) -> Option<Offer> {
-        (self.emoji_pick.index() != 0)
+        (!self.emoji_pick.is_default())
             .then(|| self.emoji_offer(c))
             .flatten()
     }
@@ -860,9 +860,7 @@ impl Talk {
         let Some(offer) = self.emoji_offer(c) else {
             return false;
         };
-        let Some(item) = offer.items.get(self.emoji_pick.index()) else {
-            return false;
-        };
+        let (_, item) = self.emoji_pick.at(&offer);
         self.put_emoji(c, offer.erase, item.glyph);
         true
     }
@@ -1084,9 +1082,8 @@ impl Talk {
 
     fn emoji_row(&self, c: &Common, off: usize, cols: usize) -> Option<Line<'static>> {
         let offer = self.emoji_offer(c)?;
-        let at = self.emoji_pick.index();
+        let (at, selected) = self.emoji_pick.at(&offer);
         let cells = |item: &Item| width(item.glyph) + 1 + width(item.name);
-        let selected = offer.items.get(at)?;
         let picked = Style::new().add_modifier(Modifier::REVERSED);
         let mut spans = vec![Span::raw(" ".repeat(off))];
         let Some(mut room) = cols.checked_sub(cells(selected)) else {
@@ -1096,7 +1093,7 @@ impl Talk {
         };
         let mut start = at;
         // Scroll the row just enough to keep the selected whole item in view.
-        for item in offer.items.iter().take(at).rev() {
+        for item in offer.items().rev().skip(offer.len() - at) {
             let Some(left) = room.checked_sub(cells(item) + 2) else {
                 break;
             };
@@ -1104,7 +1101,7 @@ impl Talk {
             start -= 1;
         }
         let mut room = cols;
-        for (i, item) in offer.items.iter().enumerate().skip(start) {
+        for (i, item) in offer.items().enumerate().skip(start) {
             let gap = if i == start { 0 } else { 2 };
             let Some(left) = room.checked_sub(cells(item) + gap) else {
                 break;
@@ -1785,14 +1782,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_past_the_current_offer_shows_and_takes_its_first_item() {
+        let mut a = app(Kind::Talk);
+        a.key_at(key(KeyCode::Char('i')), 0);
+        a.paste("hello :ta");
+        assert!(talk(&a).emoji_offer(&a.common).unwrap().len() > 2);
+        for _ in 0..2 {
+            assert_eq!(a.key_at(key(KeyCode::Tab), 0), []);
+        }
+        // Change the draft without going through the edit wrapper, as an untracked update would.
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "hello :musc".into());
+        assert!(footer(&a).contains("Enter emoji"));
+        let row = talk(&a)
+            .emoji_row(&a.common, 2, 56)
+            .expect("the footer promises an emoji offer");
+        assert_eq!(text(&row), "  💪 muscle");
+        assert!(row.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert_eq!(a.key_at(key(KeyCode::Enter), 0), []);
+        assert_eq!(draft(&a, "chief"), "hello 💪");
+    }
+
+    #[test]
     fn emoji_keys_wrap_reset_and_keep_whole_items_visible() {
         let mut a = app(Kind::Talk);
         a.key(key(KeyCode::Char('i')));
         type_text(&mut a, ":ta");
-        let all = talk(&a).emoji_offer(&a.common).unwrap().items;
+        let offer = talk(&a).emoji_offer(&a.common).unwrap();
+        let all: Vec<_> = offer.items().copied().collect();
         assert!(all.len() > 2);
         let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
-        let picked = |a: &App| talk(a).emoji_pick.index();
+        let picked = |a: &App| {
+            let offer = talk(a).emoji_offer(&a.common).unwrap();
+            talk(a).emoji_pick.at(&offer).0
+        };
         a.key(key(KeyCode::BackTab));
         assert_eq!(picked(&a), all.len() - 1);
         let row = talk(&a).emoji_row(&a.common, 2, 56).unwrap();

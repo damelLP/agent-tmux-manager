@@ -14,7 +14,18 @@ pub(super) struct Item {
 #[derive(Debug)]
 pub(super) struct Offer {
     pub erase: usize,
-    pub items: Vec<Item>,
+    first: Item,
+    rest: Vec<Item>,
+}
+
+impl Offer {
+    pub fn items(&self) -> impl DoubleEndedIterator<Item = &Item> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
 }
 
 /// What writing offers, based only on the draft and its byte cursor. Prefixes win over later words.
@@ -43,9 +54,11 @@ pub(super) fn offer(text: &str, cursor: usize, writing: bool) -> Option<Offer> {
         }
     }
     items.extend(later);
-    (!items.is_empty()).then_some(Offer {
+    let mut items = items.into_iter();
+    Some(Offer {
         erase: name.len() + 1,
-        items,
+        first: items.next()?,
+        rest: items.collect(),
     })
 }
 
@@ -93,23 +106,33 @@ fn name_at(text: &str, cursor: usize, writing: bool) -> Option<&str> {
 pub(super) struct Pick(usize);
 
 impl Pick {
-    pub fn index(&self) -> usize {
+    /// Whether an edit needs to track the pick, even if its stored position no longer fits.
+    pub fn is_default(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Read the pick against this offer; a position past the end picks the first item.
+    pub fn at<'a>(&self, offer: &'a Offer) -> (usize, &'a Item) {
         self.0
+            .checked_sub(1)
+            .and_then(|index| offer.rest.get(index))
+            .map_or((0, &offer.first), |item| (self.0, item))
     }
 
     pub fn step(&mut self, offer: &Offer, back: bool) {
-        let count = offer.items.len();
+        let (at, _) = self.at(offer);
+        let count = offer.len();
         self.0 = if back {
-            self.0.checked_sub(1).unwrap_or(count.saturating_sub(1))
-        } else if self.0 + 1 < count {
-            self.0 + 1
+            at.checked_sub(1).unwrap_or(count - 1)
+        } else if at + 1 < count {
+            at + 1
         } else {
             0
         };
     }
 
     pub fn after(&mut self, before: &Offer, after: Option<&Offer>) {
-        if after.is_none_or(|after| before.items != after.items) {
+        if after.is_none_or(|after| before.items().ne(after.items())) {
             self.0 = 0;
         }
     }
@@ -120,7 +143,11 @@ mod tests {
     use super::*;
 
     fn items(text: &str) -> Vec<Item> {
-        offer(text, text.len(), true).unwrap().items
+        offer(text, text.len(), true)
+            .unwrap()
+            .items()
+            .copied()
+            .collect()
     }
 
     #[test]
@@ -163,7 +190,7 @@ mod tests {
         let at = "é 💪 :musc".len();
         let offered = offer(text, at, true).unwrap();
         assert_eq!(offered.erase, 5);
-        assert_eq!(offered.items.first().unwrap().name, "muscle");
+        assert_eq!(offered.first.name, "muscle");
         assert!(offer(text, 1, true).is_none());
         assert!(offer(text, text.len() + 1, true).is_none());
     }
@@ -264,20 +291,40 @@ mod tests {
     fn pick_wraps_and_resets_when_the_items_not_just_the_text_change() {
         let first = offer(":mus", 4, true).unwrap();
         let same = offer("hi :MUS", 7, true).unwrap();
-        assert!(first.items.len() > 1);
+        assert!(first.len() > 1);
         let other = offer(":ta", 3, true).unwrap();
         let mut pick = Pick::default();
         pick.step(&first, true);
-        assert_eq!(pick.index(), first.items.len() - 1);
+        assert_eq!(pick.at(&first).0, first.len() - 1);
         pick.after(&first, Some(&same));
-        assert_eq!(pick.index(), first.items.len() - 1);
+        assert_eq!(pick.at(&same).0, first.len() - 1);
         pick.step(&same, false);
-        assert_eq!(pick.index(), 0);
+        assert_eq!(pick.at(&same).0, 0);
         pick.step(&first, false);
         pick.after(&first, Some(&other));
-        assert_eq!(pick.index(), 0);
+        assert_eq!(pick.at(&other).0, 0);
         pick.step(&other, false);
         pick.after(&other, None);
-        assert_eq!(pick.index(), 0);
+        assert!(pick.is_default());
+    }
+
+    #[test]
+    fn stepping_a_stale_pick_starts_at_the_first_item() {
+        let long = offer(":heart", 6, true).unwrap();
+        let short = offer(":mus", 4, true).unwrap();
+        assert!(long.len() > short.len() && short.len() > 1);
+        let mut pick = Pick::default();
+        pick.step(&long, false);
+        assert_eq!(
+            pick.at(&short).0,
+            1,
+            "a position that still fits stays picked"
+        );
+        for (back, expected) in [(false, 1), (true, short.len() - 1)] {
+            let mut pick = Pick(long.len() - 1);
+            assert_eq!(pick.at(&short), (0, &short.first));
+            pick.step(&short, back);
+            assert_eq!(pick.at(&short).0, expected);
+        }
     }
 }

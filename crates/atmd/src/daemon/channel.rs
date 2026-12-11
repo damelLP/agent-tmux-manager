@@ -81,9 +81,11 @@ impl Scoped {
             && d.people().is_listed(name)
     }
 
-    /// Whether it may read `message`: one of its people sent or received it. What a schedule fires is neither,
-    /// whoever set it and whoever it is for: it carries the setter's instructions and what the check printed.
-    /// The answer the seat then sends the person is an ordinary message to them.
+    /// Whether it may read `message`: one of its people sent or received it. A firing is neither, whoever set
+    /// the schedule and whoever it is for: it is the message that starts the seat's turn. What the schedule's
+    /// person then receives is a message to them and is read, though it can carry the schedule's text or
+    /// what its check found: the answer, the text of a `--say` schedule, a notice that a run failed or the
+    /// seat was busy.
     pub(super) fn can_read(&self, d: &Daemon, message: &Message) -> bool {
         message.firing.is_none()
             && [&message.from, &message.to]

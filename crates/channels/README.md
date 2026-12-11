@@ -33,12 +33,15 @@ channel can do three things, and `atmd` itself enforces each of them:
   `--as`, another name, the owner's name, `--blocker`, `--wait`, `--fyi`, `--edits` and pictures are refused.
   With `--reply-to`, she must be the sender or the recipient of that message.
 - **Read its people's conversations**: `atm history` shows a scoped channel only messages that one of its
-  people sent or received, whatever addresses it asks for, also while following. What a schedule fires is
-  not such a message and is never shown, whoever set the schedule and whoever it is for; the answer an agent
-  then sends the person is shown, and its `reply_to` names a message the channel cannot read. A person the
-  owner removes from the list is no longer shown from that moment. Conversations go by name: a person added
-  again under the same name, or a new person given a name used before, brings the earlier conversations
-  under that name back into the channel's view.
+  people sent or received, whatever addresses it asks for, also while following. When a schedule comes due,
+  the firing itself (the message that starts the agent's turn) is never shown, whoever set the schedule and
+  whoever it is for. What the schedule's person then receives is a message to them and is shown like any
+  other: the agent's answer, the text of a schedule that only says something (with what its check found),
+  and a notice that a run failed or the agent was busy, which can quote the schedule's text. Such a
+  message's `reply_to` can name the firing, which the channel cannot read. A person the owner removes from
+  the list is no longer shown from that moment. Conversations go by name: a person added again under the
+  same name, or a new person given a name used before, brings the earlier conversations under that name
+  back into the channel's view.
 - **Ask who it is**: `atm me` prints `channel relay, speaking as @ada, @grace`: the people on its line whom
   the owner has listed, which are the ones it can speak as at that moment.
 

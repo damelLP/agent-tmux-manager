@@ -773,6 +773,146 @@ for (const [i, el] of [inline, display].entries()) {
 }
 
 #[test]
+fn usage_meter_keeps_retry_affordance_on_request_failure_but_hides_on_denial() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const [usagePath] = process.argv.slice(1);
+globalThis.document = { hidden: false, addEventListener() {} };
+globalThis.addEventListener = () => {};
+
+const { usagePanel } = await import(pathToFileURL(usagePath).href);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function makeMeter() {
+  const attrs = new Map();
+  return {
+    hidden: true,
+    dataset: {},
+    innerHTML: '',
+    attrs,
+    setAttribute(k, v) { attrs.set(k, v); },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+// 1. First request fails (daemon restart, 503): keep retry affordance visible, retry on open, recover on success.
+{
+  const meter = makeMeter();
+  const calls = [];
+  const panel = usagePanel(meter, {
+    load: () => { const d = deferred(); calls.push(d); return d.promise; },
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  assert.equal(calls.length, 1);
+  assert.equal(meter.hidden, true, 'hidden while first request is in flight');
+
+  calls[0].reject(Object.assign(Error('Not connected to atmd'), { status: 503 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'meter stays visible after first request fails');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  assert.match(meter.attrs.get('aria-label') || '', /retry/i);
+  assert.ok(panel.markup().includes('Not connected to atmd'));
+  assert.ok(panel.markup().includes('data-do="refreshusage"'));
+
+  // Clicking the meter opens the sheet and immediately retries without flickering hidden.
+  panel.open();
+  assert.equal(calls.length, 2);
+  assert.equal(meter.hidden, false, 'meter stays visible while retrying');
+  assert.ok(panel.markup().includes('reading…'));
+
+  calls[1].resolve({
+    at: Date.now(),
+    rows: [{ harness: 'claude', login: '~/fixture', window: '5h', used_percent: 42, resets_at: null, binding: true, error: null }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false);
+  assert.ok(meter.innerHTML.includes('42%'));
+  assert.ok(!panel.markup().includes('Not connected to atmd'));
+
+  // Subsequent 403 hides the meter and clears the old answer.
+  panel.refresh();
+  assert.equal(calls.length, 3);
+  calls[2].reject(Object.assign(Error('only the owner can read usage'), { status: 403 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, '403 hides meter even after an earlier answer');
+  assert.equal(meter.innerHTML, '');
+  assert.ok(panel.markup().includes('only the owner can read usage'));
+  assert.ok(panel.markup().includes('Not read yet'));
+}
+
+// 2. First request denied with 403 or 401: keep meter hidden.
+for (const status of [403, 401]) {
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(Object.assign(Error('denied'), { status })),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, `status ${status} must keep meter hidden`);
+  assert.equal(meter.innerHTML, '');
+}
+
+// 3. Network error without HTTP status keeps the retry affordance; clear() hides it again.
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(new TypeError('Failed to fetch')),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'network error keeps retry affordance visible');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  panel.clear();
+  assert.equal(meter.hidden, true, 'clear hides meter');
+  assert.equal(meter.innerHTML, '');
+}
+
+// 4. Empty rows with 200 stays hidden (no logins configured).
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.resolve({ at: Date.now(), rows: [] }),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true);
+}
+"#,
+        &[&assets_dir.join("usage.js")],
+    );
+}
+
+#[test]
 fn pairing_public_url_needs_a_dedicated_name_even_on_another_port() {
     for (name, expected) in [
         ("127.0.0.1", Some("loopback IP")),

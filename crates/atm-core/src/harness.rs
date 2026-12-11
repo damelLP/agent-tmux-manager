@@ -191,7 +191,8 @@ pub trait TurnStatsDialect {
 /// A harness whose session is opened by lines of its own before any message, and whose messages need what it answers
 /// (a session id, say).
 pub trait SessionDialect {
-    /// The lines that open a session working in `dir`.
+    /// The lines that open a session working in `dir`. Written once; after a restart that cannot tell whether they
+    /// went out they are written a second time, so the harness may get them twice and answer twice.
     fn open(&self, dir: &Path) -> String;
     /// The harness has answered them: [`Dialect::line`] can make a message's line.
     fn opened(&self) -> bool;

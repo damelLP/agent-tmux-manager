@@ -92,6 +92,11 @@ struct Saved {
     parked: Option<Parked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rollover_note: Option<String>,
+    /// The marker of the dialect's opening lines, once they are queued. Saved with the pipe, so a restart knows
+    /// them from an opening never made: one still queued goes out as it is, one written whole is in the pipe for the
+    /// harness to answer, and neither is made a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,9 +143,6 @@ struct Worker {
     asked: Vec<Asked>,
     /// Explicit restart is an in-memory request, not a subscription rollover.
     restart: Option<Restart>,
-    /// The dialect's opening lines were queued by this worker. Not saved: after a restart a session still not open
-    /// is opened again, since a control line that may not have gone out is dropped.
-    opening: bool,
 }
 
 enum Restart {
@@ -224,6 +226,7 @@ impl Worker {
                     asking: false,
                     parked: None,
                     rollover_note: None,
+                    opening: None,
                 }
             }
         };
@@ -264,7 +267,6 @@ impl Worker {
             harness: record.harness.clone(),
             asked: Vec::new(),
             restart: None,
-            opening: false,
         };
         if resumed {
             worker.last_saved = serde_json::to_vec(&worker.state)?;
@@ -375,16 +377,25 @@ impl Worker {
         if session.opened() {
             return true;
         }
-        if !self.opening {
-            self.opening = true;
-            // With no session nothing but an opening is in the pipe: one saved unsent goes out as it is.
-            if self.state.pipe.is_empty() {
-                let line = session.open(&self.record.dir);
-                let marker = self.state.tracker.marker();
-                self.state.pipe.question(marker, line);
-            }
+        if self.state.opening.is_none() {
+            self.open_session(false);
         }
         false
+    }
+
+    /// Queues the dialect's opening lines. `again`: after an opening that may be in the pipe in part, so a newline
+    /// first ends that fragment, as a replayed message's does.
+    fn open_session(&mut self, again: bool) {
+        let Some(session) = self.dialect.session() else {
+            return;
+        };
+        let mut line = session.open(&self.record.dir);
+        if again {
+            line.insert(0, '\n');
+        }
+        let marker = self.state.tracker.marker();
+        self.state.pipe.question(marker.clone(), line);
+        self.state.opening = Some(marker);
     }
 
     fn restart_ready(&self) -> bool {
@@ -1323,12 +1334,23 @@ impl Worker {
     }
 
     fn repair_pending(&mut self) -> io::Result<()> {
+        let queued = |w: &Self| {
+            let opening = w.state.opening.as_deref();
+            opening.is_some_and(|marker| w.state.pipe.pending.iter().any(|p| p.marker == marker))
+        };
+        let opening = queued(self);
         if let Some(event) = self.state.pipe.repair(
             &self.id,
             self.dialect.write_policy(),
             &mut self.state.tracker,
         ) {
             self.track_event(event)?;
+        }
+        // The repair dropped the opening: all or part of it may have gone out, and like any control it is not
+        // replayed. Unless the output already holds its answer there may be no session coming, so it is asked
+        // again; a harness that did get the first is then asked twice, which its dialect has to bear.
+        if opening && !queued(self) && self.dialect.session().is_some_and(|s| !s.opened()) {
+            self.open_session(true);
         }
         Ok(())
     }

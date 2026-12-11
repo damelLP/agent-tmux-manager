@@ -2335,23 +2335,83 @@ fn a_session_is_opened_once_before_any_message_is_written() {
 }
 
 #[test]
-fn an_opening_that_a_restart_may_have_lost_is_written_again() {
+fn an_opening_written_whole_is_not_written_again_after_a_restart() {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
     let opening = format!("open {}\n", fifo.record.dir.display());
     assert_eq!(round(&mut w, &mut fifo), opening);
     w.checkpoint().unwrap();
     drop(w);
-    // The harness never answered: the next atmd finds no session in what it reads, and opens one.
+    // The harness has not answered yet, but the lines are in its pipe: the next atmd waits for the answer.
     let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
-    assert_eq!(round(&mut w, &mut fifo), opening);
+    recover(&mut w);
+    waiting(&mut w, "first", false);
+    assert_eq!(
+        round(&mut w, &mut fifo),
+        "",
+        "neither an opening nor a message"
+    );
     fifo.agy_output(&mut w, "session s1");
     w.checkpoint().unwrap();
     drop(w);
     // Answered and saved: a later atmd restores the session and opens nothing.
     let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    recover(&mut w);
+    assert!(round(&mut w, &mut fifo).starts_with("s1 "));
+}
+
+#[test]
+fn an_opening_that_may_have_gone_out_is_asked_again_after_a_restart_unless_it_was_answered() {
+    let opening = |fifo: &Fifo| format!("open {}\n", fifo.record.dir.display());
+    // As write_pending leaves it just before the lines go out: saved as uncertain. atmd dies here.
+    let saved_uncertain = |fifo: &Fifo| {
+        let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+        w.dispatch(now_ms()).unwrap();
+        w.state.pipe.pending[0].uncertain = true;
+        w.checkpoint().unwrap();
+    };
+
+    let mut fifo = Fifo::new();
+    saved_uncertain(&fifo);
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    recover(&mut w);
+    // A newline first: part of the old lines may sit in the pipe.
+    assert_eq!(fifo.read_pipe(), format!("\n{}", opening(&fifo)));
+    assert_eq!(round(&mut w, &mut fifo), "", "asked again once only");
+    // The harness had the first after all and answers both: the first answer stands.
+    fifo.agy_output(&mut w, "session s1");
+    fifo.agy_output(&mut w, "session s2");
     waiting(&mut w, "first", false);
     assert!(round(&mut w, &mut fifo).starts_with("s1 "));
+
+    // The answer is already in the output: there is a session, and nothing is asked.
+    let mut fifo = Fifo::new();
+    saved_uncertain(&fifo);
+    let mut output = OpenOptions::new()
+        .append(true)
+        .open(&fifo.record.output)
+        .unwrap();
+    writeln!(output, "session s1").unwrap();
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    recover(&mut w);
+    assert_eq!(fifo.read_pipe(), "");
+    waiting(&mut w, "first", false);
+    assert!(round(&mut w, &mut fifo).starts_with("s1 "));
+}
+
+#[test]
+fn an_opening_saved_unsent_goes_out_once_after_a_restart() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+    w.dispatch(now_ms()).unwrap();
+    w.checkpoint().unwrap();
+    drop(w);
+    // Queued and saved, none of it written: recovery writes it, and the next round must not write another.
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    recover(&mut w);
+    let opening = format!("open {}\n", fifo.record.dir.display());
+    assert_eq!(fifo.read_pipe(), opening);
+    assert_eq!(round(&mut w, &mut fifo), "", "not opened a second time");
 }
 
 #[test]

@@ -373,8 +373,12 @@ pub(crate) fn check_interpreter_dir(
     root: &Path,
     host_home: &Path,
 ) -> Result<(), SandboxError> {
-    let executable = fs::symlink_metadata(python)
+    let executable = python.file_name().is_some_and(|name| {
+        name.as_bytes().starts_with(b"python") || name.as_bytes().starts_with(b"pypy")
+    }) && fs::symlink_metadata(python)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    let not_a_venv = fs::symlink_metadata(root.join("pyvenv.cfg"))
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
     let managed_by_uv = root.parent() == Some(host_home.join(".local/share/uv/python").as_path());
     let lib = root.join("lib");
     let has_stdlib = || {
@@ -385,7 +389,10 @@ pub(crate) fn check_interpreter_dir(
                     entry.is_ok_and(|entry| {
                         let name = entry.file_name();
                         name.to_str()
-                            .and_then(|name| name.strip_prefix("python3."))
+                            .and_then(|name| {
+                                name.strip_prefix("python3.")
+                                    .or_else(|| name.strip_prefix("pypy3."))
+                            })
                             .map(|minor| minor.strip_suffix('t').unwrap_or(minor))
                             .is_some_and(|minor| {
                                 !minor.is_empty() && minor.bytes().all(|c| c.is_ascii_digit())
@@ -396,6 +403,7 @@ pub(crate) fn check_interpreter_dir(
             })
     };
     if executable
+        && not_a_venv
         && python.parent() == Some(root.join("bin").as_path())
         && (managed_by_uv || has_stdlib())
     {
@@ -796,6 +804,38 @@ mod tests {
         fs::create_dir_all(uv.parent().unwrap()).unwrap();
         fs::rename(&root, &uv).unwrap();
         assert!(check_interpreter_dir(&uv.join("bin/python3.12"), &uv, &home).is_ok());
+
+        let pypy = home.join("pypy");
+        fs::create_dir_all(pypy.join("bin")).unwrap();
+        fs::create_dir_all(pypy.join("lib/pypy3.11")).unwrap();
+        let exe = pypy.join("bin/pypy3.11");
+        fs::copy("/bin/sh", &exe).unwrap();
+        assert!(check_interpreter_dir(&exe, &pypy, &home).is_ok());
+    }
+
+    #[test]
+    fn interpreter_mount_requires_a_python_executable_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let root = home.join("runtime");
+        let tool = root.join("bin/tool");
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("lib/python3.12")).unwrap();
+        fs::copy("/bin/sh", &tool).unwrap();
+        assert!(check_interpreter_dir(&tool, &root, &home).is_err());
+    }
+
+    #[test]
+    fn interpreter_mount_cannot_use_a_venv_as_its_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let root = home.join("runtime");
+        let python = root.join("bin/python3.12");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("lib/python3.12")).unwrap();
+        fs::copy("/bin/sh", &python).unwrap();
+        fs::write(root.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert!(check_interpreter_dir(&python, &root, &home).is_err());
     }
 
     #[test]

@@ -48,10 +48,18 @@ const TRACE_LINES: usize = 200;
 /// The most characters of one trace line printed.
 const TRACE_WIDTH: usize = 160;
 
+/// What `--version` prints after the name: the version and, when the build named one, its commit.
+fn version_line() -> &'static str {
+    static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LINE.get_or_init(|| {
+        atm_core::build::describe(atm_core::build::VERSION, atm_core::build::commit())
+    })
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "atm",
-    version,
+    version = version_line(),
     about = "Ask atmd to start or stop an agent, and message agents"
 )]
 struct Cli {

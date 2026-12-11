@@ -1,6 +1,7 @@
-//! atm-core: the types `atm` and `atmd` share. Pure: no I/O and no environment reads.
+//! atm-core: the types `atm` and `atmd` share. Pure: no I/O and no environment reads at run time.
 
 pub mod address;
+pub mod build;
 pub mod harness;
 pub mod id;
 pub mod message;

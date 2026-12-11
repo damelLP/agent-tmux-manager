@@ -24,6 +24,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const SH: &str = "/usr/bin/sh";
+/// The login folder of every Freehand box, below the home folder.
+const FREEHAND_LOGIN: &str = ".local/share/atm-sandbox/shared/freehand-auth";
 
 /// A fake host: `home` (with `~/.claude`), `<state>/run`, and an `atm` binary, all inside one temp folder.
 struct Host {
@@ -424,6 +426,8 @@ fn check_box(external: bool) {
     let default_login = accounts.join("default-login");
     let agy_root = accounts.join("agy");
     let other_seat_login = accounts.join("other-seat-login");
+    // The owner's own Freehand folder is not a box login, and is hidden all the same.
+    let own_freehand = accounts.join("own-freehand");
     for dir in [
         &notes,
         &skills,
@@ -431,6 +435,7 @@ fn check_box(external: bool) {
         &default_login,
         &agy_root.join("antigravity-cli"),
         &other_seat_login,
+        &own_freehand,
         &logins[0],
         &logins[1],
     ] {
@@ -444,12 +449,14 @@ fn check_box(external: bool) {
         &default_login,
         &agy_root,
         &other_seat_login,
+        &own_freehand,
     ] {
         fs::write(dir.join("fixture"), "fixture\n").unwrap();
     }
     fs::write(paths.seat_config(&name), "private fixture\n").unwrap();
     symlink(&default_login, host.home.join(".pi")).unwrap();
     symlink(&agy_root, host.home.join(".gemini")).unwrap();
+    symlink(&own_freehand, host.home.join(".freehand")).unwrap();
     let cargo_bin = host.home.join(".cargo/bin");
     fs::create_dir_all(&cargo_bin).unwrap();
     fs::copy(&host.atm, cargo_bin.join("atm")).unwrap();
@@ -475,7 +482,8 @@ fn check_box(external: bool) {
         test ! -e '{configured_socket}'
         test ! -e /var/tmp/cargo-home/git/run/atmd.sock
         test ! -e '{state}/seats/checker/seat.toml'
-        for login in '{login_a}' '{login_b}' '{default_login}' '{agy_root}' '{other_seat_login}'; do
+        for login in '{login_a}' '{login_b}' '{default_login}' '{agy_root}' '{other_seat_login}' \
+            '{own_freehand}'; do
             test -z "$(ls -A "$login")"
             if touch "$login/not-writable" 2>/dev/null; then exit 23; fi
         done
@@ -524,6 +532,7 @@ EOF
         default_login = default_login.display(),
         agy_root = agy_root.display(),
         other_seat_login = other_seat_login.display(),
+        own_freehand = own_freehand.display(),
         port = tcp.local_addr().unwrap().port(),
     );
     let mut spec = CheckSpec {
@@ -1293,7 +1302,7 @@ fn a_uv_tool_whose_interpreter_sits_directly_in_home_is_refused() {
 fn real_uv_tool_install_of_freehand_runs_boxed() {
     let host = Host::new();
     let dir = host.work("proj");
-    fs::create_dir_all(host.home.join(".freehand")).unwrap();
+    fs::create_dir_all(host.home.join(FREEHAND_LOGIN)).unwrap();
     let installed = Command::new("uv")
         .args(["tool", "install", "--python", "3.12"])
         .args(["--python-preference", "only-managed", "freehand-ai==0.1.5"])
@@ -1830,13 +1839,17 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
         ".codex",
         ".gemini/antigravity-cli",
         ".gemini/config/projects",
-        ".freehand",
+        FREEHAND_LOGIN,
     ] {
         fs::create_dir_all(home.join(d)).unwrap();
     }
     let freehand_settings = r#"{"hooks":{"pre_bash":["mine"]}}"#;
-    fs::write(home.join(".freehand/config.json"), freehand_settings).unwrap();
-    fs::write(home.join(".freehand/AGENTS.md"), "mine").unwrap();
+    fs::write(
+        home.join(FREEHAND_LOGIN).join("config.json"),
+        freehand_settings,
+    )
+    .unwrap();
+    fs::write(home.join(FREEHAND_LOGIN).join("AGENTS.md"), "mine").unwrap();
     let agy_files = [
         ("skills.json", r#"{"entries":[{"path":"/mine"}]}"#),
         ("rules.json", r#"{"entries":[{"path":"/mine"}]}"#),
@@ -1893,7 +1906,7 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
         ),
         (
             HarnessKind::Freehand,
-            home.join(".freehand"),
+            home.join(FREEHAND_LOGIN),
             &["skills", "commands"],
         ),
     ];

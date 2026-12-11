@@ -240,18 +240,24 @@ Use `atm seat update NAME --no-voice` to clear it. Voice changes don't require a
 ## Freehand agents
 
 `--harness freehand` runs an agent on Microsoft's Freehand through `freehand acp`. Install Freehand with its own
-installer and log in once with `freehand login`; atm uses that login folder (`~/.freehand`) and sets no API key.
+installer. Boxed agents have their own login folder, so log in once more for them, with the same account:
+
+```sh
+FREEHAND_HOME="$HOME/.local/share/atm-sandbox/shared/freehand-auth" freehand login
+```
+
+atm sets no API key. A box never gets your own `~/.freehand`: Freehand keeps its settings, the commands it runs
+and its local server's token in that one folder, and a box that could write there could make your own Freehand
+run commands. Without a sandbox (`provider = "none"`) an agent uses your own Freehand setup as it is.
+
 This is a first step, with limits:
 
 - A message sent while the agent is working waits for the turn to end. `atm interrupt` still stops the turn.
 - A seat's skills are not passed on, and a seat with MCPs does not start.
 - The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
 - A seat's soul opens its first message, since Freehand has no option for it.
-
-In the box the login folder stays writable, because Freehand keeps its login and its sessions there, so one
-Freehand agent can read another's sessions. `config.json`, `AGENTS.md`, `skills` and `commands` in it are
-read-only, and atm creates them empty if they are missing. A seat's box hides your `AGENTS.md`, `skills` and
-`commands`.
+- All boxed Freehand agents share the one login folder, so one can read another's sessions. `config.json`,
+  `AGENTS.md`, `skills` and `commands` in it are read-only in a box, and atm creates them empty if they are missing.
 
 ## Subscription usage
 

@@ -63,7 +63,7 @@ impl Sandbox {
             ".pi/agent",
             ".codex",
             ".gemini/antigravity-cli",
-            ".freehand",
+            ".local/share/atm-sandbox/shared/freehand-auth",
         ] {
             fs::create_dir_all(private.path().join("user-home").join(login)).unwrap();
         }

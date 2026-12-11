@@ -494,7 +494,7 @@ fn the_canonical_web_state_must_be_strictly_inside_home() {
     let _daemon = sb.atmd(&[]);
     let outside = tempfile::tempdir().unwrap();
     let local = sb.user_home().join(".local");
-    fs::create_dir(&local).unwrap();
+    fs::create_dir_all(&local).unwrap();
     symlink(outside.path(), local.join("state")).unwrap();
     let home_is_atm_web = outside.path().join("atm-web");
     for args in [&["web"][..], &["web", "pair"], &["web", "unpair"]] {

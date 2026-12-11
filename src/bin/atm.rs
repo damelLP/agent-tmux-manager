@@ -540,7 +540,7 @@ struct HistoryArgs {
     /// Keep printing new messages as they arrive, until interrupted
     #[arg(long)]
     follow: bool,
-    /// Print each message as one JSON object per line (format not yet stable)
+    /// Print each message as one JSON object per line (a stable format: connector contract 1)
     #[arg(long)]
     json: bool,
 }
@@ -1985,7 +1985,8 @@ fn load_agent_file(path: Option<&Path>) -> Result<AgentFile, String> {
     parse_agent_file(&text).map_err(|e| format!("invalid agent file {}: {e}", path.display()))
 }
 
-/// The CLI's `history --json` format. Adding a new optional field keeps `v`; renaming, removing,
+/// The CLI's `history --json` format, which outside connectors read (connector contract 1 in
+/// `crates/channels/README.md`). Adding a new optional field keeps `v`; renaming, removing,
 /// or changing the meaning or type of a field bumps `v` and requires updating the format test.
 #[derive(Serialize)]
 struct HistoryJsonLine<'a> {

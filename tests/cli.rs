@@ -286,6 +286,7 @@ fn send_prints_the_id() {
         true,
     );
     let out = atm(&e, &["send", "reviewer", "look", "at  PR", "12"]);
+    // Connector contract 1 (crates/channels/README.md): the first word is the new message's id.
     assert_eq!(text(&out.stdout), "m17 sent to reviewer\n");
     assert_eq!(text(&out.stderr), "");
     assert!(out.status.success());
@@ -1504,6 +1505,27 @@ fn history_json_line_format() {
         sent_at: Some(4),
         ..minimal.clone()
     };
+    // One stop notice for several unanswered messages: `reply_to` anchors it, `also_answers` names the rest.
+    let grouped = Message {
+        id: "m19".parse().unwrap(),
+        from: "reviewer".parse().unwrap(),
+        to: "@ada".parse().unwrap(),
+        body: "reviewer stopped before answering".into(),
+        reply_to: Some(minimal.id),
+        also_answers: vec![full.id, "m12".parse().unwrap()],
+        notice: true,
+        at: 8,
+        ..minimal.clone()
+    };
+    let fyi = Message {
+        id: "m20".parse().unwrap(),
+        body: "for later".into(),
+        fyi: true,
+        at: 9,
+        ..minimal.clone()
+    };
+    // Connector contract 1 (crates/channels/README.md): the names, order of presence and types below are what
+    // outside programs read. Changing a line here means the contract's version changes.
     let expected = concat!(
         r#"{"v":1,"id":"m17","from":"@ada","to":"reviewer","body":"look\nat PR 12","reply_to":null,"#,
         r#""blocker":false,"notice":false,"final_text":false,"at":5}"#,
@@ -1512,6 +1534,13 @@ fn history_json_line_format() {
         r#""edits":"m17","withdrawn":true,"blocker":true,"notice":true,"final_text":true,"#,
         r#""firing":{"schedule":"s3","for":"@ada","due":6,"try":2},"#,
         r#""images":[{"number":1,"media_type":"image/png","bytes":123}],"at":7,"sent_at":4}"#,
+        "\n",
+        r#"{"v":1,"id":"m19","from":"reviewer","to":"@ada","body":"reviewer stopped before answering","#,
+        r#""reply_to":"m17","also_answers":["m18","m12"],"blocker":false,"notice":true,"#,
+        r#""final_text":false,"at":8}"#,
+        "\n",
+        r#"{"v":1,"id":"m20","from":"@ada","to":"reviewer","body":"for later","reply_to":null,"#,
+        r#""blocker":false,"fyi":true,"notice":false,"final_text":false,"at":9}"#,
         "\n",
     );
 
@@ -1522,6 +1551,8 @@ fn history_json_line_format() {
             vec![
                 result(json!({"message": minimal})),
                 result(json!({"message": full})),
+                result(json!({"message": grouped})),
+                result(json!({"message": fyi})),
                 result(json!({"end": true})),
             ],
             true,

@@ -13,24 +13,123 @@ The old `~/.local/state/atm-core/config.toml` still works for now if the new fil
 
 `command` must be an absolute executable path; `args` is optional. Run `atm channel start relay` to start it. The program runs outside any agent, as the user who runs `atmd`, with that user's home directory as its working directory.
 
-Use the `atm` CLI to exchange messages. Replace `@PERSON` with a person listed by `atm person list` and `AGENT` with the agent's ID:
+Use the `atm` command line to exchange messages, as described in the contract below.
 
-- **Into ATM:** `atm send --as @PERSON --sent-at EPOCH_MS AGENT -- TEXT`. Omit `--sent-at` if the original send time is unknown. Pass the incoming text as one argument rather than interpolating it into a shell command.
-- **Out of ATM:** `atm history --follow --json -- @PERSON AGENT`. This includes both directions: forward only messages with `from` equal to the agent and `to` equal to the person. It replays up to 50 recent messages before following new ones; deduplicate by `id` if reconnecting.
+## Connector contract 1
 
-History prints one JSON object per line. Adding a new optional field keeps `v`; renaming, removing, or changing the meaning or type of a field bumps `v`.
+This section is the contract between ATM and a connector that someone else writes. It covers the commands and
+the JSON format named here and nothing else: other commands, other `--json` outputs, the socket protocol and the
+files in the state folder can change in any release.
 
-| Field | Meaning |
-| --- | --- |
-| `v` | Format version (currently `1`). |
-| `id`, `reply_to` | Message ID such as `m17`; ID of the message it answers, or `null`. |
-| `from`, `to`, `body` | Sender and recipient addresses (strings such as `reviewer` or `@relay-user`) and message text. |
-| `at` | Arrival time in milliseconds since the Unix epoch. |
-| `sent_at` | If present, the original send time in milliseconds since the Unix epoch, capped at `at`. Shown in the agent’s message header instead of `at`; does not change history order. |
-| `blocker`, `notice`, `final_text` | Booleans marking a blocker, a daemon notice, or text from the end of a turn. |
-| `edits`, `withdrawn` | If present, the ID the message replaces, or `true` if this message was superseded, respectively. |
-| `firing` | If present, a scheduled wake-up with `schedule`, `for`, `due` (epoch milliseconds), and `try` (attempt number). |
-| `images` | If present, image metadata (`number`, `media_type`, and `bytes` for each image). |
+What the version means: every history line carries `"v": 1`. A release may add a new optional field or a new
+option without changing `v`. Renaming or removing a field, or changing its type or meaning, changes `v`.
+So a connector must ignore fields it does not know, and should stop with a clear error on a `v` it does not know.
+
+The examples use a person `@ada` and an agent `helper`.
+
+### Addresses and ids
+
+- An agent is written by its bare id (`helper`), a person with `@` in front (`@ada`). A name starting with `#`
+  is reserved for groups, which are not built.
+- A message id is `m` and a number (`m17`). Numbers only rise, in the order messages were stored, so the id is
+  also the order. A connector that restarts should remember the last id it handled.
+
+### Out of ATM: `atm history`
+
+```sh
+atm history --follow --json -- @ada helper     # one conversation, both directions
+atm history --follow --json                    # every conversation the caller may read
+atm history --json --last 20 -- @ada helper    # the latest 20, then exit
+```
+
+- With two addresses it prints their conversation with each other, with one the caller's own conversation with
+  it, with none everything the caller may read.
+- It first prints the latest `--last N` matching messages (default 50, `0` for none), oldest first. With
+  `--follow` it then prints each new message as it is stored and never ends by itself. If it exits, start it
+  again and skip the ids you have already handled.
+- Standard output is one JSON object per line, UTF-8, each ending in a newline. A line is at most about 1 MiB.
+
+Fields of a line:
+
+| Field | Type | Present | Meaning |
+| --- | --- | --- | --- |
+| `v` | number | always | Format version, `1`. |
+| `id` | string | always | The message's id, such as `m17`. |
+| `from`, `to` | string | always | Sender and recipient addresses. |
+| `body` | string | always | The text. Never empty, at most 262144 bytes. May span lines. |
+| `reply_to` | string or `null` | always | The id of the earlier message this one answers or follows up. |
+| `also_answers` | array of strings | only when not empty | Other message ids that this notice also settles (see below). |
+| `edits` | string | only when set | The id of the earlier message that this one replaces. |
+| `withdrawn` | `true` | only when set | This message was replaced by a later edit. Do not deliver it. |
+| `blocker` | boolean | always | The sender marked it urgent. |
+| `fyi` | `true` | only when set | It does not start a turn and asks for no answer. |
+| `notice` | boolean | always | Written by ATM itself about the agent in `from`, not by that agent. |
+| `final_text` | boolean | always | What the agent in `from` said at the end of a turn, as opposed to a message it sent with `atm send`. |
+| `firing` | object | only when set | A schedule came due: `schedule` (id such as `s3`), `for` (address that gets the answer), `due` (epoch milliseconds), `try` (1 to 3) and sometimes `check`. |
+| `images` | array of objects | only when not empty | A picture per entry: `number` (the N of its `[Image #N]` label in the body), `media_type`, `bytes`. |
+| `at` | number | always | When ATM stored it, in milliseconds since the Unix epoch. |
+| `sent_at` | number | only when set | When the person says it was sent, in milliseconds since the Unix epoch, never later than `at`. Agents are shown this time instead of `at`; it does not change the order. |
+
+What to pass on to your person: the lines whose `to` is the person and whose `from` is an agent. The same
+stream also shows the person's own messages on their way in (`from` is the person); skip those. Of the lines to
+the person:
+
+- `final_text: true` is the agent's answer to the message in `reply_to`.
+- `final_text: false` with `notice: false` is a message the agent chose to send, with or without a `reply_to`.
+- `notice: true` is ATM saying something about the agent, for example `helper stopped before answering`. Pass it
+  on or show it as a status, but do not present it as the agent's words.
+
+A notice can settle several messages at once. When an agent stops while more than one of a sender's messages
+is unanswered or not yet taken, ATM writes one notice: `reply_to` names one of those messages and `also_answers`
+names the others.
+A connector that keeps a list of messages waiting for an answer must clear `reply_to` and every id in
+`also_answers`; reading `reply_to` alone leaves the others waiting for ever.
+
+Edits concern messages to an agent only. A sender may replace a message that has not reached its agent yet: the
+replacement is a new line with `edits` naming the old id, and the old message reads `withdrawn: true` when it is
+printed again later.
+
+### Into ATM: `atm send`
+
+```sh
+printf '%s' "$TEXT" | atm send --as @ada --sent-at 1765480000000 -- helper
+printf '%s' "$TEXT" | atm send --as @ada --reply-to m17
+```
+
+- `--as @ada` sends as that listed person. Without it the message is from the caller itself.
+- The recipient is one agent id, or `--reply-to ID` and no name: the message then goes to the other side of that
+  message and is stored as its follow-up.
+- The text is read from standard input when no text argument is given. Use that for anything a remote person
+  typed, so that no shell reads it. Line ends at the very end are dropped. An empty text and a text over
+  262144 bytes are refused.
+- `--sent-at EPOCH_MS` is optional: the time the person sent it, if the other service knows.
+- On success it exits 0 and the first word on standard output is the new message's id (`m18 sent to helper`).
+  Any other exit status means nothing was stored; the reason is on standard error, and its wording is not part
+  of the contract.
+- A listed person's one-line text starting with `/` is delivered as plain text. Only the owner's own is run as
+  a harness command.
+
+A connector must not use `--blocker`, `--wait`, `--fyi` or `--edits` on a person's behalf unless it knows what
+they do; they are outside this contract.
+
+### People and reach
+
+A person a connector speaks for must be listed first, by the owner:
+
+```sh
+atm person add ada --reach helper     # repeat --reach for more agents; this replaces her reach
+atm person list
+atm person remove ada
+```
+
+Reach works both ways and ATM enforces it: `@ada` can message only the agents in her reach, and only they can
+message her. A send outside it is refused.
+
+### Known gaps in contract 1
+
+- **Attachments.** A line says which pictures a message has (`images`) and a body can hold `[file] /path` lines,
+  but no command in this contract fetches the bytes, and none sends a picture. A connector passes on text only.
+- **Groups** are not built.
 
 Handle `SIGTERM` and shut down cleanly within 10 seconds; after that, `atmd` kills remaining processes. Unless you stop the channel, `atmd` restarts it after any exit, with backoff. Write logs to stdout or stderr. `atm channel show relay` shows recent output, and `atm channel list` shows the last log line when the channel is not running.
 

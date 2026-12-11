@@ -170,6 +170,9 @@ pub struct ChannelView {
     pub entry: ChannelEntry,
     pub command: PathBuf,
     pub args: Vec<String>,
+    /// The listed people a scoped channel may speak as. `None`: the channel acts as the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people: Option<Vec<ValidId>>,
     pub log: PathBuf,
     pub tail: Vec<String>,
 }

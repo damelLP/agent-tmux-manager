@@ -1,4 +1,8 @@
 //! Owner-run chat bridges, supervised independently of the agent registry.
+//!
+//! A bridge's own requests come back to this daemon. [`Channels::keepers`] tells [`super::who`] which processes
+//! are the keepers of this daemon's channels, so that a caller below one is known as that channel. A channel
+//! with a `people` line is *scoped*: it is not the owner, and it reaches only the requests in [`dispatch`].
 
 mod keeper;
 mod process;
@@ -9,7 +13,7 @@ use super::{internal, not_found, refused, Caller, Daemon};
 use atm_core::{id::ValidId, paths::Paths};
 use atm_protocol::{code, ChannelEntry, ChannelParams, ChannelState, ChannelView, WireError};
 use process::{Files, Process, Spec};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -45,6 +49,22 @@ enum Phase {
     Waiting(Instant),
     Stopping(Process),
     Stopped,
+}
+
+/// What a live keeper of this daemon stands for.
+pub(super) enum Keeper {
+    /// A channel with no `people` line: its bridge acts as the owner.
+    Owner,
+    Scoped(Scoped),
+}
+
+/// A caller below the keeper of a channel that has a `people` line. Both fields come from the settings the
+/// channel was started with, never from the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scoped {
+    pub name: ValidId,
+    /// The listed people it may speak as.
+    pub people: Vec<ValidId>,
 }
 
 impl Channels {
@@ -96,6 +116,31 @@ impl Channels {
 
     fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
         self.inner.lock().map_err(poisoned)
+    }
+
+    /// The keepers of the channels that are running or stopping, each by pid and start time. A channel is
+    /// started under this lock, so a bridge that calls as soon as it starts finds its keeper here.
+    pub(super) fn keepers(&self) -> io::Result<HashMap<(u32, u64), Keeper>> {
+        let state = self.lock()?;
+        Ok(state
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                let (Phase::Running { process, .. } | Phase::Stopping(process)) = &entry.phase
+                else {
+                    return None;
+                };
+                let keeper = match &entry.spec.people {
+                    None => Keeper::Owner,
+                    Some(people) => Keeper::Scoped(Scoped {
+                        name: name.clone(),
+                        people: people.clone(),
+                    }),
+                };
+                let id = process.id()?;
+                Some(((id.pid, id.start), keeper))
+            })
+            .collect())
     }
 
     fn watch(&self) -> io::Result<()> {
@@ -360,6 +405,7 @@ pub(super) fn show(
     Ok(ChannelView {
         command: entry.spec.command.clone(),
         args: entry.spec.args.clone(),
+        people: entry.spec.people.clone(),
         entry: entry.summary(&channels.files, name),
         log,
         tail,
@@ -384,6 +430,16 @@ pub(super) fn stop(
     person(caller)?;
     let _claim = claim(d, &params.name)?;
     d.channels().stop(params.name)
+}
+
+/// The requests of a scoped channel: a table of its own, apart from the owner's and the agents' in
+/// `daemon/mod.rs`. A request that is not named here is refused, so one added there later stays closed to
+/// channels until it is added here on purpose.
+pub(super) fn dispatch(channel: &Scoped, method: &str) -> Result<serde_json::Value, WireError> {
+    Err(refused(format!(
+        "channel '{}' may not use '{method}'",
+        channel.name
+    )))
 }
 
 fn claim<'a>(d: &'a Daemon, name: &ValidId) -> Result<super::Claim<'a>, WireError> {

@@ -70,6 +70,40 @@ while True:
     signal.pause()
 "#;
 
+/// A bridge that tries `atm` commands and logs how each one ended, as `<mode> <label> -> <exit>: <last line>`.
+/// The mode is in the line because a channel's log is kept across its starts.
+/// `orphan` runs its commands from a grandchild that has left the bridge's session and lost its parent.
+const TRY_SCRIPT: &str = r#"
+import json, os, signal, subprocess, sys
+atm, mode, commands = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+
+def attempt(label, args):
+    done = subprocess.run([atm, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    said = (done.stderr or done.stdout).strip().splitlines()
+    print(f'{mode} {label} -> {done.returncode}: {said[-1] if said else ""}', flush=True)
+
+if mode == 'orphan':
+    gone, hold = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.close(hold)
+            os.read(gone, 1)  # ends when the parent, the last holder of the other end, has exited
+            for label, args in commands:
+                attempt(label, args)
+            print('ready orphan', flush=True)
+        os._exit(0)
+    os.close(hold)
+    os.wait()
+else:
+    for label, args in commands:
+        attempt(label, args)
+    print('ready ' + mode, flush=True)
+signal.signal(signal.SIGTERM, lambda signal, frame: sys.exit(0))
+while True:
+    signal.pause()
+"#;
+
 #[derive(Deserialize)]
 struct Record {
     process: ProcId,
@@ -122,6 +156,42 @@ impl Desk {
     fn script(&self, name: &str, mode: &str, tag: &str) {
         let args = self.script_args(mode, tag);
         self.setup(&[(name, "/usr/bin/python3", &refs(&args))]);
+    }
+
+    /// A channel running [`TRY_SCRIPT`] on `commands`, with a `people` line unless `people` is `None`.
+    fn trying(
+        &self,
+        name: &str,
+        people: Option<&[&str]>,
+        mode: &str,
+        commands: &[(&str, &[&str])],
+    ) {
+        let args = [
+            "-c".to_owned(),
+            TRY_SCRIPT.to_owned(),
+            atm_exe().to_str().unwrap().to_owned(),
+            mode.to_owned(),
+            json!(commands).to_string(),
+        ];
+        let people = people.map_or(String::new(), |people| {
+            format!("people = {}\n", json!(people))
+        });
+        let text = format!(
+            "[[channel]]\nname = {}\ncommand = \"/usr/bin/python3\"\nargs = {}\n{people}",
+            json!(name),
+            json!(args)
+        );
+        fs::write(self.0.paths.root.join("channels.toml"), text).unwrap();
+    }
+
+    /// How the command `label` of the bridge started in `mode` ended, once the bridge has logged it.
+    fn tried(&self, name: &str, mode: &str, label: &str) -> String {
+        let prefix = format!("{mode} {label} -> ");
+        self.log(name)
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no '{mode} {label}' in {name}'s log:\n{}", self.log(name)))
+            .to_owned()
     }
 
     fn atm(&self, args: &[&str]) -> String {
@@ -366,6 +436,115 @@ fn channel_sends_as_person_and_start_reloads_config() {
     shutdown(&mut daemon, Duration::from_secs(3));
     assert!(!alive(third));
     assert!(!d.record("relay").exists());
+}
+
+/// Every kind of request the command line can make, one of each: what a scoped channel must not reach.
+const EVERYTHING: &[(&str, &[&str])] = &[
+    ("me", &["me"]),
+    ("send", &["send", "reader", "as the owner"]),
+    ("send as", &["send", "--as", "@ada", "reader", "as ada"]),
+    ("send fyi", &["send", "--fyi", "reader", "an fyi"]),
+    ("history", &["history", "--json"]),
+    ("list", &["list"]),
+    ("status", &["status"]),
+    ("usage", &["usage"]),
+    ("trace", &["trace", "reader"]),
+    ("quiet", &["quiet", "20m"]),
+    ("start", &["start", "other"]),
+    ("stop", &["stop", "reader"]),
+    ("restart", &["restart", "reader"]),
+    ("seat show", &["seat", "show", "reader"]),
+    ("person add", &["person", "add", "eve", "--reach", "reader"]),
+    ("person list", &["person", "list"]),
+    ("schedule list", &["schedule", "list"]),
+    ("channel list", &["channel", "list"]),
+    ("channel stop", &["channel", "stop", "scoped"]),
+];
+
+#[test]
+fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    d.0.call("start", json!({"id": "reader", "dir": d.0.dir.path()}))
+        .unwrap();
+    d.atm(&["person", "add", "ada", "--reach", "reader"]);
+    let stored = fs::read_to_string(d.0.paths.log()).unwrap_or_default();
+
+    d.trying("scoped", Some(&["ada"]), "bridge", EVERYTHING);
+    d.atm(&["channel", "start", "scoped"]);
+    d.ready("scoped", "bridge");
+    for (label, _) in EVERYTHING {
+        let ended = d.tried("scoped", "bridge", label);
+        assert!(
+            ended.starts_with("1: atm: channel 'scoped' may not use '"),
+            "{label}: {ended}"
+        );
+    }
+    assert!(d
+        .atm(&["channel", "show", "scoped"])
+        .contains("\nacts as: @ada\n"));
+
+    // A process that left the bridge's session and lost its parent is still the channel: the keeper adopts it.
+    d.trying("scoped", Some(&[]), "orphan", EVERYTHING);
+    d.atm(&["channel", "start", "scoped"]);
+    d.ready("scoped", "orphan");
+    for (label, _) in EVERYTHING {
+        let ended = d.tried("scoped", "orphan", label);
+        assert!(
+            ended.starts_with("1: atm: channel 'scoped' may not use '"),
+            "orphan {label}: {ended}"
+        );
+    }
+    assert!(d
+        .atm(&["channel", "show", "scoped"])
+        .contains("\nacts as: nobody (an empty people line)\n"));
+
+    // Nothing was stored, added, stopped or started on the way.
+    assert_eq!(
+        fs::read_to_string(d.0.paths.log()).unwrap_or_default(),
+        stored
+    );
+    assert_eq!(d.atm(&["person", "list"]).lines().count(), 1);
+    assert!(d.atm(&["list"]).starts_with("reader "));
+    assert_eq!(d.atm(&["channel", "list"]), "scoped: running\n");
+
+    // Without the line the same bridge is the owner, as before.
+    d.trying(
+        "scoped",
+        None,
+        "owner",
+        &[("me", &["me"]), ("list", &["list"])],
+    );
+    d.atm(&["channel", "start", "scoped"]);
+    d.ready("scoped", "owner");
+    assert!(d.tried("scoped", "owner", "me").starts_with("0: "));
+    assert!(d.tried("scoped", "owner", "list").starts_with("0: reader "));
+    assert!(d
+        .atm(&["channel", "show", "scoped"])
+        .contains("\nacts as: the owner (no people line: it can do all the owner can)\n"));
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn a_keeper_this_daemon_does_not_know_is_refused() {
+    let d = Desk::new();
+    let _daemon = d.0.atmd(&[]);
+    // A keeper as another daemon, or this one before a crash, would have started it: nothing here lists it.
+    let stray = std::process::Command::new(env!("CARGO_BIN_EXE_atmd"))
+        .arg("--channel-child")
+        .args([atm_exe().to_str().unwrap(), "me"])
+        .env("ATM_CORE_HOME", &d.0.paths.root)
+        .env_remove("ATM_SOCKET")
+        .env_remove("ATM_AGENT")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&stray.stderr),
+        "atm: cannot tell who is calling\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&stray.stdout), "");
+    // The same command with no keeper above it is the owner.
+    assert!(d.0.atm(&["me"]).status.success());
 }
 
 #[test]

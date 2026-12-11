@@ -289,10 +289,17 @@ fn dispatch(
 ) -> io::Result<()> {
     let Request { id, method, params } = request;
     let mut out = Reply { stream, id };
-    let caller = who::caller(daemon.registry(), stream, &accepted);
+    let caller = who::who(daemon.registry(), daemon.channels(), stream, &accepted);
     drop(accepted); // Do not retain the early pidfd for a streaming reply.
     let caller = match caller {
-        Ok(caller) => caller,
+        Ok(who::Who::Local(caller)) => caller,
+        // A scoped channel never reaches the table below: it has its own.
+        Ok(who::Who::Channel(channel)) => {
+            return match channel::dispatch(&channel, &method) {
+                Ok(value) => out.write(Body::Result(value)),
+                Err(error) => out.error(error),
+            }
+        }
         Err(error) => return out.error(error),
     };
     let result = match method.as_str() {

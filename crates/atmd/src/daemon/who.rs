@@ -1,5 +1,13 @@
-//! Who is calling: an agent when a launcher of the registry is above the caller, else the login that owns it.
+//! Who is calling: an agent when a launcher of the registry is above the caller, a channel when the keeper of
+//! one of this daemon's scoped channels is, else the login that owns it.
 //! Nothing the caller says is used: the kernel names the process, and `/proc` names its parents.
+//!
+//! A channel's bridge runs below a keeper that `atmd` started and recorded by pid and start time, and the keeper
+//! adopts whatever the bridge leaves behind, so a child that moves to its own session is still below it. A
+//! keeper this daemon does not know (another daemon's, or one from before a crash that is still being stopped)
+//! is a refusal, never the owner. This holds a bridge to its channel as long as its processes stay below the
+//! keeper. It is not a box: a bridge runs as the owner's login, and code that sets out to leave the keeper (by
+//! having another service start a process for it) is taken for the owner like any other of his processes.
 //!
 //! Whatever cannot be read is a refusal, never a person. So is a caller in a bwrap box with no launcher of the
 //! registry above it: another daemon's schedule check box has none, and may still reach this daemon's socket.
@@ -8,6 +16,7 @@
 //! can survive, and with the record gone it is taken for a person (first plan, assumption 8; the sandbox design
 //! closes it).
 
+use super::channel::{Channels, Keeper, Scoped, CHILD_ARG};
 use super::{refused, Caller};
 use crate::procid::{self, AcceptedAt, Held};
 use crate::registry::Registry;
@@ -34,10 +43,22 @@ const BWRAP: &str = "bwrap";
 /// Records keyed by verified launcher identity.
 type Launchers = HashMap<(u32, u64), Record>;
 
+/// This daemon's live channel keepers, keyed the same way.
+type Keepers = HashMap<(u32, u64), Keeper>;
+
+/// Who is calling: the owner or an agent, who share one table of requests, or a scoped channel, which has its own.
+#[derive(Debug)]
+pub(super) enum Who {
+    Local(Caller),
+    Channel(Scoped),
+}
+
 /// Where the walk up from a caller ended.
 enum Above {
     /// At the first recorded launcher: this agent.
     Agent(Box<Record>),
+    /// At the keeper of a scoped channel of this daemon.
+    Channel(Scoped),
     /// At the top, with no recorded launcher. Each bwrap passed on the way.
     Top(Vec<ProcId>),
 }
@@ -79,11 +100,34 @@ fn checked_peer(
     Ok((peer.uid, held))
 }
 
+/// The caller of a daemon that runs no channels: the owner or an agent.
 pub fn caller(
     registry: &Registry,
     stream: &UnixStream,
     accepted: &Accepted,
 ) -> Result<Caller, WireError> {
+    match identify(registry, || Ok(Keepers::new()), stream, accepted)? {
+        Who::Local(caller) => Ok(caller),
+        Who::Channel(_) => Err(unknown()),
+    }
+}
+
+/// The caller of this daemon, whose channels are `channels`.
+pub(super) fn who(
+    registry: &Registry,
+    channels: &Channels,
+    stream: &UnixStream,
+    accepted: &Accepted,
+) -> Result<Who, WireError> {
+    identify(registry, || channels.keepers(), stream, accepted)
+}
+
+fn identify(
+    registry: &Registry,
+    keepers: impl FnOnce() -> io::Result<Keepers>,
+    stream: &UnixStream,
+    accepted: &Accepted,
+) -> Result<Who, WireError> {
     let strong;
     let (uid, held) = if let Some(weak) = &accepted.0 {
         weak.as_ref().map_err(Clone::clone)?
@@ -104,13 +148,16 @@ pub fn caller(
             }
         }
     }
-    let agent = above(held.id(), &mut launchers)?;
+    // After the caller connected, so the keeper of a bridge that calls as it starts is already listed.
+    let mut keepers = keepers().map_err(|_| unknown())?;
+    let agent = above(held.id(), &mut launchers, &mut keepers)?;
     // The walk read `/proc` by pid. If the caller has exited, its pid may have been reused while we read.
     if !matches!(held.exited(Duration::ZERO), Ok(false)) {
         return Err(unknown());
     }
     match agent {
-        Above::Agent(record) => Ok(Caller::Agent(record)),
+        Above::Agent(record) => Ok(Who::Local(Caller::Agent(record))),
+        Above::Channel(channel) => Ok(Who::Channel(channel)),
         // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
         // included) can start or stop agents, so say which file it is.
         Above::Top(boxes) => match unreadable {
@@ -127,14 +174,18 @@ pub fn caller(
             }
             None => {
                 outside_boxes(&boxes, || daemon_above(std::process::id()))?;
-                person(procid::login(uid), uid)
+                person(procid::login(uid), uid).map(Who::Local)
             }
         },
     }
 }
 
-/// Walks up from `caller` by parent pid, to the first recorded launcher or to the top.
-fn above(caller: ProcId, launchers: &mut Launchers) -> Result<Above, WireError> {
+/// Walks up from `caller` by parent pid, to the first recorded launcher or scoped channel keeper, or to the top.
+fn above(
+    caller: ProcId,
+    launchers: &mut Launchers,
+    keepers: &mut Keepers,
+) -> Result<Above, WireError> {
     let mut pid = caller.pid;
     let mut found = procid::stat(pid).ok_or_else(unknown)?;
     let mut boxes = Vec::new();
@@ -144,6 +195,13 @@ fn above(caller: ProcId, launchers: &mut Launchers) -> Result<Above, WireError> 
         }
         if unrecorded_launcher(pid) {
             return Err(unknown());
+        }
+        match keepers.remove(&(pid, found.start)) {
+            Some(Keeper::Scoped(channel)) => return Ok(Above::Channel(channel)),
+            // A channel with no `people` line acts as the owner: the walk goes on as for any of his processes.
+            Some(Keeper::Owner) => (),
+            None if unlisted_keeper(pid) => return Err(unknown()),
+            None => (),
         }
         if runs_bwrap(pid) {
             boxes.push(ProcId {
@@ -175,6 +233,19 @@ fn above(caller: ProcId, launchers: &mut Launchers) -> Result<Above, WireError> 
 /// launchers are always readable to `atmd`. Every mistake this can make is a refusal, never a wrong stamp.
 fn unrecorded_launcher(pid: u32) -> bool {
     fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| named(&exe, LAUNCHER))
+}
+
+/// True when `pid` is a channel keeper: `atmd` run with [`CHILD_ARG`] as its first argument. Called for a pid
+/// that is no keeper of this daemon's live channels, so this one belongs to another daemon, or to this one from
+/// before a crash, and what its channel may do is not known here. A keeper is our own code and never changes its
+/// arguments. One that cannot be read counts as not a keeper, like an unreadable launcher.
+fn unlisted_keeper(pid: u32) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| keeper_arguments(&line))
+}
+
+/// True when a `/proc/<pid>/cmdline` has [`CHILD_ARG`] as its first argument.
+fn keeper_arguments(cmdline: &[u8]) -> bool {
+    cmdline.split(|&byte| byte == 0).nth(1) == Some(CHILD_ARG.as_bytes())
 }
 
 /// True when `pid` runs bubblewrap. Matched like the launcher; but an exe that cannot be read (a setuid bwrap
@@ -281,6 +352,65 @@ mod tests {
 
     fn at(pid: u32, start: u64) -> ProcId {
         ProcId { pid, start }
+    }
+
+    fn this_process() -> ProcId {
+        let pid = std::process::id();
+        at(pid, procid::stat(pid).unwrap().start)
+    }
+
+    fn scoped() -> Scoped {
+        Scoped {
+            name: "relay".parse().unwrap(),
+            people: vec!["ada".parse().unwrap()],
+        }
+    }
+
+    fn walk(keepers: impl IntoIterator<Item = ((u32, u64), Keeper)>) -> Result<Above, WireError> {
+        above(
+            this_process(),
+            &mut Launchers::new(),
+            &mut keepers.into_iter().collect(),
+        )
+    }
+
+    #[test]
+    fn a_caller_at_or_below_a_scoped_keeper_is_that_channel() {
+        let me = this_process();
+        let found = walk([((me.pid, me.start), Keeper::Scoped(scoped()))]);
+        assert!(matches!(found, Ok(Above::Channel(channel)) if channel == scoped()));
+        // Below it too: the keeper here is this test's parent.
+        let parent = procid::stat(me.pid).unwrap().ppid;
+        let start = procid::stat(parent).unwrap().start;
+        let found = walk([((parent, start), Keeper::Scoped(scoped()))]);
+        assert!(matches!(found, Ok(Above::Channel(channel)) if channel == scoped()));
+    }
+
+    #[test]
+    fn a_keeper_is_matched_by_pid_and_start_time_together() {
+        // The keeper's pid, given to a later process: not the keeper.
+        let me = this_process();
+        let found = walk([((me.pid, me.start + 1), Keeper::Scoped(scoped()))]);
+        assert!(!matches!(found, Ok(Above::Channel(_))));
+    }
+
+    #[test]
+    fn the_keeper_of_a_channel_with_no_people_line_does_not_end_the_walk() {
+        let me = this_process();
+        let found = walk([((me.pid, me.start), Keeper::Owner)]);
+        assert!(!matches!(found, Ok(Above::Channel(_))));
+    }
+
+    #[test]
+    fn a_keeper_is_known_by_its_first_argument() {
+        assert!(keeper_arguments(
+            b"/usr/bin/atmd\0--channel-child\0/opt/relay\0run\0"
+        ));
+        assert!(!keeper_arguments(b"/usr/bin/atmd\0"));
+        assert!(!keeper_arguments(b"/opt/relay\0run\0--channel-child\0"));
+        assert!(!keeper_arguments(b"/usr/bin/atmd\0--channel-children\0"));
+        assert!(!keeper_arguments(b""));
+        assert!(!unlisted_keeper(std::process::id()));
     }
 
     #[test]

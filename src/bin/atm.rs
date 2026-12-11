@@ -1053,6 +1053,7 @@ fn channel(paths: &Paths, command: ChannelCommand, out: &mut impl Write) -> Resu
                 .collect::<Vec<_>>()
                 .join(" ");
             say(out, format!("command: {command}"))?;
+            say(out, format!("acts as: {}", channel_acts_as(&view)))?;
             say(
                 out,
                 format!("log: {}", channel_log_line(&view.log.to_string_lossy())),
@@ -1078,6 +1079,19 @@ fn channel_change(
 ) -> Result<(), String> {
     let entry: ChannelEntry = call(paths, method, &ChannelParams { name }, STOP_WAIT)?;
     say(out, channel_line(&entry))
+}
+
+/// Whose messages a channel may send: the owner's, or only those of the people on its `people` line.
+fn channel_acts_as(view: &ChannelView) -> String {
+    match view.people.as_deref() {
+        None => "the owner (no people line: it can do all the owner can)".into(),
+        Some([]) => "nobody (an empty people line)".into(),
+        Some(people) => people
+            .iter()
+            .map(|name| format!("@{name}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 fn channel_state(state: &ChannelState) -> String {

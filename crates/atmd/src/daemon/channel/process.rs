@@ -27,6 +27,10 @@ pub(super) struct Spec {
     pub(super) command: PathBuf,
     #[serde(default)]
     pub(super) args: Vec<String>,
+    /// The listed people this channel may speak as. With the line, the channel is held to them, even when the
+    /// list is empty; without it, the channel acts as the owner.
+    #[serde(default)]
+    pub(super) people: Option<Vec<ValidId>>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +64,11 @@ pub(super) struct Process {
 }
 
 impl Process {
+    /// The keeper, by pid and start time. `None` only for a keeper that had already exited when it was started.
+    pub(super) fn id(&self) -> Option<ProcId> {
+        self.held.as_ref().map(Held::id)
+    }
+
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
@@ -407,6 +416,36 @@ mod tests {
         let paths = Paths::at(dir.path());
         let config = paths.config();
         Files::new(paths, dir.path().into()).read_config(&config)
+    }
+
+    #[test]
+    fn a_people_line_scopes_a_channel_and_no_line_does_not() {
+        let people = |line: &str| {
+            let relay: ValidId = "relay".parse().unwrap();
+            load(Some(&format!("{RELAY}{line}")), None).map(|specs| specs[&relay].people.clone())
+        };
+        let ids = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| n.parse().unwrap())
+                .collect::<Vec<ValidId>>()
+        };
+        assert_eq!(people("").unwrap(), None);
+        assert_eq!(people("people = []\n").unwrap(), Some(Vec::new()));
+        assert_eq!(
+            people("people = ['ada', 'grace']\n").unwrap(),
+            Some(ids(&["ada", "grace"]))
+        );
+        // A bare name each, in a list: nothing here stands for "everyone".
+        for bad in [
+            "people = ['@ada']\n",
+            "people = ['a b']\n",
+            "people = 'ada'\n",
+            "people = 'all'\n",
+            "people = true\n",
+        ] {
+            assert!(people(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

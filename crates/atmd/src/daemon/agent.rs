@@ -192,8 +192,13 @@ impl Worker {
             &record.output
         })?);
         let state = match saved {
-            Some(state) => {
+            Some(mut state) => {
                 dialect.restore(&state.dialect);
+                if dialect.restored_without_steps() {
+                    // The turn marks so far count no steps: reading the older output again would put every
+                    // earlier turn's steps into the latest one.
+                    state.steps_from = Some(state.offset);
+                }
                 state
             }
             None => {

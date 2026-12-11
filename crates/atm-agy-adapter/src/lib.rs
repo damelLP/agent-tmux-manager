@@ -137,9 +137,8 @@ pub struct Agy {
     last_step: Option<u64>,
     response: Option<(u64, String)>,
     steps: Steps,
-    /// Restored from a state saved before steps were reported: the run's earlier steps were never counted, so a
-    /// result cannot name its call's number.
-    uncounted: bool,
+    /// The state restored was saved before steps were reported. Not saved: atmd asks once, after the restore.
+    without_steps: bool,
 }
 
 impl QueueTrack for Agy {
@@ -188,30 +187,21 @@ impl Dialect for Agy {
     }
 
     fn save(&self) -> Value {
-        json!([
-            self.pending,
-            self.last_step,
-            self.response,
-            self.steps,
-            self.uncounted
-        ])
+        json!([self.pending, self.last_step, self.response, self.steps])
     }
 
     fn restore(&mut self, saved: &Value) {
         let saved = snapshot(saved);
         if let Ok(state) = serde_json::from_value(saved.as_ref().clone()) {
-            (
-                self.pending,
-                self.last_step,
-                self.response,
-                self.steps,
-                self.uncounted,
-            ) = state;
+            (self.pending, self.last_step, self.response, self.steps) = state;
         } else if let Ok(state) = serde_json::from_value(saved.into_owned()) {
-            // Saved before steps were reported.
             (self.pending, self.last_step, self.response) = state;
-            self.uncounted = true;
+            self.without_steps = true;
         }
+    }
+
+    fn restored_without_steps(&self) -> bool {
+        self.without_steps
     }
 }
 
@@ -266,12 +256,7 @@ impl Agy {
                                     step["tool_name"].as_str().unwrap_or_default().to_owned();
                                 let info = &step["tool_info"];
                                 let label = tool_label(&info["parameters"]);
-                                // An uncounted call is not kept, so its result names none.
-                                Some(if self.uncounted {
-                                    self.steps.step(StepKind::ToolCall { tool, label })
-                                } else {
-                                    self.steps.call(&id, tool, label)
-                                })
+                                Some(self.steps.call(&id, tool, label))
                             }
                             None => None,
                         }
@@ -598,28 +583,15 @@ mod tests {
     }
 
     #[test]
-    fn results_name_no_call_once_a_state_saved_before_steps_is_restored() {
-        // The run's steps before that state were never counted, so a call's number would be wrong.
+    fn only_a_state_saved_before_steps_says_it_was_restored_without_them() {
         let mut agy = Agy::default();
+        assert!(!agy.restored_without_steps());
         agy.restore(&json!([["first"], null, null]));
+        assert!(agy.restored_without_steps());
         let mut restored = Agy::default();
-        let mut calls = Vec::new();
-        for (n, line) in TWO_TOOL_TURN.lines().enumerate() {
-            // Between the first tool's start and its end.
-            if n == 4 {
-                restored.restore(&agy.save());
-            }
-            let events = if n < 4 {
-                agy.read(line)
-            } else {
-                restored.read(line)
-            };
-            if let [Event::Step(StepKind::ToolResult { call, .. })] = events[..] {
-                calls.push(call);
-            }
-        }
-        assert_eq!(calls, [None, None]);
-        assert_eq!(restored.save()[3]["calls"], json!([]));
+        restored.restore(&agy.save());
+        assert!(!restored.restored_without_steps());
+        assert_eq!(restored.read(INPUT_0), taken("first"));
     }
 
     #[test]

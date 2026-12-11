@@ -494,19 +494,147 @@ const AGY_TOOL_ACTIVE: &str = r#"{"event":"step_update","step_update":{"step_ind
 const AGY_TOOL_DONE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\nhello.txt  other.txt\r\n"}}}"#;
 const AGY_TOOL_TEXT: &str = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Two files.\n"}}"#;
 
+/// Each step the trace shows: its number, its turn and what it is.
+fn trace_steps(w: &Worker) -> Vec<(u64, u64, StepKind)> {
+    let lines = w.trace.lock().trace.lines(0, usize::MAX, 100);
+    lines
+        .into_iter()
+        .filter_map(|line| match line {
+            atm_protocol::TraceLine::Step(step) => Some((step.n, step.turn, step.kind)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// agy's dialect as it was before it reported steps: it yields none, and saves three values.
+struct AgyBeforeSteps(atm_agy_adapter::Agy);
+
+impl Dialect for AgyBeforeSteps {
+    fn ack_mode(&mut self) -> atm_core::harness::AckMode<'_> {
+        self.0.ack_mode()
+    }
+    fn line(&self, marker: &str, text: &str, busy: bool) -> String {
+        self.0.line(marker, text, busy)
+    }
+    fn read(&mut self, line: &str) -> Vec<Event> {
+        let mut events = self.0.read(line);
+        events.retain(|event| !matches!(event, Event::Step(_)));
+        events
+    }
+    fn save(&self) -> serde_json::Value {
+        let mut saved = self.0.save();
+        saved.as_array_mut().unwrap().truncate(3);
+        saved
+    }
+    fn restore(&mut self, saved: &serde_json::Value) {
+        self.0.restore(saved);
+    }
+    fn write_policy(&self) -> WritePolicy {
+        self.0.write_policy()
+    }
+}
+
+#[test]
+fn agy_seat_first_read_by_an_older_atmd_shows_only_the_steps_read_since() {
+    let mut fifo = Fifo::new();
+    fifo.record.harness = "agy".into();
+    let later = |line: &str, from: u64, to: u64| {
+        line.replace(
+            &format!(r#""step_index":{from}"#),
+            &format!(r#""step_index":{to}"#),
+        )
+    };
+    // The older atmd reads a whole turn with a tool, then the next turn up to its tool's start.
+    let mut w = fifo.worker_with(Box::new(AgyBeforeSteps(Default::default())), true);
+    offer_blocker(&mut w, "first");
+    w.write_pending().unwrap();
+    let answer = r#"{"event":"result","result":{"status":"SUCCESS","response":"Two files.\n"}}"#;
+    fifo.agy_output(
+        &mut w,
+        &format!("{AGY_INPUT_0}\n{AGY_TOOL_ACTIVE}\n{AGY_TOOL_DONE}\n{AGY_TOOL_TEXT}\n{answer}"),
+    );
+    assert!(!w.state.tracker.open());
+    offer_blocker(&mut w, "second");
+    w.write_pending().unwrap();
+    fifo.agy_output(
+        &mut w,
+        &format!("{AGY_INPUT_4}\n{}", later(AGY_TOOL_ACTIVE, 2, 5)),
+    );
+    assert!(w.state.tracker.open());
+    assert_eq!(trace_steps(&w), []);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // This atmd takes over: the first turn's steps are not the second turn's.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    assert_eq!(trace_steps(&w), []);
+    fifo.agy_output(
+        &mut w,
+        &format!(
+            "{}\n{}",
+            later(AGY_TOOL_DONE, 2, 5),
+            later(AGY_TOOL_TEXT, 3, 6)
+        ),
+    );
+    // The tool began before the steps were counted, so its result names no call.
+    let since = [
+        (
+            1,
+            2,
+            StepKind::ToolResult {
+                call: None,
+                ok: true,
+                size: 67,
+            },
+        ),
+        (
+            2,
+            2,
+            StepKind::Text {
+                text: "Two files.\n".into(),
+            },
+        ),
+    ];
+    assert_eq!(trace_steps(&w), since);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // And it stays so across its own restarts.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    assert_eq!(trace_steps(&w), since);
+    fifo.agy_output(
+        &mut w,
+        &format!(
+            "{}\n{}",
+            later(AGY_TOOL_ACTIVE, 2, 7),
+            later(AGY_TOOL_DONE, 2, 7)
+        ),
+    );
+    let steps = trace_steps(&w);
+    assert_eq!(steps.len(), 4);
+    assert_eq!(
+        steps[3],
+        (
+            4,
+            2,
+            StepKind::ToolResult {
+                call: Some(3),
+                ok: true,
+                size: 67
+            }
+        )
+    );
+}
+
 #[test]
 fn agy_steps_show_while_the_turn_runs_and_after_a_restart() {
     let mut fifo = Fifo::new();
     fifo.record.harness = "agy".into();
     let steps = |w: &Worker| -> Vec<_> {
-        let lines = w.trace.lock().trace.lines(0, usize::MAX, 100);
-        lines
-            .into_iter()
-            .filter_map(|line| match line {
-                atm_protocol::TraceLine::Step(step) => Some((step.n, step.kind)),
-                _ => None,
-            })
-            .collect()
+        let steps = trace_steps(w).into_iter();
+        steps.map(|(n, _, kind)| (n, kind)).collect()
     };
     let call = StepKind::ToolCall {
         tool: "run_command".into(),

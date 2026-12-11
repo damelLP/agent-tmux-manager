@@ -190,6 +190,11 @@ pub trait Dialect: Send {
     fn restore(&mut self, saved: &serde_json::Value);
     /// Reading starts after existing output, with no checkpoint to supply a baseline.
     fn joined_mid_run(&mut self) {}
+    /// The state just restored was saved before this dialect yielded steps: the run's output up to there was
+    /// read with none, so its steps are numbered from where reading goes on.
+    fn restored_without_steps(&self) -> bool {
+        false
+    }
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Replay
     }

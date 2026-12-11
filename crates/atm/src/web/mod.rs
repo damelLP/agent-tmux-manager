@@ -4,6 +4,7 @@ mod assets;
 mod config;
 mod daemon;
 mod events;
+mod files;
 mod pairing;
 mod private;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use std::{
     fs,
     io::{self, Read},
     net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -33,7 +35,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
 const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
@@ -82,6 +84,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     }
     let app = App {
         policy,
+        state,
         daemon: Daemon {
             socket: paths.socket(),
             uploads,
@@ -111,6 +114,7 @@ fn install_signals() -> io::Result<()> {
 
 struct App {
     policy: Policy,
+    state: PathBuf,
     daemon: Daemon,
     pairing: pairing::Pairing,
     pair_gate: Mutex<()>,
@@ -124,6 +128,9 @@ impl App {
         match result {
             Ok(Reply::Body(body)) => {
                 let _ = request.respond(body);
+            }
+            Ok(Reply::File(file)) => {
+                let _ = request.respond(file);
             }
             Ok(Reply::Events(feed, cookie)) => {
                 let Some(_stream_slot) = self.stream_slots.take() else {
@@ -141,9 +148,7 @@ impl App {
                     Event::Trace(params) => events::trace(request, &self.daemon, params, allowed),
                 };
             }
-            Err(Fault(status, message)) => {
-                let _ = request.respond(json_response(status, json!({"error": message})));
-            }
+            Err(fault) => respond_fault(request, fault),
         }
     }
 
@@ -163,8 +168,9 @@ impl App {
         let asset = assets::get(path);
         let wanted = match path {
             _ if asset.is_some() => Method::Get,
-            "/api/session" | "/api/status" => Method::Get,
+            "/api/session" | "/api/status" | "/api/usage" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
+            _ if files::route(path).is_some() => Method::Get,
             _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
                 .into_iter()
                 .any(|prefix| path.starts_with(prefix)) =>
@@ -177,7 +183,17 @@ impl App {
             return Err(Fault(405, "method not allowed".into()));
         }
         if let Some((mime, bytes)) = asset {
-            return Ok(Reply::Body(response(200, mime, bytes.to_vec())?));
+            let cache = if path.starts_with(assets::KATEX) {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
+            return Ok(Reply::Body(response_with_cache(
+                200,
+                mime,
+                bytes.to_vec(),
+                cache,
+            )?));
         }
         let cookie = header(request, "Cookie")?.map(str::to_owned);
         if path == "/api/session" {
@@ -219,6 +235,17 @@ impl App {
         if path == "/api/status" {
             return Ok(Reply::Events(Event::Follow(Feed::Status), cookie));
         }
+        if path == "/api/usage" {
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can read usage".into()));
+            }
+            // A cold read can start harnesses. Only this request's worker waits for it.
+            let report = self.daemon.usage();
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::Body(json_response(200, report?)));
+        }
         if let Some(agent) = path.strip_prefix("/api/history/") {
             let last = match query {
                 "" => 50,
@@ -241,6 +268,16 @@ impl App {
                 return Err(Fault(403, "only the owner can read traces".into()));
             }
             return self.trace(path, query, cookie);
+        }
+        if let Some(id) = files::route(path) {
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can read message files".into()));
+            }
+            let file = files::prepare(&self.daemon, &self.state, id, query);
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::File(file?));
         }
         if let Some(path) = path.strip_prefix("/api/pictures/") {
             let (id, number) = path
@@ -332,6 +369,7 @@ type Body = Response<io::Cursor<Vec<u8>>>;
 
 enum Reply {
     Body(Body),
+    File(Response<fs::File>),
     Events(Event, Option<String>),
 }
 
@@ -377,13 +415,25 @@ fn http_header(key: &str, value: &str) -> Result<Header, Fault> {
 }
 
 fn response(status: u16, mime: &str, body: Vec<u8>) -> Result<Body, Fault> {
+    response_with_cache(status, mime, body, "no-store")
+}
+
+fn response_with_cache(status: u16, mime: &str, body: Vec<u8>, cache: &str) -> Result<Body, Fault> {
     Ok(Response::from_data(body)
         .with_status_code(StatusCode(status))
         .with_header(http_header("Content-Type", mime)?)
-        .with_header(http_header("Cache-Control", "no-store")?)
+        .with_header(http_header("Cache-Control", cache)?)
         .with_header(http_header("Referrer-Policy", "no-referrer")?)
         .with_header(http_header("X-Content-Type-Options", "nosniff")?)
         .with_header(http_header("Content-Security-Policy", CSP)?))
+}
+
+fn respond_fault(request: Request, Fault(status, message): Fault) {
+    if files::is_request(&request) {
+        files::error(request, status, message);
+    } else {
+        let _ = request.respond(json_response(status, json!({"error": message})));
+    }
 }
 
 fn json_response(status: u16, value: impl Serialize) -> Body {

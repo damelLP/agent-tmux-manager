@@ -158,7 +158,7 @@ pub(super) fn login(d: &Daemon, record: &Record) -> Option<PathBuf> {
 /// We hold the name claim (not the routing gate) through the process change. The source
 /// record stays registered between generations so sends and stops still have an address.
 pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result<(), WireError> {
-    if d.unboxed() || source.unboxed {
+    if d.config().isolation.unboxed([source]) {
         return Err(super::refused(
             "login rollover is not available without a sandbox",
         ));
@@ -183,7 +183,7 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
     }
     if source.grants.custom_auth_dir.is_some() || source.grants.logins.is_some() {
         let canonical =
-            atm_sandbox::check_login_dir(target, &d.config().host_home, &d.config().paths.root)
+            atm_sandbox::check_login_dir(target, &d.config().host_home, &d.config().paths)
                 .map_err(super::sandbox_error)?;
         if canonical != target {
             return Err(super::refused("login folder changed since start"));

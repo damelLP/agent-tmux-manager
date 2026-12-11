@@ -274,6 +274,13 @@ fn run(args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
+/// Supply our title style as a tmux format, but never interpret the caller's text as one.
+fn popup_title(title: &str) -> String {
+    let title = title.replace('#', "##");
+    // `default` inherits the border's foreground; the title needs the terminal's foreground.
+    format!("#[fg=terminal,bold] {title} #[default]")
+}
+
 fn popup_result(out: Output) -> Result<bool, String> {
     if out.status.success() {
         return Ok(true);
@@ -335,20 +342,44 @@ impl Tmux {
         run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-insert"]).map(drop)
     }
 
-    /// Blocks until the popup closes. False when the editor didn't exit successfully.
-    pub fn popup(&self, title: &str, command: &str) -> Result<bool, String> {
+    /// Blocks until the popup closes. False when its program didn't exit successfully.
+    /// An explicit size in cells is clamped to the client; otherwise use the editor's size.
+    pub fn popup(
+        &self,
+        title: &str,
+        command: &str,
+        cells: Option<(u16, u16)>,
+    ) -> Result<bool, String> {
         let commands = run(&["list-commands"])?;
         let usage = commands
             .lines()
             .find(|line| line.starts_with("display-popup "))
             .ok_or("tmux has no popups")?;
+        let (width, height) = match cells {
+            Some((width, height)) => {
+                let size = run(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &self.pane,
+                    "#{client_width} #{client_height}",
+                ])?;
+                let mut dimensions = size.split_whitespace().map(str::parse::<u16>);
+                let (Some(Ok(cols)), Some(Ok(rows))) = (dimensions.next(), dimensions.next())
+                else {
+                    return Err("no tmux client for popup".into());
+                };
+                (width.min(cols).to_string(), height.min(rows).to_string())
+            }
+            None => ("80%".into(), "80%".into()),
+        };
         let mut args = vec![
             "display-popup",
             "-E",
             "-w",
-            "80%",
+            &width,
             "-h",
-            "80%",
+            &height,
             "-x",
             "C",
             "-y",
@@ -357,8 +388,18 @@ impl Tmux {
         if usage.contains("[-t target-pane]") {
             args.extend(["-t", &self.pane]);
         }
+        if usage.contains("[-S border-style]") {
+            args.extend(["-S", "fg=brightblack"]);
+        }
+        if usage.contains("[-s style]")
+            && run(&["show-options", "-gqv", "popup-style"])
+                .is_ok_and(|style| !matches!(style.as_str(), "" | "default"))
+        {
+            args.extend(["-s", "fg=terminal,bg=terminal"]);
+        }
+        let title = popup_title(title);
         if usage.contains("[-T title]") {
-            args.extend(["-T", title]);
+            args.extend(["-T", &title]);
         }
         args.push(command);
         popup_result(output(&args)?)
@@ -545,6 +586,23 @@ mod tests {
             id: id.into(),
             part: part.into(),
             pin: pin.into(),
+        }
+    }
+
+    #[test]
+    fn popup_titles_escape_every_format_marker() {
+        for (literal, format) in [
+            ("#(", "##("),
+            ("#{", "##{"),
+            ("#[", "##["),
+            ("#", "##"),
+            ("##", "####"),
+            ("x#y %H:%M", "x##y %H:%M"),
+        ] {
+            assert_eq!(
+                popup_title(literal),
+                format!("#[fg=terminal,bold] {format} #[default]")
+            );
         }
     }
 

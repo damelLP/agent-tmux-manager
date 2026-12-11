@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use atm_core::procid::ProcId;
@@ -28,8 +28,8 @@ struct Run {
     report: Report,
     /// Pid and exit code of the program the test ran, which is not the launcher that stays.
     ran: (u32, Option<i32>),
-    /// The pipe the report came through, as `/proc/<pid>/fd` names it.
-    report_pipe: PathBuf,
+    /// The reading end of the pipe the report came through.
+    report_pipe: ChildStdout,
 }
 
 fn launch(env: &[(&str, &str)], edit: impl FnOnce(&mut Spec)) -> Run {
@@ -70,7 +70,7 @@ fn run_launcher(
     log: &Path,
     env: &[(&str, &str)],
     inherited: Vec<RawFd>,
-) -> (Report, (u32, Option<i32>), PathBuf) {
+) -> (Report, (u32, Option<i32>), ChildStdout) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_atm-launcher"));
     command
         .env("FAKE_LOG", log)
@@ -85,13 +85,12 @@ fn run_launcher(
         .unwrap()
         .write_all(spec.as_bytes())
         .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let report_pipe = fs::read_link(format!("/proc/self/fd/{}", stdout.as_raw_fd())).unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
-    BufReader::new(stdout).read_line(&mut line).unwrap();
+    stdout.read_line(&mut line).unwrap();
     let ran = (child.id(), child.wait().unwrap().code());
     let report = serde_json::from_str(&line).unwrap_or_else(|err| panic!("report {line:?}: {err}"));
-    (report, ran, report_pipe)
+    (report, ran, stdout.into_inner())
 }
 
 impl Run {
@@ -118,6 +117,28 @@ impl Run {
             found.is_some()
         });
         found.unwrap()
+    }
+
+    /// Waits for the end of the report pipe, which comes when no process holds its writing end any more. The
+    /// launcher closes its own copy just after it writes the report. False when the pipe is still held after a
+    /// wait that only a leak can outlast.
+    fn report_pipe_closed(&self) -> bool {
+        let mut end = libc::pollfd {
+            fd: self.report_pipe.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, which lives past the call.
+        unsafe { libc::poll(&mut end, 1, 30_000) == 1 && end.revents & libc::POLLHUP != 0 }
+    }
+
+    /// Waits until the agent reads its input. Its start-up is then over, and with it the descriptors the fake
+    /// harness opens and moves while it writes its log.
+    fn agent_reading(&self) {
+        self.send("reading\n");
+        until("the agent to echo a line", 2, || {
+            self.output_has("reading\n")
+        });
     }
 
     fn output_has(&self, text: &str) -> bool {
@@ -221,7 +242,12 @@ fn reports_and_detaches() {
 fn only_the_launcher_and_agent_hold_the_agents_files() {
     let run = launch(&[], |_| {});
     let (launcher, agent) = run.started();
-    run.logged("pid");
+    // Whoever ran the launcher reads the report to its end: neither process may still hold that pipe.
+    assert!(
+        run.report_pipe_closed(),
+        "some process still holds the report pipe"
+    );
+    run.agent_reading();
     let (input, output) = (&run.spec.input, &run.spec.output);
     let at = |fds: &[(u32, PathBuf)], fd: u32| {
         fds.iter().find(|(n, _)| *n == fd).map(|(_, to)| to.clone())
@@ -241,10 +267,6 @@ fn only_the_launcher_and_agent_hold_the_agents_files() {
     assert_eq!(at(&of_agent, 1).as_ref(), Some(output));
     assert_eq!(at(&of_agent, 2).as_ref(), Some(output));
 
-    // Whoever ran the launcher reads the report to its end: neither process may still hold that pipe.
-    for (fd, to) in of_launcher.iter().chain(&of_agent) {
-        assert_ne!(to, &run.report_pipe, "fd {fd} still holds the report pipe");
-    }
     assert_eq!(
         fs::metadata(output).unwrap().permissions().mode() & 0o777,
         0o600
@@ -264,7 +286,7 @@ fn only_the_handed_descriptors_reach_the_agent() {
         spec.fds = vec![handed.as_raw_fd()]
     });
     let (_, agent) = run.started();
-    run.logged("pid");
+    run.agent_reading();
 
     let held: Vec<PathBuf> = fds(agent.pid).into_iter().map(|(_, to)| to).collect();
     let canonical = |name: &str| tmp.path().join(name).canonicalize().unwrap();

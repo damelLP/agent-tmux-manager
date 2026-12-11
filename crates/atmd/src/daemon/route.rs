@@ -49,7 +49,8 @@ impl Router {
             .map(|handle| handle.endpoint().clone())
     }
 
-    /// Look up and append an occurrence under the same routing gate as a worker's recovery cut.
+    /// Look up and append an occurrence under the same routing gate as a worker's recovery cut. A new
+    /// one is appended only if `admit` allows it under that gate; one already stored was admitted.
     pub(super) fn store_firing(
         &self,
         store: &Store,
@@ -57,7 +58,8 @@ impl Router {
         seat: Address,
         text: String,
         mark: atm_core::message::Firing,
-    ) -> io::Result<Message> {
+        admit: impl FnOnce() -> Result<(), WireError>,
+    ) -> io::Result<Result<Message, WireError>> {
         let _route = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found = None;
         store.each(&mut |m| {
@@ -68,20 +70,26 @@ impl Router {
                 found = Some(m.clone());
             }
         });
-        match found {
-            Some(message) => Ok(message),
-            None => store.append(Draft {
+        if let Some(message) = found {
+            return Ok(Ok(message));
+        }
+        if let Err(error) = admit() {
+            return Ok(Err(error));
+        }
+        store
+            .append(Draft {
                 from,
                 to: seat,
                 body: text,
                 reply_to: None,
                 blocker: false,
+                fyi: false,
                 notice: false,
                 final_text: false,
                 firing: Some(mark),
                 sent_at: None,
-            }),
-        }
+            })
+            .map(Ok)
     }
 }
 
@@ -101,23 +109,34 @@ pub(super) fn ctx(d: &Arc<Daemon>) -> agent::Ctx {
     }
 }
 
-/// A no-turn schedule sends its text from its seat just as a final text would: the recipient can reply,
-/// but their automatic turn answer must not wake the seat.
-pub(super) fn scheduled_text(
+/// A no-turn schedule sends its text as a final answer so it cannot bounce. A skip is a new notice
+/// and must pass reach at delivery, including after a restart between the diary save and payment.
+pub(super) fn scheduled_message(
     d: &Daemon,
     from: Address,
     to: Address,
     body: String,
+    skip_notice: bool,
 ) -> io::Result<()> {
     d.router().synchronized(|| {
+        if skip_notice {
+            if let Err(error) = authorize_pair(d, &from, &to) {
+                eprintln!(
+                    "atmd: not delivering a schedule skip from {from} to {to}: {}",
+                    error.message
+                );
+                return Ok(());
+            }
+        }
         let message = d.store().append(Draft {
             from,
             to,
             body,
             reply_to: None,
             blocker: false,
-            notice: false,
-            final_text: true,
+            fyi: false,
+            notice: skip_notice,
+            final_text: !skip_notice,
             firing: None,
             sent_at: None,
         })?;
@@ -171,20 +190,30 @@ pub(super) fn detach(d: &Arc<Daemon>, id: &atm_core::id::AgentId, stopped: bool)
 /// Routes a message appended under the gate to a waiting sender or to its intended recipient.
 /// False means an agent recipient has no active delivery thread.
 fn route(d: &Daemon, message: &Message) -> bool {
-    let asked = message.reply_to.as_ref();
-    if let Some(asked) = asked.filter(|asked| answers(d, message, asked)) {
+    if let Some(asked) = message
+        .reply_to
+        .as_ref()
+        .filter(|asked| answers(d, message, asked))
+    {
         let original = d.store().original(*asked);
+        let others: Vec<_> = message
+            .also_answers
+            .iter()
+            .map(|id| d.store().original(*id))
+            .collect();
         // A waiting send takes its place away under this lock, so the answer is in its channel before it
-        // leaves, or it finds no channel here. The place is taken away with the first answer, so a second
-        // answer to the same message is not handed to a command that has already returned.
+        // leaves, or it finds no channel here. A stop notice can settle other sends from the same sender too.
         let mut waiters = d
             .router()
             .waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let taken = waiters
-            .remove(&original)
-            .is_some_and(|waiter| waiter.send(message.clone()).is_ok());
+        let mut taken = false;
+        for original in std::iter::once(original).chain(others) {
+            taken |= waiters
+                .remove(&original)
+                .is_some_and(|waiter| waiter.send(message.clone()).is_ok());
+        }
         if taken {
             if let Address::Agent(id) = &message.to {
                 if let Some(handle) = d.router().agent(id) {
@@ -232,6 +261,9 @@ pub fn send(
     params: SendParams,
     out: &mut Reply,
 ) -> io::Result<()> {
+    if let Some(why) = params.fyi_conflict() {
+        return out.error(invalid_params(why));
+    }
     if params.sent_at.is_some() && !matches!(caller, Caller::Person(_)) {
         return out.error(refused("only the owner can use --sent-at"));
     }
@@ -270,6 +302,7 @@ pub fn send(
         reply_to: earlier.map(|earlier| earlier.id),
         // Only what its sender typed: an answer to a blocker is urgent at delivery (`Message::urgent`).
         blocker: params.blocker,
+        fyi: params.fyi,
         notice: false,
         final_text: false,
         sent_at: params.sent_at,
@@ -360,6 +393,11 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
+    if old.fyi && atm_core::message::slash_line(&edit.body).is_some() {
+        return Err(refused(
+            "an FYI edit cannot be a bare slash command; send the command separately without --fyi",
+        ));
+    }
     if old.notice || old.final_text || old.firing.is_some() {
         return Err(refused(format!(
             "{} was sent automatically and can't be edited",
@@ -392,14 +430,21 @@ fn post<'a>(
     let message = d.store().append_images(draft, images).map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
     if !route(d, &message) {
-        // The recipient's thread has ended since `recipient` looked, so nothing else will answer.
+        // The recipient's thread ended since `recipient` looked: it cannot answer or take this FYI.
+        let recipient = message.to.to_string();
+        let body = if message.fyi {
+            render::stopped_with_pending(&recipient, &[], &[message.id])
+        } else {
+            render::stopped(&recipient)
+        };
         let notice = Draft {
             firing: None,
             from: message.to.clone(),
             to: message.from.clone(),
-            body: render::stopped(&message.to.to_string()),
+            body,
             reply_to: Some(message.id),
             blocker: false,
+            fyi: false,
             notice: true,
             final_text: false,
             sent_at: None,

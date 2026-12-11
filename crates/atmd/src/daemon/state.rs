@@ -14,7 +14,7 @@ pub(super) struct DaemonConfig {
     pub(super) launcher_exe: PathBuf,
     pub(super) atm_exe: PathBuf,
     pub(super) bwrap_exe: PathBuf,
-    pub(super) sandbox_provider: super::config::SandboxProvider,
+    pub(super) isolation: super::isolation::Isolation,
     pub(super) host_home: PathBuf,
     pub(super) limits: Limits,
 }
@@ -88,7 +88,7 @@ impl Daemon {
                 launcher_exe: PathBuf::new(),
                 atm_exe: PathBuf::new(),
                 bwrap_exe: PathBuf::new(),
-                sandbox_provider: super::config::SandboxProvider::default(),
+                isolation: super::isolation::Isolation::default(),
                 host_home: PathBuf::new(),
                 limits: Limits {
                     timeout: atm_core::limits::BLOCKER_TIMEOUT,
@@ -103,9 +103,6 @@ impl Daemon {
 
     pub(super) fn config(&self) -> &DaemonConfig {
         &self.config
-    }
-    pub(super) fn unboxed(&self) -> bool {
-        self.config.sandbox_provider == super::config::SandboxProvider::None
     }
 
     pub(super) fn registry(&self) -> &Registry {

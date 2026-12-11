@@ -412,7 +412,7 @@ fn missing_wrapper_fails_inside_the_box() {
             "refused",
         ),
         format!(
-            "claude-1 exited at once; its output is in {}",
+            "claude-1 exited at once; its output is in {}\nLast output:\n  bwrap: execvp /no/such/wrapper: No such file or directory",
             output.display()
         )
     );
@@ -422,6 +422,31 @@ fn missing_wrapper_fails_inside_the_box() {
         "bwrap: execvp /no/such/wrapper: No such file or directory\n"
     );
     assert!(!sandbox.paths.scratch(&agent_id("claude-1")).exists());
+}
+
+#[test]
+fn start_cli_reports_the_last_output_of_an_early_exit() {
+    let sandbox = Sandbox::new();
+    let _daemon = sandbox.atmd(&[]);
+    let wrapper = sandbox.dir.path().join("fail-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+printf '%s\n' 'old output' two three four five six seven
+printf 'cannot initialize\033[2J\n' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = sandbox.atm(&["start", "broken", "--wrapper", wrapper.to_str().unwrap()]);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty(), "{:?}", result.stdout);
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("broken exited at once"), "{stderr}");
+    assert!(stderr.contains(r"cannot initialize\u{1b}[2J"), "{stderr}");
+    assert!(!stderr.contains("old output"), "{stderr}");
+    assert!(!stderr.contains('\x1b'), "{stderr}");
 }
 
 #[test]

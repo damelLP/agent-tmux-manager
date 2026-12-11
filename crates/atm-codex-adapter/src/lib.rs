@@ -1,4 +1,6 @@
-//! codex: the long-lived headless command line.
+//! Codex's headless command line and app-server protocol.
+
+pub mod usage;
 
 use atm_core::seat::{McpServer, ResolvedMcp};
 

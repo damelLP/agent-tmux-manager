@@ -80,6 +80,7 @@ impl Bench {
                 body: body.into(),
                 reply_to: None,
                 blocker,
+                fyi: false,
                 notice: false,
                 final_text: false,
             })
@@ -218,6 +219,7 @@ fn a_slip_answered_by_reply_is_not_asked_again() {
             sent_at: None,
             reply_to: Some(slip.id),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: false,
         })
@@ -333,6 +335,7 @@ fn a_reply_consumed_during_the_grace_period_is_not_written() {
             sent_at: None,
             reply_to: Some("m999".parse().unwrap()),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: true,
         })
@@ -362,6 +365,7 @@ fn a_restored_message_is_written_after_its_skip() {
             sent_at: None,
             reply_to: Some("m999".parse().unwrap()),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: true,
         })
@@ -401,6 +405,7 @@ fn the_recovery_cut_cannot_split_append_from_skip() {
                 sent_at: None,
                 reply_to: Some("m999".parse().unwrap()),
                 blocker: true,
+                fyi: false,
                 notice: false,
                 final_text: true,
             })
@@ -494,7 +499,7 @@ fn gone_tells_every_waiting_sender_once() {
     let b = Bench::new(WAIT);
     let x = b.launch("x");
     let handle = b.spawn(&x, true);
-    let first = b.offer(&handle, "x", "work 3000 ; say eventual", false);
+    let first = b.offer(&handle, "x", "gate stopping ; say eventual", false);
     b.wait_for_turn("x", &first);
     let waiting = b.offer(&handle, "x", "say waiting", false);
     for notice in [false, true] {
@@ -509,6 +514,7 @@ fn gone_tells_every_waiting_sender_once() {
                 sent_at: None,
                 reply_to: Some("m999".parse().unwrap()),
                 blocker: false,
+                fyi: false,
                 notice,
                 final_text: !notice,
             })
@@ -517,20 +523,43 @@ fn gone_tells_every_waiting_sender_once() {
     }
     // No `offer`: the store is the only copy of this message when the agent stops.
     let unseen = b.append("x", "say unseen", true);
-    agent::gone(&b.ctx, &agent_id("x"), Some(handle), true);
+    handle.halt();
+    let delivery = b.ctx.paths.delivery(&agent_id("x"));
+    let saved = fs::read(&delivery).unwrap();
     agent::gone(&b.ctx, &agent_id("x"), None, true);
-    let mut received: Vec<_> = b.delivered.try_iter().collect();
-    received.sort_by_key(|m| m.reply_to);
-    assert_eq!(received.len(), 3);
-    for (notice, original) in received.into_iter().zip([first, waiting, unseen]) {
-        assert!(notice.notice);
-        assert_eq!(notice.body, "x stopped before answering");
-        assert_eq!(notice.reply_to, Some(original.id));
-        assert!(!notice.blocker);
-        assert_eq!(notice.from, original.to);
-        assert_eq!(notice.to, original.from);
+    // Simulate recovery after notices were committed, but before the delivery file was removed.
+    fs::write(&delivery, saved).unwrap();
+    let recovered = Ctx {
+        store: Arc::new(Store::open(&b.ctx.paths.root).unwrap()),
+        ..b.ctx.clone()
+    };
+    agent::gone(&recovered, &agent_id("x"), None, true);
+    let received: Vec<_> = b.delivered.try_iter().collect();
+    assert_eq!(received.len(), 1, "{received:?}");
+    let notice = &received[0];
+    assert!(notice.notice && !notice.blocker);
+    assert_eq!(
+        notice.reply_to,
+        Some(unseen.id),
+        "keeps the blocker's urgency"
+    );
+    assert_eq!(notice.from, first.to);
+    assert_eq!(notice.to, first.from);
+    assert_eq!(
+        notice.body,
+        format!(
+            "x stopped before answering: {}, {}, {}",
+            first.id, waiting.id, unseen.id
+        )
+    );
+    for original in [first, waiting, unseen] {
+        assert!(
+            recovered.store.answered_by(&original.id, &notice.from),
+            "{}",
+            original.id
+        );
     }
-    assert!(!b.ctx.paths.delivery(&agent_id("x")).exists());
+    assert!(!delivery.exists());
 }
 
 #[test]
@@ -588,6 +617,7 @@ for line in sys.stdin:
             body: "scheduled".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })

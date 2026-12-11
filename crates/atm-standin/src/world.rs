@@ -10,8 +10,9 @@ use atm_core::paths::Paths;
 use atm_core::seat::{ListEntry, SeatConfig, SeatView};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
-    code, AgentStatus, Ended, Hold, Interrupted, ListResult, SendImage, SendParams, StatusLine,
-    StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
+    code, AgentStatus, Ended, HistoryFileParams, Hold, Interrupted, ListResult, SeatNewParams,
+    SendImage, SendParams, StartParams, StartResult, StatusLine, StepBody, StopResult, TraceLine,
+    TurnEnd, TurnStart, WireError, Work,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
@@ -22,6 +23,26 @@ pub(crate) struct Picture {
     pub info: Image,
     pub bytes: Arc<[u8]>,
 }
+
+const DEMO_FILES: [(&str, &[u8]); 4] = [
+    (
+        "/demo/build/report.html",
+        include_bytes!("demo-report.html"),
+    ),
+    (
+        "/demo/build/notes.md",
+        b"# Build notes\n\nThe sample builds passed.\n",
+    ),
+    // A valid empty ZIP archive: just the end-of-central-directory record.
+    (
+        "/demo/build/samples.zip",
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    ),
+    (
+        "/demo/build/badge.png",
+        include_bytes!("../../atm/src/web/assets/icon-192.png"),
+    ),
+];
 
 /// Read each picture before acknowledging a send, so the client can remove its temporary file.
 fn pictures(from: &Address, sent: &[SendImage]) -> Result<Vec<Picture>, WireError> {
@@ -120,8 +141,9 @@ pub struct World {
 
 struct Agent {
     id: String,
-    harness: &'static str,
+    harness: String,
     model: Option<String>,
+    dir: Option<PathBuf>,
     summary: String,
     context: Option<u8>,
     interrupt: bool,
@@ -262,6 +284,49 @@ impl World {
             message.images = pictures.iter().map(|p| p.info.clone()).collect();
             self.pictures.insert(id, pictures);
         }
+        let mut report = "Here are the sample build results:\n".to_owned();
+        for (path, _) in DEMO_FILES {
+            report.push_str(&format!("\n[file] {path}"));
+        }
+        self.store(
+            &Address::Agent("designer3".into()),
+            &me.to_string(),
+            &report,
+            None,
+            false,
+            now,
+        );
+    }
+
+    pub(crate) fn file(
+        &self,
+        from: &Address,
+        params: &HistoryFileParams,
+    ) -> Result<(&'static str, &'static [u8]), WireError> {
+        let refused = |text| WireError::new(code::REFUSED, text);
+        if !matches!(from, Address::Person(_)) {
+            return Err(refused("only a person can read message files"));
+        }
+        let message = self
+            .find(&params.id)
+            .ok_or_else(|| WireError::new(code::NOT_FOUND, format!("no message {}", params.id)))?;
+        if !matches!(message.from, Address::Agent(_)) {
+            return Err(refused("only an agent message can name a file"));
+        }
+        if !message
+            .body
+            .lines()
+            .any(|line| line.strip_prefix("[file] ") == Some(&params.path))
+        {
+            return Err(refused("the message does not name that file"));
+        }
+        DEMO_FILES
+            .into_iter()
+            .find_map(|(path, bytes)| {
+                let (_, name) = path.rsplit_once('/')?;
+                (path == params.path).then_some((name, bytes))
+            })
+            .ok_or_else(|| refused("not a demo file"))
     }
 
     pub(crate) fn picture(
@@ -528,13 +593,103 @@ impl World {
                 agent.lead = Some(lead.into());
             }
         }
+
+        // reporter: a conversation longer than a history page, with 40 unread batch reports at the end.
+        self.add(
+            "reporter",
+            "pi",
+            Some("openai-codex/gpt-5.6-luna"),
+            "Reports batch check results",
+            None,
+            true,
+        );
+        let reporter = Address::Agent("reporter".into());
+        let to = me.to_string();
+        for batch in 1..=210 {
+            let id = self.store(
+                &reporter,
+                &to,
+                &format!("Batch {batch}: all checks passed."),
+                None,
+                false,
+                ago((211 - batch) * min),
+            );
+            if batch == 170 {
+                self.mark_seen("reporter", &id);
+            }
+        }
+        self.add(
+            "maths-tutor",
+            "pi",
+            Some("openai-codex/gpt-5.6-luna"),
+            "Tutors maths",
+            None,
+            true,
+        );
+        let tutor = Address::Agent("maths-tutor".into());
+        let lesson = self.store(
+            &tutor,
+            &to,
+            r"Let \(f(x) = x^2\), so its derivative is $f'(x) = 2x$.
+
+$$
+\begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}
+$$
+
+\begin{align*}
+\sum_{k=1}^{n} \frac{1}{k(k+1)} &= \sum_{k=1}^{n} \left( \frac{1}{k} - \frac{1}{k+1} \right) \\
+&= 1 - \frac{1}{n+1}
+\end{align*}
+
+\[\sum_{k=1}^{n} \frac{\sqrt{k^2+1}}{k+1} = \frac{\sqrt{2}}{2} + \frac{\sqrt{5}}{3} + \frac{\sqrt{10}}{4} + \cdots + \frac{\sqrt{n^2+1}}{n+1}\]
+
+it costs $5 and $10
+
+An unfinished fraction: $$\frac{1}{$$",
+            None,
+            false,
+            ago(min),
+        );
+        self.mark_seen("maths-tutor", &lesson);
+        self.store(
+            &tutor,
+            &to,
+            r"A positive definite quadratic form has $x^\top S x > 0$ for all $x \neq 0$.
+
+\[
+\begin{pmatrix} 1 & 1 \\ 1 & 0 \end{pmatrix}^{n}
+= \begin{pmatrix} F_{n+1} & F_n \\ F_n & F_{n-1} \end{pmatrix}
+\]
+
+\[\begin{aligned}
+x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
+           &= \lambda_1 c_1^2 + \lambda_2 c_2^2
+\end{aligned}\]
+
+\[
+D_n = \begin{cases}
+1 & \text{if } n = 0, \\
+0 & \text{if } n = 1, \\
+(n-1)\,(D_{n-1} + D_{n-2}) & \text{if } n \ge 2.
+\end{cases}
+\]
+
+For a prime $p$, $a^{p-1} \equiv 1 \pmod{p}$ when $p$ does not divide $a$.
+
+\[\lim_{n\to\infty}\left(1+\frac{x}{n}\right)^{n} = e^{x}\]
+
+An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
+            None,
+            false,
+            ago(30_000),
+        );
         self.version = 1;
     }
 
     fn add(
         &mut self,
         id: &str,
-        harness: &'static str,
+        harness: &str,
         model: Option<&str>,
         summary: &str,
         context: Option<u8>,
@@ -542,8 +697,9 @@ impl World {
     ) {
         self.agents.push(Agent {
             id: id.into(),
-            harness,
+            harness: harness.into(),
             model: model.map(str::to_owned),
+            dir: None,
             summary: summary.into(),
             context,
             interrupt,
@@ -588,7 +744,9 @@ impl World {
             to,
             body: body.into(),
             reply_to,
+            also_answers: Vec::new(),
             blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,
@@ -730,7 +888,9 @@ impl World {
                     "(stand-in) Noted mid-turn: “{s}”. I'll fold that in before I finish."
                 ),
                 reply_to: Some(m.id),
+                also_answers: Vec::new(),
                 blocker: false,
+                fyi: false,
                 notice: false,
                 final_text: false,
                 edits: None,
@@ -828,7 +988,9 @@ impl World {
                     to: from,
                     body,
                     reply_to: Some(message),
+                    also_answers: Vec::new(),
                     blocker: false,
+                    fyi: false,
                     notice,
                     final_text: !notice,
                     edits: None,
@@ -903,6 +1065,12 @@ impl World {
 
     /// A message from `from`. Returns the stored message.
     pub fn send(&mut self, from: &Address, p: &SendParams, now: u64) -> Result<Message, WireError> {
+        if p.fyi {
+            return Err(WireError::new(
+                code::REFUSED,
+                "the stand-in does not support FYI sends",
+            ));
+        }
         let refused = |text: String| WireError::new(code::REFUSED, text);
         if p.sent_at.is_some() && !matches!(from, Address::Person(_)) {
             return Err(refused("only the owner can use --sent-at".into()));
@@ -968,7 +1136,9 @@ impl World {
             to: to.clone(),
             body: p.body.clone(),
             reply_to: about.as_ref().map(|m| m.id),
+            also_answers: Vec::new(),
             blocker: p.blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,
@@ -1163,8 +1333,10 @@ impl World {
                 to: asked.from.clone(),
                 body: atm_core::render::stopped(id),
                 reply_to: Some(reply_to),
+                also_answers: Vec::new(),
                 notice: true,
                 blocker: false,
+                fyi: false,
                 final_text: false,
                 withdrawn: false,
                 edits: None,
@@ -1225,10 +1397,10 @@ impl World {
                 let seat = seats.get(a.id.as_str());
                 AgentStatus {
                     id: a.id.clone(),
-                    harness: a.harness.into(),
+                    harness: a.harness.clone(),
                     model: a.model.clone(),
                     // Every caller is the person here.
-                    dir: Some(self.work.join(&a.id)),
+                    dir: Some(a.dir.clone().unwrap_or_else(|| self.work.join(&a.id))),
                     summary: seat.map_or_else(|| a.summary.clone(), |cfg| cfg.summary.clone()),
                     work: match &a.running {
                         None => Work::Idle,
@@ -1270,6 +1442,56 @@ impl World {
     pub fn seat(&self, name: &SeatName) -> Result<SeatView, WireError> {
         self.seats
             .show(name, self.agents.iter().any(|a| a.id == name.as_str()))
+    }
+
+    pub fn create_seat(&mut self, params: SeatNewParams) -> Result<SeatView, WireError> {
+        self.room_for(&params.name)?;
+        let view = self.seats.create(params)?;
+        self.version += 1;
+        Ok(view)
+    }
+
+    /// The demo starts a new, idle actor on the spot. It never starts a harness or enters the seat's folder.
+    pub fn start_seat(&mut self, params: StartParams) -> Result<StartResult, WireError> {
+        let name = params
+            .seat
+            .ok_or_else(|| WireError::new(code::INVALID_PARAMS, "the stand-in starts seats only"))?
+            .parse()
+            .map_err(|e: BadId| WireError::new(code::INVALID_PARAMS, e.to_string()))?;
+        self.room_for(&name)?;
+        let view = self.seats.show(&name, false)?;
+        self.add(
+            name.as_str(),
+            view.harness.as_deref().unwrap_or("claude"),
+            view.model.as_deref(),
+            &view.summary,
+            None,
+            true,
+        );
+        if let Some(agent) = self.agents.last_mut() {
+            agent.dir = Some(if params.dir_explicit {
+                params.dir
+            } else {
+                view.dir.unwrap_or(params.dir)
+            });
+        }
+        self.version += 1;
+        Ok(StartResult {
+            id: name.to_string(),
+            pid: std::process::id(),
+            unboxed: false,
+        })
+    }
+
+    fn room_for(&self, name: &SeatName) -> Result<(), WireError> {
+        if self.agents.iter().any(|agent| agent.id == name.as_str()) {
+            Err(WireError::new(
+                code::CONFLICT,
+                format!("{name} is already running"),
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn name_section(
@@ -1426,7 +1648,7 @@ fn demo_seat(agent: &Agent, dir: PathBuf) -> Result<SeatConfig, BadId> {
         summary: agent.summary.clone(),
         lead: agent.lead.as_ref().and_then(|lead| lead.parse().ok()),
         section: (id == "ux").then(|| "design".into()),
-        harness: Some(agent.harness.into()),
+        harness: Some(agent.harness.clone()),
         model: agent.model.clone(),
         dir: Some(dir),
         manage: matches!(id, "chief" | "core" | "ux"),
@@ -1519,6 +1741,7 @@ mod tests {
             body: body.into(),
             blocker,
             wait: false,
+            fyi: false,
             images: Vec::new(),
         }
     }
@@ -1536,6 +1759,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_seat_is_saved_before_the_stand_in_starts_it() {
+        let mut w = world();
+        let new: SeatNewParams = serde_json::from_value(serde_json::json!({
+            "name": "new-reviewer", "lead": "core", "harness": "codex", "model": "gpt-demo",
+            "dir": "/work/review", "sandbox": {"logins": ["~/login-one", "~/login-two"]},
+        }))
+        .unwrap();
+        assert!(!w.create_seat(new.clone()).unwrap().running);
+        assert_eq!(w.create_seat(new.clone()).unwrap_err().code, code::CONFLICT);
+        let params: StartParams = serde_json::from_value(serde_json::json!({
+            "seat": "new-reviewer", "dir": "/work/fallback", "dir_explicit": false,
+        }))
+        .unwrap();
+        assert_eq!(w.start_seat(params).unwrap().id, "new-reviewer");
+        let view = w.seat(&new.name).unwrap();
+        assert!(view.running);
+        assert_eq!(view.sandbox.logins, new.sandbox.logins);
+        let status = w.status();
+        let a = agent(&status, "new-reviewer");
+        assert_eq!(a.lead.as_deref(), Some("core"));
+        assert_eq!(a.dir, new.dir);
+        assert_eq!(a.harness, "codex");
+        assert_eq!(a.work, Work::Idle);
+    }
+
+    #[test]
     fn the_cast_starts_as_the_sketch() {
         let w = world();
         let s = w.status();
@@ -1548,7 +1797,9 @@ mod tests {
                 "builder-i12",
                 "pi-1",
                 "core",
-                "ux"
+                "ux",
+                "reporter",
+                "maths-tutor"
             ]
         );
         // Two teams for the agents pane's sections; chief and pi-1 report to nobody.
@@ -1565,6 +1816,35 @@ mod tests {
         assert_eq!(agent(&s, "designer3").blocked.len(), 1);
         assert!(matches!(agent(&s, "reviewer").work, Work::Working { .. }));
         assert!(!agent(&s, "builder-i12").interrupt);
+    }
+
+    #[test]
+    fn reporter_has_a_page_of_history_and_forty_unseen_reports() {
+        let mut w = world();
+        let history = w.history(&["reporter".parse().unwrap()]);
+        assert_eq!(history.len(), 210);
+        assert_eq!(agent(&w.status(), "reporter").unseen, 40);
+        let newest = history.last().unwrap().id.to_string();
+        assert_eq!(w.seen("reporter", &newest).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_maths_tutor_has_one_unread_lesson() {
+        let w = world();
+        let history = w.history(&["maths-tutor".parse().unwrap()]);
+        assert_eq!(agent(&w.status(), "maths-tutor").unseen, 1);
+        let [first, second] = history.as_slice() else {
+            panic!("expected two maths lessons");
+        };
+        assert!(first.body.contains(r"\begin{bmatrix}"));
+        assert!(first.body.contains("it costs $5 and $10"));
+        assert!(first.body.contains(r"$$\frac{1}{$$"));
+        assert_eq!(second.body.matches(r"\begin{pmatrix}").count(), 2);
+        assert!(second.body.contains(r"\begin{aligned}"));
+        assert!(second.body.contains(r"\begin{cases}"));
+        assert!(second.body.contains(r"\pmod{p}"));
+        assert!(second.body.contains(r"\lim_{n\to\infty}"));
+        assert!(second.body.contains(r"\underbrace{a+b}_{n} + x^2"));
     }
 
     #[test]
@@ -1776,6 +2056,7 @@ mod tests {
             body: "stay as I left it".into(),
             blocker: false,
             wait: false,
+            fyi: false,
             images: Vec::new(),
         };
         w.send(&me(), &p, NOW).unwrap();

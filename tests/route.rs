@@ -14,7 +14,7 @@ use atm_cli::client::{self, CallError, Lines};
 use atm_core::address::Address;
 use atm_core::limits::MAX_BODY;
 use atm_core::message::Message;
-use atm_protocol::{code, Answer, Sent};
+use atm_protocol::{code, AgentStatus, Answer, Sent, StatusLine, Work};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -120,6 +120,54 @@ impl Desk {
     fn got(&self) -> Vec<String> {
         self.sb.logged("got")
     }
+
+    fn status_when(&self, agent: &str, matches: impl Fn(&AgentStatus) -> bool) {
+        let mut lines = client::open(
+            &self.sb.paths.socket(),
+            "status",
+            json!({"follow": true}),
+            WAIT,
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "status for {agent} never matched");
+            let line = lines.next(Some(left)).unwrap().unwrap();
+            let status: StatusLine = serde_json::from_value(line).unwrap();
+            if status.agents.iter().any(|a| a.id == agent && matches(a)) {
+                return;
+            }
+        }
+    }
+
+    fn assert_fyi_turn(&self, fyis: &[Message], wake: &Sent, turns: usize) {
+        let prompts = self.sb.logged("text");
+        assert_eq!(prompts.len(), turns, "{prompts:?}");
+        let prompt = prompts.last().unwrap();
+        let mut previous = None;
+        for message in fyis {
+            assert!(message.fyi && !message.wants_answer());
+            let header = format!("[{} from {},", message.id, message.from);
+            let offset = prompt.find(&header).unwrap();
+            assert!(
+                previous.is_none_or(|previous| offset > previous),
+                "{prompt}"
+            );
+            previous = Some(offset);
+            let (header, body) = prompt.get(offset..).unwrap().split_once("\\n").unwrap();
+            assert!(header.ends_with("FYI; no answer needed]"), "{prompt}");
+            assert!(
+                body.starts_with(&format!("> {}\\n", message.body)),
+                "{prompt}"
+            );
+            assert!(self.replies_to(&message.id).is_empty());
+        }
+        assert!(
+            prompt.find(&format!("[{} from ", wake.id)).unwrap() > previous.unwrap(),
+            "{prompt}"
+        );
+    }
 }
 
 /// The second line of a waiting send, which must carry a reply.
@@ -177,6 +225,192 @@ fn send_stores_and_answers() {
     assert!(!stored[0].blocker && !stored[0].notice && stored[0].reply_to.is_none());
     assert_eq!(stored[1], reply);
     assert_eq!((&reply.from, &reply.to), (&agent("a"), &me()));
+}
+
+#[test]
+fn idle_fyis_wait_and_arrive_in_order_with_one_waking_message() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+    desk.atm(&["send", "--fyi", "--as", "@visitor", "a", "first context"]);
+    desk.atm(&["send", "--fyi", "a", "second context"]);
+    let fyis = desk.stored();
+    assert_eq!(fyis.len(), 2);
+    let second = fyis[1].id.to_string();
+    desk.status_when("a", |a| {
+        a.work == Work::Idle && a.untaken == [second.as_str()]
+    });
+    assert!(desk.got().is_empty());
+
+    let (wake, reply) = desk.ask("a", "say woke once");
+    assert_eq!(reply.reply_to, Some(wake.id));
+    assert_eq!(reply.to, me());
+    assert_eq!(reply.body, "woke once");
+    desk.assert_fyi_turn(&fyis, &wake, 1);
+}
+
+#[test]
+fn busy_fyi_waits_past_the_end_and_a_plain_edit_keeps_it_passive() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (held, mut response) = desk.open("a", "gate held ; say finished", false);
+    let held_id = held.id.to_string();
+    desk.status_when(
+        "a",
+        |a| matches!(&a.work, Work::Working { message: Some(id), .. } if id == &held_id),
+    );
+    desk.atm(&["send", "--fyi", "a", "old context"]);
+    let old = desk.stored().into_iter().find(|m| m.fyi).unwrap();
+    desk.atm(&["send", "--edits", &old.id.to_string(), "new context"]);
+    let edited = desk
+        .stored()
+        .into_iter()
+        .find(|m| m.edits == Some(old.id))
+        .unwrap();
+    assert!(edited.fyi);
+    let edited_id = edited.id.to_string();
+    desk.status_when("a", |a| {
+        a.work != Work::Idle && a.untaken == [edited_id.as_str()]
+    });
+
+    fs::write(desk.sb.dir.path().join("held.release"), "").unwrap();
+    assert_eq!(answer(&mut response).body, "finished");
+    desk.status_when("a", |a| {
+        a.work == Work::Idle && a.untaken == [edited_id.as_str()]
+    });
+    assert_eq!(desk.got().len(), 1);
+    let (wake, reply) = desk.ask("a", "say second turn");
+    assert_eq!(reply.body, "second turn");
+    desk.assert_fyi_turn(&[edited], &wake, 2);
+    assert!(!desk.sb.logged("text")[1].contains("old context"));
+}
+
+#[test]
+fn fyi_stays_pending_across_daemon_restart() {
+    let mut desk = Desk::new(&[]);
+    desk.start("a");
+    desk.atm(&["send", "--fyi", "a", "durable context"]);
+    let fyis = desk.stored();
+    let id = fyis[0].id.to_string();
+    desk.status_when("a", |a| a.work == Work::Idle && a.untaken == [id.as_str()]);
+    desk.restart();
+    desk.status_when("a", |a| a.work == Work::Idle && a.untaken == [id.as_str()]);
+    assert!(desk.got().is_empty());
+    let (wake, reply) = desk.ask("a", "say survived");
+    assert_eq!(reply.body, "survived");
+    desk.assert_fyi_turn(&fyis, &wake, 1);
+}
+
+#[test]
+fn stopping_notifies_each_sender_once_about_undelivered_fyis() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+    desk.atm(&["send", "--fyi", "a", "context already seen"]);
+    let seen = desk.stored()[0].id;
+    desk.ask("a", "say context taken");
+
+    let (held, mut response) = desk.open("a", "gate held ; say never", true);
+    let held_id = held.id.to_string();
+    desk.status_when(
+        "a",
+        |a| matches!(&a.work, Work::Working { message: Some(id), .. } if id == &held_id),
+    );
+    desk.atm(&["send", "--fyi", "a", "queued one"]);
+    desk.atm(&["send", "--fyi", "a", "queued two"]);
+    desk.atm(&["send", "--fyi", "--as", "@visitor", "a", "visitor context"]);
+    let queued: Vec<_> = desk
+        .stored()
+        .into_iter()
+        .filter(|m| m.fyi && m.id != seen)
+        .collect();
+    assert_eq!(queued.len(), 3);
+    desk.atm(&["stop", "a"]);
+
+    let to_owner = answer(&mut response);
+    assert!(to_owner.notice);
+    assert_eq!(to_owner.to, me());
+    assert_eq!(to_owner.reply_to, Some(held.id));
+    assert_eq!(to_owner.also_answers, [queued[0].id, queued[1].id]);
+    assert_eq!(
+        to_owner.body,
+        format!(
+            "a stopped before answering: {}; FYIs {}, {} were not delivered",
+            held.id, queued[0].id, queued[1].id
+        )
+    );
+    let to_visitor = desk.replies_to(&queued[2].id);
+    assert_eq!(to_visitor.len(), 1);
+    assert!(to_visitor[0].notice);
+    assert_eq!(to_visitor[0].to.to_string(), "@visitor");
+    assert_eq!(
+        to_visitor[0].body,
+        format!("a stopped: FYI {} was not delivered", queued[2].id)
+    );
+    assert_eq!(desk.stored().iter().filter(|m| m.notice).count(), 2);
+    assert!(desk.replies_to(&seen).is_empty());
+}
+
+#[test]
+fn fyi_to_a_person_is_refused_but_an_ordinary_send_works() {
+    let desk = Desk::new(&[]);
+    desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+    let output = desk.sb.atm(&["send", "--fyi", "@visitor", "context"]);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "atm: --fyi is only for agents; send to a person without --fyi\n"
+    );
+    assert!(desk.stored().is_empty());
+    desk.post("@visitor", "context");
+    assert_eq!(desk.stored()[0].to.to_string(), "@visitor");
+}
+
+#[test]
+fn fyi_conflicts_print_one_line_with_an_alternative() {
+    let desk = Desk::new(&[]);
+    for (args, params, why) in [
+        (
+            &["--blocker", "a", "hi"][..],
+            json!({"fyi": true, "to": "a", "body": "hi", "blocker": true}),
+            "--fyi cannot wait or interrupt; drop --fyi to use --blocker or --wait",
+        ),
+        (
+            &["--wait", "a", "hi"],
+            json!({"fyi": true, "to": "a", "body": "hi", "wait": true}),
+            "--fyi cannot wait or interrupt; drop --fyi to use --blocker or --wait",
+        ),
+        (
+            &["--reply-to", "m1", "hi"],
+            json!({"fyi": true, "reply_to": "m1", "body": "hi"}),
+            "--fyi cannot use --reply-to; give a NAME instead or drop --fyi to reply",
+        ),
+        (
+            &["--edits", "m1", "hi"],
+            json!({"fyi": true, "edits": "m1", "body": "hi"}),
+            "--edits keeps the original delivery mode; edit without --fyi",
+        ),
+        (
+            &["a", "/clear"],
+            json!({"fyi": true, "to": "a", "body": "/clear"}),
+            "--fyi cannot send a bare slash command; drop --fyi to run the command",
+        ),
+    ] {
+        let output = desk.sb.atm(&[&["send", "--fyi"][..], args].concat());
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("atm: {why}\n")
+        );
+        assert_eq!(
+            desk.refusal("send", params),
+            (code::INVALID_PARAMS.to_owned(), why.to_owned())
+        );
+    }
+    assert!(desk.stored().is_empty());
 }
 
 #[test]
@@ -586,6 +820,25 @@ fn a_persons_urgent_message_slips_in_without_waiting() {
 }
 
 #[test]
+fn a_person_gets_the_final_text_after_a_mid_turn_reply() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, progress) = desk.ask("a", "run $ATM send --reply-to $ID progress ; say final");
+    assert_eq!(progress.body, "progress");
+    assert!(!progress.final_text);
+
+    // The next ordinary turn can only answer after the first turn has finished routing its answer.
+    assert_eq!(desk.ask("a", "say next").1.body, "next");
+    let replies = desk.replies_to(&sent.id);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0], progress);
+    let final_reply = &replies[1];
+    assert_eq!((&final_reply.from, &final_reply.to), (&agent("a"), &me()));
+    assert_eq!(final_reply.body, "final");
+    assert!(final_reply.final_text && !final_reply.notice);
+}
+
+#[test]
 fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
     let desk = Desk::new(&[]);
     desk.start("a");
@@ -708,25 +961,28 @@ fn an_agent_that_dies_tells_waiting_senders() {
 fn messages_do_not_reach_the_next_run_with_the_same_id() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let running = desk.post("a", "work 5000 ; say never");
-    until("a's turn", || desk.got().len() == 1);
+    let running = desk.post("a", "gate stopping ; say never");
+    until("a's turn to enter the gate", || {
+        desk.sb.dir.path().join("stopping.entered").exists()
+    });
     let waiting = desk.post("a", "say waiting");
     desk.atm(&["stop", "a"]);
-    for id in [&running.id, &waiting.id] {
-        let replies = desk.replies_to(id);
-        assert_eq!(replies.len(), 1, "{replies:?}");
-        assert!(replies[0].notice);
-        assert_eq!(replies[0].body, "a stopped before answering");
-    }
+    let replies = desk.replies_to(&running.id);
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(replies[0].notice);
+    assert_eq!(
+        replies[0].body,
+        format!("a stopped before answering: {}, {}", running.id, waiting.id)
+    );
 
     desk.start("a");
     let (fresh, reply) = desk.ask("a", "say fresh");
     assert_eq!(reply.body, "fresh");
     // One line for the turn the first run took and one for this: nothing for the message that was waiting.
     assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
-    assert_eq!(desk.stored().len(), 6);
+    assert_eq!(desk.stored().len(), 5);
     assert_eq!(desk.replies_to(&fresh.id), [reply]);
-    assert_eq!(desk.replies_to(&waiting.id).len(), 1);
+    assert!(desk.replies_to(&waiting.id).is_empty());
 }
 
 #[test]
@@ -765,6 +1021,13 @@ fn codex_cannot_be_messaged() {
         (
             code::REFUSED.to_owned(),
             "c runs on codex, which cannot be messaged yet".to_owned()
+        )
+    );
+    assert_eq!(
+        desk.refusal("send.fyi", json!({"to": "c", "body": "hi", "fyi": true})),
+        (
+            code::REFUSED.to_owned(),
+            "c runs on codex, which cannot be messaged yet".to_owned(),
         )
     );
     assert_eq!(desk.stored(), []);

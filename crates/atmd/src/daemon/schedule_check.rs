@@ -1,18 +1,23 @@
 //! Runs a scheduled plain command as a direct child of atmd, never as an agent.
 
-use super::Daemon;
+use super::{
+    isolation::{Check, Job, Ready},
+    Daemon,
+};
 use crate::{launcher, seats::SeatStore};
 use atm_core::{
     id::SeatName,
     message::{CheckExit, CheckResult},
 };
-use atm_sandbox::{prepare_check, CheckSpec, PreparedSandbox};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::os::{
     fd::{AsRawFd, OwnedFd},
-    unix::{fs::DirBuilderExt, process::CommandExt},
+    unix::{
+        fs::DirBuilderExt,
+        process::{CommandExt, ExitStatusExt},
+    },
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -45,24 +50,18 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
             .map_err(|_| "the seat's skills folder is not usable")?;
         (dir, cfg.sandbox, known_logins)
     };
-    let prepared = prepare_check(&CheckSpec {
-        bwrap_program: c.bwrap_exe.clone(),
-        host_home: c.host_home.clone(),
-        state_root: c.paths.root.clone(),
-        seat: seat.clone(),
+    let job = Job::Check(Check {
+        seat,
         dir,
         config: sandbox,
         known_logins,
         command,
-    })
-    .map_err(|err| {
-        eprintln!(
-            "atmd: cannot prepare check for {seat}: {err}: {}",
-            err.cause()
-        );
-        err.to_string()
-    })?;
-    run_box(prepared, TIMEOUT).map_err(|why| why.into())
+    });
+    let ready = c
+        .isolation
+        .prepare(daemon, job)
+        .map_err(|err| err.message)?;
+    run_ready(ready, TIMEOUT).map_err(|why| why.into())
 }
 
 /// Create the leaf only. An existing file or link is never followed, rewritten or chmod'ed.
@@ -102,7 +101,10 @@ fn known_logins(daemon: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, &'st
     Ok(paths.into_iter().collect())
 }
 
-fn run_box(prepared: PreparedSandbox, timeout: Duration) -> Result<CheckResult, &'static str> {
+fn run_ready(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'static str> {
+    if !prepared.boxed() {
+        return run_direct(prepared, timeout);
+    }
     let (status_in, status_out) = io::pipe().map_err(|_| "cannot open the check's status pipe")?;
     let status_out = OwnedFd::from(status_out);
     let status_out = if status_out.as_raw_fd() > 2 {
@@ -133,12 +135,28 @@ fn run_box(prepared: PreparedSandbox, timeout: Duration) -> Result<CheckResult, 
     let child = ChildGroup::spawn(&mut command).map_err(|_| "cannot start the check box")?;
     drop((prepared, status_out));
     child
-        .capture(OwnedFd::from(status_in), timeout)
+        .capture(Some(OwnedFd::from(status_in)), timeout)
+        .map_err(|_| "cannot read the check's result")
+}
+
+/// No box: the command is atmd's own child, in the seat's folder, with stdio and nothing else of atmd's.
+fn run_direct(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'static str> {
+    let (program, args) = prepared
+        .argv
+        .split_first()
+        .ok_or("cannot start the check")?;
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&prepared.dir);
+    launcher::inherit(&mut command, Vec::new());
+    let child = ChildGroup::spawn(&mut command).map_err(|_| "cannot start the check")?;
+    child
+        .capture(None, timeout)
         .map_err(|_| "cannot read the check's result")
 }
 
 /// Holds the leader until the pipes are drained or until the entire group has been killed. Its
-/// PID (and therefore the group's ID) isn't recycled before `wait` reaps it.
+/// PID (and therefore the group's ID) isn't recycled before `wait` reaps it. In a box the group is
+/// bwrap, and the box's pid namespace dies with it; without one, a process that left the group lives on.
 struct ChildGroup(Option<Child>);
 
 impl ChildGroup {
@@ -152,7 +170,12 @@ impl ChildGroup {
             .map(|child| Self(Some(child)))
     }
 
-    fn capture(mut self, status_pipe: OwnedFd, timeout: Duration) -> io::Result<CheckResult> {
+    /// `status_pipe` is bwrap's; without one the leader is the command and its exit is the result.
+    fn capture(
+        mut self,
+        status_pipe: Option<OwnedFd>,
+        timeout: Duration,
+    ) -> io::Result<CheckResult> {
         let deadline = Instant::now() + timeout;
         let child = self
             .0
@@ -166,8 +189,13 @@ impl ChildGroup {
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("no check stderr pipe"))?;
-        let mut pipes = [OwnedFd::from(stdout), OwnedFd::from(stderr), status_pipe]
-            .map(|fd| Some(File::from(fd)));
+        let boxed = status_pipe.is_some();
+        let mut pipes = [
+            Some(OwnedFd::from(stdout)),
+            Some(OwnedFd::from(stderr)),
+            status_pipe,
+        ]
+        .map(|fd| fd.map(File::from));
         for pipe in pipes.iter().flatten() {
             make_nonblocking(pipe.as_raw_fd())?;
         }
@@ -177,7 +205,7 @@ impl ChildGroup {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // Drop kills the group and reaps the leader before another check can take its slot.
-                return Ok(output.result(None));
+                return Ok(output.result(None, boxed));
             }
             let mut fds = pipes.each_ref().map(|p| libc::pollfd {
                 fd: p.as_ref().map_or(-1, AsRawFd::as_raw_fd),
@@ -187,7 +215,7 @@ impl ChildGroup {
             let delay = if pipes.iter().all(Option::is_none) {
                 if let Some(status) = child.try_wait()? {
                     self.0.take();
-                    return Ok(output.result(Some(status)));
+                    return Ok(output.result(Some(status), boxed));
                 }
                 remaining.min(Duration::from_millis(10))
             } else {
@@ -281,7 +309,7 @@ impl Captured {
         }
     }
 
-    fn result(self, status: Option<ExitStatus>) -> CheckResult {
+    fn result(self, status: Option<ExitStatus>, boxed: bool) -> CheckResult {
         // Bubblewrap 0.13.1 writes an exit-code record only once the boxed command has run.
         // A setup failure can mention private login mount paths in stderr; never send those errors.
         let block = self
@@ -290,6 +318,13 @@ impl Captured {
             .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok());
         let exit = match status {
             None => CheckExit::TimedOut,
+            // Killed by a signal: the code a shell gives it.
+            Some(status) if !boxed => CheckExit::Exited {
+                code: status
+                    .code()
+                    .or(status.signal().map(|signal| 128 + signal))
+                    .unwrap_or(-1),
+            },
             Some(_) => match block
                 .filter_map(|v| v.get("exit-code")?.as_i64()?.try_into().ok())
                 .next()
@@ -334,11 +369,23 @@ fn text(bytes: &[u8], limit: usize) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::isolation::Isolation;
     use super::*;
 
-    fn sandbox(dir: &std::path::Path, script: &str) -> PreparedSandbox {
+    /// What `none` prepares: the command itself, in `dir`.
+    fn direct(dir: &std::path::Path, script: &str) -> Ready {
+        Ready {
+            argv: ["/bin/sh", "-c", script].map(str::to_owned).into(),
+            dir: dir.to_owned(),
+            grants: Default::default(),
+            fds: Vec::new(),
+            isolation: Isolation::None,
+        }
+    }
+
+    fn sandbox(dir: &std::path::Path, script: &str) -> Ready {
         let dir_arg = dir.to_str().unwrap();
-        PreparedSandbox {
+        Ready {
             argv: [
                 "/usr/bin/bwrap",
                 "--die-with-parent",
@@ -366,6 +413,7 @@ mod tests {
             dir: dir.to_owned(),
             grants: Default::default(),
             fds: Vec::new(),
+            isolation: Isolation::Bwrap,
         }
     }
 
@@ -376,13 +424,13 @@ mod tests {
             tmp.path(),
             "head -c 10000 /dev/zero >&2; head -c 10000 /dev/zero; exit 2",
         );
-        let got = run_box(bad, TIMEOUT).unwrap();
+        let got = run_ready(bad, TIMEOUT).unwrap();
         assert_eq!(got.exit, CheckExit::Exited { code: 2 });
         assert_eq!(got.stdout.len(), 10_000);
         assert_eq!(got.stderr.len(), OUTPUT_LIMIT - 10_000);
         assert!(got.cut);
         let ok = sandbox(tmp.path(), "head -c 40000 /dev/zero >&2");
-        assert!(run_box(ok, TIMEOUT).unwrap().quiet());
+        assert!(run_ready(ok, TIMEOUT).unwrap().quiet());
     }
 
     #[test]
@@ -393,7 +441,7 @@ mod tests {
             "setsid sh -c 'echo ready; sleep 1; touch escaped' & wait",
         );
         let now = Instant::now();
-        let got = run_box(command, Duration::from_millis(300)).unwrap();
+        let got = run_ready(command, Duration::from_millis(300)).unwrap();
         assert_eq!(got.exit, CheckExit::TimedOut);
         assert_eq!(got.stdout, "ready\n");
         assert!(now.elapsed() < Duration::from_secs(1));
@@ -414,12 +462,48 @@ mod tests {
         command
             .argv
             .splice(1..1, ["--ro-bind".into(), missing.clone(), missing]);
-        let got = run_box(command, TIMEOUT).unwrap();
+        let got = run_ready(command, TIMEOUT).unwrap();
         assert_eq!(
             got,
             CheckResult::unavailable(
                 "bubblewrap failed to set up the check's mounts or namespaces"
             )
         );
+    }
+
+    #[test]
+    fn an_unboxed_check_runs_in_its_folder_and_reports_its_own_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let got = run_ready(direct(&dir, "pwd; echo detail >&2; exit 3"), TIMEOUT).unwrap();
+        assert_eq!(got.exit, CheckExit::Exited { code: 3 });
+        assert_eq!(got.stdout, format!("{}\n", dir.display()));
+        assert_eq!(got.stderr, "detail\n");
+        assert!(run_ready(direct(&dir, "echo detail >&2"), TIMEOUT)
+            .unwrap()
+            .quiet());
+        let killed = run_ready(direct(&dir, "kill -TERM $$"), TIMEOUT).unwrap();
+        assert_eq!(
+            killed.exit,
+            CheckExit::Exited {
+                code: 128 + libc::SIGTERM
+            }
+        );
+    }
+
+    #[test]
+    fn an_unboxed_timeout_kills_the_checks_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The shell has no job control here, so its background child stays in its group.
+        let command = direct(tmp.path(), "sleep 100000 & echo $!; wait");
+        let got = run_ready(command, Duration::from_secs(2)).unwrap();
+        assert_eq!(got.exit, CheckExit::TimedOut);
+        let child: u32 = got.stdout.trim().parse().unwrap();
+        // Killed with its group, then reaped by whoever adopted it: a zombie until then.
+        let end = Instant::now() + TIMEOUT;
+        while crate::procid::stat(child).is_some_and(|stat| !stat.zombie) {
+            assert!(Instant::now() < end, "{child} outlived the check's group");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

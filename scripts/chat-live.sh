@@ -14,7 +14,7 @@
 #   fizz (claude haiku)  writes fizz.py, runs it, and reports the last line;
 #   ask  (claude haiku)  asks you with a blocker which greeting to write, waits for your answer, then writes it;
 #   tidy (pi luna)       reads the folder's README.md and main.rs and suggests one change.
-# Each works in a small git repo with an uncommitted change: press `o` and pick `diff` to see it (atm-chat-diff).
+# Each works in a small git repo with an uncommitted change: press `w` and pick `diff` to see it (atm-chat-diff).
 # Window 0 shows how to reach this atmd by hand. prefix-a jumps to the agents pane.
 #
 # ATM_CHAT_LIVE_ATTACH=0: do not attach; print the tmux server's socket and wait until it ends (for scripted checks).

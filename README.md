@@ -2,16 +2,34 @@
 
 atm starts and stops coding agents through its daemon, `atmd`, and lets you message them. `atm chat` is the
 terminal client: in tmux, one window with the running agents, the selected agent's profile, your conversation,
-and its trace. The agents list groups seats by lead, and a managing seat that reports to another agent heads
-its own section even when nobody reports to it.
+and its trace. A red number counts unseen messages from that agent and clears after two seconds at the end of
+its conversation; the red `new` line marks where those messages began.
+
+The agents list groups seats by lead. A managing seat heads its own section even if it has no lead or
+reports; other seats head a section only if agents report to them.
 A managing agent can start only seats below it unless it sits in a seat with no lead, and throwaways it starts
 are listed under it.
 
 Press `cs` in the list to name the selected agent's section. Submit an empty name to restore the head's seat
 name. `atm seat update NAME --section TEXT` does the same.
+In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
+Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
+start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
+`w` opens the list of custom panes.
+Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
+
+## Sending without waking an agent
+
+`atm send --fyi NAME "text"` queues a message without waking the agent or asking for a reply.
+When a message or schedule wakes the agent, waiting FYIs appear in queue order before the waking message,
+even if the waking message was sent earlier. If the seat stops first, the sender is told which FYIs were
+not delivered. To request an answer or message a person, leave off `--fyi`.
+Lone slash commands are separate turns: send them without `--fyi`. Use `--edits` on its own to revise an
+undelivered FYI without changing how it is delivered. If a batch cannot fit in a harness's input pipe,
+the waking message goes through on its own and the FYIs stay queued.
 
 ## Install
 
@@ -27,6 +45,13 @@ this checkout to build from source. All three methods install `atm`, `atmd`, and
 Install `bubblewrap` and `tmux` using your system package manager. `nvim` 0.10 or newer is optional and gives
 the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the plain box. Make sure the install
 folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
+
+`atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
+scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of
+your own is such a box too: run `atm` from a terminal outside it.
+
+Git metadata locks can prevent `git worktree prune` and `git worktree remove` inside an agent's box. Run
+those commands from a host terminal; you don't need to stop a running box to prune stale entries.
 
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
@@ -50,9 +75,23 @@ and offline settings do not apply. Harnesses still use their usual ATM headless 
 bypass tool permission prompts. Start `atmd` from the environment you want the harnesses to inherit.
 
 Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
-Seat souls and notes paths still work where supported. Scheduled `--check` commands stay boxed and still need
-`bwrap`. This setting applies to new runs: if you switch to `none`, a boxed agent comes back unboxed the next
-time it starts or restarts. Stop existing agents before switching providers.
+Seat souls and notes paths still work where supported. This setting applies to new runs: if you switch to
+`none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
+switching providers.
+
+Scheduled `--check` commands run unboxed too and need no `bwrap`:
+
+- A check runs as you, with `atmd`'s environment and none of its seat's grants. An `atm` command in it acts as
+  you, not as the seat.
+- Nothing cleans up after a check: a background child it leaves behind keeps running once the check exits. A
+  timeout kills the check's process group only, so a child that left the group (with `setsid`, for example)
+  outlives that too.
+- A background job that keeps the check's output open holds the check until its 60-second timeout, which wakes
+  the seat. Redirect background jobs (`>/dev/null 2>&1`).
+
+With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
+As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be
+visible through the read-only host root.
 
 ## Agent profiles in chat
 
@@ -140,6 +179,9 @@ more later. Remove any picture from its chip before sending. A message can have 
 10 MB each and 20 MB together. If the daemon disconnects, the page keeps the draft and pictures; press Send
 again yourself when it reconnects.
 
+Spend two seconds at the end of a conversation to clear its unread count; the **new** line still marks where the unread messages began.
+Tap the usage meter above the agents to see each login's subscription limits and reset times, or read them again with **Refresh**.
+
 **Pictures** in Details collects the pictures from the messages you have loaded. Scroll back in Talk to
 load older messages and their pictures. Open any thumbnail to swipe or step through the pictures. Use
 **Talk / Details** on a narrow screen; a wide window has a third column with a button to give Details more
@@ -149,6 +191,12 @@ screen), and `w` changes how much room it has on a wide screen.
 **Trace** (`1` on a keyboard) shows the last three turns and follows the agent as it works. Use **Earlier
 turns** to read back, and open a tool result to read its body. Only a paired session with the configured
 owner login can read Trace; the daemon applies the same rules as for the terminal trace pane.
+
+When an agent names a file on its own `[file] /absolute/path` line, tap its name in Talk. Named pictures
+join **Pictures**; other files appear under **Artifacts** (`4`), newest first among the loaded messages.
+Preview HTML or plain text in Details or open it in a tab; other files have a Download link. Previews do
+not run scripts or load remote resources. As with Trace, reading a file requires a paired session with
+the configured owner login, and the daemon checks that the file is in the sending agent's folders.
 
 To try it without your real agents, run `scripts/web-demo.sh` in a checkout with `ATM_WEB_DEMO_PUBLIC_URL`
 set to your Serve HTTPS origin and `ATM_WEB_DEMO_LOGIN` to your exact Tailscale login. Point Serve at the
@@ -186,6 +234,7 @@ header. Use Serve on your tailnet, not Tailscale Funnel. **Serve only `atm web` 
 browser sends the pairing cookie to the same name even on another port or path. Neither `localhost` nor a
 loopback IP address can be the pairing origin; use the configured HTTPS address in the browser.
 
+`atm web`, `atm web pair`, and `atm web unpair` require a running `atmd` to verify that the caller is not an agent.
 Run `atm web pair` in your own terminal on the machine and enter its eight-digit code on the page. The code is
 single-use, lasts five minutes, and is cancelled after five wrong tries. Pair each browser or installed app
 separately. A pairing expires after 90 days; open the page and pair again. Run `atm web unpair` to forget every

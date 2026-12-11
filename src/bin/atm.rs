@@ -314,6 +314,8 @@ enum ChatPart {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    NameSeat { result: PathBuf },
     /// NAME: a pane of your own, the program atm-chat-NAME from PATH
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -498,6 +500,9 @@ struct SendArgs {
     /// Wait for the answer and print it
     #[arg(long)]
     wait: bool,
+    /// Deliver with the recipient's next turn, without waking it or asking for a reply
+    #[arg(long)]
+    fyi: bool,
     /// The message: words joined by spaces, or with --reply-to/--edits one quoted argument [default: stdin]
     #[arg(value_name = "TEXT")]
     text: Vec<String>,
@@ -657,10 +662,16 @@ fn run(
                 blocker: s.blocker,
                 // A blocker's sender waits unless told not to; `wait` alone says so on the wire.
                 wait: s.wait || (s.blocker && !s.no_wait),
+                fyi: s.fyi,
                 images: Vec::new(),
             };
-            // An old daemon must refuse, not silently stamp a relayed message with the owner's login.
-            let method = if params.as_.is_some() {
+            if let Some(why) = params.fyi_conflict() {
+                return Err(why.to_owned());
+            }
+            // An old daemon must refuse, not silently wake the seat or use the owner's login.
+            let method = if params.fyi {
+                "send.fyi"
+            } else if params.as_.is_some() {
                 "send.as"
             } else {
                 "send"
@@ -892,8 +903,18 @@ fn run(
             )?;
             say(out, format!("{} unseen from {with}", r.unseen))?;
         }
+        Command::Chat {
+            part: Some(ChatPart::NameSeat { result }),
+        } => {
+            // The private name reader needs just its tty and result file, not a daemon connection.
+            return match chat::name_seat(&result) {
+                Ok(true) => Ok(ExitCode::SUCCESS),
+                Ok(false) => Ok(ExitCode::FAILURE),
+                Err(e) => Err(e.to_string()),
+            };
+        }
         Command::Chat { part } => {
-            // Every chat command, the owner's own panes included, is for people.
+            // Every public chat command, the owner's own panes included, is for people.
             chat::person_only(&paths.socket())?;
             // For completing the `:` line.
             let commands: Vec<String> = Cli::command()
@@ -910,6 +931,7 @@ fn run(
                     chat::focus(paths, id, follow, json, out)?
                 }
                 Some(ChatPart::Other(args)) => chat::run_named(&args)?,
+                Some(ChatPart::NameSeat { .. }) => (),
             }
         }
         Command::Web { command } => match command {
@@ -2248,7 +2270,9 @@ mod tests {
             to: "@ada".parse().unwrap(),
             body: "ok\x1b[2J\n\tnext\x07".into(),
             reply_to: Some("m17".parse().unwrap()),
+            also_answers: Vec::new(),
             blocker: false,
+            fyi: false,
             notice,
             final_text: false,
             edits: None,

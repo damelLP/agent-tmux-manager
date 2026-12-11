@@ -192,8 +192,13 @@ impl Worker {
             &record.output
         })?);
         let state = match saved {
-            Some(state) => {
+            Some(mut state) => {
                 dialect.restore(&state.dialect);
+                if dialect.restored_without_steps() {
+                    // The turn marks so far count no steps: reading the older output again would put every
+                    // earlier turn's steps into the latest one.
+                    state.steps_from = Some(state.offset);
+                }
                 state
             }
             None => {
@@ -799,33 +804,44 @@ impl Worker {
 
     fn track(&mut self, event: Event, report: Option<TurnUsage>) -> io::Result<()> {
         if let Event::UsageLimit { scope, reset_at_ms } = &event {
-            // A refusing message can name an alias instead of the ID from system/init.
-            // Prefer the resolved run model, then the configured model before the first init.
-            let model_key = match scope {
-                UsageScope::Login => Some(None),
-                UsageScope::Model(reported) => self
+            if let (Some(d), Some(login)) = (self.ctx.daemon.upgrade(), self.login.clone()) {
+                // A refusing message can name an alias instead of the ID from system/init.
+                // Prefer the resolved run model, then the configured model before the first init.
+                let run_model = self
                     .dialect
                     .current_model()
-                    .or(self.record.model.as_deref())
-                    .or(reported.as_deref())
-                    .map(Some),
-            };
-            // If we don't know the model of a scoped refusal, report the turn error but don't mark the login.
-            if let (Some(d), Some(login), Some(model)) =
-                (self.ctx.daemon.upgrade(), self.login.clone(), model_key)
-            {
+                    .or(self.record.model.as_deref());
+                let observed_at = Instant::now();
                 let observed = now_ms();
-                if self.seat.is_some() {
-                    self.stage_park(
-                        login,
-                        model.map(str::to_owned),
-                        observed,
-                        *reset_at_ms,
-                        report,
-                    )?;
-                    return Ok(());
+                let login_mark = (None, *reset_at_ms);
+                let mark = match scope {
+                    UsageScope::Login => Some(login_mark),
+                    UsageScope::LoginUnlessModelFull => Some(
+                        run_model
+                            .and_then(|model| {
+                                let reset = super::usage::full_model_reset(
+                                    &d,
+                                    &login,
+                                    model,
+                                    observed_at,
+                                    observed,
+                                )?;
+                                Some((Some(model), reset))
+                            })
+                            .unwrap_or(login_mark),
+                    ),
+                    UsageScope::Model(reported) => run_model
+                        .or(reported.as_deref())
+                        .map(|model| (Some(model), *reset_at_ms)),
+                };
+                // Without the name for a scoped refusal, report the turn error but don't mark the login.
+                if let Some((model, reset)) = mark {
+                    if self.seat.is_some() {
+                        self.stage_park(login, model.map(str::to_owned), observed, reset, report)?;
+                        return Ok(());
+                    }
+                    d.logins.mark(&login, model, observed, reset)?;
                 }
-                d.logins.mark(&login, model, observed, *reset_at_ms)?;
             }
         }
         if let Event::Setting(setting) = event {
@@ -919,49 +935,19 @@ impl Worker {
                             self.state.pipe.enqueue(&mut *self.dialect, marker, line);
                             continue;
                         }
-                        let brief = if intro { self.brief() } else { None };
-                        let firing = message
-                            .firing
-                            .as_ref()
-                            .and_then(|_| self.ctx.firings.now(&message));
-                        let sender_time_zone = match &message.from {
-                            Address::Person(name) => self
-                                .ctx
-                                .daemon
-                                .upgrade()
-                                .and_then(|d| d.people().time_zone(name)),
-                            _ => None,
+                        let line = match self.message_line(&marker, &message, how, intro) {
+                            Ok(line) => line,
+                            Err(error) => {
+                                self.state.tracker.return_unsent_fyis(&marker);
+                                self.track_event(Event::Refused {
+                                    marker,
+                                    why: format!("could not make the images readable: {error}"),
+                                })?;
+                                continue;
+                            }
                         };
-                        let view = View {
-                            me: &self.id,
-                            atm: &self.ctx.atm.to_string_lossy(),
-                            time_zone: &TimeZone::system(),
-                            sender_time_zone: sender_time_zone.as_ref(),
-                            seat: brief.as_ref(),
-                            firing: firing.as_ref(),
-                        };
-                        let about = message
-                            .reply_to
-                            .as_ref()
-                            .and_then(|id| self.ctx.store.get(id));
-                        let mut text = render::shown(&message, about.as_ref(), how, intro, &view);
-                        if let Err(error) = crate::images::show(
-                            &self.ctx.paths,
-                            &self.record.id,
-                            self.record.unboxed,
-                            &message,
-                            &mut text,
-                        ) {
-                            self.track_event(Event::Refused {
-                                marker,
-                                why: format!("could not make the images readable: {error}"),
-                            })?;
-                            continue;
-                        }
-                        let line = self.dialect.line(&marker, &text, how == How::Slip);
-                        if self.dialect.write_policy() == WritePolicy::HoldUncertain
-                            && self.state.pipe.too_long(line.len())
-                        {
+                        if self.too_long(&line) {
+                            self.state.tracker.return_unsent_fyis(&marker);
                             self.track_event(Event::Refused {
                                 marker,
                                 why: "line is too long for the agent's pipe".into(),
@@ -1030,6 +1016,97 @@ impl Worker {
         Ok(())
     }
 
+    /// The batch takes one harness input, receipt and turn, all owned by the starter's marker.
+    fn message_line(
+        &mut self,
+        marker: &str,
+        message: &Message,
+        how: How,
+        intro: bool,
+    ) -> io::Result<String> {
+        let brief = intro.then(|| self.brief()).flatten();
+        let mut text = String::new();
+        for fyi in self
+            .state
+            .tracker
+            .fyis(marker)
+            .filter_map(|id| self.ctx.store.get(&id))
+            .filter(|m| !m.withdrawn)
+        {
+            text.push_str(&self.render_message(
+                &fyi,
+                how,
+                intro && text.is_empty(),
+                brief.as_ref(),
+            )?);
+            text.push_str("\n\n");
+        }
+        let batched = !text.is_empty();
+        text.push_str(&self.render_message(message, how, intro && !batched, brief.as_ref())?);
+        let line = self.dialect.line(marker, &text, how == How::Slip);
+        if batched && self.too_long(&line) {
+            // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
+            self.state.tracker.return_unsent_fyis(marker);
+            let text = self.render_message(message, how, intro, brief.as_ref())?;
+            Ok(self.dialect.line(marker, &text, false))
+        } else {
+            Ok(line)
+        }
+    }
+
+    fn too_long(&self, line: &str) -> bool {
+        self.dialect.write_policy() == WritePolicy::HoldUncertain
+            && self.state.pipe.too_long(line.len())
+    }
+
+    fn render_message(
+        &self,
+        message: &Message,
+        how: How,
+        intro: bool,
+        brief: Option<&SeatBrief>,
+    ) -> io::Result<String> {
+        let firing = message
+            .firing
+            .as_ref()
+            .and_then(|_| self.ctx.firings.now(message));
+        let sender_time_zone = match &message.from {
+            Address::Person(name) => self
+                .ctx
+                .daemon
+                .upgrade()
+                .and_then(|d| d.people().time_zone(name)),
+            _ => None,
+        };
+        let view = View {
+            me: &self.id,
+            atm: &self.ctx.atm.to_string_lossy(),
+            time_zone: &TimeZone::system(),
+            sender_time_zone: sender_time_zone.as_ref(),
+            seat: brief,
+            firing: firing.as_ref(),
+        };
+        let about = message
+            .reply_to
+            .as_ref()
+            .and_then(|id| self.ctx.store.get(id));
+        let mut text = render::shown(message, about.as_ref(), how, intro, &view);
+        if let Err(error) = crate::images::show(
+            &self.ctx.paths,
+            &self.record.id,
+            self.record.unboxed,
+            message,
+            &mut text,
+        ) {
+            if !message.fyi {
+                return Err(error);
+            }
+            // Missing FYI attachments must not stop someone else's turn starting.
+            text.push_str("\n> [FYI pictures unavailable]");
+        }
+        Ok(text)
+    }
+
     /// Why the harness is not given `command`, a person's slash command, if it is not.
     fn cannot_run(&self, command: &str) -> Option<String> {
         let harness = &self.harness;
@@ -1086,7 +1163,10 @@ impl Worker {
             ctx: &self.ctx,
             me: &self.me,
         };
-        self.state.tracker.rollover(&facts);
+        let pipe = &self.state.pipe;
+        self.state
+            .tracker
+            .rollover(&facts, |marker| pipe.is_unsent(marker));
         self.state.pipe = PipeWriter::default();
         self.state.asking = false;
         self.state.parked = Some(Parked {
@@ -1114,7 +1194,12 @@ impl Worker {
         if self.state.parked.is_none()
             && self.seat.is_some()
             && self.state.tracker.idle()
-            && !self.state.tracker.untaken().is_empty()
+            && self
+                .state
+                .tracker
+                .untaken()
+                .into_iter()
+                .any(|id| self.ctx.store.can_wake(&id))
         {
             if let Some(login) = self.login.clone() {
                 // Only a login-wide mark parks other running seats. For a model mark this
@@ -1238,7 +1323,7 @@ impl Worker {
                 self.state
                     .pipe
                     .withdraw_unsent(&mut *self.dialect, |p| p.marker == marker);
-                self.state.tracker.withdraw(&marker);
+                self.state.tracker.withdraw_unsent(&marker);
                 self.trace.sync(&self.state.tracker, &self.ctx.store);
                 continue;
             }

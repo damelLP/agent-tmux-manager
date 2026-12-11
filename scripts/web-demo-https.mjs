@@ -25,7 +25,7 @@ try {
       return;
     }
     const upstream = request(backend, {
-      path: incoming.url, method: incoming.method,
+      path: incoming.url, method: incoming.method, agent: false,
       headers: { ...incoming.headers, connection: 'close', 'tailscale-user-login': login },
     }, response => {
       outgoing.writeHead(response.statusCode, response.headers);

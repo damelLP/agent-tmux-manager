@@ -4,7 +4,8 @@ mod auth;
 pub use auth::Caller;
 pub mod agent;
 mod channel;
-mod config;
+mod file;
+mod isolation;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
@@ -12,7 +13,6 @@ pub mod read;
 mod restart;
 mod rollover;
 pub mod route;
-mod sandbox_launch;
 pub mod schedule;
 mod schedule_check;
 pub mod seat;
@@ -135,7 +135,7 @@ pub enum DaemonError {
 }
 
 pub fn run(
-    paths: Paths,
+    mut paths: Paths,
     bwrap_exe: PathBuf,
     host_home: PathBuf,
     limits: Limits,
@@ -171,18 +171,15 @@ pub fn run(
         eprintln!("atmd: cannot rotate the turn ledger: {error}");
     }
 
-    let sandbox_provider = config::sandbox_provider(&paths)?;
-    if sandbox_provider == config::SandboxProvider::None {
-        eprintln!("atmd: UNBOXED (sandbox = none): agents run as the owner with no file or network isolation");
-    }
-    let exe = std::env::current_exe()?;
     let socket = paths.socket();
+    let isolation = isolation::Isolation::at_startup(&mut paths)?;
+    let exe = std::env::current_exe()?;
     let daemon = Arc::new(Daemon::open(DaemonConfig {
         paths,
         launcher_exe: exe.with_file_name("atm-launcher"),
         atm_exe: exe.with_file_name("atm"),
         bwrap_exe,
-        sandbox_provider,
+        isolation,
         host_home,
         limits,
     })?);
@@ -325,7 +322,7 @@ fn dispatch(
         "trace.step" => invoke(params, |p| view::step_body(daemon, &caller, p)),
         "interrupt" => invoke(params, |p| view::interrupt(daemon, &caller, p)),
         "seen" => invoke(params, |p| view::seen(daemon, &caller.address(), p)),
-        "send" | "send.as" => {
+        "send" | "send.as" | "send.fyi" => {
             let Some(fields) = params.as_object() else {
                 return out.error(invalid_params("Send parameters must be an object"));
             };
@@ -337,6 +334,9 @@ fn dispatch(
             return with_params(params, &mut out, |p: SendParams, out| {
                 if method == "send.as" && p.as_.is_none() {
                     return out.error(invalid_params("give --as @NAME"));
+                }
+                if method == "send.fyi" && !p.fyi {
+                    return out.error(invalid_params("give --fyi"));
                 }
                 route::send(daemon, &caller, p, out)
             });
@@ -354,6 +354,11 @@ fn dispatch(
         "history.image" => {
             return with_params(params, &mut out, |p, out| {
                 read::image(daemon, caller.address(), p, out)
+            })
+        }
+        "history.file" => {
+            return with_params(params, &mut out, |p, out| {
+                file::history_file(daemon, &caller, p, out)
             })
         }
         "trace" => {
@@ -427,7 +432,9 @@ fn sandbox_error(error: SandboxError) -> WireError {
         | SandboxError::MissingBinary { .. }
         | SandboxError::BadGitIdentity(_)
         | SandboxError::ReservedEnv(_) => code::INVALID_PARAMS,
-        SandboxError::ForbiddenPath { .. } | SandboxError::Escalation(_) => code::REFUSED,
+        SandboxError::ForbiddenPath { .. }
+        | SandboxError::AgentState(_)
+        | SandboxError::Escalation(_) => code::REFUSED,
         SandboxError::Io { .. } | SandboxError::CheckSetup { .. } => code::INTERNAL,
     };
     WireError::new(code, error.to_string())

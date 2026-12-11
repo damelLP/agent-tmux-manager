@@ -181,6 +181,9 @@ pub struct Owed {
     /// A scheduled text, not a notice about a firing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub say: bool,
+    /// A skip is a new notice to the setter, not an answer admitted with the firing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_notice: bool,
 }
 
 /// Every schedule, the number of the last id given, and the messages owed.
@@ -200,7 +203,22 @@ impl Diary {
             Ok(bytes) => {
                 let mut diary: Value = serde_json::from_slice(&bytes)?;
                 upgrade(&mut diary);
-                Ok(serde_json::from_value(diary)?)
+                let mut diary: Self = serde_json::from_value(diary)?;
+                for owed in &mut diary.owed {
+                    // In the previous format only the daemon's `Skipped sN: ...` notice identified this case.
+                    // Other notices can also lack a reply anchor, and scheduled text can use any wording.
+                    if !owed.say
+                        && owed.reply_to.is_none()
+                        && owed
+                            .body
+                            .strip_prefix("Skipped ")
+                            .and_then(|rest| rest.split_once(": "))
+                            .is_some_and(|(id, _)| id.parse::<ScheduleId>().is_ok())
+                    {
+                        owed.skip_notice = true;
+                    }
+                }
+                Ok(diary)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Diary::default()),
             Err(error) => Err(error),
@@ -251,8 +269,8 @@ impl Diary {
         self.schedules.retain(|s| !s.done());
     }
 
-    /// Moves the diary on to `now`: an occasion that has come opens an occurrence (or owes its text without a
-    /// turn), and a try whose time has come begins. True if anything changed.
+    /// Moves the diary on to `now`: an occasion that has come opens an occurrence, and a try whose time
+    /// has come begins. True if anything changed.
     ///
     /// Occasions that passed unfired (an outage, a suspended machine) fire once, for the first of them, and the
     /// next occasion is worked out from now. While an occurrence is open, its schedule's occasions are skipped
@@ -282,15 +300,6 @@ impl Diary {
                 s.check_result = None;
                 let status = if s.check.is_some() {
                     Status::Checking
-                } else if s.say {
-                    self.owed.push(Owed {
-                        from: Address::Agent(s.seat.clone()),
-                        to: s.for_.clone(),
-                        reply_to: None,
-                        body: s.text.clone(),
-                        say: true,
-                    });
-                    Status::Done { late_ms: 0 }
                 } else {
                     Status::Due { number: 1 }
                 };
@@ -478,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn a_say_occasion_ends_ok_and_owes_its_text_across_a_restart() {
+    fn a_say_occasion_stays_due_until_the_scheduler_checks_its_recipient() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("schedules.json");
         let mut b = diary(vec![Schedule {
@@ -487,20 +496,11 @@ mod tests {
         }]);
         assert!(!b.advance(MIN - 1, &utc));
         assert!(b.advance(MIN, &utc));
-        assert_eq!(occurrence(&b, "s1").status, Status::Done { late_ms: 0 });
         b.save(&path).unwrap();
         let mut b = Diary::load(&path).unwrap();
         assert!(!b.advance(MIN, &utc));
-        assert_eq!(
-            b.owed,
-            [Owed {
-                from: Address::Agent("assistant".into()),
-                to: Address::Person("ada".into()),
-                body: "Remind Ada to take out the rubbish".into(),
-                reply_to: None,
-                say: true,
-            }]
-        );
+        assert_eq!(occurrence(&b, "s1").status, Status::Due { number: 1 });
+        assert!(b.owed.is_empty());
     }
 
     #[test]

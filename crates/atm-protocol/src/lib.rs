@@ -462,9 +462,33 @@ pub struct SendParams {
     pub blocker: bool,
     #[serde(default)]
     pub wait: bool,
+    /// Deliver with the recipient's next turn, without waking it or asking for a reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// Pictures to go with the message. From a person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SendImage>,
+}
+
+impl SendParams {
+    /// One-line refusal shared by the CLI and daemon, which also accepts direct wire requests.
+    pub fn fyi_conflict(&self) -> Option<&'static str> {
+        if !self.fyi {
+            None
+        } else if self.blocker || self.wait {
+            Some("--fyi cannot wait or interrupt; drop --fyi to use --blocker or --wait")
+        } else if self.reply_to.is_some() {
+            Some("--fyi cannot use --reply-to; give a NAME instead or drop --fyi to reply")
+        } else if self.edits.is_some() {
+            Some("--edits keeps the original delivery mode; edit without --fyi")
+        } else if self.to.as_ref().is_some_and(|to| to.starts_with('@')) {
+            Some("--fyi is only for agents; send to a person without --fyi")
+        } else if atm_core::message::slash_line(&self.body).is_some() {
+            Some("--fyi cannot send a bare slash command; drop --fyi to run the command")
+        } else {
+            None
+        }
+    }
 }
 
 /// A picture to go with a `send`: a file the daemon reads and keeps its own copy of. Named by its path, not
@@ -535,6 +559,22 @@ pub struct HistoryImageParams {
 #[serde(rename_all = "snake_case")]
 pub enum HistoryImageLine {
     Image { media_type: String, bytes: u64 },
+    Chunk(String),
+}
+
+/// Parameters of `history.file`: a stored message and the exact absolute path in its `[file]` line.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HistoryFileParams {
+    pub id: MessageId,
+    pub path: String,
+}
+
+/// `history.file` replies once with `file`, then with successive `chunk` lines until close.
+/// Decode each chunk independently as standard padded base64. A complete reply has `bytes` decoded bytes.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryFileLine {
+    File { name: String, bytes: u64 },
     Chunk(String),
 }
 
@@ -1196,7 +1236,9 @@ mod tests {
             to: "reviewer".parse().unwrap(),
             body: "hi".into(),
             reply_to: None,
+            also_answers: Vec::new(),
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: false,
             edits: None,

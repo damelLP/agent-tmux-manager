@@ -5,10 +5,10 @@ use crate::world::World;
 use atm_core::address::Address;
 use atm_core::limits::MAX_LINE;
 use atm_protocol::{
-    code, Answer, Body, HistoryImageLine, HistoryImageParams, HistoryLine, HistoryParams,
-    InterruptParams, MeResult, Request, Response, SeatShowParams, SeatUpdateParams, SeenParams,
-    SeenResult, SendParams, Sent, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams,
-    WireError,
+    code, Answer, Body, HistoryFileLine, HistoryFileParams, HistoryImageLine, HistoryImageParams,
+    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatNewParams,
+    SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StartParams,
+    StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams, UsageRow, WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -137,6 +137,18 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
                 Err(e) => out.error(e),
             }
         }),
+        "seat.new" => with(params, &mut out, |p: SeatNewParams, out| {
+            match shared.change(|w, _| w.create_seat(p)) {
+                Ok(view) => out.result(&view),
+                Err(e) => out.error(e),
+            }
+        }),
+        "start" => with(params, &mut out, |p: StartParams, out| {
+            match shared.change(|w, _| w.start_seat(p)) {
+                Ok(started) => out.result(&started),
+                Err(e) => out.error(e),
+            }
+        }),
         "seat.update" => with(params, &mut out, |p: SeatUpdateParams, out| {
             let Some(section) = p.section else {
                 return out.error(WireError::new(
@@ -149,6 +161,7 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
                 Err(e) => out.error(e),
             }
         }),
+        "usage" => out.result(&usage(now())),
         "status" => with(params, &mut out, |p: StatusParams, out| {
             status(shared, p, out)
         }),
@@ -168,6 +181,21 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             })?;
             for chunk in picture.bytes.chunks(MAX_LINE / 4) {
                 out.result(&HistoryImageLine::Chunk(STANDARD.encode(chunk)))?;
+            }
+            Ok(())
+        }),
+        "history.file" => with(params, &mut out, |p: HistoryFileParams, out| {
+            let file = shared.lock().file(me, &p);
+            let (name, bytes) = match file {
+                Ok(file) => file,
+                Err(error) => return out.error(error),
+            };
+            out.result(&HistoryFileLine::File {
+                name: name.into(),
+                bytes: bytes.len() as u64,
+            })?;
+            for chunk in bytes.chunks(MAX_LINE / 4) {
+                out.result(&HistoryFileLine::Chunk(STANDARD.encode(chunk)))?;
             }
             Ok(())
         }),
@@ -223,6 +251,51 @@ fn with<P: DeserializeOwned>(
         Ok(p) => f(p, out),
         Err(e) => out.error(WireError::new(code::INVALID_PARAMS, e.to_string())),
     }
+}
+
+/// A local fixture, never a harness call. The protocol names reset times in seconds.
+fn usage(now_ms: u64) -> [UsageRow; 7] {
+    let now = (now_ms / 1000) as i64;
+    let window = |harness: &str, login: &str, name: &str, percent, remaining, binding| UsageRow {
+        harness: harness.into(),
+        login: Some(login.into()),
+        window: Some(name.into()),
+        used_percent: Some(percent),
+        resets_at: Some(now + remaining),
+        binding,
+        error: None,
+    };
+    [
+        window("claude", "~/demo-logins/first", "5h", 96.0, 20 * 60, true),
+        window(
+            "claude",
+            "~/demo-logins/first",
+            "7d all",
+            41.0,
+            3 * 86_400,
+            false,
+        ),
+        window("claude", "~/demo-logins/second", "5h", 82.0, 90 * 60, false),
+        window(
+            "claude",
+            "~/demo-logins/second",
+            "7d all",
+            22.0,
+            5 * 86_400,
+            false,
+        ),
+        window("openai", "~/demo-logins/third", "5h", 48.0, 70 * 60, false),
+        window("openai", "~/demo-logins/third", "7d", 12.0, 86_400, false),
+        UsageRow {
+            harness: "gemini".into(),
+            login: Some("~/demo-logins/unreadable".into()),
+            window: None,
+            used_percent: None,
+            resets_at: None,
+            binding: false,
+            error: Some("This example login could not be read.".into()),
+        },
+    ]
 }
 
 fn status(shared: &Shared, p: StatusParams, out: &mut Out<'_>) -> io::Result<()> {

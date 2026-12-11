@@ -1,8 +1,9 @@
 //! Start an agent and register it once the launcher reports its identity.
 
 use super::{
-    harness_kind, internal, route, sandbox_error, sandbox_launch, seat, stop, watch, Caller, Claim,
-    Daemon,
+    harness_kind, internal,
+    isolation::{self, Job, Ready},
+    route, sandbox_error, seat, stop, watch, Caller, Claim, Daemon,
 };
 use crate::harness::{self, SoulDelivery};
 use crate::launcher::{self, Report, Spec};
@@ -13,18 +14,39 @@ use atm_core::harness::Harness;
 use atm_core::id::AgentId;
 use atm_core::id::SeatName;
 use atm_core::limits::{GRACE, REPORT_WAIT, SETTLE};
+use atm_core::paths::Paths;
 use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
-use atm_sandbox::{HarnessKind, PreparedSandbox, SandboxConfig, SeatMounts};
-use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, BufReader};
+use atm_sandbox::{HarnessKind, SandboxConfig, SeatMounts};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
+
+/// Give explicit starts a short chance to catch a failed initialization after exec.
+const EARLY_EXIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+enum Startup<'a> {
+    Explicit,
+    Background,
+    Rollover(&'a Record, &'a Path),
+}
+
+impl<'a> Startup<'a> {
+    fn replacement(self) -> Option<(&'a Record, &'a Path)> {
+        match self {
+            Self::Rollover(record, login) => Some((record, login)),
+            _ => None,
+        }
+    }
+}
 
 /// A seat being started: its name, and the skills and MCPs its `seat.toml` resolved to.
 struct Seat {
@@ -35,7 +57,13 @@ struct Seat {
 
 /// Start on behalf of the authenticated caller. Agent starts are bounded by their record.
 pub fn start(d: &Arc<Daemon>, caller: &Caller, p: StartParams) -> Result<StartResult, WireError> {
-    start_when(d, caller.authorize_start(&p.args)?, p, &|| true)
+    start_while(
+        d,
+        caller.authorize_start(&p.args)?,
+        p,
+        &|| true,
+        Startup::Explicit,
+    )
 }
 
 /// Named settings are single values, never extra flags. The harness decides which words it accepts.
@@ -64,6 +92,16 @@ pub fn start_when(
     manager: Option<&Record>,
     p: StartParams,
     still: &dyn Fn() -> bool,
+) -> Result<StartResult, WireError> {
+    start_while(d, manager, p, still, Startup::Background)
+}
+
+fn start_while(
+    d: &Arc<Daemon>,
+    manager: Option<&Record>,
+    p: StartParams,
+    still: &dyn Fn() -> bool,
+    startup: Startup<'_>,
 ) -> Result<StartResult, WireError> {
     let name: Option<SeatName> = p
         .seat
@@ -105,7 +143,7 @@ pub fn start_when(
             format!("{id} is no longer wanted"),
         ));
     }
-    launch_claimed(d, id, manager, p, seat, None)
+    launch_claimed(d, id, manager, p, seat, startup)
 }
 
 /// Fresh start after an explicit restart, not a rollover: the old run's flags and grants are not inherited.
@@ -136,7 +174,15 @@ pub(super) fn restart_claimed(
     };
     let store = SeatStore::new(d.config().paths.clone());
     let seat = with_seat_config(d, &store, name, None, &mut p, cfg)?;
-    launch_claimed(d, source.id.clone(), None, p, Some(seat), None).map(drop)
+    launch_claimed(
+        d,
+        source.id.clone(),
+        None,
+        p,
+        Some(seat),
+        Startup::Background,
+    )
+    .map(drop)
 }
 
 pub(super) fn replacement(
@@ -191,7 +237,7 @@ pub(super) fn replacement(
         None,
         p,
         Some(seat),
-        Some((source, target)),
+        Startup::Rollover(source, target),
     )
     .map(drop)
 }
@@ -202,8 +248,9 @@ fn launch_claimed(
     manager: Option<&Record>,
     mut p: StartParams,
     seat: Option<Seat>,
-    replacement: Option<(&Record, &Path)>,
+    startup: Startup<'_>,
 ) -> Result<StartResult, WireError> {
+    let replacement = startup.replacement();
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness =
         Harness::parse(p.harness.as_deref().unwrap_or("claude")).map_err(super::invalid_params)?;
@@ -213,13 +260,13 @@ fn launch_claimed(
             p.dir.display()
         )));
     }
-    if d.unboxed() && manager.is_some_and(|record| !record.unboxed) {
+    if !d.config().isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
         return Err(super::refused(
             "a boxed agent cannot start an unboxed agent",
         ));
     }
     // Before anything is written: a refused seat start leaves no trace.
-    if !d.unboxed() && seat.is_some() {
+    if d.config().isolation.confines() && seat.is_some() {
         seat::refuse_personal(&p.sandbox)?;
     }
     p.harness = Some(harness.id().into());
@@ -237,7 +284,10 @@ fn launch_claimed(
         .and_then(|text| harness::soul_delivery(harness, text));
     // A direct launch has no mount capability. Don't resolve logins, build overlays, or add the flags
     // that depend on them, regardless of which adapter supplies the command.
-    let box_config = (!d.unboxed())
+    let box_config = d
+        .config()
+        .isolation
+        .confines()
         .then(|| select_box_logins(d, manager, &mut p, seat.as_ref(), harness, replacement))
         .transpose()?;
     let paths = &d.config().paths;
@@ -304,7 +354,7 @@ fn launch_claimed(
                     }),
                     _ => None,
                 };
-                Ok(sandbox_launch::Mounts {
+                Ok(isolation::Mounts {
                     kind,
                     executable,
                     config,
@@ -319,30 +369,23 @@ fn launch_claimed(
     if let Some(name) = seat_name.filter(|_| mounts.is_none()) {
         ensure_seat_files(d, name).inspect_err(clear_on_error)?;
     }
-    let prepared = sandbox_launch::prepare(
-        d,
-        sandbox_launch::Command {
-            id: &id,
-            seat: seat_name,
-            dir: &p.dir,
-            wrapper: &p.wrapper,
-            argv,
-            manage: p.manage,
-        },
+    let job = Job::Agent(isolation::Agent {
+        id: &id,
+        seat: seat_name,
+        dir: &p.dir,
+        wrapper: &p.wrapper,
+        argv,
+        manage: p.manage,
         mounts,
         manager,
         replacement,
-    )
-    .inspect_err(clear_on_error)?;
-    launch_prepared(
-        d,
-        id,
-        manager,
-        p,
-        seat,
-        replacement.map(|(old, _)| old),
-        prepared,
-    )
+    });
+    let prepared = d
+        .config()
+        .isolation
+        .prepare(d, job)
+        .inspect_err(clear_on_error)?;
+    launch_prepared(d, id, manager, p, seat, startup, prepared)
 }
 
 struct BoxConfig {
@@ -371,13 +414,13 @@ fn select_box_logins(
         seat::check_seat_escalation(d, manager, &asked, &seat.mcps)?;
     }
     let home = &d.config().host_home;
-    let root = &d.config().paths.root;
+    let paths = &d.config().paths;
     let kind = harness_kind(harness);
     let list = match replacement {
         Some((old, _)) => old.grants.logins.clone(),
         None => {
-            inherit_login(manager, kind, &mut p.sandbox, home, root)?;
-            atm_sandbox::login_list(&p.sandbox, home, root).map_err(sandbox_error)?
+            inherit_login(manager, kind, &mut p.sandbox, home, paths)?;
+            atm_sandbox::login_list(&p.sandbox, home, paths).map_err(sandbox_error)?
         }
     };
     if let Some(manager) = manager {
@@ -385,7 +428,7 @@ fn select_box_logins(
             .sandbox
             .auth_dir
             .as_deref()
-            .map(|path| atm_sandbox::check_login_dir(path, home, root))
+            .map(|path| atm_sandbox::check_login_dir(path, home, paths))
             .transpose()
             .map_err(sandbox_error)?;
         atm_sandbox::check_login_grants(
@@ -416,7 +459,7 @@ fn select_box_logins(
     } else if !(manager.is_none() && p.auth_explicit && mount.auth_dir.is_some()) {
         let actual = match &mount.auth_dir {
             Some(path) => {
-                Some(atm_sandbox::check_login_dir(path, home, root).map_err(sandbox_error)?)
+                Some(atm_sandbox::check_login_dir(path, home, paths).map_err(sandbox_error)?)
             }
             // A missing default cannot match an existing canonical login. Let ordinary
             // runtime/box validation report it in its usual order.
@@ -492,13 +535,15 @@ fn launch_prepared(
     manager: Option<&Record>,
     p: StartParams,
     seat: Option<Seat>,
-    replacement: Option<&Record>,
-    prepared: PreparedSandbox,
+    startup: Startup<'_>,
+    prepared: Ready,
 ) -> Result<StartResult, WireError> {
+    let replacement = startup.replacement().map(|(old, _)| old);
     let paths = &d.config().paths;
     let folder = paths.agent(&id);
     let discard = || discard(d, &id, replacement);
-    let unboxed = d.unboxed();
+    // The run records what it was built for, not what the daemon would say if asked again.
+    let unboxed = !prepared.isolation.confines();
     let atm_core_home = unboxed
         .then(|| paths.root.canonicalize())
         .transpose()
@@ -581,8 +626,12 @@ fn launch_prepared(
             .collect(),
     };
 
+    let wait = match startup {
+        Startup::Explicit => EARLY_EXIT,
+        _ => SETTLE,
+    };
     let settled = || match Held::open(launcher)? {
-        Some(held) => held.exited(SETTLE).map(|exited| !exited),
+        Some(held) => held.exited(wait).map(|exited| !exited),
         None => Ok(false),
     };
     let running = if replacement.is_some() {
@@ -603,13 +652,15 @@ fn launch_prepared(
         running.map_err(internal)?;
         cleaned.map_err(internal)?;
         removed.map_err(internal)?;
-        return Err(WireError::new(
-            code::REFUSED,
-            format!(
-                "{id} exited at once; its output is in {}",
-                record.output.display()
-            ),
-        ));
+        let mut reason = format!(
+            "{id} exited at once; its output is in {}",
+            record.output.display()
+        );
+        // Background start failures can become schedule notices. Keep raw diagnostics out of those.
+        if matches!(startup, Startup::Explicit) {
+            let _ = append_output_tail(&record.output, &mut reason);
+        }
+        return Err(WireError::new(code::REFUSED, reason));
     }
 
     if unboxed {
@@ -622,6 +673,33 @@ fn launch_prepared(
         pid: agent.pid,
         unboxed,
     })
+}
+
+/// Show a bounded, inert excerpt; a missing log must not obscure why the start failed.
+fn append_output_tail(path: &Path, reason: &mut String) -> io::Result<()> {
+    const TAIL_BYTES: u64 = 4096;
+    const TAIL_LINES: usize = 6;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(TAIL_BYTES)))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<_> = text.lines().rev().take(TAIL_LINES).collect();
+    if !lines.is_empty() {
+        reason.push_str("\nLast output:");
+        for line in lines.into_iter().rev() {
+            reason.push_str("\n  ");
+            reason.extend(line.escape_debug());
+        }
+    }
+    Ok(())
 }
 
 /// Renames the last run's output to `out.<n>`, one above the highest kept there (1 if none).
@@ -734,7 +812,7 @@ fn with_seat_config(
     p: &mut StartParams,
     cfg: SeatConfig,
 ) -> Result<Seat, WireError> {
-    let (skills, mcps) = if d.unboxed() {
+    let (skills, mcps) = if !d.config().isolation.confines() {
         (Vec::new(), Vec::new())
     } else {
         let skills = store.resolve_skills(name, &cfg).map_err(seat::seat_error)?;
@@ -786,7 +864,7 @@ pub(super) fn inherit_login(
     kind: atm_sandbox::HarnessKind,
     cfg: &mut SandboxConfig,
     home: &Path,
-    root: &Path,
+    paths: &Paths,
 ) -> Result<(), WireError> {
     if let Some(parent) = manager
         .filter(|p| p.grants.harness == Some(kind))
@@ -795,7 +873,7 @@ pub(super) fn inherit_login(
         if cfg.logins.is_none() {
             cfg.logins = Some(match cfg.auth_dir.take() {
                 Some(p) => {
-                    vec![atm_sandbox::check_login_dir(&p, home, root).map_err(sandbox_error)?]
+                    vec![atm_sandbox::check_login_dir(&p, home, paths).map_err(sandbox_error)?]
                 }
                 None => parent.clone(),
             });

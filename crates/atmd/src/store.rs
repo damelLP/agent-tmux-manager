@@ -6,6 +6,7 @@ use atm_core::address::Address;
 use atm_core::id::MessageId;
 use atm_core::message::{Draft, Message};
 use atm_core::paths::Paths;
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -97,6 +98,7 @@ impl Store {
             draft,
             images,
             None,
+            Vec::new(),
         )?;
         self.changed.bump();
         Ok(message)
@@ -123,12 +125,13 @@ impl Store {
             body,
             reply_to: old.reply_to,
             blocker: old.blocker,
+            fyi: old.fyi,
             notice: false,
             final_text: false,
             firing: None,
             sent_at,
         };
-        let message = self.append_locked(&mut state, draft, &[], Some(id))?;
+        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new())?;
         if let Some(old) = state.messages.get_mut(index) {
             old.withdrawn = true;
         }
@@ -170,8 +173,17 @@ impl Store {
     }
 
     /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
-    /// under the store's one lock.
+    /// under the store's one lock. An explicit reply does not replace final text to a person.
     pub fn append_unless_answered(&self, draft: Draft) -> io::Result<Option<Message>> {
+        self.append_answer(draft, Vec::new())
+    }
+
+    /// A stop notice records every unanswered ID in the same durable append.
+    pub(crate) fn append_answer(
+        &self,
+        draft: Draft,
+        also_answers: Vec<MessageId>,
+    ) -> io::Result<Option<Message>> {
         let id = draft.reply_to.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -179,10 +191,22 @@ impl Store {
             )
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if answered_by(&state.messages, id, &draft.from) {
+        let include_explicit = !(draft.final_text && matches!(draft.to, Address::Person(_)));
+        let answered = if also_answers.is_empty() {
+            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+                asked == id
+            })
+        } else {
+            // For a grouped notice, scan history once, not once per pending ID.
+            let ids: HashSet<_> = std::iter::once(id).chain(&also_answers).collect();
+            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+                ids.contains(asked)
+            })
+        };
+        if answered {
             return Ok(None);
         }
-        let message = self.append_locked(&mut state, draft, &[], None)?;
+        let message = self.append_locked(&mut state, draft, &[], None, also_answers)?;
         drop(state);
         self.changed.bump();
         Ok(Some(message))
@@ -194,6 +218,7 @@ impl Store {
         draft: Draft,
         images: &[Imported],
         edits: Option<MessageId>,
+        also_answers: Vec<MessageId>,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -210,9 +235,11 @@ impl Store {
             body: draft.body,
             images: images.iter().map(|image| image.info.clone()).collect(),
             reply_to: draft.reply_to,
+            also_answers,
             edits,
             withdrawn: false,
             blocker: draft.blocker,
+            fyi: draft.fyi,
             notice: draft.notice,
             final_text: draft.final_text,
             firing: draft.firing,
@@ -267,7 +294,19 @@ impl Store {
             .is_some_and(|m| m.firing.is_some())
     }
 
-    /// A message from `who` has `reply_to == id`.
+    /// Whether this still-pending message can start a turn, without copying its body.
+    pub(crate) fn can_wake(&self, id: &MessageId) -> bool {
+        let Some(index) = index(*id) else {
+            return false;
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .messages
+            .get(index)
+            .is_some_and(|m| !m.fyi && !m.withdrawn)
+    }
+
+    /// A message from `who` answers or follows up `id`.
     pub fn answered_by(&self, id: &MessageId, who: &Address) -> bool {
         answered_by(
             &self
@@ -275,8 +314,9 @@ impl Store {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .messages,
-            id,
             who,
+            true,
+            |asked| asked == id,
         )
     }
 
@@ -361,10 +401,18 @@ fn index(id: MessageId) -> Option<usize> {
     usize::try_from(id.number() - 1).ok()
 }
 
-fn answered_by(messages: &[Message], id: &MessageId, who: &Address) -> bool {
-    messages
-        .iter()
-        .any(|m| !m.withdrawn && &m.from == who && m.reply_to.as_ref() == Some(id))
+fn answered_by(
+    messages: &[Message],
+    who: &Address,
+    include_explicit: bool,
+    matches: impl Fn(&MessageId) -> bool,
+) -> bool {
+    messages.iter().any(|m| {
+        !m.withdrawn
+            && &m.from == who
+            && (include_explicit || m.notice || m.final_text)
+            && m.answer_ids().any(&matches)
+    })
 }
 
 fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64)> {
@@ -430,6 +478,7 @@ mod tests {
             body: "first line\nsecond line".into(),
             reply_to: None,
             blocker: true,
+            fyi: false,
             notice: false,
             final_text: false,
             sent_at: None,
@@ -517,6 +566,33 @@ mod tests {
         drop(store);
         let reopened = Store::open(tmp.path()).unwrap();
         assert_eq!(reopened.after(1), [replies[0].clone(), unrelated]);
+    }
+
+    #[test]
+    fn final_text_after_an_explicit_reply_is_still_appended_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let original = store.append(draft()).unwrap();
+        let reply = Draft {
+            from: original.to,
+            to: original.from,
+            reply_to: Some(original.id),
+            blocker: false,
+            body: "progress".into(),
+            ..draft()
+        };
+        store.append(reply.clone()).unwrap();
+        let final_reply = Draft {
+            final_text: true,
+            body: "done".into(),
+            ..reply
+        };
+        assert!(store
+            .append_unless_answered(final_reply.clone())
+            .unwrap()
+            .is_some());
+        assert!(store.append_unless_answered(final_reply).unwrap().is_none());
+        assert_eq!(store.last_number(), 3);
     }
 
     #[test]

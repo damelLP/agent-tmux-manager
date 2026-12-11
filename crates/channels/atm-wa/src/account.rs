@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Cursor, Read, Write},
     os::{fd::OwnedFd, unix::fs::MetadataExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -8,19 +8,21 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use image::{
+    DynamicImage, ExtendedColorType, ImageDecoder,
+    codecs::jpeg::{JpegDecoder, JpegEncoder},
+    metadata::Orientation,
+};
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags},
     io::Errno,
 };
 use tokio::time::{MissedTickBehavior, interval, timeout};
-use whatsapp_rust::{PushNameOutcome, TextStatusExpiry, client::Client};
-use zune_jpeg::{
-    JpegDecoder,
-    zune_core::{bytestream::ZCursor, options::DecoderOptions},
-};
+use whatsapp_rust::{ErrorChainExt, PushNameOutcome, TextStatusExpiry, client::Client};
 
 const MAX_CHARS: usize = 500;
 const MAX_PICTURE: usize = 5_000_000;
+const MAX_PICTURE_SIDE: u32 = 4096;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -95,10 +97,20 @@ async fn apply(client: &Client, action: Action) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("WhatsApp could not set About text"))?;
         }
         Action::Picture(jpeg) => {
-            profile
-                .set_profile_picture(jpeg)
-                .await
-                .map_err(|_| anyhow::anyhow!("WhatsApp could not set the profile picture"))?;
+            if let Err(error) = profile.set_profile_picture(jpeg).await {
+                if let Some(rejection) = error.server_rejection() {
+                    let code = rejection.code;
+                    if rejection.text.is_empty() {
+                        bail!("WhatsApp refused the profile picture (code {code})");
+                    }
+                    // Write only the server's reason, escaped onto one result.txt line.
+                    bail!(
+                        "WhatsApp refused the profile picture (code {code}): {:?}",
+                        rejection.text
+                    );
+                }
+                return Err(error).context("WhatsApp could not set the profile picture");
+            }
         }
     }
     Ok(())
@@ -260,8 +272,7 @@ fn decode(file: File, kind: Kind) -> Result<Action> {
             let contents = read_prefix(file, MAX_PICTURE)?;
             ensure!(!contents.starts_with(PNG_SIGNATURE), "use JPEG");
             ensure!(contents.len() <= MAX_PICTURE, "picture exceeds 5 MB");
-            validate_jpeg(&contents)?;
-            Ok(Action::Picture(contents))
+            Ok(Action::Picture(normalize_jpeg(&contents)?))
         }
         Kind::Name | Kind::About => {
             let limit = MAX_CHARS * 4 + 2; // UTF-8 plus an optional CRLF
@@ -283,21 +294,119 @@ fn decode(file: File, kind: Kind) -> Result<Action> {
     }
 }
 
-fn validate_jpeg(bytes: &[u8]) -> Result<()> {
-    let options = DecoderOptions::default()
-        .set_max_width(4096)
-        .set_max_height(4096)
-        .set_strict_mode(true);
-    JpegDecoder::new_with_options(ZCursor::new(bytes), options)
-        .decode()
-        .map_err(|_| anyhow::anyhow!("invalid JPEG or image exceeds 4096 × 4096 pixels"))?;
-    Ok(())
+fn normalize_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder =
+        JpegDecoder::new(Cursor::new(bytes)).context("picture is not a readable JPEG")?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        width <= MAX_PICTURE_SIDE && height <= MAX_PICTURE_SIDE,
+        "picture exceeds {MAX_PICTURE_SIDE} × {MAX_PICTURE_SIDE} pixels"
+    );
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image =
+        DynamicImage::from_decoder(decoder).context("picture is not a readable JPEG")?;
+    image.apply_orientation(orientation);
+    let pixels = image.into_rgb8();
+    // Rebuild a baseline JFIF from sRGB pixels, without copying metadata.
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 85)
+        .encode(
+            &pixels,
+            pixels.width(),
+            pixels.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .context("could not encode profile picture as JPEG")?;
+    Ok(jpeg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageEncoder, Rgb, RgbImage};
     use std::{cell::RefCell, fs, os::unix::fs::symlink};
+    use whatsapp_rust::test_support::CallFixture;
+
+    const PROFILE_JPEG: &[u8] = include_bytes!("../tests/fixtures/profile.jpg");
+
+    fn ffmpeg_style_jpeg() -> Vec<u8> {
+        // The synthetic fixture starts with a 1x1-density JFIF header. Insert a
+        // Lavc comment segment, as ffmpeg does, before the remaining markers.
+        assert_eq!(
+            &PROFILE_JPEG[2..20],
+            b"\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0"
+        );
+        [
+            &PROFILE_JPEG[..20],
+            b"\xff\xfe\x00\x07Lavc\0",
+            &PROFILE_JPEG[20..],
+        ]
+        .concat()
+    }
+
+    fn jpeg_headers(mut jpeg: &[u8]) -> Vec<u8> {
+        jpeg = jpeg.strip_prefix(b"\xff\xd8").unwrap();
+        let mut markers = Vec::new();
+        loop {
+            assert_eq!(jpeg[0], 0xff);
+            let marker = jpeg[1];
+            markers.push(marker);
+            if marker == 0xda {
+                return markers; // Start of scan, after all headers.
+            }
+            let length = usize::from(u16::from_be_bytes([jpeg[2], jpeg[3]]));
+            assert!(length >= 2);
+            jpeg = &jpeg[2 + length..];
+        }
+    }
+
+    #[test]
+    fn normalizes_exif_orientation_before_stripping_app1() {
+        let pixels = RgbImage::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        for (orientation, size, red_at, blue_at) in [
+            (6, (8, 16), (4, 3), (4, 12)), // Rotate 90° clockwise.
+            (2, (16, 8), (12, 4), (3, 4)), // Mirror horizontally.
+        ] {
+            // Little-endian TIFF with one IFD entry: Orientation (0x0112), SHORT.
+            let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+            let mut input = Vec::new();
+            let mut encoder = JpegEncoder::new(&mut input);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder
+                .encode(
+                    &pixels,
+                    pixels.width(),
+                    pixels.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            assert!(jpeg_headers(&input).contains(&0xe1));
+
+            let normalized = normalize_jpeg(&input).unwrap();
+            assert!(!jpeg_headers(&normalized).contains(&0xe1));
+            let output = image::load_from_memory_with_format(&normalized, image::ImageFormat::Jpeg)
+                .unwrap()
+                .into_rgb8();
+            assert_eq!(output.dimensions(), size, "orientation {orientation}");
+            let red = output.get_pixel(red_at.0, red_at.1);
+            let blue = output.get_pixel(blue_at.0, blue_at.1);
+            assert!(
+                red[0] > 200 && red[2] < 50,
+                "orientation {orientation}: {red:?}"
+            );
+            assert!(
+                blue[2] > 200 && blue[0] < 50,
+                "orientation {orientation}: {blue:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn applies_only_named_profile_requests_and_archives_png_with_an_error() {
@@ -306,8 +415,9 @@ mod tests {
         fs::write(path.join("name.txt"), "  A name\n").unwrap();
         fs::write(path.join("about.txt"), "An about line\n").unwrap();
         fs::write(path.join("other.txt"), "ignored").unwrap();
-        let jpeg = include_bytes!("../tests/fixtures/profile.jpg");
-        fs::write(path.join("picture.jpg"), jpeg).unwrap();
+        let jpeg = ffmpeg_style_jpeg();
+        assert!(jpeg_headers(&jpeg).contains(&0xfe));
+        fs::write(path.join("picture.jpg"), &jpeg).unwrap();
         fs::write(path.join("picture.png"), PNG_SIGNATURE).unwrap();
         let applied = RefCell::new(Vec::new());
         process(path, async |action| {
@@ -317,14 +427,28 @@ mod tests {
         .await
         .unwrap();
         let applied = applied.into_inner();
-        assert_eq!(
-            applied,
-            [
-                Action::Name("A name".into()),
-                Action::About("An about line".into()),
-                Action::Picture(jpeg.to_vec())
-            ]
+        let [
+            Action::Name(name),
+            Action::About(about),
+            Action::Picture(normalized),
+        ] = applied.as_slice()
+        else {
+            panic!("unexpected profile actions");
+        };
+        assert_eq!(name, "A name");
+        assert_eq!(about, "An about line");
+        let headers = jpeg_headers(normalized);
+        assert!(headers.contains(&0xc0)); // Baseline SOF.
+        assert!(
+            headers
+                .iter()
+                .all(|tag| matches!(tag, 0xe0 | 0xc0 | 0xdb | 0xc4 | 0xda))
         );
+        assert!(normalized.ends_with(b"\xff\xd9"));
+        let decoded =
+            image::load_from_memory_with_format(normalized, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 5));
+        assert_eq!(decoded.color(), image::ColorType::Rgb8);
         let archives: Vec<_> = fs::read_dir(path.join("done"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -394,7 +518,26 @@ mod tests {
         }
         let results = fs::read_to_string(path.join("result.txt")).unwrap();
         assert!(results.contains("picture.jpg: error: use JPEG\n"));
-        assert!(results.contains("picture.jpg: error: invalid JPEG"));
+        assert!(results.contains("picture.jpg: error: picture is not a readable JPEG\n"));
+    }
+
+    #[tokio::test]
+    async fn records_the_server_code_and_reason_for_a_picture_refusal() {
+        // Real SDK profile IQ, synthetic server (answers unsupported IQs with 503).
+        let fixture = CallFixture::new().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("picture.jpg"), PROFILE_JPEG).unwrap();
+        process(dir.path(), async |action| {
+            timeout(Duration::from_secs(5), apply(fixture.client(), action)).await?
+        })
+        .await
+        .unwrap();
+        let results = fs::read_to_string(dir.path().join("result.txt")).unwrap();
+        assert_eq!(results.lines().count(), 1);
+        assert!(results.ends_with(
+            " picture.jpg: error: WhatsApp refused the profile picture (code 503): \"unsupported fixture IQ\"\n"
+        ));
+        fixture.shutdown().await.unwrap();
     }
 
     #[tokio::test]

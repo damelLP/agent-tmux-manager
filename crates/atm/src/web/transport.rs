@@ -1,7 +1,6 @@
 //! Admit ordinary requests and event streams separately.
 
-use super::{json_response, STOP};
-use serde_json::json;
+use super::{respond_fault, Fault, STOP};
 use std::{
     net::TcpListener,
     sync::{
@@ -30,8 +29,7 @@ pub(super) fn serve(
         match server.recv_timeout(POLL) {
             Ok(Some(request)) => {
                 let Some(slot) = requests.take() else {
-                    let _ =
-                        request.respond(json_response(503, json!({"error": "atm web is busy"})));
+                    respond_fault(request, Fault(503, "atm web is busy".into()));
                     continue;
                 };
                 let handle = Arc::clone(&handle);

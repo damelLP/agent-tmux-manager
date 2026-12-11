@@ -2,6 +2,7 @@
 //! `bwrap` command line plus the canonical grants. Shares policy types with `atm-core`.
 
 use atm_core::id::{AgentId, SeatName};
+use atm_core::paths::Paths;
 pub use atm_core::sandbox::{EffectiveGrants, HarnessKind, SandboxConfig};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -21,7 +22,7 @@ pub use paths::{check_grant_dir, check_login_dir};
 pub fn login_list(
     cfg: &SandboxConfig,
     home: &Path,
-    state: &Path,
+    paths: &Paths,
 ) -> Result<Option<Vec<PathBuf>>, SandboxError> {
     let Some(list) = &cfg.logins else {
         return Ok(None);
@@ -33,7 +34,7 @@ pub fn login_list(
     }
     let mut dirs = Vec::new();
     for raw in list {
-        let dir = check_login_dir(raw, home, state)?;
+        let dir = check_login_dir(raw, home, paths)?;
         if dirs
             .iter()
             .any(|p: &PathBuf| p.starts_with(&dir) || dir.starts_with(p))
@@ -70,8 +71,8 @@ pub struct SandboxSpec {
     pub bwrap_program: PathBuf,
     /// Canonical host `$HOME`.
     pub host_home: PathBuf,
-    /// `<state>`: never mounted; `<state>/run` is mounted read-only at `<state>/run`.
-    pub state_root: PathBuf,
+    /// The daemon's settings and state locations. State is masked before mounting allowed folders within it.
+    pub paths: Paths,
     /// `<state>/run` (must exist).
     pub state_run: PathBuf,
     /// `<state>/agents/<id>/scratch`.
@@ -104,7 +105,7 @@ pub struct CheckSpec {
     pub bwrap_program: PathBuf,
     /// Canonical host `$HOME`.
     pub host_home: PathBuf,
-    pub state_root: PathBuf,
+    pub paths: Paths,
     pub seat: SeatName,
     pub dir: PathBuf,
     pub config: SandboxConfig,
@@ -162,6 +163,8 @@ impl Resolved<'_> {
 pub enum SandboxError {
     #[error("invalid sandbox logins: {0}")]
     BadLogins(&'static str),
+    #[error("cannot box an agent: atm state {0}")]
+    AgentState(&'static str),
     #[error("missing folder {path}: {why}")]
     MissingDir { path: PathBuf, why: String },
     #[error("missing binary {path}: {why}")]
@@ -224,7 +227,9 @@ impl From<SandboxError> for CheckSetupError {
             SandboxError::MissingBinary { .. } => {
                 "a required executable is missing or inaccessible"
             }
-            SandboxError::ForbiddenPath { .. } => "a path is not allowed in the check box",
+            SandboxError::ForbiddenPath { .. } | SandboxError::AgentState(_) => {
+                "a path is not allowed in the check box"
+            }
             SandboxError::BadGitIdentity(_) => "the seat's Git identity is invalid",
             SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
             SandboxError::Escalation(_) => "the check box would exceed the seat's grants",

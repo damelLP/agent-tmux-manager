@@ -1,10 +1,12 @@
 import { pictureViewer } from './viewer.js';
 import { tracePanel } from './trace.js';
+import { usagePanel } from './usage.js';
+import { keepMath, typesetMath } from './math.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
 const app = $('#app'), stage = $('#stage'), box = $('#box'), msgs = $('#msgs'), rows = $('#agent-rows');
 const onePane = matchMedia('(width < 700px)'), threePanes = matchMedia('(width >= 1100px)'), touch = matchMedia('(pointer: coarse)');
-const gallery = $('#gallery');
+const gallery = $('#gallery'), artifacts = $('#artifacts');
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clock = ms => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
@@ -19,20 +21,21 @@ $('[data-do="send"]').innerHTML = icon('send', 3);
 $('.details .back').innerHTML = icon('back');
 
 const S = { me: '', agents: [], groups: [], known: new Map(), agent: null, screen: 'agents', focus: onePane.matches ? 'agents' : 'talk', picked: null,
-  details: true, room: false, detailView: 'trace',
+  details: true, room: false, detailView: 'trace', artifact: null, newMark: null,
   conversations: new Map(), menu: false, sheet: null, viewer: null, link: 'on', connected: false, wasConnected: false, lastLive: null, paired: false };
 const PAGE = 50;
 const FIRST_STATUS_GRACE = 2000;
 const convo = (id = S.agent) => {
   if (!id) return null;
   if (!S.conversations.has(id)) S.conversations.set(id, { messages: new Map(), page: PAGE, count: 0, text: '', pictures: [], reply: null,
-    shown: new Map(), displayed: new Set(), endSince: null, seen: null, sending: false });
+    endSince: null, seen: null, sending: false });
   return S.conversations.get(id);
 };
+const compareIds = (a, b) => a.length - b.length || a.localeCompare(b);
 const messages = () => {
   const items = [...(convo()?.messages.values() ?? [])];
   const replaced = new Set(items.map(m => m.edits));
-  return items.filter(m => !m.withdrawn && !replaced.has(m.id)).sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
+  return items.filter(m => !m.withdrawn && !replaced.has(m.id)).sort((a, b) => compareIds(a.id, b.id));
 };
 const agent = (id = S.agent) => S.known.get(id);
 const inConversation = () => !!S.agent && (!onePane.matches || S.screen !== 'agents');
@@ -112,7 +115,7 @@ function startStatus() {
   unfollowStatus = follow('/api/status', (type, snapshot) => {
     if (type === 'connection') { if (!snapshot.connected) connected(false); return; }
     if (type !== 'status') return;
-    const previous = agent()?.untaken.join();
+    const previous = agent()?.untaken.join(), unreadBefore = agent()?.unseen || 0;
     S.me = snapshot.me; S.agents = snapshot.agents; S.groups = snapshot.groups;
     S.pictureLimits = { count: snapshot.picture_count_limit, each: snapshot.picture_limit, total: snapshot.picture_total_limit };
     for (const a of S.agents) S.known.set(a.id, a);
@@ -124,14 +127,20 @@ function startStatus() {
       }
       S.agent = S.agents[0].id;
       setBox(); drawFocus(); updatePictures();
+      startNewMark();
+    }
+    const unread = agent()?.unseen || 0;
+    if (unread > unreadBefore && !watchingEnd()) startNewMark();
+    if (!unread && S.newMark?.live) {
+      if (S.newMark.snapshot) S.newMark.live = false; else S.newMark = null;
     }
     drawAgents(); drawTalkHead(); drawStatus();
-    if (previous !== agent()?.untaken.join()) queueMessages();
-    watchConversation(); watchTrace();
+    if (previous !== agent()?.untaken.join() || unreadBefore !== unread) queueMessages();
+    watchConversation(); watchDetails();
   }, () => connected(false));
 }
 function watchConversation(force = false) {
-  // Pictures use the same loaded history, even while Talk is off screen.
+  // Pictures and Artifacts use the same loaded history, even while Talk is off screen.
   const id = inConversation() && S.paired ? S.agent : null;
   if (watchId === id && !force) return;
   watchId = id;
@@ -156,6 +165,7 @@ function connected(now) {
   if (now) S.wasConnected = true;
   if (S.link === 'back') connected.timer = setTimeout(() => { S.link = 'on'; drawStatus(); }, 2500);
   drawStatus();
+  checkEnd();
 }
 
 // Only leaving the agents list pushes an agent step; moving among agents replaces it. Pictures
@@ -178,7 +188,7 @@ function go(id, screen = 'talk') {
   route();
 }
 function route() {
-  const st = entry();
+  const st = entry(), wasOpen = inConversation();
   const open = st.d > 0 && S.known.has(st.id), before = S.screen;
   const screen = open ? st.screen : 'agents', change = screen !== before;
   const different = open && S.agent !== st.id;
@@ -190,8 +200,9 @@ function route() {
   }
   if (!open && st.d === 0 && location.hash !== '#/') history.replaceState(where(0), '', '#/');
   if (different || change) resetSight();
-  if (different) { S.agent = st.id; S.picked = null; }
+  if (different) { S.agent = st.id; S.picked = null; S.artifact = null; S.newMark = null; }
   S.screen = screen;
+  if (different || !wasOpen) startNewMark();
   if (change && (onePane.matches || screen === 'details' || before === 'details')) {
     S.focus = screen === 'agents' && !onePane.matches ? 'talk' : screen;
     if (screen === 'details' && threePanes.matches) S.details = true;
@@ -202,7 +213,7 @@ function route() {
   drawFocus(); drawAgents(); drawTalkHead(); drawStatus(); drawSheet();
   if (different) setBox(); else grow();
   drawMessages(place); updatePictures();
-  watchConversation();
+  checkEnd(); watchConversation();
 }
 addEventListener('popstate', route);
 function pickAgent(id) {
@@ -216,7 +227,7 @@ function drawFocus() {
   app.classList.toggle('has-details', !!S.agent && S.details);
   app.classList.toggle('more-room', S.room);
   for (const pane of paneOrder) $(`.${pane}`).classList.toggle('focused', S.focus === pane);
-  watchTrace();
+  watchDetails();
 }
 function setDetails(show, focus = show ? 'details' : 'talk') {
   const place = scrollPlace() ?? lastScroll;
@@ -270,6 +281,14 @@ function attachments(m) {
   return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
     url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
 }
+function namedFiles(m) {
+  return (m.files || []).map((file, number) => {
+    const stamp = m.sent_at || m.at;
+    const meta = `${m.from} · ${day(stamp)} · ${clock(stamp)}`;
+    return { ...file, key: `${m.id}/file/${number}`, meta, label: `${file.name} · ${meta}`,
+      url: `/api/files/${encodeURIComponent(m.id)}?path=${encodeURIComponent(file.path)}` };
+  });
+}
 function thumbnail(p) {
   return `<button type="button" class="pic" data-pic="${esc(p.key)}" title="${esc(p.label)}" aria-label="${esc(p.label)}"><img src="${esc(p.url)}" alt="" loading="lazy" draggable="false"></button>`;
 }
@@ -294,8 +313,22 @@ function restoreScroll(place) {
   msgs.scrollTop += rect.top - msgs.getBoundingClientRect().top - offset;
 }
 function rememberScroll() { lastScroll = scrollPlace() ?? lastScroll; }
+function startNewMark() {
+  if (!inConversation() || !agent()?.unseen || S.newMark?.live) return;
+  S.newMark = { live: true, snapshot: null };
+  queueMessages();
+}
+function firstNew(all) {
+  const mark = S.newMark;
+  if (!mark) return;
+  let left = mark.live ? agent()?.unseen || 0 : mark.snapshot.count;
+  const newest = mark.live ? null : mark.snapshot.newest;
+  if (!left) return;
+  return all.findLast(m => (!newest || compareIds(m.id, newest) <= 0) &&
+    m.from === S.agent && m.to === S.me && !m.firing && --left === 0)?.id;
+}
 function drawMessages(place = scrollPlace()) {
-  const c = convo(), all = messages();
+  const c = convo(), all = messages(), first = firstNew(all);
   let lastDay;
   // Keep thumbnails already fetched by this viewport. The template is inert until it is inserted,
   // so replacing the surrounding rows does not download every private picture again.
@@ -309,7 +342,7 @@ function drawMessages(place = scrollPlace()) {
     const unseen = mine && agent()?.untaken.includes(m.id);
     const pictures = attachments(m).map(thumbnail).join('');
     // m.html comes only from the server's Markdown renderer. Escape every other daemon-supplied value.
-    return `${dayline}<div class="msg ${mine ? 'mine' : ''} ${picked ? 'picked' : ''}" data-msg="${esc(m.id)}">
+    return `${dayline}${m.id === first ? '<div class="day new">new</div>' : ''}<div class="msg ${mine ? 'mine' : ''} ${picked ? 'picked' : ''}" data-msg="${esc(m.id)}">
       ${m.reply_to ? `<div class="quote">↳ ${quote ? `${esc(quote.from)}: ${esc(quote.preview)}` : `reply to ${esc(m.reply_to)}`}</div>` : ''}
       <div class="head"><span class="who">${esc(m.from)}</span><span class="when">${esc(clock(stamp))}</span>${unseen ? '<span class="unseen">not yet seen</span>' : ''}<span class="mid">${esc(m.id)}</span></div>
       <div class="body">${m.html}${pictures ? `<div class="pics">${pictures}</div>` : ''}</div>
@@ -319,13 +352,28 @@ function drawMessages(place = scrollPlace()) {
     const image = existing.get(el.dataset.pic);
     if (image) el.replaceChildren(image);
   }
+  for (const el of layout.content.querySelectorAll('[data-file-number]')) {
+    const m = c.messages.get(el.closest('.msg').dataset.msg), n = el.dataset.fileNumber;
+    const file = m?.files?.[n];
+    if (!file) { el.remove(); continue; }
+    el.dataset.namedFile = `${m.id}/file/${n}`;
+    el.title = file.path; el.textContent = file.name;
+  }
+  const restoreMathScroll = keepMath(msgs, layout.content);
   msgs.replaceChildren(layout.content);
+  restoreMathScroll?.();
+  typesetMath(msgs, render => {
+    const place = scrollPlace();
+    render();
+    restoreScroll(place);
+    rememberScroll();
+  });
   restoreScroll(place);
   rememberScroll();
 }
 function queueMessages() {
   if (queueMessages.pending) return;
-  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updatePictures(); });
+  queueMessages.pending = requestAnimationFrame(() => { queueMessages.pending = 0; drawMessages(); updatePictures(); watchDetails(); });
 }
 function reveal(picked = byMsg(S.picked)) {
   if (!picked) return;
@@ -336,6 +384,7 @@ function reveal(picked = byMsg(S.picked)) {
 msgs.addEventListener('scroll', () => {
   const before = lastScroll?.top;
   rememberScroll();
+  checkEnd();
   const c = convo();
   if (c && inTalk() && S.connected && before > msgs.scrollTop && msgs.scrollTop < 24 && c.count >= c.page) {
     c.page += PAGE;
@@ -411,6 +460,7 @@ async function send() {
     for (const file of pictures) encoded.push(await readPicture(file));
     if (!S.connected) throw Error('Not connected: kept as a draft, nothing was sent');
     await request('/api/send', { ...(reply ? { reply_to: reply } : { to: id }), body: text.trim(), pictures: encoded });
+    if (S.agent === id && S.newMark) { S.newMark = null; queueMessages(); }
     if (c.text === text && c.pictures === pictures && c.reply === reply) {
       c.text = ''; c.pictures = []; c.reply = null;
       if (S.agent === id) { S.picked = null; setBox(); drawMessages({ end: true }); }
@@ -419,7 +469,36 @@ async function send() {
   finally { c.sending = false; drawStatus(); }
 }
 
-function allPictures() { return messages().flatMap(attachments); }
+function allPictures() {
+  return messages().flatMap(m => [...attachments(m), ...namedFiles(m).filter(file => file.kind === 'picture')]);
+}
+function allArtifacts() {
+  return messages().reverse().flatMap(namedFiles).filter(file => file.kind !== 'picture');
+}
+const artifactLink = (file, label, extra = '') => `<a href="${esc(file.url)}" ${extra}>${label}</a>`;
+const artifactName = file => `<b title="${esc(file.path)}">${esc(file.name)}</b><span>${esc(file.meta)}</span>`;
+let artifactLayout;
+function drawArtifacts(items, shown) {
+  const picked = items.find(file => file.key === S.artifact);
+  const preview = picked?.kind === 'preview' ? picked : null;
+  const key = JSON.stringify([S.agent, shown ? picked?.key : null,
+    shown ? (preview ? [preview.key] : items.map(file => file.key)) : null]);
+  if (key === artifactLayout) return;
+  artifactLayout = key;
+  artifacts.classList.toggle('preview', shown && !!preview);
+  if (!shown) { artifacts.replaceChildren(); return; }
+  if (preview) {
+    artifacts.innerHTML = `<div class="arthead"><button type="button" data-do="artifactlist">‹ All</button><div>${artifactName(preview)}</div>${artifactLink(preview, 'Open in a tab', 'target="_blank" rel="noopener noreferrer"')}</div>
+      <iframe sandbox="" title="${esc(preview.name)}" src="${esc(preview.url)}"></iframe>`;
+    return;
+  }
+  const top = artifacts.scrollTop;
+  artifacts.innerHTML = items.map(file => file.kind === 'download'
+    ? `<div class="art download${file === picked ? ' on' : ''}"><div>${artifactName(file)}</div>${artifactLink(file, 'Download', 'download')}</div>`
+    : `<button type="button" class="art" data-named-file="${esc(file.key)}">${artifactName(file)}</button>`).join('');
+  artifacts.scrollTop = top;
+  $('.art.on', artifacts)?.scrollIntoView({ block: 'nearest' });
+}
 let galleryKeys, galleryAgent;
 function updatePictures() {
   const pics = allPictures(), keys = pics.map(p => p.key).join(' ');
@@ -440,17 +519,28 @@ function updatePictures() {
   viewer.show(pics[i], i, pics.length);
 }
 const trace = tracePanel($('#trace'), $('#trace-mark'), { follow, readEvents, get, esc, clock });
-function watchTrace() {
+const usageMeter = $('#usage-meter');
+const usage = usagePanel(usageMeter, {
+  load: async signal => (await get('/api/usage', signal)).json(),
+  changed: () => { if (S.sheet?.kind === 'usage') drawSheet(); },
+  closeIcon: icon('x'), esc,
+});
+function watchDetails() {
+  const items = allArtifacts(), visible = threePanes.matches ? S.details : S.screen === 'details';
+  $('#artifacts-tab').hidden = !items.length;
+  $('#artifact-count').textContent = items.length || '';
+  if (!items.length && S.detailView === 'artifacts') S.detailView = 'trace';
   const active = S.detailView === 'trace';
   $('#trace').hidden = !active;
   $('#trace-mark').hidden = !active;
-  gallery.hidden = active;
+  gallery.hidden = S.detailView !== 'pictures';
+  artifacts.hidden = S.detailView !== 'artifacts';
+  drawArtifacts(items, S.paired && !artifacts.hidden && visible);
   for (const button of $('.tabs').querySelectorAll('[data-detail-view]')) {
     const selected = button.dataset.detailView === S.detailView;
     button.classList.toggle('on', selected);
     button.setAttribute('aria-pressed', selected);
   }
-  const visible = threePanes.matches ? S.details : S.screen === 'details';
   trace.watch(S.paired && active && visible ? S.agent : null, liveAgent());
 }
 function openPicture(key) {
@@ -467,7 +557,17 @@ function turnPicture(by) {
 }
 const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: turnPicture });
 
+const usageButtons = () => [...$('.usage-sheet').querySelectorAll('button')];
 function drawSheet() {
+  const previous = $('.usage-sheet');
+  if (S.sheet?.kind === 'usage') {
+    const top = previous?.scrollTop;
+    const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.do : 'close';
+    $('#sheet').innerHTML = usage.markup();
+    if (top != null) $('.usage-sheet').scrollTop = top;
+    usageButtons().find(el => el.dataset.do === focus)?.focus({ preventScroll: true });
+    return;
+  }
   const stop = S.sheet?.kind === 'stop' ? S.sheet.id : null;
   $('#sheet').innerHTML = stop ? `<div class="veil" data-do="close"><section class="sheet" role="dialog" aria-modal="true"><h2>Stop ${esc(stop)}?</h2>
     <p>The agent stops now. Its conversation stays.</p><div class="btns"><button type="button" data-do="close">Cancel</button><button type="button" class="danger" data-do="stopped">Stop</button></div></section></div>`
@@ -475,9 +575,10 @@ function drawSheet() {
       <dt>h l</dt><dd>move between agents, conversation and details</dd><dt>j k</dt><dd>next and previous agent or message</dd>
       <dt>i Enter</dt><dd>write; Enter sends from the desktop box</dd><dt>Esc</dt><dd>leave the box, let go of a message, close this</dd>
       <dt>r y</dt><dd>reply to or copy the picked message</dd>
-      <dt>1 3</dt><dd>open Trace or Pictures</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
+      <dt>1 3 4</dt><dd>open Trace, Pictures or Artifacts</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
       <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
+  if (previous) usageMeter.focus({ preventScroll: true });
 }
 function pick(id) { S.focus = 'talk'; S.picked = id; S.menu = false; drawFocus(); drawTalkHead(); drawMessages(); reveal(); }
 function step(by) {
@@ -507,6 +608,7 @@ const actions = {
     if (threePanes.matches) setDetails(true); else go(S.agent, 'details');
   },
   detailview(button) { showDetailView(button.dataset.detailView); },
+  artifactlist() { S.artifact = null; watchDetails(); },
   details() {
     if (!threePanes.matches) return actions.showdetails();
     if (S.agent) setDetails(!S.details, S.focus === 'details' ? 'talk' : S.focus);
@@ -518,14 +620,16 @@ const actions = {
     button.textContent = S.room ? '⇥' : '⇤'; button.title = label;
     button.setAttribute('aria-label', label); button.setAttribute('aria-pressed', S.room);
   },
-  help() { resetSight(); S.sheet = { kind: 'help' }; drawSheet(); },
+  help() { S.sheet = { kind: 'help' }; drawSheet(); checkEnd(); },
+  usage() { S.sheet = { kind: 'usage' }; drawSheet(); checkEnd(); usage.open(); },
+  refreshusage() { usage.refresh(); },
   close() { S.sheet = null; drawSheet(); },
   menu() { S.menu = !S.menu; drawTalkHead(); },
   stop() {
     S.menu = false; drawTalkHead();
     if (!S.connected) return toast('Not connected: nothing can be stopped from here');
     if (!liveAgent()) return;
-    resetSight(); S.sheet = { kind: 'stop', id: S.agent }; drawSheet();
+    S.sheet = { kind: 'stop', id: S.agent }; drawSheet(); checkEnd();
   },
   async stopped() {
     const id = S.sheet?.id; actions.close();
@@ -548,15 +652,26 @@ const actions = {
     catch (_) { toast('Could not copy'); }
   },
 };
-function showDetailView(view) {
+function showDetailView(view, key = null) {
+  if (view === 'artifacts' && $('#artifacts-tab').hidden) return;
   S.detailView = view;
+  if (view === 'artifacts') S.artifact = key;
   actions.showdetails();
+}
+function openNamedFile(key) {
+  if (allArtifacts().some(file => file.key === key)) return showDetailView('artifacts', key);
+  if (allPictures().some(file => file.key === key)) {
+    showDetailView('pictures');
+    openPicture(key);
+  }
 }
 app.addEventListener('click', e => {
   const act = e.target.closest('[data-do]');
   if (act) { if (act.classList.contains('veil') && e.target !== act) return; return actions[act.dataset.do]?.(act); }
   const a = e.target.closest('[data-agent]');
   if (a) return pickAgent(a.dataset.agent);
+  const file = e.target.closest('[data-named-file]');
+  if (file) return openNamedFile(file.dataset.namedFile);
   const pic = e.target.closest('[data-pic]');
   if (pic) {
     if (pic.closest('.details')) S.focus = 'details';
@@ -579,9 +694,16 @@ addEventListener('keydown', e => {
     return;
   }
   if (k === 'Escape') {
-    if (S.sheet || S.menu) { S.sheet = null; S.menu = false; drawSheet(); drawTalkHead(); }
+    if (S.sheet || S.menu) { actions.close(); S.menu = false; drawTalkHead(); }
     else if (typing) box.blur();
     else if (inTalk() && (S.picked || convo()?.reply)) { pick(null); actions.noreply(); }
+    return;
+  }
+  if (k === 'Tab' && S.sheet?.kind === 'usage' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const buttons = usageButtons(), at = buttons.indexOf(document.activeElement);
+    const next = buttons[at + (e.shiftKey ? -1 : 1)] ?? buttons.at(e.shiftKey ? -1 : 0);
+    e.preventDefault();
+    next?.focus();
     return;
   }
   if (typing) { if (k === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); } return; }
@@ -592,7 +714,9 @@ addEventListener('keydown', e => {
     e.preventDefault(); if (!inTalk()) go(S.agent); box.focus({ preventScroll: true });
   } else if (k === 'r' && inTalk()) actions.reply();
   else if (k === 'y' && inTalk()) actions.copy();
-  else if (k === '1' || k === '3') showDetailView(k === '1' ? 'trace' : 'pictures');
+  else if (k === '1') showDetailView('trace');
+  else if (k === '3') showDetailView('pictures');
+  else if (k === '4') showDetailView('artifacts');
   else if (k === 't') actions.details();
   else if (k === 'w') actions.room();
   else if (k === '?') actions.help();
@@ -615,6 +739,7 @@ function resizeViewport(revealOpening) {
   if (height !== before.height) document.body.style.setProperty('--visible-height', height ? `${height}px` : '');
   if (top !== before.top) document.body.style.setProperty('--visible-top', top ? `${top}px` : '');
   if (folded !== before.folded || wide !== before.wide) {
+    if (!folded && before.folded && S.screen === 'agents') startNewMark();
     if (wide && S.screen === 'details') S.details = true;
     if (folded) S.focus = S.screen;
     else if (!wide && S.screen === 'details') S.focus = 'details';
@@ -628,7 +753,7 @@ function resizeViewport(revealOpening) {
   if (revealOpening && overlay && !before.overlay && document.activeElement === box) {
     if (S.picked) reveal(); else atTail();
   } else restoreScroll(place);
-  rememberScroll();
+  rememberScroll(); checkEnd();
 }
 let viewportFrame = null, revealOnResize = false, resumeTimer;
 function queueViewport(event) {
@@ -660,38 +785,53 @@ addEventListener('pageshow', resumeViewport);
 addEventListener('focus', resumeViewport);
 queueViewport();
 
-// Mark only the unseen suffix that was actually on screen. Being scrolled to the end alone is
-// not enough when some unseen messages are still above the viewport or before the loaded page.
+// The count means the newest message has not been seen at the end, not that every older row was read.
+let wasWatching = false;
+function watchingEnd() {
+  if (document.hidden || !inTalk() || !S.paired || S.sheet || S.viewer || !S.connected || !msgs.clientHeight || !atEnd()) return false;
+  const item = msgs.lastElementChild;
+  if (!item?.dataset.msg) return true;
+  const view = msgs.getBoundingClientRect(), r = item.getBoundingClientRect();
+  return r.bottom > view.top && r.top < view.bottom;
+}
+function checkEnd() {
+  const watching = watchingEnd();
+  if (!watching) {
+    resetSight();
+    if (wasWatching) startNewMark();
+  }
+  wasWatching = watching;
+  return watching;
+}
 function resetSight() {
   const c = convo();
-  if (c) { c.shown.clear(); c.endSince = null; }
+  if (c) c.endSince = null;
 }
 function seen() {
-  const c = convo(), a = agent();
-  if (!c) return;
-  if (document.hidden || !inTalk() || !S.paired || S.sheet || S.viewer) return resetSight();
-  const view = msgs.getBoundingClientRect(), now = performance.now(), current = new Map();
-  for (const item of msgs.querySelectorAll('.msg')) {
-    const r = item.getBoundingClientRect(), id = item.dataset.msg;
-    if (r.bottom > view.top && r.top < view.bottom) {
-      const since = c.shown.get(id) ?? now;
-      current.set(id, since); if (now - since >= 2000) c.displayed.add(id);
-    }
-  }
-  c.shown = current;
-  if (!S.connected || !atEnd()) { c.endSince = null; return; }
-  const all = messages(), newest = all.at(-1)?.id, unseen = a?.unseen || 0;
-  if (!newest || !unseen || c.seen === newest) return;
+  const c = convo(), unread = agent()?.unseen;
+  if (!checkEnd()) return;
+  if (!c || !unread) return resetSight();
+  const newest = msgs.lastElementChild?.dataset.msg;
+  if (!newest) return resetSight();
+  if (c.seen === newest) return;
+  const now = performance.now();
   if (c.endSince?.id !== newest) { c.endSince = { id: newest, at: now }; return; }
   if (now - c.endSince.at < 2000) return;
-  const owed = all.filter(m => m.from === S.agent && !m.firing).slice(-unseen);
-  if (owed.length !== unseen || owed.some(m => !c.displayed.has(m.id))) return;
+  // Live counts can be ahead of the history feed. Only pin a boundary when we clear the count.
+  const mark = S.newMark, snapshot = mark?.live ? { count: unread, newest } : null;
+  if (snapshot) mark.snapshot = snapshot;
   c.seen = newest;
-  request('/api/seen', { with: S.agent, up_to: newest }).catch(() => { c.seen = null; c.endSince = null; });
+  request('/api/seen', { with: S.agent, up_to: newest }).catch(() => {
+    if (c.seen === newest) { c.seen = null; c.endSince = null; }
+    if (snapshot && S.newMark === mark && mark.snapshot === snapshot) {
+      mark.snapshot = null;
+      if (!mark.live) { S.newMark = null; queueMessages(); }
+    }
+  });
 }
 setInterval(seen, 250);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { revealOnResize = false; resetSight(); }
+  if (document.hidden) { revealOnResize = false; checkEnd(); }
   else resumeViewport();
 });
 setInterval(() => { if (S.paired && !document.hidden) drawStatus(); }, 1000);
@@ -700,7 +840,9 @@ function showPairing(message = '') {
   S.paired = false; connected(false);
   clearTimeout(firstStatusTimer);
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
-  unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchTrace();
+  unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchDetails();
+  if (S.sheet?.kind === 'usage') actions.close();
+  usage.clear();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
   S.viewer = null; viewer.show();
 }
@@ -709,7 +851,7 @@ async function session() {
   if (!response.ok) throw Error('This browser cannot access atm.');
   if (!await response.json()) { showPairing(); return false; }
   if (!S.paired) {
-    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus();
+    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus(); usage.start();
   }
   return true;
 }

@@ -10,7 +10,7 @@ use atm_protocol::{
     code, MeResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
     WireError,
 };
-use atm_sandbox::{SandboxConfig, SandboxSpec};
+use atm_sandbox::SandboxConfig;
 use std::path::{Path, PathBuf};
 
 /// A seat always hides the owner's personal setup (sandbox design, amended 3 Dec 2026), so `[sandbox].personal` is
@@ -61,6 +61,16 @@ pub(crate) fn check_seat_escalation(
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
 ) -> Result<(), WireError> {
+    check_seat_grants(d, caller, target_cfg, resolved_mcps, &[])
+}
+
+fn check_seat_grants(
+    d: &Daemon,
+    caller: &Record,
+    target_cfg: &SeatConfig,
+    resolved_mcps: &[ResolvedMcp],
+    retained: &[ValidId],
+) -> Result<(), WireError> {
     for mcp in resolved_mcps {
         if mcp.source == McpSource::Local {
             return Err(WireError::new(
@@ -73,10 +83,11 @@ pub(crate) fn check_seat_escalation(
         }
     }
     for mcp in resolved_mcps {
-        if !caller
-            .mcps
-            .iter()
-            .any(|granted| granted == mcp.name.as_str())
+        if !retained.contains(&mcp.name)
+            && !caller
+                .mcps
+                .iter()
+                .any(|granted| granted == mcp.name.as_str())
         {
             return Err(WireError::new(
                 code::REFUSED,
@@ -88,7 +99,7 @@ pub(crate) fn check_seat_escalation(
         }
     }
 
-    if d.unboxed() && caller.unboxed {
+    if d.config().isolation.grants_bind_nothing(caller) {
         return Ok(());
     }
     let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
@@ -106,27 +117,15 @@ pub(crate) fn check_seat_escalation(
         check_seat_path("sandbox path", path)?;
     }
 
-    let spec = SandboxSpec {
-        bwrap_program: d.config().bwrap_exe.clone(),
-        host_home: d.config().host_home.clone(),
-        state_root: d.config().paths.root.clone(),
-        state_run: d.config().paths.run(),
-        scratch_dir: PathBuf::new(),
-        image_inbox: None,
-        atm_bin: d.config().atm_exe.clone(),
-        harness: harness_kind(harness),
-        // Only grants are computed here; `atm_exe` avoids requiring the target harness binary to be on PATH.
-        harness_bin: d.config().atm_exe.clone(),
+    let grants = super::isolation::seat_grants(
+        d,
+        harness_kind(harness),
         dir,
-        wrapper: Vec::new(),
-        harness_argv: Vec::new(),
-        manage: target_cfg.manage,
-        config: target_cfg.sandbox.clone(),
-        agent: None,
-        seat: None,
-    };
-    let resolved = atm_sandbox::resolve(&spec).map_err(sandbox_error)?;
-    atm_sandbox::check_bounds(&caller.grants, resolved.grants()).map_err(sandbox_error)
+        target_cfg.manage,
+        &target_cfg.sandbox,
+    )
+    .map_err(sandbox_error)?;
+    atm_sandbox::check_bounds(&caller.grants, &grants).map_err(sandbox_error)
 }
 
 pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatView, WireError> {
@@ -137,20 +136,15 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
     super::start::validate_model_effort(params.model.as_deref(), params.effort.as_deref())?;
     let harness =
         Harness::parse(params.harness.as_deref().unwrap_or("claude")).map_err(invalid_params)?;
-    if !d.unboxed() {
+    if d.config().isolation.confines() {
         super::start::inherit_login(
             caller,
             harness_kind(harness),
             &mut params.sandbox,
             &d.config().host_home,
-            &d.config().paths.root,
+            &d.config().paths,
         )?;
-        params.sandbox.logins = atm_sandbox::login_list(
-            &params.sandbox,
-            &d.config().host_home,
-            &d.config().paths.root,
-        )
-        .map_err(sandbox_error)?;
+        validate_logins(d, &mut params.sandbox)?;
     }
     refuse_personal(&params.sandbox)?;
     let _claim = claim_seat(d, &params.name)?;
@@ -205,7 +199,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             manage: params.manage,
             sandbox: params.sandbox.clone(),
         };
-        check_requested_mcps(caller, &target_cfg.mcps)?;
+        check_requested_mcps(caller, &target_cfg.mcps, &[])?;
         let resolved_mcps = store
             .resolve_mcps(&params.name, &target_cfg)
             .map_err(seat_error)?;
@@ -215,6 +209,45 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
     }
     let view = store.create(&params).map_err(seat_error)?;
     Ok(for_caller(from, view))
+}
+
+fn validate_logins(d: &Daemon, sandbox: &mut SandboxConfig) -> Result<(), WireError> {
+    let c = d.config();
+    sandbox.logins =
+        atm_sandbox::login_list(sandbox, &c.host_home, &c.paths).map_err(sandbox_error)?;
+    if let Some(dir) = &sandbox.auth_dir {
+        atm_sandbox::check_login_dir(dir, &c.host_home, &c.paths).map_err(sandbox_error)?;
+    }
+    Ok(())
+}
+
+/// A manager lacking a seat's MCP must not change how it runs or what it is told to do.
+/// Summary and lead are deliberately treated as metadata here; lead changes still need the tree checks.
+fn metadata_only(params: &SeatUpdateParams) -> bool {
+    matches!(
+        params,
+        SeatUpdateParams {
+            name: _,
+            summary: _,
+            lead: _,
+            section: _,
+            voice: _,
+            responsibilities: None,
+            soul: None,
+            harness: None,
+            model: None,
+            effort: None,
+            dir: None,
+            skills: None,
+            mcps: None,
+            manage: None,
+            sandbox: None,
+            drop,
+            ro_add,
+            rw_add,
+            logins: None,
+        } if drop.is_empty() && ro_add.is_empty() && rw_add.is_empty()
+    )
 }
 
 pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<SeatView, WireError> {
@@ -233,6 +266,11 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
     let existing_cfg = load_for_mutation(&store, &params.name, caller.is_some())?;
+    let retained = if caller.is_some() && metadata_only(&params) {
+        existing_cfg.mcps.as_slice()
+    } else {
+        &[]
+    };
     if let Some(caller) = caller {
         check_below(&store, caller, &params.name)?;
         if let Some(lead) = &params.lead {
@@ -245,12 +283,12 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
                 return Err(super::refused("that lead would create a cycle"));
             }
         }
-        check_existing_seat_bounds(d, &store, caller, &params.name, &existing_cfg)?;
+        check_existing_seat_bounds(d, &store, caller, &params.name, &existing_cfg, retained)?;
         // A rollover reloads soul.md with the run's actual grants, which may be wider
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
             if let Some(run) = d.registry().get(&(&params.name).into()).map_err(internal)? {
-                if !d.unboxed() || !caller.unboxed {
+                if !d.config().isolation.grants_bind_nothing(caller) {
                     atm_sandbox::check_bounds(&caller.grants, &run.grants)
                         .map_err(sandbox_error)?;
                 }
@@ -263,24 +301,20 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         }
     }
     let old_list = existing_cfg.sandbox.logins.clone();
+    let retained = retained.to_vec();
     let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
     }
-    if !d.unboxed() {
-        merged_cfg.sandbox.logins = atm_sandbox::login_list(
-            &merged_cfg.sandbox,
-            &d.config().host_home,
-            &d.config().paths.root,
-        )
-        .map_err(sandbox_error)?;
+    if d.config().isolation.confines() {
+        validate_logins(d, &mut merged_cfg.sandbox)?;
     }
     if let Some(caller) = caller {
-        check_requested_mcps(caller, &merged_cfg.mcps)?;
+        check_requested_mcps(caller, &merged_cfg.mcps, &retained)?;
         let merged_mcps = store
             .resolve_mcps(&params.name, &merged_cfg)
             .map_err(seat_error)?;
-        check_seat_escalation(d, caller, &merged_cfg, &merged_mcps)?;
+        check_seat_grants(d, caller, &merged_cfg, &merged_mcps, &retained)?;
     } else if params.sandbox.is_some() {
         check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
     } else {
@@ -298,7 +332,7 @@ pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatVie
     let store = SeatStore::new(d.config().paths.clone());
     let running = is_running(d, &params.name)?;
     let mut view = store.view(&params.name, running).map_err(seat_error)?;
-    view.unboxed = d.unboxed();
+    view.unboxed = d.config().isolation.unboxed(None);
     Ok(for_caller(from, view))
 }
 
@@ -380,7 +414,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
     match from {
         Caller::Person(_) => Ok(MeResult::Person {
             address: from.address().to_string(),
-            unboxed: d.unboxed(),
+            unboxed: d.config().isolation.unboxed(None),
         }),
         Caller::Agent(record) => match &record.seat {
             Some(seat) => {
@@ -388,7 +422,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
                 // Config may have changed since launch. Include only public fields as in seat.show. A read: no claim
                 // of the seat, which its own start still holds while a startup hook asks.
                 let mut view = for_caller(from, store.view(seat, true).map_err(seat_error)?);
-                view.unboxed = d.unboxed() || record.unboxed;
+                view.unboxed = d.config().isolation.unboxed([&**record]);
                 let schedules = d.schedules().live(seat);
                 let notes_dir = d.config().paths.seat_notes(seat);
                 let handover_path = notes_dir.join("handover.md");
@@ -405,7 +439,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
             }
             None => Ok(MeResult::Agent {
                 id: record.id.to_string(),
-                unboxed: d.unboxed() || record.unboxed,
+                unboxed: d.config().isolation.unboxed([&**record]),
                 context: super::view::own_context(d, record),
             }),
         },
@@ -423,7 +457,7 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     if let Some(caller) = caller {
         let cfg = load_for_mutation(&store, &params.name, true)?;
         check_below(&store, caller, &params.name)?;
-        check_existing_seat_bounds(d, &store, caller, &params.name, &cfg)?;
+        check_existing_seat_bounds(d, &store, caller, &params.name, &cfg, &[])?;
     }
     if let Some(record) = d.registry().get(&(&params.name).into()).map_err(internal)? {
         return Err(WireError::new(
@@ -470,22 +504,23 @@ fn load_for_mutation(
         })
 }
 
-/// Ensures an existing seat does not exceed `caller`'s bounds before an agent updates or removes it.
+/// Checks existing grants before mutation. A metadata-only patch can retain owner-granted shared MCPs.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,
     caller: &Record,
     name: &SeatName,
     cfg: &SeatConfig,
+    retained: &[ValidId],
 ) -> Result<(), WireError> {
-    check_requested_mcps(caller, &cfg.mcps)?;
+    check_requested_mcps(caller, &cfg.mcps, retained)?;
     let mcps = store.resolve_mcps(name, cfg).map_err(|err| {
         WireError::new(
             code::REFUSED,
             format!("cannot verify MCPs of seat '{name}': {err}"),
         )
     })?;
-    check_seat_escalation(d, caller, cfg, &mcps).map_err(|err| {
+    check_seat_grants(d, caller, cfg, &mcps, retained).map_err(|err| {
         if err.code == code::REFUSED {
             err
         } else {
@@ -497,9 +532,13 @@ fn check_existing_seat_bounds(
     })
 }
 
-fn check_requested_mcps(caller: &Record, requested: &[ValidId]) -> Result<(), WireError> {
+fn check_requested_mcps(
+    caller: &Record,
+    requested: &[ValidId],
+    retained: &[ValidId],
+) -> Result<(), WireError> {
     for name in requested {
-        if !caller.mcps.iter().any(|granted| granted == name.as_str()) {
+        if !retained.contains(name) && !caller.mcps.iter().any(|granted| granted == name.as_str()) {
             return Err(WireError::new(
                 code::REFUSED,
                 format!("privilege escalation refused: MCP '{name}' is not granted to caller"),
@@ -521,12 +560,12 @@ fn is_running(d: &Daemon, name: &SeatName) -> Result<bool, WireError> {
 /// Person callers do not run `check_seat_escalation`, but new folder grants must
 /// still pass the same path rules used by sandbox resolution at start.
 fn check_folder_grants(d: &Daemon, ro: &[PathBuf], rw: &[PathBuf]) -> Result<(), WireError> {
-    if d.unboxed() {
+    if !d.config().isolation.confines() {
         return Ok(());
     }
     for path in ro.iter().chain(rw) {
         check_seat_path("sandbox path", path)?;
-        atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths.root)
+        atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths)
             .map_err(sandbox_error)?;
     }
     Ok(())

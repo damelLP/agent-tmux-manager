@@ -3,14 +3,14 @@
 //! backlog again on every connection. One-shot requests also run off the drawing thread.
 
 use super::profile::Seat;
-use super::seat_edit;
+use super::{seat_create, seat_edit};
 use crate::client::{self, CallError};
 use atm_core::id::SeatName;
 use atm_core::message::Message;
 use atm_core::seat::SeatView;
 use atm_protocol::{
     code, HistoryLine, HistoryParams, StatusLine, StatusParams, StopParams, StopResult, TraceLine,
-    TraceParams,
+    TraceParams, UsageRow,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -29,11 +29,14 @@ const CHECK: Duration = Duration::from_millis(250);
 const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How long an interrupt waits: atmd waits up to 10 seconds for the agent's worker, then 10 for the turn to end.
 const INTERRUPT_WAIT: Duration = Duration::from_secs(25);
+/// A cold usage probe gets up to ten seconds; allow time for the daemon's setup and reply, as in `atm usage`.
+const USAGE_WAIT: Duration = Duration::from_secs(15);
 
 /// What the threads tell the drawing thread.
 #[derive(Debug)]
 pub enum Update {
     Status(StatusLine),
+    Usage(Result<Vec<UsageRow>, String>),
     /// The status stream broke; the text says why.
     Lost(String),
     /// A stream (re)opened: drop what it sent before. Carries the agent it is for.
@@ -48,6 +51,12 @@ pub enum Update {
     Profile(u64, Seat),
     /// The editor closed; a successful save may invalidate a pending profile read.
     SeatEdited(SeatName, Result<seat_edit::Outcome, String>),
+    /// The name popup closed. A tmux error asks for the name in the footer instead.
+    SeatNamed(u64, Result<Option<SeatName>, String>),
+    /// The requested defaults, tagged so a cancelled read cannot reopen a question.
+    SeatDefaults(u64, Result<Box<seat_create::Proposal>, String>),
+    /// A start succeeded, was refused, or was not attempted because the editor was cancelled.
+    SeatCreated(Result<Option<SeatName>, String>),
     /// The outcome of an action, for the part's last line.
     Said(Result<String, String>),
     /// One answer from a confirmed stop batch.
@@ -214,10 +223,10 @@ pub fn try_call<T: DeserializeOwned>(
     thread::Builder::new()
         .name("call".into())
         .spawn(move || {
-            let wait = if method == "interrupt" {
-                INTERRUPT_WAIT
-            } else {
-                CALL_WAIT
+            let wait = match method {
+                "interrupt" => INTERRUPT_WAIT,
+                "usage" => USAGE_WAIT,
+                _ => CALL_WAIT,
             };
             let reply = client::call(&socket, method, params, wait)
                 .map_err(|e| e.to_string())

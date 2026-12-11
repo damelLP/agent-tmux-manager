@@ -14,7 +14,7 @@ use atm_sandbox::{
     SandboxSpec, SeatMounts,
 };
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -63,7 +63,7 @@ impl Host {
         SandboxSpec {
             bwrap_program: "/usr/bin/bwrap".into(),
             host_home: self.home.clone(),
-            state_root: self.state.clone(),
+            paths: Paths::at(&self.state),
             state_run: self.state.join("run"),
             scratch_dir: self.state.join("agents/a/scratch"),
             image_inbox: None,
@@ -89,6 +89,49 @@ impl Host {
 }
 
 #[test]
+fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
+    let host = Host::new();
+    let mut spec = host.spec(&host.work("repo"), "", SandboxConfig::default());
+    for (root, reason) in [
+        (PathBuf::from("/"), "covers the home folder"),
+        (host.root.clone(), "covers the home folder"),
+        (
+            PathBuf::from("/var/tmp"),
+            "overlaps the box's required filesystem",
+        ),
+        (host.home.join(".claude"), "overlaps a harness mount"),
+    ] {
+        spec.paths = Paths::at(&root);
+        spec.state_run = spec.paths.run();
+        if root.starts_with(&host.root) {
+            fs::create_dir_all(&spec.state_run).unwrap();
+        }
+        assert_eq!(
+            prepare(&spec).err().unwrap().to_string(),
+            format!("cannot box an agent: atm state {reason}")
+        );
+        assert!(!spec.scratch_dir.exists());
+    }
+    spec.paths = Paths::at(&host.state);
+    spec.state_run = host.state.join("run");
+    fs::remove_dir(&spec.state_run).unwrap();
+    symlink(&host.state, &spec.state_run).unwrap();
+    assert_eq!(
+        prepare(&spec).err().unwrap().to_string(),
+        "cannot box an agent: atm state run folder must be a real directory inside state"
+    );
+    assert!(!spec.scratch_dir.exists());
+
+    spec.paths = Paths::at(host.state.join("long".repeat(25)));
+    spec.state_run = spec.paths.run();
+    fs::create_dir_all(&spec.state_run).unwrap();
+    assert_eq!(
+        prepare(&spec).err().unwrap().to_string(),
+        "cannot box an agent: atm state socket path is too long inside the box"
+    );
+}
+
+#[test]
 fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     let host = Host::new();
     let wrapper = host.work("bin").join("wrapper");
@@ -97,11 +140,8 @@ fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     spec.wrapper = vec!["~/bin/wrapper".into(), "~/literal-arg".into()];
     let prepared = prepare(&spec).unwrap();
     let path = wrapper.to_str().unwrap();
-    let bin = wrapper.parent().unwrap().to_str().unwrap();
-    assert!(prepared
-        .argv
-        .windows(3)
-        .any(|a| a == ["--ro-bind", bin, bin]));
+    let bin = wrapper.parent().unwrap();
+    assert_eq!(pos(&prepared.argv, mount("--ro-bind-fd", bin)).len(), 1);
     assert!(prepared
         .argv
         .windows(3)
@@ -278,7 +318,7 @@ fn argv_puts_git_and_harness_ro_locks_after_all_rw_binds() {
 
     // rustup's cargo proxy is mounted; that other atm, and ~/.cargo/bin on PATH, are not.
     assert_eq!(
-        pos(argv, mount("--ro-bind", &cargo_bin.join("cargo"))).len(),
+        pos(argv, mount("--ro-bind-fd", &cargo_bin.join("cargo"))).len(),
         1
     );
     assert!(!argv.iter().any(|w| w.ends_with(".cargo/bin/atm")));
@@ -340,10 +380,27 @@ fn real_check_box_hides_external_state() {
 
 fn check_box(external: bool) {
     let host = Host::new();
-    // Outside /tmp and the fake home, so the root bind would expose these without masks.
-    let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    // Outside /tmp, /var/tmp (the box's scratch mount) and the fake home, so the root bind
+    // would expose these without masks. Keep it at the target dir root with short names so
+    // `<state>/run/atmd.sock` stays under Linux's 108-byte Unix socket limit in deep worktrees.
+    let target_root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let outside = tempfile::Builder::new()
+        .prefix("b")
+        .rand_bytes(5)
+        .tempdir_in(target_root)
+        .unwrap();
+    let outside_canonical = fs::canonicalize(outside.path()).unwrap();
+    assert!(
+        !outside_canonical.starts_with(&host.home)
+            && !["/tmp", "/var/tmp", "/run", "/dev", "/proc"]
+                .iter()
+                .any(|root| outside_canonical.starts_with(root)),
+        "external fixture must be outside HOME and the box's standard masks: {outside_canonical:?}"
+    );
     let state = if external {
-        outside.path().join("state")
+        outside.path().join("s")
     } else {
         host.home.join(".local/state/atm-core")
     };
@@ -472,7 +529,7 @@ EOF
     let mut spec = CheckSpec {
         bwrap_program: "/usr/bin/bwrap".into(),
         host_home: host.home.clone(),
-        state_root: configured_state,
+        paths: Paths::at(configured_state),
         dir: project,
         seat: name,
         known_logins: vec![other_seat_login.clone()],
@@ -571,7 +628,7 @@ EOF
         done; exit 25",
         SandboxConfig::default(),
     );
-    agent.state_root = state.clone();
+    agent.paths = Paths::at(&state);
     agent.state_run = paths.run();
     agent.scratch_dir = state.join("agents/ordinary/scratch");
     let agent = prepare(&agent).unwrap();
@@ -626,6 +683,46 @@ done"#,
     assert!(!fs::read_to_string(repo.join(".git/config"))
         .unwrap()
         .contains('x'));
+}
+
+#[test]
+fn real_bwrap_worktree_prune_needs_the_host_but_not_a_stopped_box() {
+    let host = Host::new();
+    let repo = host.work("repo");
+    let wt = host.home.join("wt");
+    repo_with_worktree(&repo, &wt);
+    fs::remove_dir_all(wt).unwrap();
+
+    let script = r#"set -eu
+# Git reports a deletion failure without a nonzero exit status.
+LC_ALL=C git worktree prune --verbose --expire now >"$TMPDIR/prune.log" 2>&1
+cat "$TMPDIR/prune.log" >&2
+grep -Fq 'Device or resource busy' "$TMPDIR/prune.log"
+test -d .git/worktrees/wt
+printf 'ready\n'
+read -r unused || :
+test ! -e .git/worktrees/wt"#;
+    let prepared = prepare(&host.spec(&repo, script, SandboxConfig::default())).unwrap();
+    let mut command = Command::new(&prepared.argv[0]);
+    command
+        .args(&prepared.argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    keep_fds(&mut command, &prepared);
+    let mut child = command.spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    if ready == "ready\n" {
+        git(&repo, &["worktree", "prune", "--expire", "now"]);
+    }
+    // Closing stdin lets the shell check the host deletion and exit.
+    drop(child.stdin.take());
+    assert_ok(&child.wait_with_output().unwrap());
+    assert_eq!(ready, "ready\n");
+    assert!(!repo.join(".git/worktrees/wt").exists());
 }
 
 /// The rename bypass (chief, 3 Dec): `mv .git .git.old && mkdir -p .git/hooks` would leave the lock on the old name.
@@ -1048,13 +1145,17 @@ fn real_bwrap_runs_binaries_through_their_links_with_their_packages() {
         let under_nvm = pos(argv, |w| {
             w.len() > 2 && w[0].starts_with("--") && Path::new(&w[2]).starts_with(&nvm)
         });
-        assert_eq!(under_nvm, pos(argv, mount("--ro-bind", &nvm)), "{argv:?}");
+        assert_eq!(
+            under_nvm,
+            pos(argv, mount("--ro-bind-fd", &nvm)),
+            "{argv:?}"
+        );
     }
     let mut spec = host.spec(&dir, "", SandboxConfig::default());
     spec.harness_bin = local_bin.join("pi");
     let argv = prepare(&spec).unwrap().argv;
     assert_eq!(
-        pos(&argv, mount("--ro-bind", &pi_versions)).len(),
+        pos(&argv, mount("--ro-bind-fd", &pi_versions)).len(),
         1,
         "{argv:?}"
     );
@@ -1114,7 +1215,7 @@ fn atm_in_cargo_bin_is_mounted_as_one_file() {
     let prepared = prepare(&host.spec(&dir, "true", SandboxConfig::default())).unwrap();
     let argv = &prepared.argv;
     assert_eq!(
-        pos(argv, mount("--ro-bind", &host.atm)).len(),
+        pos(argv, mount("--ro-bind-fd", &host.atm)).len(),
         1,
         "{argv:?}"
     );
@@ -1716,7 +1817,11 @@ if {{ echo x > skills/new; }} 2>/dev/null; then exit 2; fi"#,
     let mut spec = host.spec(&dir, &script, SandboxConfig::default());
     spec.harness = HarnessKind::Agy;
     let prepared = prepare(&spec).unwrap();
-    assert!(!prepared.argv.iter().any(|w| w == "--remount-ro"));
+    // It still gets the state remount, but no harness-specific masks.
+    assert_eq!(
+        pos(&prepared.argv, |w| w[0] == "--remount-ro"),
+        pos(&prepared.argv, mount_dst("--remount-ro", &host.state))
+    );
     assert_ok(&run_boxed(&prepared));
 }
 

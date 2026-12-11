@@ -57,7 +57,7 @@ fn edit(
     tmux: &Tmux,
     launch: &Launch,
 ) -> Result<Outcome, String> {
-    let _lease = lease(&paths.run().join("chat-seat-edit.lock"))?;
+    let popup = SeatPopup::new(paths, name, launch)?;
     let real = paths.seat_config(name);
     let mut base = seat_snapshot(&real)
         .map_err(|e| match e.kind() {
@@ -65,51 +65,17 @@ fn edit(
             _ => format!("cannot read seat: {e}"),
         })?
         .text;
-    let private = tempfile::Builder::new()
-        .prefix("atm-seat-edit-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(scratch_error)?;
-    let copy = std::path::absolute(private.path().join(format!("{name}.seat.toml")))
-        .map_err(scratch_error)?;
-    File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&copy)
-        .map_err(scratch_error)?;
-    let filename = copy.to_str().ok_or("seat copy path is not UTF-8")?;
-    let editor = editor_script(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok());
-    let command = launch.program(
-        Path::new("/bin/sh"),
-        &["-c", &editor, "seat editor", filename],
-    );
     let mut draft = base.clone();
     let mut retry: Option<(String, bool)> = None;
+    let title = format!("Edit seat: {name}");
     loop {
-        let header = retry
-            .as_ref()
-            .map_or_else(Vec::new, |(why, _)| comments(why));
-        let before = File::options()
-            .write(true)
-            .custom_flags(FILE_FLAGS)
-            .open(&copy)
-            .and_then(|mut file| {
-                file.set_len(0)?;
-                file.write_all(&header)?;
-                file.write_all(&draft)?;
-                file.metadata()
-            })
-            .map_err(scratch_error)?;
-        if !tmux.popup(&format!("Edit seat: {name}"), &command)? {
+        let why = retry.as_ref().map(|(why, _)| why.as_str());
+        let Some(edited) = popup.open(tmux, &title, &draft, why)? else {
             return Ok(Outcome::Cancelled);
-        }
-        let after = snapshot(&copy).map_err(scratch_error)?;
-        let edited = without_comments(&after.text, &header);
+        };
         // After a conflict an explicit save can acknowledge the new base without editing the text.
-        let saved_again = retry.as_ref().is_some_and(|(_, conflict)| *conflict)
-            && (before.modified().ok() != after.meta.modified().ok()
-                || before.ino() != after.meta.ino());
+        let saved_again = retry.as_ref().is_some_and(|(_, conflict)| *conflict) && edited.saved;
+        let edited = edited.text.as_slice();
         let changed = (edited != draft || saved_again).then_some(edited);
         match close(&real, &mut base, changed, || show(socket, name))? {
             Close::Unchanged if retry.is_none() => return Ok(Outcome::Unchanged),
@@ -120,6 +86,111 @@ fn edit(
                 retry = Some((why, conflict));
             }
         }
+    }
+}
+
+/// Edit a never-installed seat. Even an explicit save of unchanged defaults accepts them.
+pub fn new_config(
+    paths: &Paths,
+    name: &SeatName,
+    config: &SeatConfig,
+    tmux: &Tmux,
+    launch: &Launch,
+) -> Result<Option<SeatConfig>, String> {
+    let popup = SeatPopup::new(paths, name, launch)?;
+    let title = format!("New seat: {name}");
+    let mut draft = toml::to_string_pretty(config)
+        .map_err(|e| format!("cannot write seat defaults: {e}"))?
+        .into_bytes();
+    let mut why = None;
+    while let Some(edited) = popup.open(tmux, &title, &draft, why.as_deref())? {
+        if !edited.saved {
+            return Ok(None);
+        }
+        match parse_config(&edited.text) {
+            Ok(cfg) => return Ok(Some(cfg)),
+            Err(error) => {
+                draft = edited.text;
+                why = Some(error);
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct SeatPopup {
+    _lease: Lease,
+    _private: tempfile::TempDir,
+    copy: PathBuf,
+    command: String,
+}
+
+struct Edited {
+    text: Vec<u8>,
+    saved: bool,
+}
+
+impl SeatPopup {
+    fn new(paths: &Paths, name: &SeatName, launch: &Launch) -> Result<Self, String> {
+        let lease = lease(&paths.run().join("chat-seat-edit.lock"))?;
+        let private = tempfile::Builder::new()
+            .prefix("atm-seat-edit-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(scratch_error)?;
+        let copy = std::path::absolute(private.path().join(format!("{name}.seat.toml")))
+            .map_err(scratch_error)?;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&copy)
+            .map_err(scratch_error)?;
+        let filename = copy.to_str().ok_or("seat copy path is not UTF-8")?;
+        let editor = editor_script(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok());
+        let command = launch.program(
+            Path::new("/bin/sh"),
+            &["-c", &editor, "seat editor", filename],
+        );
+        Ok(Self {
+            _lease: lease,
+            _private: private,
+            copy,
+            command,
+        })
+    }
+
+    fn open(
+        &self,
+        tmux: &Tmux,
+        title: &str,
+        draft: &[u8],
+        why: Option<&str>,
+    ) -> Result<Option<Edited>, String> {
+        let header = why.map_or_else(Vec::new, comments);
+        let before = File::options()
+            .write(true)
+            .custom_flags(FILE_FLAGS)
+            .open(&self.copy)
+            .and_then(|mut file| {
+                file.set_len(0)?;
+                file.write_all(&header)?;
+                file.write_all(draft)?;
+                file.metadata()
+            })
+            .map_err(scratch_error)?;
+        if !tmux.popup(title, &self.command, None)? {
+            return Ok(None);
+        }
+        let after = snapshot(&self.copy).map_err(scratch_error)?;
+        let text = without_comments(&after.text, &header);
+        let saved = text != draft
+            || before.modified().ok() != after.meta.modified().ok()
+            || before.ino() != after.meta.ino();
+        Ok(Some(Edited {
+            text: text.to_vec(),
+            saved,
+        }))
     }
 }
 
@@ -225,10 +296,7 @@ fn close(
     let Some(edited) = edited else {
         return Ok(Close::Unchanged);
     };
-    let parsed = std::str::from_utf8(edited)
-        .map_err(|e| e.to_string())
-        .and_then(|text| toml::from_str::<SeatConfig>(text).map_err(|e| parse_reason(edited, &e)));
-    if let Err(why) = parsed {
+    if let Err(why) = parse_config(edited) {
         return Ok(Close::Retry {
             why,
             conflict: false,
@@ -277,6 +345,11 @@ fn show(socket: &Path, name: &SeatName) -> Result<(), String> {
     serde_json::from_value::<SeatView>(value)
         .map(drop)
         .map_err(|e| format!("cannot read atmd's seat reply: {e}"))
+}
+
+fn parse_config(draft: &[u8]) -> Result<SeatConfig, String> {
+    let text = std::str::from_utf8(draft).map_err(|e| e.to_string())?;
+    toml::from_str(text).map_err(|e| parse_reason(draft, &e))
 }
 
 fn parse_reason(draft: &[u8], error: &toml::de::Error) -> String {

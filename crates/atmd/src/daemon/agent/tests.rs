@@ -1,8 +1,8 @@
 use super::pipe_writer::Pending;
 use super::*;
-use crate::launcher;
 use crate::store::Store;
 use crate::turns::Trace;
+use crate::{daemon::Daemon, launcher};
 use atm_core::id::MessageId;
 use atm_core::{message::Draft, paths::Paths, render::FiringNow};
 use libc::PIPE_BUF;
@@ -143,6 +143,10 @@ fn offer_blocker(w: &mut Worker, body: &str) -> MessageId {
 }
 
 fn offer(w: &mut Worker, body: &str, blocker: bool) -> MessageId {
+    offer_message(w, body, blocker, false)
+}
+
+fn offer_message(w: &mut Worker, body: &str, blocker: bool, fyi: bool) -> MessageId {
     let message = w
         .ctx
         .store
@@ -154,6 +158,7 @@ fn offer(w: &mut Worker, body: &str, blocker: bool) -> MessageId {
             body: body.into(),
             reply_to: None,
             blocker,
+            fyi,
             notice: false,
             final_text: false,
         })
@@ -346,6 +351,246 @@ fn parking_checkpoints_the_result_line_and_its_usage_together() {
     assert_eq!(row["cost"], 0.25);
 }
 
+fn fake_claude(d: &mut Daemon, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run = d.config().paths.run();
+    fs::create_dir_all(&run).unwrap();
+    let program = run.join("fake-claude");
+    fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    d.usage.claude_program = Some(program);
+}
+
+fn weekly_overage_refusal(
+    setup: impl FnOnce(&mut Daemon, &Path),
+) -> (Arc<Daemon>, PathBuf, PathBuf, u64, tempfile::TempDir) {
+    use crate::daemon::schedule::Scheduler;
+    use serde_json::json;
+
+    let mut fifo = Fifo::new();
+    fifo.record.seat = Some("x".parse().unwrap());
+    let minute = Duration::from_secs(60);
+    let schedules = Scheduler::open(
+        fifo.paths.root.join("schedules.json"),
+        minute,
+        minute,
+        minute,
+    )
+    .unwrap();
+    let mut daemon = Daemon::for_test(&fifo.paths.root, schedules);
+    let [b, a] = [
+        fifo.paths.root.join("login-b"),
+        fifo.paths.root.join("login-a"),
+    ];
+    setup(&mut daemon, &b);
+    let daemon = Arc::new(daemon);
+    let mut w = fifo.worker(true);
+    w.ctx.daemon = Arc::downgrade(&daemon);
+    w.login = Some(b.clone());
+
+    let mut refusal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../atm-claude-adapter/tests/fixtures/claude-weekly-overage-exhausted.json"
+    ))
+    .unwrap();
+    let reset = now_ms() / 1000 + 86_400;
+    refusal["resetsAt"] = json!(reset);
+    let assistant = json!({"type":"assistant", "session_id":"s1", "is_api_error_message":true,
+        "api_error":"usage_limit_reached", "api_error_params":{"rate_limit_info":refusal}});
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(&fifo.record.output)
+        .unwrap();
+    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-fable-5-2"}"#;
+    let result = r#"{"type":"result","session_id":"s1","subtype":"success","is_error":true,"api_error":"usage_limit_reached"}"#;
+    writeln!(out, "{init}\n{assistant}\n{result}").unwrap();
+    w.read_output(false).unwrap();
+    assert!(load(&w.path).unwrap().unwrap().parked.is_some());
+    assert!(w.parked_tick().unwrap());
+    (daemon, b, a, reset * 1000, fifo._dir)
+}
+
+#[test]
+fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() {
+    use serde_json::{json, Value};
+    let mut usage: Value = serde_json::from_str(include_str!(
+        "../../../../atm-claude-adapter/tests/fixtures/claude-usage.json"
+    ))
+    .unwrap();
+    let limits = usage["response"]["response"]["rate_limits"]["limits"]
+        .as_array_mut()
+        .unwrap();
+    let day = 86_400;
+    let now = i64::try_from(now_ms() / 1000).unwrap();
+    let fable_reset = jiff::Timestamp::from_second(now + day / 4).unwrap();
+    let all_reset = jiff::Timestamp::from_second(now + day).unwrap();
+    for (window, (percent, reset)) in limits.iter_mut().zip([(60, all_reset), (100, fable_reset)]) {
+        window["percent"] = json!(percent);
+        window["percent_precise"] = json!(percent);
+        window["resets_at"] = json!(reset.to_string());
+    }
+    let mut prior_success = usage["response"].clone();
+    prior_success["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
+    let fable_reset = u64::try_from(fable_reset.as_millisecond()).unwrap();
+    for prior in [prior_success, json!({"subtype":"error"})] {
+        let (daemon, b, a, refusal_reset, _dir) = weekly_overage_refusal(|d, login| {
+            d.usage.seed_claude(login, &prior);
+            fake_claude(d, "read -r request && exec /bin/cat usage.json");
+            // The wire response must be newline-terminated.
+            fs::write(
+                d.config().paths.run().join("usage.json"),
+                format!("{usage}\n"),
+            )
+            .unwrap();
+        });
+        let now = now_ms();
+        assert!(refusal_reset > fable_reset);
+        assert_eq!(
+            daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+            Ok(&b),
+            "cached {} before the refusal",
+            prior["subtype"],
+        );
+        assert_eq!(
+            daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+            Err(Some(fable_reset))
+        );
+        assert_eq!(
+            daemon
+                .logins
+                .choose([&b], Some("claude-fable-5-2"), fable_reset),
+            Ok(&b)
+        );
+    }
+}
+
+#[test]
+fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
+    let (daemon, b, a, reset, _dir) = weekly_overage_refusal(|d, _| fake_claude(d, "exit 1"));
+    let now = now_ms();
+    assert_eq!(
+        daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+        Err(Some(reset))
+    );
+    assert_eq!(
+        daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+        Ok(&a)
+    );
+}
+
+#[test]
+fn weekly_overage_refusal_falls_back_when_the_uncached_probe_hangs() {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let (daemon, b, a, reset, _dir) = weekly_overage_refusal(move |d, _| {
+            fake_claude(
+                d,
+                "read -r request && printf '{' && : > started && read -r unused < hang",
+            );
+            let fifo = d.config().paths.run().join("hang");
+            assert!(Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            ready_tx.send(fifo).unwrap();
+        });
+        assert!(daemon.config().paths.run().join("started").exists());
+        let now = now_ms();
+        assert_eq!(
+            daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+            Err(Some(reset))
+        );
+        assert_eq!(
+            daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+            Ok(&a)
+        );
+        done_tx.send(()).unwrap();
+    });
+    let fifo = ready_rx.recv().unwrap();
+    // Allow scheduling slack around the real ten-second budget, but not a second probe budget.
+    let done = done_rx.recv_timeout(Duration::from_secs(15));
+    if done == Err(mpsc::RecvTimeoutError::Timeout) {
+        // Release the fake in case broken timeout code left it waiting on the FIFO.
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+    }
+    assert_ne!(done, Err(mpsc::RecvTimeoutError::Timeout));
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_large_stopped_queue_fits_in_history_lines() {
+    use atm_core::limits::MAX_LINE;
+    use atm_protocol::{Body, HistoryLine, Response};
+
+    let fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    const PENDING: u64 = 70_000;
+    let mut message = w
+        .ctx
+        .store
+        .append(Draft {
+            from: Address::Person("fixture".into()),
+            to: w.me.clone(),
+            body: "queued".into(),
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+            firing: None,
+            sent_at: None,
+        })
+        .unwrap();
+    // Seed the remaining private log through a buffer instead of syncing every simulated send.
+    let mut log = io::BufWriter::new(
+        OpenOptions::new()
+            .append(true)
+            .open(fifo.paths.log())
+            .unwrap(),
+    );
+    for n in 2..=PENDING {
+        message.id = MessageId::new(n).unwrap();
+        message.blocker = n == 2;
+        message.fyi = n > 2;
+        serde_json::to_writer(&mut log, &message).unwrap();
+        writeln!(log).unwrap();
+    }
+    log.into_inner().unwrap();
+    w.ctx.store = Arc::new(Store::open(&fifo.paths.root).unwrap());
+
+    gone(&w.ctx, &fifo.record.id, None, true);
+
+    let notices = w.ctx.store.after(PENDING);
+    let mut answered = Vec::new();
+    for notice in &notices {
+        let line = Response {
+            id: "1".into(),
+            body: Body::Result(serde_json::to_value(HistoryLine::Message(notice.clone())).unwrap()),
+        };
+        let len = serde_json::to_vec(&line).unwrap().len() + 1;
+        assert!(len <= MAX_LINE, "stop notice needs {len} bytes on the wire");
+        assert!(notice.notice);
+        assert_eq!(notice.to, message.from);
+        answered.extend(notice.answer_ids().map(|id| id.number()));
+    }
+    assert!(notices.len() > 1);
+    assert_eq!(
+        notices[0].reply_to,
+        MessageId::new(2),
+        "anchor on the blocker"
+    );
+    answered.sort_unstable();
+    assert!(
+        answered.into_iter().eq(1..=PENDING),
+        "settle every pending ID once"
+    );
+}
+
 #[test]
 fn an_open_turn_is_recorded_as_stopped_only_if_the_run_is_gone() {
     for end_turn in [false, true] {
@@ -434,6 +679,7 @@ fn a_reply_does_not_stand_for_an_owed_notice() {
         body: body.into(),
         reply_to: Some("m1".parse().unwrap()),
         blocker: false,
+        fyi: false,
         notice,
         final_text: false,
     };
@@ -482,6 +728,181 @@ const AGY_THIRD: &str = concat!(
     "\n",
     r#"{"event":"result","result":{"status":"SUCCESS","response":"SECOND-TOOL\n"}}"#,
 );
+
+// Captured: agy 1.5.28, 2026-12-10. Fields not read by the dialect are omitted.
+const AGY_TOOL_ACTIVE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#;
+const AGY_TOOL_DONE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\nhello.txt  other.txt\r\n"}}}"#;
+const AGY_TOOL_TEXT: &str = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Two files.\n"}}"#;
+
+/// Each step the trace shows: its number, its turn and what it is.
+fn trace_steps(w: &Worker) -> Vec<(u64, u64, StepKind)> {
+    let lines = w.trace.lock().trace.lines(0, usize::MAX, 100);
+    lines
+        .into_iter()
+        .filter_map(|line| match line {
+            atm_protocol::TraceLine::Step(step) => Some((step.n, step.turn, step.kind)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// agy's dialect as it was before it reported steps: it yields none, and saves three values.
+struct AgyBeforeSteps(atm_agy_adapter::Agy);
+
+impl Dialect for AgyBeforeSteps {
+    fn ack_mode(&mut self) -> atm_core::harness::AckMode<'_> {
+        self.0.ack_mode()
+    }
+    fn line(&self, marker: &str, text: &str, busy: bool) -> String {
+        self.0.line(marker, text, busy)
+    }
+    fn read(&mut self, line: &str) -> Vec<Event> {
+        let mut events = self.0.read(line);
+        events.retain(|event| !matches!(event, Event::Step(_)));
+        events
+    }
+    fn save(&self) -> serde_json::Value {
+        let mut saved = self.0.save();
+        saved.as_array_mut().unwrap().truncate(3);
+        saved
+    }
+    fn restore(&mut self, saved: &serde_json::Value) {
+        self.0.restore(saved);
+    }
+    fn write_policy(&self) -> WritePolicy {
+        self.0.write_policy()
+    }
+}
+
+#[test]
+fn agy_seat_first_read_by_an_older_atmd_shows_only_the_steps_read_since() {
+    let mut fifo = Fifo::new();
+    fifo.record.harness = "agy".into();
+    let later = |line: &str, from: u64, to: u64| {
+        line.replace(
+            &format!(r#""step_index":{from}"#),
+            &format!(r#""step_index":{to}"#),
+        )
+    };
+    // The older atmd reads a whole turn with a tool, then the next turn up to its tool's start.
+    let mut w = fifo.worker_with(Box::new(AgyBeforeSteps(Default::default())), true);
+    offer_blocker(&mut w, "first");
+    w.write_pending().unwrap();
+    let answer = r#"{"event":"result","result":{"status":"SUCCESS","response":"Two files.\n"}}"#;
+    fifo.agy_output(
+        &mut w,
+        &format!("{AGY_INPUT_0}\n{AGY_TOOL_ACTIVE}\n{AGY_TOOL_DONE}\n{AGY_TOOL_TEXT}\n{answer}"),
+    );
+    assert!(!w.state.tracker.open());
+    offer_blocker(&mut w, "second");
+    w.write_pending().unwrap();
+    fifo.agy_output(
+        &mut w,
+        &format!("{AGY_INPUT_4}\n{}", later(AGY_TOOL_ACTIVE, 2, 5)),
+    );
+    assert!(w.state.tracker.open());
+    assert_eq!(trace_steps(&w), []);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // This atmd takes over: the first turn's steps are not the second turn's.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    assert_eq!(trace_steps(&w), []);
+    fifo.agy_output(
+        &mut w,
+        &format!(
+            "{}\n{}",
+            later(AGY_TOOL_DONE, 2, 5),
+            later(AGY_TOOL_TEXT, 3, 6)
+        ),
+    );
+    // The tool began before the steps were counted, so its result names no call.
+    let since = [
+        (
+            1,
+            2,
+            StepKind::ToolResult {
+                call: None,
+                ok: true,
+                size: 67,
+            },
+        ),
+        (
+            2,
+            2,
+            StepKind::Text {
+                text: "Two files.\n".into(),
+            },
+        ),
+    ];
+    assert_eq!(trace_steps(&w), since);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // And it stays so across its own restarts.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    assert_eq!(trace_steps(&w), since);
+    fifo.agy_output(
+        &mut w,
+        &format!(
+            "{}\n{}",
+            later(AGY_TOOL_ACTIVE, 2, 7),
+            later(AGY_TOOL_DONE, 2, 7)
+        ),
+    );
+    let steps = trace_steps(&w);
+    assert_eq!(steps.len(), 4);
+    assert_eq!(
+        steps[3],
+        (
+            4,
+            2,
+            StepKind::ToolResult {
+                call: Some(3),
+                ok: true,
+                size: 67
+            }
+        )
+    );
+}
+
+#[test]
+fn agy_steps_show_while_the_turn_runs_and_after_a_restart() {
+    let mut fifo = Fifo::new();
+    fifo.record.harness = "agy".into();
+    let steps = |w: &Worker| -> Vec<_> {
+        let steps = trace_steps(w).into_iter();
+        steps.map(|(n, _, kind)| (n, kind)).collect()
+    };
+    let call = StepKind::ToolCall {
+        tool: "run_command".into(),
+        label: "ls".into(),
+    };
+    let mut w = fifo.agy(true);
+    offer_blocker(&mut w, "list the folder");
+    w.write_pending().unwrap();
+    fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_TOOL_ACTIVE}"));
+    assert_eq!(steps(&w), [(1, call.clone())]);
+    w.checkpoint().unwrap();
+    drop(w);
+
+    // The trace is rebuilt from the output; the restored dialect goes on counting from the same number.
+    let mut w = fifo.agy(false);
+    w.rebuild().unwrap();
+    fifo.agy_output(&mut w, &format!("{AGY_TOOL_DONE}\n{AGY_TOOL_TEXT}"));
+    let result = StepKind::ToolResult {
+        call: Some(1),
+        ok: true,
+        size: 67,
+    };
+    let text = StepKind::Text {
+        text: "Two files.\n".into(),
+    };
+    assert_eq!(steps(&w), [(1, call), (2, result), (3, text)]);
+    assert!(w.state.tracker.open());
+}
 
 #[test]
 fn agy_restart_never_rewrites_a_confirmed_whole_write() {
@@ -572,6 +993,7 @@ fn pending_firing_is_visible_after_restart_and_clears_on_refusal() {
             body: "scheduled".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             firing: Some(atm_core::message::Firing {
@@ -711,6 +1133,152 @@ fn agy_refuses_a_line_that_cannot_fit_without_poisoning_the_next_marker() {
     let reply = w.ctx.store.after(3).pop().unwrap();
     assert_eq!(reply.reply_to, Some(next));
     assert_eq!(reply.body, "FIRST-A\n");
+}
+
+#[test]
+fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
+    let fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    let fyi = offer_message(&mut w, "waiting context", false, true);
+    // Pictures that have disappeared before dispatch make the starter fail locally, before any write.
+    let src = fifo.paths.root.join("fixture.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n").unwrap();
+    let body = "[Image #1]";
+    let images = crate::images::read(
+        body,
+        &[atm_protocol::SendImage {
+            number: 1,
+            path: src.to_string_lossy().into_owned(),
+        }],
+    )
+    .unwrap();
+    let starter = w
+        .ctx
+        .store
+        .append_images(
+            Draft {
+                from: Address::Person("sender".into()),
+                to: w.me.clone(),
+                body: body.into(),
+                reply_to: None,
+                blocker: false,
+                fyi: false,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            &images,
+        )
+        .unwrap();
+    let saved = fifo
+        .paths
+        .message_images()
+        .join(format!("{}-1.png", starter.id));
+    fs::create_dir(fifo.paths.image_inbox(&w.record.id)).unwrap();
+    fs::remove_file(saved).unwrap();
+    w.state.tracker.offer(&starter);
+    w.dispatch(now_ms()).unwrap();
+    assert!(w.state.pipe.is_empty());
+    assert_eq!(w.edit_marker(fyi).unwrap(), None);
+}
+
+#[test]
+fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    let src = fifo.paths.root.join("fixture.png");
+    fs::write(&src, b"\x89PNG\r\n\x1a\n").unwrap();
+    let body = "FYI context [Image #1]";
+    let images = crate::images::read(
+        body,
+        &[atm_protocol::SendImage {
+            number: 1,
+            path: src.to_string_lossy().into_owned(),
+        }],
+    )
+    .unwrap();
+    let fyi = w
+        .ctx
+        .store
+        .append_images(
+            Draft {
+                from: Address::Person("sender".into()),
+                to: w.me.clone(),
+                body: body.into(),
+                reply_to: None,
+                blocker: false,
+                fyi: true,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            &images,
+        )
+        .unwrap();
+    let saved = fifo
+        .paths
+        .message_images()
+        .join(format!("{}-1.png", fyi.id));
+    fs::create_dir(fifo.paths.image_inbox(&w.record.id)).unwrap();
+    fs::remove_file(saved).unwrap();
+
+    w.state.tracker.offer(&fyi);
+    w.dispatch(now_ms()).unwrap();
+    assert!(w.state.tracker.idle());
+    assert!(w.state.pipe.is_empty());
+
+    let wake = offer(&mut w, "please answer", false);
+    w.write_pending().unwrap();
+    let line = fifo.read_pipe();
+    let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let marker = frame["uuid"].as_str().unwrap();
+    let content = frame["message"]["content"].as_str().unwrap();
+    assert!(content.contains(body), "{content}");
+    assert!(
+        content.contains("\n> [FYI pictures unavailable]"),
+        "{content}"
+    );
+    assert!(content.contains("please answer"), "{content}");
+    assert!(!content.contains("[Image #1:"), "{content}");
+
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(&fifo.record.output)
+        .unwrap();
+    writeln!(
+        out,
+        "{}\n{}\n{}",
+        serde_json::json!({"type":"command_lifecycle","command_uuid":marker,"state":"queued"}),
+        serde_json::json!({"type":"command_lifecycle","command_uuid":marker,"state":"started"}),
+        serde_json::json!({"type":"result","subtype":"success","is_error":false,"result":"done"})
+    )
+    .unwrap();
+    w.read_output(false).unwrap();
+    assert!(w.state.tracker.idle());
+    assert!(w.state.tracker.untaken().is_empty());
+    let replies = w.ctx.store.after(wake.number());
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].reply_to, Some(wake));
+    assert!(!replies[0].notice);
+    assert_eq!(replies[0].body, "done");
+}
+
+#[test]
+fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.agy(true);
+    let too_long = "x".repeat(w.state.pipe.capacity);
+    let fyi = offer_message(&mut w, &too_long, false, true);
+    assert!(w.state.tracker.idle());
+    let wake = offer(&mut w, "wake without context", false);
+    w.write_pending().unwrap();
+    let line = fifo.read_pipe();
+    assert!(line.contains("wake without context") && !line.contains(&too_long));
+    fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_FIRST}"));
+    assert_eq!(w.state.tracker.untaken(), [fyi]);
+    assert_eq!(w.ctx.store.after(2).pop().unwrap().reply_to, Some(wake));
 }
 
 #[test]
@@ -893,6 +1461,7 @@ fn a_paused_firing_is_withdrawn_before_the_first_byte_and_resumes_once() {
             body: "bake".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
             firing: Some(atm_core::message::Firing {
@@ -1004,6 +1573,7 @@ fn pend_firing(w: &mut Worker) -> MessageId {
             body: "check the oven".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })
@@ -1092,7 +1662,9 @@ fn a_firing_its_schedule_no_longer_wants_is_not_written_even_once_formatted() {
     let mut fifo = Fifo::new();
     let switch = Arc::new(Switch::default());
     let mut w = fifo.worker_firings(claude(), true, switch.clone());
+    let fyi = offer_message(&mut w, "waiting context", false, true);
     let id = pend_firing(&mut w);
+    assert!(w.state.pipe.pending[0].line.contains("waiting context"));
     switch.unwanted.store(true, Ordering::SeqCst);
     w.write_pending().unwrap();
     assert_eq!(fifo.read_pipe(), "");
@@ -1103,7 +1675,13 @@ fn a_firing_its_schedule_no_longer_wants_is_not_written_even_once_formatted() {
         me: &w.me,
     };
     assert!(w.state.tracker.due(u64::MAX / 2, 5_000, &facts).is_empty());
+    assert_eq!(w.state.tracker.untaken(), [fyi]);
     assert!(!w.state.tracker.untaken().contains(&id));
+    assert_eq!(
+        w.edit_marker(fyi).unwrap(),
+        None,
+        "the whole FYI was returned unsent"
+    );
 
     // Still wanted: it goes out.
     let mut fifo = Fifo::new();

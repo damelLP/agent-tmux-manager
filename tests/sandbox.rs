@@ -18,10 +18,11 @@ use atm_core::registry::Record;
 use atm_protocol::{code, Answer, Sent};
 use atmd::procid::{descendants, stat, Held};
 use atmd::registry::Registry;
+use atmd::seats::SeatStore;
 use serde_json::{json, Value};
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{symlink, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -32,11 +33,19 @@ const WAIT: Duration = Duration::from_secs(10);
 const ATMD: &str = env!("CARGO_BIN_EXE_atmd");
 const BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-agent");
 
+enum StateLocation {
+    Temp,
+    Default,
+    XdgConfig,
+    External,
+    ExternalAlias,
+}
+
 struct Desk {
     daemon: Option<Atmd>,
     fixture: tempfile::TempDir,
-    // Keep the kernel's Unix socket pathname short, irrespective of the checkout depth.
-    _state: tempfile::TempDir,
+    state_override: Option<tempfile::TempDir>,
+    xdg_config: Option<tempfile::TempDir>,
     paths: Paths,
     home: PathBuf,
     work: PathBuf,
@@ -44,11 +53,32 @@ struct Desk {
 
 impl Desk {
     fn new() -> Self {
-        // Explicit auth overrides cannot live under /tmp or /var/tmp: the fixture goes in cargo's own temp
-        // folder under target/, outside the source tree.
-        let fixture = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let state = tempfile::tempdir_in("/tmp").unwrap();
-        let paths = Paths::at(state.path());
+        Self::with_state(StateLocation::Temp)
+    }
+
+    fn with_state(location: StateLocation) -> Self {
+        // Explicit auth overrides cannot live under /tmp or /var/tmp. The default state test
+        // has no override and needs a short HOME for the kernel's Unix socket pathname limit.
+        let temp = env!("CARGO_TARGET_TMPDIR");
+        let (fixture, state_override) = match location {
+            StateLocation::Temp => (
+                tempfile::tempdir_in(temp),
+                Some(tempfile::tempdir_in("/tmp")),
+            ),
+            StateLocation::Default | StateLocation::XdgConfig => {
+                (tempfile::tempdir_in("/tmp"), None)
+            }
+            // A sibling outside HOME and the box's other standard masks (e.g. /tmp).
+            StateLocation::External => {
+                (tempfile::tempdir_in(temp), Some(tempfile::tempdir_in(temp)))
+            }
+            StateLocation::ExternalAlias => (
+                tempfile::tempdir_in("/tmp"),
+                Some(tempfile::tempdir_in(temp)),
+            ),
+        };
+        let fixture = fixture.unwrap();
+        let state_override = state_override.transpose().unwrap();
         let home = fixture.path().join("home");
         let work = fixture.path().join("work");
         let bin = home.join("bin");
@@ -63,10 +93,43 @@ impl Desk {
         for name in ["claude", "pi"] {
             fs::copy(BIN, bin.join(name)).unwrap();
         }
+        let override_path = state_override.as_ref().map(|dir| {
+            if matches!(location, StateLocation::ExternalAlias) {
+                let alias = home.join("state-alias");
+                symlink(dir.path(), &alias).unwrap();
+                alias
+            } else {
+                dir.path().to_path_buf()
+            }
+        });
+        // Keep the XDG config separate from the short, private HOME under /tmp: login
+        // validation refuses shared temp folders regardless of the atm config check.
+        let xdg_config = matches!(location, StateLocation::XdgConfig)
+            .then(|| tempfile::tempdir_in(temp).unwrap());
+        let paths = Paths::resolve(
+            override_path.map(PathBuf::into_os_string),
+            Some(home.clone().into()),
+            xdg_config.as_ref().map(|dir| dir.path().into()),
+        );
+        if matches!(
+            location,
+            StateLocation::External | StateLocation::ExternalAlias
+        ) {
+            let state = fs::canonicalize(&paths.root).unwrap();
+            let home = fs::canonicalize(&home).unwrap();
+            assert!(
+                !state.starts_with(&home)
+                    && !["/tmp", "/var/tmp", "/run", "/dev", "/proc"]
+                        .iter()
+                        .any(|root| state.starts_with(root)),
+                "external state must be outside HOME and the box's standard masks: {state:?}"
+            );
+        }
         let mut desk = Self {
             daemon: None,
             fixture,
-            _state: state,
+            state_override,
+            xdg_config,
             paths,
             home,
             work,
@@ -75,18 +138,28 @@ impl Desk {
         desk
     }
 
+    fn command(&self, program: impl AsRef<Path>) -> Command {
+        let mut command = Command::new(program.as_ref());
+        command.env_clear().env("HOME", &self.home);
+        if self.state_override.is_some() {
+            command.env("ATM_CORE_HOME", &self.paths.root);
+        }
+        if let Some(dir) = &self.xdg_config {
+            command.env("XDG_CONFIG_HOME", dir.path());
+        }
+        command
+    }
+
     fn restart(&mut self) {
         self.daemon = None;
         let mut daemon = Atmd {
-            child: Command::new(ATMD)
-                .env_clear() // No ATM_CORE_BWRAP, so atmd uses /usr/bin/bwrap.
-                .env("HOME", &self.home)
+            child: self
+                .command(ATMD)
                 .env(
                     "PATH",
                     std::env::join_paths([self.home.join("bin"), "/usr/bin".into(), "/bin".into()])
                         .unwrap(),
                 )
-                .env("ATM_CORE_HOME", &self.paths.root)
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -109,18 +182,18 @@ impl Desk {
         self.daemon = Some(daemon);
     }
 
-    fn atm(&self, args: &[&str]) -> String {
-        let out = Command::new("/usr/bin/timeout")
+    fn atm_output(&self, args: &[&str]) -> Output {
+        self.command("/usr/bin/timeout")
             .args(["--kill-after=1s", "15s"])
             .arg(Path::new(ATMD).with_file_name("atm"))
             .args(args)
-            .env_clear()
-            .env("HOME", &self.home)
-            .env("ATM_CORE_HOME", &self.paths.root)
             .current_dir(&self.work)
             .output()
-            .unwrap();
-        success(&format!("atm {args:?}"), out)
+            .unwrap()
+    }
+
+    fn atm(&self, args: &[&str]) -> String {
+        success(&format!("atm {args:?}"), self.atm_output(args))
     }
 
     fn start(&self, id: &str, flags: &[&str]) -> Record {
@@ -153,6 +226,105 @@ impl Desk {
             fs::read_to_string(cwd.join(".probe-log")).unwrap_or_default()
         );
     }
+}
+
+fn config_mount_refused(out: Output, path: &Path) {
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "atm: forbidden mount path {}: the atm config folder, or a folder in or holding it, cannot be mounted\n",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn seat_update_refuses_atm_config_as_login() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let login = config.parent().unwrap();
+    fs::create_dir_all(login).unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    config_mount_refused(
+        d.atm_output(&[
+            "seat",
+            "update",
+            "reader",
+            "--login",
+            login.to_str().unwrap(),
+        ]),
+        login,
+    );
+}
+
+#[test]
+fn start_refuses_a_saved_atm_config_login() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let login = config.parent().unwrap();
+    fs::create_dir_all(login).unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    // Save the old setting directly: the daemon's seat-update validation is not involved.
+    let saved = serde_json::from_value(json!({"name":"reader", "logins":[login]})).unwrap();
+    SeatStore::new(d.paths.clone()).update(&saved).unwrap();
+
+    config_mount_refused(d.atm_output(&["start", "--seat", "reader"]), login);
+    assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
+}
+
+#[test]
+fn seat_update_refuses_a_grant_that_holds_atm_config() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    for grant in ["--rw", "--ro"] {
+        config_mount_refused(
+            d.atm_output(&["seat", "update", "reader", grant, folder.to_str().unwrap()]),
+            folder,
+        );
+    }
+}
+
+#[test]
+fn start_refuses_a_working_folder_that_holds_atm_config() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    config_mount_refused(
+        d.atm_output(&["start", "reader", "--dir", folder.to_str().unwrap()]),
+        folder,
+    );
+    assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
+}
+
+#[test]
+fn web_pairing_refuses_a_boxed_agent_but_not_a_person() {
+    let d = Desk::new();
+    let code = d.atm(&["web", "pair"]);
+    assert_eq!(code.trim().len(), 9);
+    assert_eq!(code.bytes().filter(u8::is_ascii_digit).count(), 8);
+
+    d.start("reader", &[]);
+    d.probe(
+        "reader",
+        &d.work,
+        r#"
+unset ATM_AGENT
+for action in pair unpair; do
+    if atm web "$action" > .web-out 2> .web-err; then
+        echo "atm web $action succeeded inside the box"
+        exit 1
+    fi
+    grep -Fx 'atm: atm web must run outside an agent' .web-err
+    test ! -s .web-out
+done
+test ! -e "$HOME/.local/state/atm-web"
+"#,
+        "web refused",
+    );
 }
 
 #[test]
@@ -190,6 +362,89 @@ fn seat_folder_patch_is_mounted_read_only_at_next_start() {
         "not mounted",
     );
     d.atm(&["stop", "reviewer"]);
+}
+
+#[test]
+fn boxed_agent_hides_external_state() {
+    boxed_agent_state_visibility(StateLocation::External);
+}
+
+#[test]
+fn boxed_agent_hides_external_state_named_by_an_alias() {
+    boxed_agent_state_visibility(StateLocation::ExternalAlias);
+}
+
+#[test]
+fn boxed_agent_hides_default_state() {
+    boxed_agent_state_visibility(StateLocation::Default);
+}
+
+fn boxed_agent_state_visibility(location: StateLocation) {
+    let d = Desk::with_state(location);
+    let state = fs::canonicalize(&d.paths.root).unwrap();
+    fs::write(state.join("config.toml"), "# private config fixture\n").unwrap();
+    // Re-exporting an ancestor via a tool tree or state itself via a cargo cache must not
+    // make the covered files visible at a second path in the box.
+    symlink(state.parent().unwrap(), d.home.join(".rustup")).unwrap();
+    fs::create_dir(d.home.join(".cargo")).unwrap();
+    symlink(&state, d.home.join(".cargo/git")).unwrap();
+    for name in ["reader", "other"] {
+        d.atm(&["seat", "new", name, "--dir", "."]);
+        let notes = d.paths.seat_notes(&name.parse().unwrap());
+        fs::write(notes.join("fixture"), name).unwrap();
+    }
+    d.atm(&["start", "--seat", "reader"]);
+    assert!(d.paths.record(&agent_id("reader")).is_file());
+
+    let image = d.home.join("picture.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    let params = json!({"to": "reader", "body": "Describe [Image #1]", "wait": true,
+        "images": [{"number": 1, "path": image}]
+    });
+    let mut lines = client::open(&d.paths.socket(), "send", params, WAIT).unwrap();
+    let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    let answer: Answer = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
+    assert!(answer.reply.is_some());
+    assert!(fs::metadata(d.paths.log()).unwrap().len() > 0);
+
+    d.probe(
+        "reader",
+        &d.work,
+        &format!(
+            r#"
+atm me > .me
+grep -q '^reader  running$' .me
+notes="$ATM_CORE_HOME/seats/reader/notes"
+grep -Fxq "notes: $notes" .me
+test "$(cat "$notes/fixture")" = reader
+printf 'from box' > "$notes/written"
+test "$(wc -c < '{}/{id}-1.png')" = 8
+test ! -e "$RUSTUP_HOME/{state_name}/messages/log.jsonl"
+test ! -e "$CARGO_HOME/git/messages/log.jsonl"
+private=yes
+for path in config.toml agents/reader/record.json messages/log.jsonl seats/other/notes/fixture; do
+    if test -e "$ATM_CORE_HOME/$path"; then
+        printf '%s is visible\n' "$path"
+        private=no
+    fi
+done
+test "$private" = yes
+"#,
+            atm_sandbox::BOX_IMAGES,
+            id = sent.id,
+            state_name = state.file_name().unwrap().to_str().unwrap(),
+        ),
+        "state is private",
+    );
+    assert_eq!(
+        fs::read_to_string(
+            d.paths
+                .seat_notes(&"reader".parse().unwrap())
+                .join("written")
+        )
+        .unwrap(),
+        "from box"
+    );
 }
 
 #[test]

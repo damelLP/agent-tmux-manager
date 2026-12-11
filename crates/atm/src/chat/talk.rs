@@ -23,7 +23,7 @@ use ratatui::Frame;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-/// How long a talk pane shows a message before it counts as seen.
+/// How long a talk pane shows the end of a conversation before it counts as seen.
 pub const SEEN_AFTER_MS: u64 = 2_000;
 /// The most rows of draft the input box shows.
 const INPUT_ROWS: usize = 8;
@@ -130,6 +130,67 @@ impl MessageRows {
     }
 }
 
+/// The count and end of the conversation at the moment we send `seen`.
+#[derive(Debug)]
+struct UnreadAnchor {
+    count: u64,
+    end: MessageId,
+}
+
+impl UnreadAnchor {
+    fn first(&self, messages: &[Message], agent: &str) -> Option<MessageId> {
+        let index = usize::try_from(self.count.checked_sub(1)?).ok()?;
+        messages
+            .iter()
+            .rev()
+            .skip_while(|m| m.id > self.end)
+            .filter(|m| {
+                matches!(&m.from, Address::Agent(id) if id == agent)
+                    && matches!(&m.to, Address::Person(_))
+                    && m.firing.is_none()
+            })
+            .nth(index)
+            .map(|m| m.id)
+    }
+}
+
+#[derive(Debug, Default)]
+enum UnreadMark {
+    #[default]
+    Off,
+    /// A send ended the mark; don't revive it for the same outstanding count.
+    Dismissed,
+    /// Follow the live count until it clears. Keep a snapshot only when we send `seen`.
+    Live(Option<UnreadAnchor>),
+    Kept(UnreadAnchor),
+}
+
+impl UnreadMark {
+    fn observe(&mut self, count: u64, watching: bool) {
+        match self {
+            Self::Dismissed if count == 0 => *self = Self::Off,
+            Self::Live(anchor) if count == 0 => {
+                *self = anchor.take().map_or(Self::Off, Self::Kept);
+            }
+            Self::Off | Self::Kept(_) if count > 0 && !watching => *self = Self::Live(None),
+            _ => {}
+        }
+    }
+
+    fn first(&self, messages: &[Message], agent: &str, count: u64) -> Option<MessageId> {
+        match self {
+            Self::Off | Self::Dismissed => None,
+            Self::Kept(anchor) => anchor.first(messages, agent),
+            Self::Live(anchor) if count == 0 => anchor.as_ref()?.first(messages, agent),
+            Self::Live(_) => UnreadAnchor {
+                count,
+                end: messages.last()?.id,
+            }
+            .first(messages, agent),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Talk {
     pub messages: Vec<Message>,
@@ -141,16 +202,15 @@ pub struct Talk {
     pending: HashMap<String, PendingDraft>,
     /// Rows scrolled up from the newest.
     pub scroll: usize,
-    newest_shown: Option<(String, u64)>,
-    seen_sent: Option<String>,
+    newest_shown: Option<(MessageId, u64)>,
+    seen_sent: Option<MessageId>,
+    unread_mark: UnreadMark,
+    /// The last draw was at the end. Incoming messages don't break this until the view moves.
+    end_drawn: bool,
     /// Pages loaded beyond the first.
     pages: usize,
-    /// The messages with a row on screen at the last draw, the pane shown.
+    /// The messages with a row on screen at the last draw, for picking the first message.
     drawn: HashSet<MessageId>,
-    /// The messages on screen, and since when, while the pane is shown and uncovered.
-    on_screen: HashMap<MessageId, u64>,
-    /// The messages that have been on screen for two seconds at a stretch.
-    displayed: HashSet<MessageId>,
     picked: Option<MessageId>,
     /// The message of his own being edited, and the agent it is to: the draft in the box replaces it when sent.
     /// It stays picked until the edit is sent or dropped.
@@ -171,10 +231,10 @@ impl Talk {
         self.scroll = 0;
         self.newest_shown = None;
         self.seen_sent = None;
+        self.unread_mark = UnreadMark::Off;
+        self.end_drawn = false;
         self.pages = 0;
         self.drawn.clear();
-        self.on_screen.clear();
-        self.displayed.clear();
         self.let_go();
         self.editor.forget_draft();
         self.box_top.set(0);
@@ -191,10 +251,13 @@ impl Talk {
             // A first page starts over; a longer one brings the earlier messages, each put in its place.
             Update::Reset(Stream::History(id, last)) if c.agent() == Some(&id) && last == PAGE => {
                 self.messages.clear();
+                self.drawn.clear();
+                self.end_drawn = false;
+                self.newest_shown = None;
             }
             // Asked again once shown two seconds more; the part's last line says why (see App::update).
             Update::NotSeen(id, up_to, _) if c.agent() == Some(&id) => {
-                if self.seen_sent.as_ref() == Some(&up_to) {
+                if self.seen_sent.is_some() && self.seen_sent == up_to.parse().ok() {
                     self.seen_sent = None;
                     self.newest_shown = None;
                 }
@@ -224,59 +287,40 @@ impl Talk {
         }
     }
 
-    /// Marks the newest message seen once shown for two seconds: the pane's window on screen, no other pane zoomed
-    /// over it, nothing open over the conversation, and every unseen message among those it holds and has had on
-    /// screen for two seconds itself.
+    /// Seeing the end for two seconds clears the count, whether or not the older unread messages fit.
     pub fn tick(&mut self, c: &Common, now: u64) -> Vec<Effect> {
-        let covered = matches!(c.mode, Mode::Help | Mode::Pick(..) | Mode::Output);
-        if !c.shown || covered {
-            self.on_screen.clear();
+        let covered = c.mode.covers_body();
+        let watching =
+            c.shown && !covered && c.lost.is_none() && self.scroll == 0 && self.end_drawn;
+        let status = c.status();
+        if let Some(status) = status {
+            self.unread_mark.observe(status.unseen, watching);
+        }
+        // A reply doesn't interrupt watching, but its own two seconds don't start until we draw it.
+        let Some((status, newest)) = status
+            .zip(self.messages.last())
+            .filter(|(_, m)| watching && self.drawn.contains(&m.id))
+        else {
             self.newest_shown = None;
-            return Vec::new();
-        }
-        // Each message's two seconds, scrolled up included: off screen, it starts again.
-        self.on_screen.retain(|id, _| self.drawn.contains(id));
-        for id in &self.drawn {
-            let since = *self.on_screen.entry(*id).or_insert(now);
-            if now.saturating_sub(since) >= SEEN_AFTER_MS {
-                self.displayed.insert(*id);
-            }
-        }
-        if self.scroll > 0 {
-            self.newest_shown = None;
-            return Vec::new();
-        }
-        let (Some(agent), Some(newest)) = (c.agent(), self.messages.last()) else {
             return Vec::new();
         };
-        let (agent, newest) = (agent.to_owned(), newest.id.to_string());
-        match &self.newest_shown {
-            Some((id, since)) if *id == newest => {
-                // The unseen are the agent's latest messages, and the pane holds the conversation's latest: it
-                // showed them all only if it holds at least that many of the agent's, and each was on screen for
-                // two seconds.
-                // One above a newest that fills the pane has not; nor one before what the pane has loaded, until
-                // the reader scrolls up to it.
-                let from = Address::Agent(agent.clone());
-                // A firing the seat set itself is to the seat, not to the reader: atmd does not count it.
-                let theirs = self
-                    .messages
-                    .iter()
-                    .rev()
-                    .filter(|m| m.from == from && m.firing.is_none());
-                let wanted = c.status().map_or(0, |s| s.unseen as usize);
-                let unseen = wanted > 0
-                    && theirs.clone().count() >= wanted
-                    && theirs.take(wanted).all(|m| self.displayed.contains(&m.id));
-                if now.saturating_sub(*since) >= SEEN_AFTER_MS
-                    && unseen
-                    && self.seen_sent.as_ref() != Some(&newest)
+        match self.newest_shown {
+            Some((id, since)) if id == newest.id => {
+                if now.saturating_sub(since) >= SEEN_AFTER_MS
+                    && status.unseen > 0
+                    && self.seen_sent != Some(id)
                 {
-                    self.seen_sent = Some(newest.clone());
-                    return vec![Effect::Seen(agent, newest)];
+                    if let UnreadMark::Live(anchor) = &mut self.unread_mark {
+                        *anchor = Some(UnreadAnchor {
+                            count: status.unseen,
+                            end: id,
+                        });
+                    }
+                    self.seen_sent = Some(id);
+                    return vec![Effect::Seen(status.id.clone(), id.to_string())];
                 }
             }
-            _ => self.newest_shown = Some((newest, now)),
+            _ => self.newest_shown = Some((newest.id, now)),
         }
         Vec::new()
     }
@@ -643,6 +687,7 @@ impl Talk {
                 body: body.to_owned(),
                 blocker: false,
                 wait: false,
+                fyi: false,
                 images: Vec::new(),
             },
             None => send_params(c, &agent, body.to_owned(), hold, self.picked),
@@ -689,6 +734,13 @@ impl Talk {
                 self.deselect();
             }
             return edit;
+        }
+        if c.agent() == Some(agent) {
+            self.unread_mark = if c.status().is_some_and(|s| s.unseen > 0) {
+                UnreadMark::Dismissed
+            } else {
+                UnreadMark::Off
+            };
         }
         if self.pictures.get(agent).map_or(0, Vec::len) != pending.picture_count {
             return false;
@@ -821,6 +873,7 @@ impl Talk {
         area: Rect,
     ) -> (Vec<Link>, Vec<Cut>, MessageRows) {
         self.drawn.clear();
+        self.end_drawn = false;
         if area.is_empty() {
             return (Vec::new(), Vec::new(), MessageRows::default());
         }
@@ -885,6 +938,12 @@ impl Talk {
                 }
             }
         }
+        self.end_drawn = self.scroll == 0
+            && c.status().is_some()
+            && self
+                .messages
+                .last()
+                .is_some_and(|m| self.drawn.contains(&m.id));
         let hits = MessageRows {
             area: Rect {
                 y: top as u16,
@@ -998,28 +1057,37 @@ impl Talk {
         let mut cuts = Vec::new();
         // Where a message's text starts: past the margin and the bar.
         let text_at = off + gutter;
+        let day_rule = |label: &str, style| {
+            let fill = col.saturating_sub(width(label));
+            let rule = format!(
+                "{}{label}{}",
+                "─".repeat(fill / 2),
+                "─".repeat(fill - fill / 2)
+            );
+            Line::styled(format!("{pad}{}", fit(&rule, col)), style)
+        };
+        let unseen = c.status().map_or(0, |s| s.unseen);
+        let first_unread = self.unread_mark.first(&self.messages, agent, unseen);
         let mut shown_day = None;
         let mut above = None;
         for m in &self.messages {
             let when = local_time(m.at);
             // Compare full local dates, even though the displayed label doesn't show the year.
-            if let Some(date) = when
+            let day = when
                 .as_ref()
                 .map(|t| t.date())
-                .filter(|d| Some(*d) != shown_day)
-            {
-                if !rows.is_empty() {
-                    rows.push(Line::raw(""));
-                }
-                let label = format!(" {} ", date.strftime("%a %-d %b"));
-                let fill = col.saturating_sub(width(&label));
-                let rule = format!(
-                    "{}{label}{}",
-                    "─".repeat(fill / 2),
-                    "─".repeat(fill - fill / 2)
-                );
-                rows.push(Line::styled(format!("{pad}{}", fit(&rule, col)), DIM));
+                .filter(|d| Some(*d) != shown_day);
+            let starts_unread = first_unread == Some(m.id);
+            if (day.is_some() || starts_unread) && !rows.is_empty() {
+                // Leave an outline's bottom edge a gap rather than a separator to draw over.
+                rows.push(Line::raw(""));
+            }
+            if let Some(date) = day {
+                rows.push(day_rule(&format!(" {} ", date.strftime("%a %-d %b")), DIM));
                 shown_day = Some(date);
+            }
+            if starts_unread {
+                rows.push(day_rule(" new ", RED));
             }
             // This gap also gives the selection an edge above the first message, even without a date rule.
             cuts.push(Cut {
@@ -1462,6 +1530,7 @@ fn send_params(
         reply_to,
         body,
         wait: false,
+        fyi: false,
         images: Vec::new(),
     }
 }
@@ -2410,6 +2479,38 @@ mod tests {
     }
 
     #[test]
+    fn y_copies_the_tex_that_was_written_not_the_drawing() {
+        let mut a = app(Kind::Talk);
+        let source = r"Let \(f(x)=x^2\).";
+        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", source)];
+        let term = drawn(&mut a, 24);
+        find(&term, "Let f(x) = x².");
+        pick_message(&mut a, "m1");
+        assert_eq!(
+            a.key(key(KeyCode::Char('y'))),
+            [Effect::Copy(source.into())]
+        );
+    }
+
+    #[test]
+    fn a_drag_copies_display_matrix_rows_in_reading_order() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a).messages = vec![message(
+            "m1",
+            "chief",
+            "@me",
+            r"\[v=\begin{bmatrix}x^2&1\\0&y^2\end{bmatrix}\]",
+        )];
+        let term = drawn(&mut a, 24);
+        let from = find(&term, "v = ┌");
+        let to = find(&term, "y² ┘");
+        assert_eq!(
+            drag(&mut a, 24, from, (to.0 + 3, to.1)),
+            [Effect::Copy("v = ┌ x²   1 ┐\n    └  0  y² ┘".into())]
+        );
+    }
+
+    #[test]
     fn links_are_reported_where_the_frame_shows_them() {
         let mut a = app(Kind::Talk);
         let address = "https://example.com/a-long-path/that-the-chat-has-to-wrap/numbers.html";
@@ -2498,7 +2599,7 @@ mod tests {
     }
 
     #[test]
-    fn seen_only_for_what_was_on_screen_and_again_after_a_failure() {
+    fn seen_at_the_end_and_again_after_a_failure() {
         let unseen = |a: &mut App, n| {
             if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
                 s.unseen = n;
@@ -2529,8 +2630,7 @@ mod tests {
         assert!(a.tick(8_100).is_empty());
         assert_eq!(a.tick(10_100), [Effect::Seen("chief".into(), "m5".into())]);
 
-        // Three unseen, two of them loaded (the conversation's backlog is its latest messages): the first was never
-        // on screen here, so none is marked.
+        // Three unseen, two of them loaded: seeing the conversation's end is enough.
         let mut a = app(Kind::Talk);
         unseen(&mut a, 3);
         for (id, from) in [("m7", "chief"), ("m8", "@me"), ("m9", "chief")] {
@@ -2539,14 +2639,106 @@ mod tests {
         }
         on_screen(&mut a, 20);
         a.tick(0);
-        assert!(a.tick(9_000).is_empty(), "m6 or before was skipped");
-        // Once it holds them all (here: one fewer unseen), the newest is marked: it has been on screen throughout.
-        unseen(&mut a, 2);
-        assert_eq!(a.tick(9_100), [Effect::Seen("chief".into(), "m9".into())]);
+        assert!(a.tick(1_999).is_empty());
+        assert_eq!(a.tick(2_000), [Effect::Seen("chief".into(), "m9".into())]);
     }
 
     #[test]
-    fn unseen_messages_above_a_newest_that_fills_the_pane_are_not_seen_until_scrolled_to() {
+    fn seat_overlays_and_popups_do_not_mark_messages_seen_while_covered() {
+        use super::super::seat_create::{Proposal, Source};
+
+        let source = Box::new(Source {
+            selected: app(Kind::Talk).common.agents[0].clone(),
+            section: None,
+            new_section: false,
+        });
+        let proposal = Box::new(Proposal {
+            name: "helper".parse().unwrap(),
+            config: Default::default(),
+            section_title: None,
+            start_dir: "/work".into(),
+        });
+        for mode in [
+            Mode::ConfirmSeat(proposal),
+            Mode::Usage,
+            Mode::NamingSeat(1, source.clone()),
+            Mode::CreatingSeat,
+        ] {
+            let mut a = app(Kind::Talk);
+            if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+                s.unseen = 1;
+            }
+            a.update(Update::Message(
+                "chief".into(),
+                message("m5", "chief", "@me", "hi"),
+            ));
+            // Draw once so end_drawn and drawn hold m5 before the overlay/popup opens.
+            on_screen(&mut a, 20);
+            assert!(a.tick(0).is_empty());
+            a.common.mode = mode.clone();
+            on_screen(&mut a, 20);
+            assert!(a.tick(5_000).is_empty(), "covered by {mode:?}");
+            // Leaving the overlay/popup restarts the two-second timer once visible again.
+            a.common.mode = Mode::Normal;
+            on_screen(&mut a, 20);
+            assert!(a.tick(6_000).is_empty(), "{mode:?}");
+            assert!(a.tick(7_999).is_empty(), "{mode:?}");
+            assert_eq!(
+                a.tick(8_000),
+                [Effect::Seen("chief".into(), "m5".into())],
+                "{mode:?}"
+            );
+
+            // A reply arriving while covered also starts the unread line and waits to be seen.
+            let mut b = app(Kind::Talk);
+            b.update(Update::Message(
+                "chief".into(),
+                message("m1", "chief", "@me", "earlier"),
+            ));
+            on_screen(&mut b, 20);
+            assert!(b.tick(0).is_empty());
+            b.common.mode = mode.clone();
+            on_screen(&mut b, 20);
+            if let Some(s) = b.common.agents.iter_mut().find(|s| s.id == "chief") {
+                s.unseen = 1;
+            }
+            b.update(Update::Message(
+                "chief".into(),
+                message("m2", "chief", "@me", "reply while covered"),
+            ));
+            assert!(b.tick(1_000).is_empty(), "{mode:?}");
+            assert_eq!(
+                talk(&b)
+                    .unread_mark
+                    .first(&talk(&b).messages, "chief", 1)
+                    .map(|id| id.to_string()),
+                Some("m2".into()),
+                "{mode:?}"
+            );
+            assert!(b.tick(4_000).is_empty(), "{mode:?}");
+        }
+
+        // The footer-only name prompt leaves the conversation visible.
+        let mut a = app(Kind::Talk);
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.unseen = 1;
+        }
+        a.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        a.common.mode = Mode::NameSeat {
+            source,
+            text: "helper".into(),
+            invalid: false,
+        };
+        on_screen(&mut a, 20);
+        assert!(a.tick(0).is_empty());
+        assert_eq!(a.tick(2_000), [Effect::Seen("chief".into(), "m5".into())]);
+    }
+
+    #[test]
+    fn seeing_the_end_clears_unseen_above_a_newest_that_fills_the_pane() {
         let mut a = app(Kind::Talk);
         if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
             s.unseen = 2;
@@ -2558,26 +2750,281 @@ mod tests {
                 message(id, "chief", "@me", body),
             ));
         }
+        // Even while a row of the newest is visible, scrolling up is not seeing the end.
+        talk_mut(&mut a).scroll = 1;
         on_screen(&mut a, 12);
         a.tick(0);
-        assert!(a.tick(5_000).is_empty(), "m1 was never on screen");
-        let scroll = |a: &mut App, to| {
-            talk_mut(a).scroll = to;
-            on_screen(a, 12);
-        };
-        // Scrolled up to it for a moment, then back down to the newest: m1 went by, unread.
-        scroll(&mut a, usize::MAX / 2);
+        assert!(a.tick(5_000).is_empty());
+        talk_mut(&mut a).scroll = 0;
+        on_screen(&mut a, 12);
         a.tick(5_100);
-        scroll(&mut a, 0);
-        a.tick(5_200);
-        assert!(a.tick(7_200).is_empty(), "m1 was on screen for 100 ms");
-        // Up to it for two seconds, then down: both have been shown.
-        scroll(&mut a, usize::MAX / 2);
-        a.tick(7_300);
-        a.tick(9_300);
-        scroll(&mut a, 0);
-        a.tick(9_400);
-        assert_eq!(a.tick(11_400), [Effect::Seen("chief".into(), "m2".into())]);
+        assert!(a.tick(7_099).is_empty());
+        assert_eq!(a.tick(7_100), [Effect::Seen("chief".into(), "m2".into())]);
+    }
+
+    #[test]
+    fn a_different_end_or_connection_loss_restarts_the_seen_clock() {
+        let mut a = app(Kind::Talk);
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .unseen = 1;
+        for id in ["m1", "m2"] {
+            a.update(Update::Message(
+                "chief".into(),
+                message(id, "chief", "@me", "hi"),
+            ));
+            assert!(a.tick(2_000).is_empty(), "not drawn yet");
+            on_screen(&mut a, 20);
+            assert!(a.tick(2_000).is_empty());
+        }
+        a.common.lost = Some("disconnected".into());
+        assert!(a.tick(4_000).is_empty());
+        a.common.lost = None;
+        assert!(a.tick(4_100).is_empty());
+        assert_eq!(a.tick(6_100), [Effect::Seen("chief".into(), "m2".into())]);
+    }
+
+    fn unseen(a: &mut App, count: u64) {
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .unseen = count;
+    }
+
+    fn incoming(a: &mut App, id: &str) {
+        a.update(Update::Message(
+            "chief".into(),
+            message(id, "chief", "@me", "batch report"),
+        ));
+    }
+
+    fn below_new_line(a: &App) -> Option<String> {
+        let rows = talk(a).body(&a.common, 60);
+        let mut rows = rows.iter();
+        rows.find(|row| text(row).contains("─ new ─"))?;
+        text(rows.nth(1)?)
+            .split_whitespace()
+            .last()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn new_line_waits_for_earlier_history_even_after_the_count_clears() {
+        let mut a = app(Kind::Talk);
+        unseen(&mut a, 3);
+        for id in ["m3", "m4"] {
+            incoming(&mut a, id);
+        }
+        assert!(a.tick(0).is_empty(), "not yet watching the end");
+        assert_eq!(below_new_line(&a), None);
+        on_screen(&mut a, 20);
+        assert!(a.tick(100).is_empty());
+        assert_eq!(a.tick(2_100), [Effect::Seen("chief".into(), "m4".into())]);
+        unseen(&mut a, 0);
+        a.tick(2_200);
+        assert_eq!(below_new_line(&a), None);
+
+        a.update(Update::Reset(Stream::History("chief".into(), 2 * PAGE)));
+        incoming(&mut a, "m2");
+        assert_eq!(below_new_line(&a).as_deref(), Some("m2"));
+        incoming(&mut a, "m5");
+        assert_eq!(
+            below_new_line(&a).as_deref(),
+            Some("m2"),
+            "m5 is past the saved end"
+        );
+        a.common.shown = false;
+        unseen(&mut a, 1);
+        a.tick(2_300);
+        assert_eq!(
+            below_new_line(&a).as_deref(),
+            Some("m5"),
+            "a new live mark replaces the saved one"
+        );
+    }
+
+    #[test]
+    fn new_line_follows_the_live_count_even_when_status_beats_history() {
+        let mut a = app(Kind::Talk);
+        unseen(&mut a, 1);
+        incoming(&mut a, "m1");
+        a.tick(0);
+        assert_eq!(
+            below_new_line(&a).as_deref(),
+            Some("m1"),
+            "only the old message is loaded"
+        );
+        incoming(&mut a, "m2");
+        assert_eq!(below_new_line(&a).as_deref(), Some("m2"));
+
+        unseen(&mut a, 2);
+        a.tick(100);
+        incoming(&mut a, "m3");
+        assert_eq!(
+            below_new_line(&a).as_deref(),
+            Some("m2"),
+            "an additional unread keeps the start"
+        );
+    }
+
+    #[test]
+    fn a_reply_while_watching_the_end_does_not_start_a_new_line() {
+        let mut a = app(Kind::Talk);
+        incoming(&mut a, "m1");
+        on_screen(&mut a, 20);
+        assert!(a.tick(0).is_empty());
+        unseen(&mut a, 1); // status can arrive in a different frame than the reply
+        assert!(a.tick(900).is_empty());
+        assert_eq!(below_new_line(&a), None);
+        incoming(&mut a, "m2");
+        assert!(a.tick(1_000).is_empty());
+        assert_eq!(below_new_line(&a), None);
+        on_screen(&mut a, 20);
+        assert!(a.tick(1_100).is_empty());
+        assert!(a.tick(3_099).is_empty());
+        assert_eq!(a.tick(3_100), [Effect::Seen("chief".into(), "m2".into())]);
+        unseen(&mut a, 0);
+        a.tick(3_200);
+        assert_eq!(below_new_line(&a), None);
+    }
+
+    #[test]
+    fn a_reply_while_scrolled_up_hidden_or_covered_starts_a_new_line() {
+        for (shown, mode, scroll) in [
+            (true, Mode::Normal, 1),
+            (false, Mode::Normal, 0),
+            (true, Mode::Help, 0),
+        ] {
+            let mut a = app(Kind::Talk);
+            a.update(Update::Message(
+                "chief".into(),
+                message("m1", "chief", "@me", &"earlier batch\n".repeat(20)),
+            ));
+            on_screen(&mut a, 20);
+            assert!(a.tick(0).is_empty());
+            a.common.shown = shown;
+            a.common.mode = mode;
+            talk_mut(&mut a).scroll = scroll;
+            on_screen(&mut a, 20);
+            unseen(&mut a, 1);
+            incoming(&mut a, "m2");
+            assert!(a.tick(1_000).is_empty());
+            assert_eq!(below_new_line(&a).as_deref(), Some("m2"));
+            assert!(a.tick(4_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_new_line_survives_seen_but_goes_after_a_send_or_switch() {
+        let mut a = app(Kind::Talk);
+        unseen(&mut a, 1);
+        incoming(&mut a, "m1");
+        a.tick(0);
+        on_screen(&mut a, 20);
+        a.tick(100);
+        assert_eq!(a.tick(2_100), [Effect::Seen("chief".into(), "m1".into())]);
+        unseen(&mut a, 0);
+        a.tick(2_200);
+        assert_eq!(below_new_line(&a).as_deref(), Some("m1"));
+
+        a.key(key(KeyCode::Char('i')));
+        a.paste("thanks");
+        assert!(matches!(
+            a.key(key(KeyCode::Enter)).as_slice(),
+            [Effect::Send(..)]
+        ));
+        a.update(Update::Sent("chief".into(), Err("not delivered".into())));
+        assert_eq!(below_new_line(&a).as_deref(), Some("m1"));
+        assert!(matches!(
+            a.key(key(KeyCode::Enter)).as_slice(),
+            [Effect::Send(..)]
+        ));
+        // When the send completes out of view, the still-positive count doesn't recreate the mark.
+        a.common.shown = false;
+        unseen(&mut a, 1);
+        incoming(&mut a, "m2");
+        a.tick(2_300);
+        assert_eq!(below_new_line(&a).as_deref(), Some("m2"));
+        a.update(Update::Sent("chief".into(), Ok("m3 sent".into())));
+        a.tick(2_400);
+        assert_eq!(below_new_line(&a), None);
+
+        unseen(&mut a, 0);
+        a.tick(2_500);
+        unseen(&mut a, 1);
+        incoming(&mut a, "m4");
+        a.tick(3_000);
+        assert_eq!(below_new_line(&a).as_deref(), Some("m4"));
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        a.common.focus = Some("chief".into());
+        a.switched();
+        unseen(&mut a, 0);
+        incoming(&mut a, "m4");
+        a.tick(4_000);
+        assert_eq!(below_new_line(&a), None);
+    }
+
+    #[test]
+    fn new_line_is_red_after_the_day_rule_and_is_never_picked() {
+        let mut a = app(Kind::Talk);
+        let mut first_unread = message("m2", "chief", "@me", "first unread");
+        first_unread.at = 2 * 86_400_000;
+        let mut firing = message("m3", "chief", "chief", "scheduled");
+        firing.at = first_unread.at;
+        firing.firing = Some(atm_core::message::Firing {
+            schedule: "s1".parse().unwrap(),
+            for_: "@me".parse().unwrap(),
+            due: first_unread.at,
+            attempt: 1,
+            check: None,
+        });
+        let mut latest = message("m4", "@me", "chief", "mine");
+        latest.at = first_unread.at;
+        let t = talk_mut(&mut a);
+        t.messages = vec![
+            message("m1", "chief", "@me", "old"),
+            first_unread,
+            firing,
+            latest,
+        ];
+        t.unread_mark = UnreadMark::Kept(UnreadAnchor {
+            count: 1,
+            end: "m4".parse().unwrap(),
+        });
+        t.picked = Some("m1".parse().unwrap());
+        let rows = talk(&a).body(&a.common, 60);
+        let at = rows
+            .iter()
+            .position(|row| text(row).contains("─ new ─"))
+            .unwrap();
+        assert_eq!(rows[at].style, RED);
+        assert!(
+            text(&rows[at - 1]).contains("Jan"),
+            "the date rule comes first"
+        );
+        assert!(text(&rows[at + 2]).trim_end().ends_with("m2"));
+
+        let backend = ratatui::backend::TestBackend::new(60, rows.len() as u16);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let Part::Talk(t) = &mut a.part else {
+            panic!("not a talk part")
+        };
+        terminal
+            .draw(|frame| {
+                let (_, _, hits) = t.draw(&a.common, frame, frame.area());
+                assert_eq!(hits.at(Position::new(3, at as u16)), None);
+                assert_eq!(
+                    hits.at(Position::new(3, (at + 2) as u16)),
+                    "m2".parse().ok()
+                );
+            })
+            .unwrap();
     }
 
     #[test]

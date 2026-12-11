@@ -11,7 +11,7 @@ use atm_core::{
 };
 use atm_protocol::{
     code, HistoryImageLine, HistoryImageParams, HistoryParams, MeResult, SendImage, SendParams,
-    StatusLine, StepBodyParams, TraceLine, TraceParams, Work,
+    StatusLine, StepBodyParams, TraceLine, TraceParams, UsageRow, Work,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{
@@ -24,7 +24,7 @@ use std::{
     fmt,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -34,6 +34,7 @@ const ENCODED_IMAGE_LIMIT: usize = (MAX_IMAGE as usize).div_ceil(3) * 4;
 pub(super) const SEND_LIMIT: usize =
     (MAX_IMAGE_TOTAL as usize).div_ceil(3) * 4 + MAX_IMAGE_COUNT * 7 + MAX_BODY * 6 + 1024;
 const WAIT: Duration = Duration::from_secs(3);
+const USAGE_WAIT: Duration = Duration::from_secs(15);
 
 pub(super) struct Fault(pub u16, pub String);
 
@@ -65,6 +66,13 @@ impl From<CallError> for Fault {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct Usage {
+    rows: Vec<UsageRow>,
+    /// Time at which the web worker received these rows (the daemon may have cached a probe).
+    at: u64,
+}
+
 pub(super) struct Daemon {
     pub socket: PathBuf,
     pub uploads: PathBuf,
@@ -86,6 +94,18 @@ impl Daemon {
     pub fn action(&self, method: &str, params: Value, wait: Duration) -> Result<Value, Fault> {
         self.owner()?;
         Ok(client::call(&self.socket, method, params, wait)?)
+    }
+
+    pub fn usage(&self) -> Result<Usage, Fault> {
+        let rows = self.action("usage", json!({}), USAGE_WAIT)?;
+        Ok(Usage {
+            rows: serde_json::from_value(rows)
+                .map_err(|_| Fault(502, "atmd returned invalid usage rows".into()))?,
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        })
     }
 
     pub fn send(&self, request: Send) -> Result<Value, Fault> {
@@ -157,6 +177,7 @@ impl Daemon {
             edits: None,
             blocker: false,
             wait: false,
+            fyi: false,
         };
         let result = self.action("send", json!(params), WAIT);
         drop(files);

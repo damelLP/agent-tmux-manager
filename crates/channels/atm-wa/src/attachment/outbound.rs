@@ -8,9 +8,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{self as fd, FileType, Mode, OFlags};
 use whatsapp_rust::{
+    ErrorChainExt,
     client::Client,
     download::MediaType,
     prelude::MessageBuilderExt,
+    upload::ClientUploadError,
     wacore::upload::{EncryptedMediaInfo, UploadSource, encrypt_media_streaming},
     waproto::whatsapp::{Message, message::DocumentMessage},
 };
@@ -243,7 +245,7 @@ impl Attachment {
         let receipt = client
             .upload_stream(encrypted, info, MediaType::Document)
             .await
-            .context("WhatsApp upload failed")?;
+            .map_err(document_upload_error)?;
         let mut message = Message::default();
         message.document_message = DocumentMessage::default()
             .with_file_name(name)
@@ -258,6 +260,16 @@ impl Attachment {
             .into();
         Ok(message)
     }
+}
+
+fn document_upload_error(error: ClientUploadError) -> anyhow::Error {
+    let reason = if error.http_status() == Some(413) {
+        // The published document limit is an upper bound, not a guarantee.
+        "WhatsApp rejected the upload size (documents up to 2 GB)"
+    } else {
+        "WhatsApp upload failed"
+    };
+    anyhow::Error::new(error).context(reason)
 }
 
 struct Ciphertext {
@@ -368,6 +380,23 @@ mod tests {
 
     fn id() -> MessageId {
         MessageId::parse("m10").unwrap()
+    }
+
+    #[test]
+    fn only_a_size_refusal_mentions_the_document_limit() {
+        use whatsapp_rust::http::HttpStatusError;
+
+        let refused = |status| {
+            document_upload_error(ClientUploadError::Status {
+                context: "private upstream response".into(),
+                status: HttpStatusError { status },
+            })
+        };
+        assert_eq!(
+            failure_notice("/somewhere/video.mp4", &refused(413).to_string()),
+            "[file] video.mp4 could not be sent: WhatsApp rejected the upload size (documents up to 2 GB)"
+        );
+        assert_eq!(refused(403).to_string(), "WhatsApp upload failed");
     }
 
     #[test]

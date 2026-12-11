@@ -10,7 +10,7 @@ use super::links::Marks;
 use super::panes::programs;
 use super::text::now_ms;
 use super::tmux::{classify, Launch, Tmux};
-use super::{picture, scratch, seat_edit, voice};
+use super::{name_popup, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -378,6 +378,15 @@ impl Runner<'_> {
         let socket = self.socket.clone();
         match effect {
             Effect::Quit | Effect::QuitChat | Effect::StopAgent(_) => {}
+            Effect::ReadUsage => {
+                let started = feed::try_call(socket, "usage", serde_json::Value::Null, tx, |r| {
+                    Some(Update::Usage(r))
+                });
+                if let Err(e) = started {
+                    self.app
+                        .update(Update::Usage(Err(format!("cannot start usage read: {e}"))));
+                }
+            }
             Effect::RenameSection { head, text } => {
                 if let Err(e) = feed::rename_section(socket, head, text, tx) {
                     self.app
@@ -402,6 +411,51 @@ impl Runner<'_> {
                     });
                 if let Err(why) = started {
                     self.app.update(Update::SeatEdited(name, Err(why)));
+                }
+            }
+            Effect::NamePopup(request, title) => {
+                let started = self
+                    .tmux
+                    .clone()
+                    .ok_or_else(|| "naming needs tmux".into())
+                    .and_then(|t| {
+                        name_popup::start(t, self.launch.clone(), request, title, tx)
+                            .map_err(|e| e.to_string())
+                    });
+                if let Err(why) = started {
+                    self.app.update(Update::SeatNamed(request, Err(why)));
+                }
+            }
+            Effect::LoadSeat(request, name, source) => {
+                if let Err(e) = seat_create::load(socket, request, name, *source, tx) {
+                    self.app.update(Update::SeatDefaults(
+                        request,
+                        Err(format!("cannot read seat defaults: {e}")),
+                    ));
+                }
+            }
+            Effect::CreateSeat(proposal, edit) => {
+                let start = || {
+                    let editor = if edit {
+                        Some((
+                            self.tmux.clone().ok_or("the seat editor needs tmux")?,
+                            self.launch.clone(),
+                        ))
+                    } else {
+                        None
+                    };
+                    seat_create::create(self.paths.clone(), socket, *proposal, editor, tx)
+                        .map_err(|e| format!("cannot start seat creation: {e}"))
+                };
+                if let Err(why) = start() {
+                    self.app.update(Update::SeatCreated(Err(why)));
+                }
+            }
+            Effect::BriefNewSeat(name) => {
+                if let Err(why) = self.brief_new_seat(name.as_str()) {
+                    self.app.common.say(format!(
+                        "started {name}; cannot open its message box: {why}"
+                    ));
                 }
             }
             Effect::Focus(id) => {
@@ -557,11 +611,24 @@ impl Runner<'_> {
                     .tmux
                     .as_ref()
                     .ok_or("layout actions need tmux".to_owned())
-                    .and_then(|t| go_talk(t, insert))
+                    .and_then(|t| go_talk(t, insert, None))
                 {
                     self.app.common.said = Some(Err(e));
                 }
             }
+        }
+    }
+
+    fn brief_new_seat(&mut self, id: &str) -> Result<(), String> {
+        if let Some(t) = &self.tmux {
+            t.set_focus(id)?;
+            self.app.common.focus = Some(id.to_owned());
+            go_talk(t, true, Some(&self.launch))
+        } else {
+            self.app.common.focus = Some(id.to_owned());
+            self.follow();
+            self.app.write();
+            Ok(())
         }
     }
 
@@ -639,11 +706,14 @@ fn second_talk(t: &Tmux, launch: &Launch, id: &str) -> Result<String, String> {
         .map(|_| format!("talk pinned to {id} opened"))
 }
 
-/// Moves the cursor to the talk pane that follows, in insert mode if asked.
-fn go_talk(t: &Tmux, insert: bool) -> Result<(), String> {
-    let talk = classify(&t.panes()?, &t.pane)
-        .talk
-        .ok_or("no talk pane following in this window; = puts the layout back")?;
+/// Moves the cursor to the talk pane that follows, in insert mode if asked. Creating a seat can open a Talk
+/// pane if the window has none; ordinary layout actions leave that choice to the user.
+fn go_talk(t: &Tmux, insert: bool, open: Option<&Launch>) -> Result<(), String> {
+    let talk = match (classify(&t.panes()?, &t.pane).talk, open) {
+        (Some(talk), _) => talk,
+        (None, Some(launch)) => t.split_below(&t.pane, 50, &launch.command(&["chat", "talk"]))?,
+        _ => return Err("no talk pane following in this window; = puts the layout back".into()),
+    };
     if insert {
         t.set_insert(&talk)?;
     }

@@ -9,11 +9,14 @@ use super::command::{complete, parse};
 use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
+use super::name_popup::invalid_seat_name_hint;
 use super::profile::{self, Profile};
+use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
 use super::talk::{self, MessageRows, Talk};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::trace::{self, Trace};
+use super::usage::Usage;
 use atm_core::id::{MessageId, SeatName};
 use atm_protocol::{AgentStatus, SendParams, StopResult, Work};
 use ratatui::crossterm::event::{
@@ -75,7 +78,20 @@ pub enum Mode {
         head: String,
         text: String,
     },
+    NamingSeat(u64, Box<Source>),
+    NameSeat {
+        source: Box<Source>,
+        text: String,
+        invalid: bool,
+    },
+    LoadSeat(u64),
+    ConfirmSeat(Box<Proposal>),
+    CreatingSeat,
+    /// The start was accepted; wait for the new name in the live status before selecting it.
+    FinishingSeat(SeatName),
     Help,
+    /// The subscription usage sheet, over the agents list.
+    Usage,
     /// Typing a `:` command.
     Command(String),
     /// A `:` command's output, over the part's body.
@@ -89,6 +105,31 @@ pub enum Mode {
         id: u64,
         recording: Option<Recording>,
     },
+}
+
+impl Mode {
+    /// True while this mode covers the part's body with an overlay or a tmux popup.
+    pub(super) fn covers_body(&self) -> bool {
+        match self {
+            Self::Help
+            | Self::Usage
+            | Self::Pick(..)
+            | Self::ConfirmSeat(..)
+            | Self::Output
+            | Self::NamingSeat(..)
+            | Self::CreatingSeat => true,
+            Self::Normal
+            | Self::Insert
+            | Self::Jump(_)
+            | Self::RenameSection { .. }
+            | Self::NameSeat { .. }
+            | Self::LoadSeat(_)
+            | Self::FinishingSeat(_)
+            | Self::Command(_)
+            | Self::ConfirmStop(_)
+            | Self::Dictate { .. } => false,
+        }
+    }
 }
 
 /// A command from the `:` line and what it printed.
@@ -117,6 +158,11 @@ pub enum Effect {
         text: String,
     },
     EditSeat(SeatName),
+    NamePopup(u64, String),
+    LoadSeat(u64, SeatName, Box<Source>),
+    CreateSeat(Box<Proposal>, bool),
+    BriefNewSeat(SeatName),
+    ReadUsage,
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
     Send(String, SendParams),
     /// Read the clipboard's picture, for the draft to this agent.
@@ -336,6 +382,8 @@ pub struct App {
     pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
     seat_editing: bool,
+    seat_requests: u64,
+    usage: Usage,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
     /// The draft the transcript went into, when its box was not opened.
@@ -383,6 +431,8 @@ impl App {
             prefix: None,
             stopping: None,
             seat_editing: false,
+            seat_requests: 0,
+            usage: Usage::default(),
             dictations: 0,
             dictated_for: None,
             last_space: None,
@@ -441,6 +491,7 @@ impl App {
             }
             Update::Lost(why) => self.common.lost = Some(why),
             Update::Said(said) => self.common.said = Some(said),
+            Update::Usage(answer) => self.usage = Usage::Answered(answer),
             Update::SeatEdited(name, result) => {
                 self.seat_editing = false;
                 if let (Ok(Outcome::Saved), true, Part::Profile(profile)) = (
@@ -451,6 +502,26 @@ impl App {
                     profile.reread();
                 }
                 self.common.said = Some(result.map(|done| done.notice().into()));
+            }
+            Update::SeatNamed(request, result) => return self.seat_named(request, result),
+            Update::SeatDefaults(request, result) => {
+                if self.common.mode == Mode::LoadSeat(request) {
+                    match result {
+                        Ok(proposal) => self.common.mode = Mode::ConfirmSeat(proposal),
+                        Err(why) => {
+                            self.common.mode = Mode::Normal;
+                            self.common.say(why);
+                        }
+                    }
+                }
+            }
+            Update::SeatCreated(result) => {
+                self.common.mode = Mode::Normal;
+                match result {
+                    Ok(Some(name)) => self.common.mode = Mode::FinishingSeat(name),
+                    Ok(None) => self.common.said = Some(Ok("creation cancelled".into())),
+                    Err(why) => self.common.say(why),
+                }
             }
             Update::AgentStopped(result) => {
                 if let Some(batch) = &mut self.stopping {
@@ -568,6 +639,12 @@ impl App {
         if self.held_space_left(now) == Some(0) {
             effects.extend(self.keep_dictation());
         }
+        if let Mode::FinishingSeat(name) = &self.common.mode {
+            if self.common.agents.iter().any(|a| a.id == name.as_str()) {
+                effects.push(Effect::BriefNewSeat(name.clone()));
+                self.common.mode = Mode::Normal;
+            }
+        }
         effects
     }
 
@@ -583,6 +660,32 @@ impl App {
     /// The previous agent in the list, wrapping round.
     pub fn agent_prev(&mut self) -> Vec<Effect> {
         self.change_agent(-1)
+    }
+
+    /// The next (or previous) blocked or unread agent, skipping the window's selected agent.
+    pub fn agent_needing_you(&mut self, backwards: bool) -> Vec<Effect> {
+        let selected = self.common.focus.as_deref();
+        let all = &self.common.agents;
+        let at = all
+            .iter()
+            .position(|a| Some(a.id.as_str()) == selected)
+            .unwrap_or(0);
+        let mut targets =
+            all.iter().skip(at).chain(all.iter().take(at)).filter(|a| {
+                Some(a.id.as_str()) != selected && (agents::blocked(a) || a.unseen > 0)
+            });
+        let available = targets.clone().count();
+        if available == 0 {
+            self.common.said = Some(Ok("no other agent needs you".into()));
+            return Vec::new();
+        }
+        let offset = self.count.unwrap_or(1).saturating_sub(1) % available;
+        let to = if backwards {
+            targets.rev().nth(offset)
+        } else {
+            targets.nth(offset)
+        };
+        self.change_to(to.map(|a| a.id.clone()))
     }
 
     /// The first agent of the next section of the list, wrapping round.
@@ -681,6 +784,113 @@ impl App {
             return Vec::new();
         };
         vec![Effect::RenameSection { head, text }]
+    }
+
+    /// Ask what to name an agent in this section, or a new section head.
+    pub fn new_seat(&mut self, new_section: bool) -> Vec<Effect> {
+        if !self.common.in_tmux {
+            if self.kind() != Kind::Talk {
+                self.common.say("creation needs a Talk pane");
+                return Vec::new();
+            }
+            if self.common.pinned.is_some() {
+                self.common.say("run Talk without an id to create an agent");
+                return Vec::new();
+            }
+        }
+        let Some(selected) = self.common.status().cloned() else {
+            self.common.say("select an agent to copy defaults from");
+            return Vec::new();
+        };
+        let section = if new_section {
+            None
+        } else {
+            agents::section_head(&self.common).and_then(|head| {
+                let title = agents::section_title(&self.common, head).to_owned();
+                Some((head.parse().ok()?, title))
+            })
+        };
+        let source = Box::new(Source {
+            selected,
+            section,
+            new_section,
+        });
+        if self.common.in_tmux {
+            self.seat_requests = self.seat_requests.wrapping_add(1);
+            let title = source.title();
+            self.common.mode = Mode::NamingSeat(self.seat_requests, source);
+            vec![Effect::NamePopup(self.seat_requests, title)]
+        } else {
+            self.name_in_footer(source);
+            Vec::new()
+        }
+    }
+
+    fn name_in_footer(&mut self, source: Box<Source>) {
+        self.common.mode = Mode::NameSeat {
+            source,
+            text: String::new(),
+            invalid: false,
+        };
+    }
+
+    fn seat_named(
+        &mut self,
+        request: u64,
+        result: Result<Option<SeatName>, String>,
+    ) -> Vec<Effect> {
+        if !matches!(&self.common.mode, Mode::NamingSeat(current, _) if *current == request) {
+            return Vec::new();
+        }
+        let Mode::NamingSeat(_, source) = std::mem::replace(&mut self.common.mode, Mode::Normal)
+        else {
+            return Vec::new();
+        };
+        match result {
+            Ok(Some(name)) => return self.load_seat(name, source),
+            Ok(None) => (),
+            Err(_) => self.name_in_footer(source),
+        }
+        Vec::new()
+    }
+
+    pub fn seat_name(&mut self) -> Vec<Effect> {
+        let Mode::NameSeat { source, text, .. } =
+            std::mem::replace(&mut self.common.mode, Mode::Normal)
+        else {
+            return Vec::new();
+        };
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let Ok(name) = text.trim().parse() else {
+            self.common.mode = Mode::NameSeat {
+                source,
+                text,
+                invalid: true,
+            };
+            return Vec::new();
+        };
+        self.load_seat(name, source)
+    }
+
+    fn load_seat(&mut self, name: SeatName, source: Box<Source>) -> Vec<Effect> {
+        self.seat_requests = self.seat_requests.wrapping_add(1);
+        self.common.mode = Mode::LoadSeat(self.seat_requests);
+        vec![Effect::LoadSeat(self.seat_requests, name, source)]
+    }
+
+    pub fn create_seat(&mut self, edit: bool) -> Vec<Effect> {
+        let Mode::ConfirmSeat(proposal) = std::mem::replace(&mut self.common.mode, Mode::Normal)
+        else {
+            return Vec::new();
+        };
+        if edit && !self.common.in_tmux {
+            self.common.say("the seat editor needs tmux");
+            return Vec::new();
+        }
+        self.common.mode = Mode::CreatingSeat;
+        vec![Effect::CreateSeat(proposal, edit)]
     }
 
     fn stop_target(&mut self) -> Option<String> {
@@ -1283,6 +1493,16 @@ impl App {
         Vec::new()
     }
 
+    /// Open or refresh the usage sheet. One request can serve a close/reopen without starting a second probe.
+    pub fn read_usage(&mut self) -> Vec<Effect> {
+        self.common.mode = Mode::Usage;
+        if matches!(self.usage, Usage::Reading) {
+            return Vec::new();
+        }
+        self.usage = Usage::Reading;
+        vec![Effect::ReadUsage]
+    }
+
     /// Clears the last row's notice and any picked message.
     pub fn dismiss(&mut self) -> Vec<Effect> {
         self.common.said = None;
@@ -1315,11 +1535,15 @@ impl App {
 
     // ---- typing: keys that edit text are not actions ----
 
-    /// A key typed into the jump or section name prompt.
+    /// A key typed into a jump or name prompt.
     pub fn type_prompt(&mut self, key: KeyEvent) {
         let (text, section) = match &mut self.common.mode {
             Mode::Jump(text) => (text, false),
             Mode::RenameSection { text, .. } => (text, true),
+            Mode::NameSeat { text, invalid, .. } => {
+                *invalid = false;
+                (text, false)
+            }
             _ => return,
         };
         match key.code {
@@ -1442,6 +1666,16 @@ impl App {
         }
         if let Mode::RenameSection { text: line, .. } = &mut self.common.mode {
             append_section_name(line, text.chars());
+            return Vec::new();
+        }
+        if let Mode::NameSeat {
+            text: line,
+            invalid,
+            ..
+        } = &mut self.common.mode
+        {
+            line.push_str(&text.replace(['\n', '\r'], " "));
+            *invalid = false;
             return Vec::new();
         }
         if text.is_empty() {
@@ -1584,6 +1818,54 @@ impl App {
                     Some(cursor),
                 );
             }
+            Mode::NameSeat {
+                source,
+                text,
+                invalid,
+            } => {
+                let error = if *invalid {
+                    invalid_seat_name_hint(text)
+                } else {
+                    ""
+                };
+                let room = width_.saturating_sub(width(error));
+                let label = source.prompt(room.saturating_sub(8));
+                let label_width = width(&label);
+                let text = prompt("", text, room.saturating_sub(label_width));
+                let cursor = label_width + text.width();
+                return (
+                    Line::from(vec![
+                        Span::styled(label, DIM),
+                        text,
+                        Span::styled(fit(error, width_), RED),
+                    ]),
+                    Some(cursor as u16),
+                );
+            }
+            Mode::NamingSeat(..) => ("CREATE".into(), "naming…".into(), DIM),
+            Mode::LoadSeat(_) => (
+                "CREATE".to_owned(),
+                "reading seat defaults…".to_owned(),
+                DIM,
+            ),
+            Mode::ConfirmSeat(_) => {
+                let hints = if width_ >= 42 {
+                    "Enter create · e edit · Esc cancels"
+                } else {
+                    "Enter · e edit · Esc"
+                };
+                ("CREATE".into(), hints.into(), DIM)
+            }
+            Mode::CreatingSeat => (
+                "CREATE".to_owned(),
+                "creating and starting…".to_owned(),
+                DIM,
+            ),
+            Mode::FinishingSeat(_) => (
+                "CREATE".to_owned(),
+                "waiting for agent · Esc closes".to_owned(),
+                DIM,
+            ),
             Mode::ConfirmStop(ids) => {
                 let suffix = "? y / n";
                 let name = match ids.as_slice() {
@@ -1676,6 +1958,11 @@ impl App {
                 }
             }
             Mode::Help => ("HELP".to_owned(), "any key closes".to_owned(), DIM),
+            Mode::Usage => (
+                "USAGE".to_owned(),
+                "r refresh · other closes".to_owned(),
+                DIM,
+            ),
             Mode::Normal => match &c.said {
                 Some(Ok(text)) => ("NORMAL".to_owned(), text.clone(), GREEN),
                 Some(Err(text)) => ("NORMAL".to_owned(), text.clone(), RED),
@@ -1729,6 +2016,7 @@ impl App {
     pub fn help_body(&self, width_: usize) -> Vec<Line<'static>> {
         let shared: &[(&str, &str)] = &[
             ("J K", "previous / next agent"),
+            ("n N", "next / previous agent that needs you"),
             ("#", "next section of the agents list"),
             ("3j", "a number before a moving key repeats it"),
             ("/", "jump to an agent by name"),
@@ -1739,7 +2027,8 @@ impl App {
             ("p", "profile pane open / close"),
             ("v", "second talk pane, pinned"),
             ("=", "default layout back"),
-            ("o", "open a pane of your own: atm-chat-NAME on PATH"),
+            ("o O", "new agent in this section / new section"),
+            ("w", "open a pane of your own: atm-chat-NAME on PATH"),
             (":q", "quit this pane (or :quit)"),
             (":qa", "quit chat in this window (or :qall)"),
         ];
@@ -1810,7 +2099,7 @@ impl App {
 }
 
 /// Keep the tail of a prompt in view and reserve one terminal cell for the cursor, even when unfocused.
-fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
+pub(super) fn prompt(prefix: &str, text: &str, width_: usize) -> Span<'static> {
     let shown = clean(&format!("{prefix}{text}")).replace('\n', " ");
     let room = width_.saturating_sub(1);
     let mut used = 0;
@@ -1921,8 +2210,21 @@ pub(super) fn inset(area: Rect) -> Rect {
 fn overlay(app: &mut App, frame: &mut Frame, body: Rect) -> bool {
     match app.common.mode {
         Mode::Help => frame.render_widget(Paragraph::new(app.help_body(body.width as usize)), body),
+        Mode::Usage => {
+            let rows = app.usage.body(body.width as usize, &jiff::Zoned::now());
+            frame.render_widget(Paragraph::new(rows), body);
+        }
         Mode::Pick(..) => {
             frame.render_widget(Paragraph::new(app.pick_body(body.width as usize)), body)
+        }
+        Mode::ConfirmSeat(ref proposal) => {
+            let rows: Vec<_> = proposal
+                .details()
+                .into_iter()
+                .flat_map(|line| wrap(&line, usize::from(body.width).max(1)))
+                .map(Line::from)
+                .collect();
+            frame.render_widget(Paragraph::new(rows), body);
         }
         Mode::Output => {
             let rows = app.output_body(body.width as usize);
@@ -2311,6 +2613,81 @@ mod tests {
     }
 
     #[test]
+    fn n_and_shift_n_count_other_agents_that_need_you_in_drawn_order() {
+        let mut chief = status("chief", Work::Idle);
+        chief.unseen = 1;
+        let mut designer = status("designer3", Work::Idle);
+        designer.lead = Some("chief".into());
+        designer.blocked.push("m1".into());
+        let mut reviewer = status("reviewer", working(0, "reading"));
+        reviewer.lead = Some("chief".into());
+        let mut maths = status("maths-tutor", Work::Idle);
+        maths.unseen = 1;
+        let mut reporter = status("reporter", Work::Idle);
+        reporter.unseen = 40;
+        let statuses = [reviewer, designer, chief, maths, reporter];
+        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
+            let mut a = app(kind);
+            a.update(Update::Status(atm_protocol::StatusLine {
+                agents: statuses.to_vec(),
+                ..Default::default()
+            }));
+            // Drawn order: maths-tutor, reporter, chief, reviewer, designer3.
+            for (from, keys, to) in [
+                ("chief", "n", "designer3"),
+                ("chief", "N", "reporter"),
+                ("designer3", "n", "maths-tutor"),
+                ("maths-tutor", "N", "designer3"),
+                ("chief", "3n", "reporter"),
+                ("chief", "3N", "designer3"),
+                ("chief", "4n", "designer3"),
+            ] {
+                a.common.focus = Some(from.into());
+                let mut effects = Vec::new();
+                for c in keys.chars() {
+                    effects.extend(a.key(key(KeyCode::Char(c))));
+                }
+                assert_eq!(effects, [Effect::Focus(to.into())], "{kind:?}: {keys}");
+                assert_eq!(a.count, None);
+            }
+        }
+    }
+
+    #[test]
+    fn n_and_shift_n_say_when_only_the_selected_agent_needs_you() {
+        let mut a = app(Kind::Agents);
+        a.common.agents[0].unseen = 1;
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+            assert_eq!(a.common.agent(), Some("chief"));
+            assert_eq!(a.common.said, Some(Ok("no other agent needs you".into())));
+        }
+    }
+
+    #[test]
+    fn attention_keys_follow_the_same_focus_path_as_j_and_k() {
+        let mut a = app(Kind::Talk);
+        a.common.agents[1].unseen = 1;
+        for (in_tmux, pin) in [
+            (true, Some("designer3")),
+            (false, None),
+            (false, Some("designer3")),
+        ] {
+            a.common.in_tmux = in_tmux;
+            a.common.pinned = pin.map(str::to_owned);
+            let expected = a.key(key(KeyCode::Char('K')));
+            let notice = a.common.said.clone();
+            assert_eq!(a.key(key(KeyCode::Char('n'))), expected);
+            assert_eq!(a.common.said, notice);
+        }
+        a.key(key(KeyCode::Char('/')));
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert_eq!(a.common.mode, Mode::Jump("nN".into()));
+    }
+
+    #[test]
     fn outside_tmux_layout_actions_say_they_need_it() {
         let mut a = app(Kind::Agents);
         a.common.in_tmux = false;
@@ -2471,9 +2848,9 @@ mod tests {
     }
 
     #[test]
-    fn o_offers_the_panes_found_and_opens_the_chosen_one() {
+    fn w_offers_the_panes_found_and_opens_the_chosen_one() {
         let mut a = app(Kind::Trace);
-        assert_eq!(a.key(key(KeyCode::Char('o'))), [Effect::ListPanes]);
+        assert_eq!(a.key(key(KeyCode::Char('w'))), [Effect::ListPanes]);
         a.pick(vec![]);
         assert!(matches!(&a.common.said, Some(Err(e)) if e.contains("atm-chat-NAME")));
         a.pick(vec!["diff".into(), "prs".into()]);
@@ -2489,7 +2866,178 @@ mod tests {
             assert_eq!(a.common.mode, Mode::Normal);
         }
         let mut a = App::new(Kind::Talk, None, false);
-        assert!(a.key(key(KeyCode::Char('o'))).is_empty(), "needs tmux");
+        assert!(a.key(key(KeyCode::Char('w'))).is_empty(), "needs tmux");
+    }
+
+    fn name_popup(a: &mut App, keychar: char, title: &str) -> u64 {
+        let effects = a.key(key(KeyCode::Char(keychar)));
+        let [Effect::NamePopup(request, shown)] = effects.as_slice() else {
+            panic!("expected name popup: {effects:?}");
+        };
+        assert_eq!(shown, title);
+        assert!(text(&a.footer(72).0).contains("naming…"));
+        *request
+    }
+
+    fn no_popup(a: &mut App, request: u64) {
+        assert!(a
+            .update(Update::SeatNamed(request, Err("no client".into())))
+            .is_empty());
+        assert_eq!(a.common.said, None);
+    }
+
+    #[test]
+    fn o_and_shift_o_ask_for_a_name_in_every_part() {
+        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
+            let mut a = app(kind);
+            a.common.agents[1].lead = Some("chief".into());
+            a.common
+                .section_names
+                .insert("chief".into(), "design".into());
+            // The lead itself and an ordinary member both place the new agent under the lead.
+            for (id, c, prompt, lead) in [
+                ("chief", 'o', "new agent in design", Some("chief")),
+                ("designer3", 'o', "new agent in design", Some("chief")),
+                ("designer3", 'O', "new section", None),
+                ("reviewer", 'o', "new agent", None),
+            ] {
+                a.common.focus = Some(id.into());
+                let request = name_popup(&mut a, c, prompt);
+                no_popup(&mut a, request);
+                assert!(text(&a.footer(72).0).starts_with(&format!("{prompt}: ")));
+                a.paste("new agent");
+                assert!(a.key(key(KeyCode::Enter)).is_empty());
+                assert!(text(&a.footer(31).0).ends_with("use A–Z, a–z, 0–9, ._-"));
+                a.key(key(KeyCode::Esc));
+                assert_eq!(a.common.mode, Mode::Normal);
+                let request = name_popup(&mut a, c, prompt);
+                no_popup(&mut a, request);
+                a.paste("new-agent");
+                let effects = a.key(key(KeyCode::Enter));
+                let [Effect::LoadSeat(_, name, source)] = effects.as_slice() else {
+                    panic!("expected defaults lookup: {effects:?}");
+                };
+                assert_eq!(name.as_str(), "new-agent");
+                assert_eq!(source.selected.id, id);
+                assert_eq!(source.section.as_ref().map(|(head, _)| head.as_str()), lead);
+                assert_eq!(source.new_section, c == 'O');
+                assert!(a.key(key(KeyCode::Esc)).is_empty());
+            }
+            let request = name_popup(&mut a, 'O', "new section");
+            no_popup(&mut a, request);
+            assert!(a.key(key(KeyCode::Enter)).is_empty(), "empty cancels");
+            assert_eq!(a.common.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn popup_accepts_on_the_original_source_and_ignores_late_results() {
+        let mut a = app(Kind::Agents);
+        a.common.focus = Some("reviewer".into());
+        let old = name_popup(&mut a, 'o', "new agent");
+        assert!(a.update(Update::SeatNamed(old, Ok(None))).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal, "popup cancelled");
+
+        let request = name_popup(&mut a, 'O', "new section");
+        a.common.focus = Some("chief".into());
+        let name: SeatName = "new-agent".parse().unwrap();
+        assert!(a
+            .update(Update::SeatNamed(old, Ok(Some(name.clone()))))
+            .is_empty());
+        let effects = a.update(Update::SeatNamed(request, Ok(Some(name.clone()))));
+        let [Effect::LoadSeat(load, accepted, source)] = effects.as_slice() else {
+            panic!("expected defaults lookup: {effects:?}");
+        };
+        assert_eq!(*accepted, name);
+        assert_eq!(source.selected.id, "reviewer");
+        assert!(source.new_section);
+        assert_eq!(a.common.mode, Mode::LoadSeat(*load));
+        assert!(a
+            .update(Update::SeatNamed(request, Err("late".into())))
+            .is_empty());
+        assert_eq!(a.common.mode, Mode::LoadSeat(*load));
+    }
+
+    #[test]
+    fn refused_seat_name_hints_fit_a_33_column_pane() {
+        let mut a = app(Kind::Agents);
+        for (name, hint) in [
+            ("_agent".to_owned(), "start with A–Z/a–z/0–9"),
+            ("a".repeat(65), "at most 64 characters"),
+        ] {
+            let request = name_popup(&mut a, 'O', "new section");
+            no_popup(&mut a, request);
+            a.paste(&name);
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            let (footer, cursor) = a.footer(31); // one margin cell on each side
+            let shown = text(&footer);
+            assert!(shown.ends_with(hint), "{shown:?}");
+            assert!(width(&shown) <= 31 && cursor.is_some_and(|col| col > 0));
+            assert!(matches!(&a.common.mode, Mode::NameSeat { text, .. } if text == &name));
+            a.key(key(KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn only_enter_or_edit_confirms_creation_and_success_waits_for_status() {
+        let proposal = Box::new(Proposal {
+            name: "new-agent".parse().unwrap(),
+            config: Default::default(),
+            section_title: None,
+            start_dir: "/work".into(),
+        });
+        let mut a = app(Kind::Trace);
+        a.common.mode = Mode::LoadSeat(2);
+        a.update(Update::SeatDefaults(1, Ok(proposal.clone())));
+        assert_eq!(a.common.mode, Mode::LoadSeat(2), "cancelled read ignored");
+        a.update(Update::SeatDefaults(2, Ok(proposal.clone())));
+        assert!(
+            a.key(key(KeyCode::Char('w'))).is_empty(),
+            "confirmation consumes other keys"
+        );
+        assert_eq!(a.common.mode, Mode::Normal);
+        for (c, edit) in [(KeyCode::Enter, false), (KeyCode::Char('e'), true)] {
+            a.common.mode = Mode::ConfirmSeat(proposal.clone());
+            assert_eq!(a.key(key(c)), [Effect::CreateSeat(proposal.clone(), edit)]);
+            assert_eq!(a.common.mode, Mode::CreatingSeat);
+            assert!(a.key(key(KeyCode::Enter)).is_empty(), "submit only once");
+            a.update(Update::SeatCreated(Ok(None)));
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert!(
+                a.tick(0).is_empty(),
+                "editor cancellation leaves focus alone"
+            );
+        }
+        a.common.mode = Mode::CreatingSeat;
+        a.update(Update::SeatCreated(Ok(Some(proposal.name.clone()))));
+        assert!(
+            a.tick(0).is_empty(),
+            "do not select a name missing from live status"
+        );
+        a.common.agents.push(status("new-agent", Work::Idle));
+        assert_eq!(a.tick(0), [Effect::BriefNewSeat(proposal.name.clone())]);
+        assert!(a.tick(0).is_empty());
+    }
+
+    #[test]
+    fn only_a_following_talk_part_can_create_outside_tmux() {
+        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
+            let mut a = app(kind);
+            a.common.in_tmux = false;
+            for c in ['o', 'O'] {
+                assert!(a.key(key(KeyCode::Char(c))).is_empty());
+                if kind == Kind::Talk {
+                    assert!(matches!(a.common.mode, Mode::NameSeat { .. }));
+                    a.key(key(KeyCode::Esc));
+                } else {
+                    assert_eq!(a.common.mode, Mode::Normal);
+                    assert_eq!(
+                        a.common.said,
+                        Some(Err("creation needs a Talk pane".into()))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

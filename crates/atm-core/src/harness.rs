@@ -57,6 +57,8 @@ pub enum UsageScope {
     /// A model-specific window. If the harness did not name a model, the caller can use the
     /// seat's configured model. Lack of a name never makes this a login-wide limit.
     Model(Option<String>),
+    /// Mark the whole login unless subscription usage confirms a full window for the run's model.
+    LoginUnlessModelFull,
 }
 
 /// Counters for one ATM turn, not cumulative session statistics. Absent counters were not reported.
@@ -190,6 +192,11 @@ pub trait Dialect: Send {
     fn restore(&mut self, saved: &serde_json::Value);
     /// Reading starts after existing output, with no checkpoint to supply a baseline.
     fn joined_mid_run(&mut self) {}
+    /// The state just restored was saved before this dialect yielded steps: the run's output up to there was
+    /// read with none, so its steps are numbered from where reading goes on.
+    fn restored_without_steps(&self) -> bool {
+        false
+    }
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Replay
     }

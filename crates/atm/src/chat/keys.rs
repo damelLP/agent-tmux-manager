@@ -72,6 +72,8 @@ impl App {
             },
             // Any key closes the help.
             Mode::Help => self.leave(),
+            Mode::Usage if !ctrl && !alt && key.code == KeyCode::Char('r') => self.read_usage(),
+            Mode::Usage => self.leave(),
             Mode::Jump(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Enter => self.agent_jump(Some(&text)),
@@ -89,6 +91,25 @@ impl App {
                 }
                 _ => Vec::new(),
             },
+            Mode::NameSeat { .. } => match key.code {
+                KeyCode::Esc => self.leave(),
+                KeyCode::Enter if !ctrl && !alt => self.seat_name(),
+                _ if !ctrl && !alt => {
+                    self.type_prompt(key);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            Mode::NamingSeat(..) if key.code == KeyCode::Esc => self.leave(),
+            Mode::NamingSeat(..) => Vec::new(),
+            Mode::LoadSeat(_) => self.leave(),
+            Mode::ConfirmSeat(_) => match key.code {
+                KeyCode::Enter if !ctrl && !alt => self.create_seat(false),
+                KeyCode::Char('e') if !ctrl && !alt => self.create_seat(true),
+                _ => self.leave(),
+            },
+            Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
+            Mode::CreatingSeat | Mode::FinishingSeat(_) => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),
@@ -149,6 +170,8 @@ impl App {
                 // The reverse of j and k, as vim's n and N.
                 KeyCode::Char('J') => self.agent_prev(),
                 KeyCode::Char('K') => self.agent_next(),
+                KeyCode::Char('n') if !alt => self.agent_needing_you(false),
+                KeyCode::Char('N') if !alt => self.agent_needing_you(true),
                 KeyCode::Char('#') => self.section_next(),
                 KeyCode::Char('/') => self.agent_jump(None),
                 KeyCode::Char(':') => self.command_line(None),
@@ -160,9 +183,12 @@ impl App {
                 KeyCode::Char('t') => self.trace_toggle(),
                 KeyCode::Char('p') if !alt => self.profile_toggle(),
                 KeyCode::Char('=') => self.layout_default(),
-                KeyCode::Char('o') => self.open_pane(None),
+                KeyCode::Char('o') if !alt => self.new_seat(false),
+                KeyCode::Char('O') if !alt => self.new_seat(true),
+                KeyCode::Char('w') if !alt => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
                 KeyCode::Char('i') => self.write(),
+                KeyCode::Char('u') if !alt && self.kind() == Kind::Agents => self.read_usage(),
                 KeyCode::Char(' ') if space && self.kind() == Kind::Talk => {
                     self.dictate(now, recent_space)
                 }

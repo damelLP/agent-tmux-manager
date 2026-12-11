@@ -150,7 +150,7 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
     let seats = SeatStore::new(d.config().paths.clone());
     let mut records: Vec<Record> = d.registry().all().into_iter().flatten().collect();
     records.sort_by(|a, b| a.id.cmp(&b.id));
-    let unboxed = d.unboxed() || records.iter().any(|record| record.unboxed);
+    let unboxed = d.config().isolation.unboxed(&records);
     let full = caller.sees_full_status();
     let agents = records
         .into_iter()
@@ -280,10 +280,8 @@ fn owed_in(store: &Store, me: &Address, seen: impl Fn(&str) -> Option<u64>) -> O
     let mut owed = Owed::default();
     let mut positions: HashMap<String, Option<u64>> = HashMap::new();
     store.each(&mut |m| {
-        if &m.from == me {
-            if let Some(earlier) = &m.reply_to {
-                answered.insert(*earlier);
-            }
+        if &m.from == me && !m.withdrawn {
+            answered.extend(m.answer_ids().copied());
         }
         if &m.to != me {
             return;
@@ -536,6 +534,7 @@ mod tests {
             body: "x".into(),
             reply_to: reply_to.map(|id| id.parse().unwrap()),
             blocker,
+            fyi: false,
             notice: false,
             final_text: false,
             sent_at: None,
@@ -572,6 +571,27 @@ mod tests {
         let chief: Address = "chief".parse().unwrap();
         let owed = owed_in(&store, &chief, |_| None);
         assert!(owed.unseen.is_empty() && owed.blocked.is_empty());
+    }
+
+    #[test]
+    fn a_stop_notice_clears_all_of_its_blocker_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let stopped = "worker".parse().unwrap();
+        let first = store.append(draft("chief", "worker", true, None)).unwrap();
+        let second = store.append(draft("chief", "worker", true, None)).unwrap();
+        let remaining = store.append(draft("chief", "worker", true, None)).unwrap();
+        let mut notice = draft("worker", "chief", false, None);
+        notice.reply_to = Some(first.id);
+        notice.notice = true;
+        store
+            .append_answer(notice, vec![second.id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            owed_in(&store, &stopped, |_| None).blocked["chief"],
+            [remaining.id.to_string()]
+        );
     }
 
     #[test]

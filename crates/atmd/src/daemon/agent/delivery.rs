@@ -4,11 +4,13 @@ use crate::{pulse::Pulse, store::Store, track::Facts};
 use atm_core::{
     address::Address,
     id::MessageId,
+    limits::MAX_LINE,
     message::{Draft, Message},
     paths::Paths,
     render::{self, FiringNow},
 };
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -196,6 +198,7 @@ pub(in crate::daemon) fn respond(
                 body,
                 reply_to: Some(m.id),
                 blocker: false,
+                fyi: false,
                 notice,
                 final_text: !notice,
                 sent_at: None,
@@ -231,27 +234,138 @@ fn finish_gone(ctx: &Ctx, id: &atm_core::id::AgentId, stopped: bool) -> io::Resu
     }
 }
 
-/// Tells the senders of what the gone run of `id` owed that it stopped, and collects the firings it held.
+#[derive(Default)]
+struct PendingForSender {
+    unanswered: Vec<(MessageId, bool)>,
+    fyis: Vec<MessageId>,
+}
+
+/// Tells senders what the gone run did not answer or take, and collects the firings it held.
 fn answer_owed(ctx: &Ctx, id: &str, path: &Path, firings: &mut Vec<MessageId>) -> io::Result<()> {
     let me = &Address::Agent(id.into());
     let Some(saved) = load(path)? else {
         return Ok(());
     };
-    let facts = Inbox { ctx, me };
-    let unseen = ctx
-        .store
-        .after(saved.tracker.mark())
+    ctx.delivery.synchronized(|| {
+        let facts = Inbox { ctx, me };
+        let unseen = ctx
+            .store
+            .after(saved.tracker.mark())
+            .into_iter()
+            .filter(|m| {
+                &m.to == me && !m.withdrawn && (m.wants_answer() || m.fyi) && m.firing.is_none()
+            });
+        let untaken_fyis = saved
+            .tracker
+            .untaken()
+            .into_iter()
+            .filter_map(|id| ctx.store.get(&id).filter(|m| m.fyi && !m.withdrawn));
+        // A racing send whose offer failed may already have written a stop notice under the gate.
+        // Gather those answers in one pass rather than scanning the whole log for each pending ID.
+        let mut answered = HashSet::new();
+        ctx.store.each(&mut |m| {
+            if !m.withdrawn && &m.from == me {
+                answered.extend(m.answer_ids().copied());
+            }
+        });
+        let unsettled = untaken_fyis
+            .chain(unseen)
+            .filter(|m| !answered.contains(&m.id));
+        let owed = saved
+            .tracker
+            .owed(&facts)
+            .into_iter()
+            .filter_map(|id| ctx.store.get(&id));
+        let mut by_sender: HashMap<Address, PendingForSender> = HashMap::new();
+        for message in owed.chain(unsettled) {
+            if message.firing.is_some() {
+                firings.push(message.id);
+            } else {
+                let pending = by_sender.entry(message.from).or_default();
+                if message.fyi {
+                    pending.fyis.push(message.id);
+                } else {
+                    pending.unanswered.push((message.id, message.blocker));
+                }
+            }
+        }
+        for (to, mut pending) in by_sender {
+            pending.unanswered.sort_unstable();
+            pending.unanswered.dedup();
+            pending.fyis.sort_unstable();
+            pending.fyis.dedup();
+            post_stop_notices(ctx, id, me, to, pending)?;
+        }
+        Ok(())
+    })
+}
+
+fn post_stop_notices(
+    ctx: &Ctx,
+    agent: &str,
+    from: &Address,
+    to: Address,
+    pending: PendingForSender,
+) -> io::Result<()> {
+    // Leave half a line for the request ID and room for the fixed notice text, addresses and envelope.
+    const IDS_BUDGET: usize = MAX_LINE / 2 - 1024;
+    let mut pending = pending
+        .unanswered
         .into_iter()
-        .filter(|m| &m.to == me && m.wants_answer() && m.firing.is_none())
-        .map(|m| m.id);
-    for owed in saved.tracker.owed(&facts).into_iter().chain(unseen) {
-        if ctx.store.get(&owed).is_some_and(|m| m.firing.is_some()) {
-            firings.push(owed);
-        } else {
-            respond(ctx, me, &owed, render::stopped(id), true)?;
+        .map(|(id, blocker)| (id, Some(blocker)))
+        .chain(pending.fyis.into_iter().map(|id| (id, None)))
+        .peekable();
+    loop {
+        let (mut unanswered, mut fyis, mut blocker) = (Vec::new(), Vec::new(), None);
+        let mut bytes = 0;
+        while let Some((id, kind)) = pending.next_if(|(id, _)| {
+            // Each ID appears in the body (with ", ") and as JSON (quoted, with a comma).
+            let id_len = id.number().ilog10() as usize + 2; // the 'm' and at least one digit
+            let next = bytes + 2 * id_len + 5;
+            if next > IDS_BUDGET {
+                return false;
+            }
+            bytes = next;
+            true
+        }) {
+            if let Some(is_blocker) = kind {
+                unanswered.push(id);
+                if is_blocker {
+                    blocker.get_or_insert(id);
+                }
+            } else {
+                fyis.push(id);
+            }
+        }
+        // Anchor on a blocker first to keep this notice urgent; otherwise prefer a request.
+        let Some(about) = blocker.or_else(|| unanswered.first().or_else(|| fyis.first()).copied())
+        else {
+            return Ok(());
+        };
+        let body = render::stopped_with_pending(agent, &unanswered, &fyis);
+        let also = unanswered
+            .into_iter()
+            .chain(fyis)
+            .filter(|id| *id != about)
+            .collect();
+        if let Some(notice) = ctx.store.append_answer(
+            Draft {
+                firing: None,
+                from: from.clone(),
+                to: to.clone(),
+                body,
+                reply_to: Some(about),
+                blocker: false,
+                fyi: false,
+                notice: true,
+                final_text: false,
+                sent_at: None,
+            },
+            also,
+        )? {
+            (ctx.delivery.publish)(&notice);
         }
     }
-    Ok(())
 }
 
 /// Stores `notice` about a firing from `me`, and hands it on. Never the "already answered" rule of a final text: a
@@ -269,6 +383,7 @@ pub(in crate::daemon) fn tell_owed(
                 body: notice.body,
                 reply_to: notice.reply_to,
                 blocker: false,
+                fyi: false,
                 notice: true,
                 final_text: false,
                 firing: None,

@@ -8,9 +8,13 @@ use super::text::{clean, width, wrap, wrap_body};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::collections::HashMap;
+use std::ops::Range;
 
+mod math;
+use math::{Closers, Math};
+mod tex;
 mod web;
-pub(crate) use web::html;
+pub(crate) use web::{html, html_with_file_marks};
 
 const ITALIC: Style = Style::new().add_modifier(Modifier::ITALIC);
 const CODE: Style = Style::new().fg(Color::Cyan);
@@ -26,6 +30,7 @@ enum Block<'a> {
     Text(&'a str, Style),
     Quote(&'a str),
     Code(&'a str),
+    Math(&'a [&'a str]),
     Rule,
     /// A table's lines as typed: its header, its line of dashes, then its rows.
     Table(Vec<&'a str>),
@@ -38,23 +43,38 @@ enum Align {
     Right,
 }
 
+fn fence_marks(text: &str) -> (Option<u8>, usize, &str) {
+    let marker = text
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|c| matches!(c, b'`' | b'~'));
+    let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
+    (marker, marks, text.get(marks..).unwrap_or_default())
+}
+
+fn opens_fence((marker, marks, after): (Option<u8>, usize, &str)) -> bool {
+    marks >= 3 && (marker != Some(b'`') || !after.contains('`'))
+}
+
 /// Classifies lines and leaves out the fences. A fence closes only with the same marker and at least as many marks.
 /// A table is a line with a `|`, a line of dashes with as many cells, and the lines with a `|` that follow.
-fn blocks(body: &str) -> Vec<Block<'_>> {
-    let lines: Vec<&str> = body.split('\n').collect();
+fn blocks<'a>(lines: &'a [&'a str]) -> Vec<Block<'a>> {
+    blocks_with_boundary(lines, |_| false)
+}
+
+fn blocks_with_boundary<'a>(
+    lines: &'a [&'a str],
+    boundary: impl Fn(&str) -> bool,
+) -> Vec<Block<'a>> {
     let mut out = Vec::new();
     let mut fence = None;
+    let mut no_display_end = HashMap::new();
     let mut at = 0;
-    while let Some(&line) = lines.get(at) {
+    'blocks: while let Some(line_ref @ &line) = lines.get(at) {
         at += 1;
         let text = line.trim_start_matches(' ');
-        let marker = text
-            .as_bytes()
-            .first()
-            .copied()
-            .filter(|c| matches!(c, b'`' | b'~'));
-        let marks = marker.map_or(0, |c| text.bytes().take_while(|b| *b == c).count());
-        let after_marks = text.get(marks..).unwrap_or_default();
+        let (marker, marks, after_marks) = fence_marks(text);
         if let Some((open, count)) = fence {
             if marker == Some(open) && marks >= count && after_marks.trim().is_empty() {
                 fence = None;
@@ -63,15 +83,52 @@ fn blocks(body: &str) -> Vec<Block<'_>> {
             }
             continue;
         }
-        if marks >= 3 && (marker != Some(b'`') || !after_marks.contains('`')) {
+        if opens_fence((marker, marks, after_marks)) {
             fence = marker.map(|c| (c, marks));
             continue;
+        }
+        if let Some(kind) = Math::display_start(text) {
+            let bare = matches!(kind, Math::Environment(_));
+            if bare && kind.display_end(text) {
+                out.push(Block::Math(std::slice::from_ref(line_ref)));
+                continue;
+            }
+            let no_end = no_display_end.entry(kind).or_insert(0);
+            if at > *no_end
+                && (bare || {
+                    // A one-line delimited formula and any following text go to the inline parser.
+                    let chars: Vec<_> = text.chars().collect();
+                    Closers::new(&chars)
+                        .formula(&chars, 0, chars.len())
+                        .is_none()
+                })
+            {
+                // Don't pair delimiters across code fences or explicit message-file lines.
+                // Remember failed limits so unclosed openers don't repeatedly scan to the end.
+                for (i, &next) in lines.iter().enumerate().skip(at) {
+                    if boundary(next) || opens_fence(fence_marks(next.trim_start_matches(' '))) {
+                        *no_end = i;
+                        break;
+                    }
+                    if kind.display_end(next) {
+                        if let Some(source) = lines.get(at - 1..=i) {
+                            out.push(Block::Math(source));
+                            at = i + 1;
+                            continue 'blocks;
+                        }
+                    }
+                    *no_end = i;
+                }
+            }
         }
         if line.contains('|') {
             if let Some((dashes, rest)) = lines.get(at..).and_then(|tail| tail.split_first()) {
                 if aligns(dashes).is_some_and(|d| d.len() == cells(line).len()) {
                     let mut table = vec![line, *dashes];
-                    table.extend(rest.iter().copied().take_while(|row| row.contains('|')));
+                    table.extend(rest.iter().copied().take_while(|row| {
+                        row.contains('|')
+                            && Math::display_start(row.trim_start_matches(' ')).is_none()
+                    }));
                     at += table.len() - 1;
                     out.push(Block::Table(table));
                     continue;
@@ -100,13 +157,41 @@ fn cells(line: &str) -> Vec<String> {
     let line = line.trim();
     let mut cells = Vec::new();
     let mut cell = String::new();
-    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<_> = line.strip_prefix('|').unwrap_or(line).chars().collect();
+    let ends = Closers::new(&chars);
+    let ticks = code_closers(&chars);
+    let mut code_end = 0;
+    let mut escaped_at = None;
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        if at >= code_end && escaped_at != Some(at) {
+            if let Some((_, end)) = ends.formula(&chars, at, chars.len()) {
+                cell.extend(chars.get(at..end).into_iter().flatten());
+                at = end;
+                continue;
+            }
+            if let Some(&end) = ticks.get(&at) {
+                let ticks = chars
+                    .get(end..)
+                    .into_iter()
+                    .flatten()
+                    .take_while(|&&c| c == '`');
+                code_end = end + ticks.count();
+            }
+            if c == '\\' && matches!(chars.get(at + 1), Some('\\' | '`')) {
+                escaped_at = Some(at + 1);
+            }
+        }
+        at += 1;
         match c {
-            '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
+            '\\' if chars.get(at) == Some(&'|') => {
+                cell.push('|');
+                at += 1;
+            }
             '|' => {
                 cells.push(cell.trim().to_owned());
                 cell.clear();
+                code_end = 0;
             }
             c => cell.push(c),
         }
@@ -278,7 +363,8 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
     let mut links = Vec::new();
     let cleaned = clean(body);
     // A table with no room for its columns is shown as typed, line by line.
-    let mut blocks = std::collections::VecDeque::from(blocks(&cleaned));
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    let mut blocks = std::collections::VecDeque::from(blocks(&lines));
     while let Some(block) = blocks.pop_front() {
         let (text, base, prefix) = match block {
             Block::Rule => {
@@ -291,6 +377,22 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 for (n, row) in chunks(line, max).into_iter().enumerate() {
                     out.push(vec![Span::styled(row, CODE)]);
                     kept.push(Some((0, if n == 0 { Join::Line } else { Join::Tight })));
+                }
+                continue;
+            }
+            Block::Math(lines) => {
+                let joined = lines.join(" ");
+                if let Some(drawn) =
+                    display_block_source(&joined).and_then(|source| tex::draw_display(source, max))
+                {
+                    push_formula(drawn, Style::new(), max, &mut out, &mut kept);
+                    continue;
+                }
+                for line in lines {
+                    let chars = literal(line, Style::new());
+                    let wrapped = wrap_body(line, max);
+                    kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
+                    out.extend(restyle(wrapped, &chars).0);
                 }
                 continue;
             }
@@ -323,7 +425,17 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
                 continue;
             }
             Block::Quote(text) => (text, ITALIC, if max >= 4 { "│ " } else { "" }),
-            Block::Text(text, style) => (text, style, ""),
+            Block::Text(text, style) => {
+                if style == Style::new() {
+                    if let Some(drawn) =
+                        display_source(text).and_then(|source| tex::draw_display(source, max))
+                    {
+                        push_formula(drawn, style, max, &mut out, &mut kept);
+                        continue;
+                    }
+                }
+                (text, style, "")
+            }
         };
         let chars = styled(text, base, &mut targets);
         let wrapped = wrap_body(&plain(&chars), max - width(prefix));
@@ -349,6 +461,53 @@ pub fn rows_cut(body: &str, max: usize) -> (Vec<Vec<Span<'static>>>, Vec<Link>, 
         }
     }
     (out, links, kept)
+}
+
+/// Only a display delimiter pair that fills this line (or a joined display block).
+fn display_source(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let kind = Math::display_start(text)?;
+    let chars: Vec<_> = text.chars().collect();
+    let (_, end) = Closers::new(&chars).formula(&chars, 0, chars.len())?;
+    if end != chars.len() {
+        return None;
+    }
+    kind.source(text)
+}
+
+// A Markdown display block may already be a bare environment; do not strip a delimiter it lacks.
+fn display_block_source(text: &str) -> Option<&str> {
+    let text = text.trim();
+    Math::display_start(text)?.source(text)
+}
+
+fn formula_chars(row: tex::Row, base: Style, link: Option<usize>) -> impl Iterator<Item = Shown> {
+    row.into_iter()
+        .map(move |(c, style)| (c, base.patch(style), link))
+}
+
+fn push_formula(
+    drawn: tex::Drawn,
+    base: Style,
+    max: usize,
+    out: &mut Vec<Vec<Span<'static>>>,
+    kept: &mut Vec<Kept>,
+) {
+    let wrap_line = drawn.rows.len() == 1 && drawn.width > max;
+    for row in drawn.rows {
+        let chars: Vec<_> = formula_chars(row, base, None).collect();
+        let text = plain(&chars);
+        if wrap_line {
+            // A formula starting with a minus or number is not a Markdown list item.
+            let wrapped = wrap(&text, max);
+            kept.extend(joins(&wrapped, &chars).into_iter().map(Some));
+            out.extend(restyle(wrapped, &chars).0);
+        } else {
+            // Each row of a box is its own line, with its middle-row alignment intact.
+            kept.push(Some((0, Join::Line)));
+            out.extend(restyle(vec![text], &chars).0);
+        }
+    }
 }
 
 /// For each of a line's wrapped `rows`: the columns of indent the wrap put before it, and how it joins the row
@@ -383,14 +542,21 @@ fn joins(rows: &[String], chars: &[Shown]) -> Vec<(usize, Join)> {
 
 /// The first nonempty rendered line, without decoration, for one-line reply previews.
 pub fn preview(body: &str) -> String {
-    blocks(&clean(body))
+    let cleaned = clean(body);
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    blocks(&lines)
         .into_iter()
         .find_map(|line| {
             let text = match line {
+                Block::Text(text, style) if style == Style::new() => display_preview(text)
+                    .unwrap_or_else(|| plain(&styled(text, Style::new(), &mut Vec::new()))),
                 Block::Text(text, _) | Block::Quote(text) => {
                     plain(&styled(text, Style::new(), &mut Vec::new()))
                 }
                 Block::Code(text) => text.to_owned(),
+                Block::Math(lines) => display_block_source(&lines.join(" "))
+                    .and_then(formula_preview)
+                    .unwrap_or_else(|| lines.first().copied().unwrap_or_default().to_owned()),
                 Block::Rule => return None,
                 // A table by its header.
                 Block::Table(lines) => plain(&styled(
@@ -403,6 +569,15 @@ pub fn preview(body: &str) -> String {
             (!text.is_empty()).then(|| text.to_owned())
         })
         .unwrap_or_default()
+}
+
+fn display_preview(text: &str) -> Option<String> {
+    formula_preview(display_source(text)?)
+}
+
+fn formula_preview(source: &str) -> Option<String> {
+    let row = tex::draw_display(source, 0)?.into_line()?;
+    Some(row.into_iter().map(|(c, _)| c).collect())
 }
 
 /// A line of three or more `-`, `*` or `_` and nothing else.
@@ -447,14 +622,56 @@ struct Token<'a> {
     close: Option<usize>,
     /// The link it is part of, as a place in the message's targets.
     link: Option<usize>,
+    math: Option<Math>,
 }
 
-/// Parse escapes, literal code and links first, then pair emphasis runs. Indexing the closers avoids repeatedly
-/// scanning the same line when many unmatched marks appear in a message. Each link's target is added to `targets`.
+fn literal(text: &str, base: Style) -> Vec<Shown> {
+    text.chars().map(|c| (c, base, None)).collect()
+}
+
 fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
+    let mut formulas = Vec::new();
+    let chars = styled_with_math(text, base, targets, &mut formulas);
+    if formulas.is_empty() {
+        return chars;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (range, kind) in formulas {
+        out.extend(chars.get(at..range.start).into_iter().flatten().copied());
+        at = range.end;
+        let Some(formula) = chars.get(range) else {
+            continue;
+        };
+        let source: String = formula.iter().map(|(c, ..)| *c).collect();
+        match kind
+            .source(&source)
+            .and_then(tex::draw)
+            .and_then(tex::Drawn::into_line)
+        {
+            Some(row) => {
+                if let Some(&(_, style, link)) = formula.first() {
+                    out.extend(formula_chars(row, style, link));
+                }
+            }
+            None => out.extend_from_slice(formula),
+        }
+    }
+    out.extend(chars.get(at..).into_iter().flatten().copied());
+    out
+}
+
+/// Parse code, formulae, escapes and links before pairing emphasis runs. Each link's target is
+/// added to `targets`. Formula ranges are offsets into the final styled characters, for the web.
+fn styled_with_math(
+    text: &str,
+    base: Style,
+    targets: &mut Vec<String>,
+    formulas: &mut Vec<(Range<usize>, Math)>,
+) -> Vec<Shown> {
     // Most lines have no inline syntax.
-    if !text.contains(['\\', '`', '*', '_']) && !text.contains("http") {
-        return text.chars().map(|c| (c, base, None)).collect();
+    if !text.contains(['\\', '`', '*', '_', '$']) && !text.contains("http") {
+        return literal(text, base);
     }
     let chars: Vec<_> = text.chars().collect();
     let found = if text.contains("http") {
@@ -462,23 +679,16 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
     } else {
         HashMap::new()
     };
-    let mut ticks = HashMap::new();
-    if text.contains('`') {
-        // The next run of the same length can close inline code. Backslashes inside code are literal.
-        let mut next = HashMap::new();
-        let mut end = chars.len();
-        while let Some((last, before)) = chars.get(..end).and_then(|prefix| prefix.split_last()) {
-            if *last == '`' {
-                let count = 1 + before.iter().rev().take_while(|c| **c == '`').count();
-                if let Some(close) = next.insert(count, end - count) {
-                    ticks.insert(end - count, close);
-                }
-                end -= count;
-            } else {
-                end -= 1;
-            }
-        }
-    }
+    let ticks = if text.contains('`') {
+        code_closers(&chars)
+    } else {
+        HashMap::new()
+    };
+    let ends = if text.contains(['\\', '$']) {
+        Closers::new(&chars)
+    } else {
+        Closers::default()
+    };
     let mut tokens = Vec::new();
     let mut emphasis = Vec::new();
     let mut at = 0;
@@ -504,6 +714,7 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
                             style: Style::new(),
                             close: None,
                             link: Some(link_at),
+                            math: None,
                         });
                         at = link.next;
                     } else {
@@ -517,6 +728,19 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
         }
         // A run of marks or a code span ends with the link's text.
         let limit = inside.map_or(chars.len(), |(_, end, _)| end);
+        if let Some((kind, end)) = ends.formula(&chars, at, limit) {
+            if let Some(text) = chars.get(at..end) {
+                tokens.push(Token {
+                    text,
+                    style: Style::new(),
+                    close: None,
+                    link: inside.map(|(link, ..)| link),
+                    math: Some(kind),
+                });
+                at = end;
+                continue;
+            }
+        }
         let (start, end, next, style) = match c {
             '\\' if chars
                 .get(at + 1)
@@ -555,6 +779,7 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
             style,
             close: None,
             link: inside.map(|(link, ..)| link),
+            math: None,
         });
         at = next;
     }
@@ -590,6 +815,9 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
                 style = style.patch(ITALIC);
             }
         } else {
+            if let Some(kind) = token.math {
+                formulas.push((out.len()..out.len() + token.text.len(), kind));
+            }
             let style = style.patch(token.style);
             let style = if token.link.is_some() {
                 style.patch(LINK)
@@ -600,6 +828,25 @@ fn styled(text: &str, base: Style, targets: &mut Vec<String>) -> Vec<Shown> {
         }
     }
     out
+}
+
+/// The next tick run of the same length can close inline code. Backslashes inside code are literal.
+fn code_closers(chars: &[char]) -> HashMap<usize, usize> {
+    let mut ticks = HashMap::new();
+    let mut next = HashMap::new();
+    let mut end = chars.len();
+    while let Some((last, before)) = chars.get(..end).and_then(|prefix| prefix.split_last()) {
+        if *last == '`' {
+            let count = 1 + before.iter().rev().take_while(|c| **c == '`').count();
+            if let Some(close) = next.insert(count, end - count) {
+                ticks.insert(end - count, close);
+            }
+            end -= count;
+        } else {
+            end -= 1;
+        }
+    }
+    ticks
 }
 
 /// The wrapped `rows` of a line with each character's style put back, and each stretch of a link in them.
@@ -697,6 +944,30 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn bare_display_environment_is_literal_in_rows_and_preview() {
+        let source = "  \\begin{align*}\n_x_ &= *y* \\\\\n  &= z\n  \\end{align*}";
+        assert_eq!(shown(source, 80), source.lines().collect::<Vec<_>>());
+        assert_eq!(preview(source), r"\begin{align*}");
+    }
+
+    #[test]
+    fn unclosed_display_environments_only_look_ahead_once_per_kind() {
+        let mut lines = vec![r"\begin{align*}"; 100];
+        lines.extend([r"\begin{align}", "x", r"\end{align}"]);
+        let scanned = std::cell::Cell::new(0);
+        let blocks = blocks_with_boundary(&lines, |_| {
+            scanned.set(scanned.get() + 1);
+            false
+        });
+        assert_eq!(scanned.get(), lines.len() + 1);
+        assert_eq!(blocks.len(), 101);
+        assert!(matches!(
+            blocks.last(),
+            Some(Block::Math([r"\begin{align}", "x", r"\end{align}"]))
+        ));
     }
 
     #[test]
@@ -874,6 +1145,146 @@ mod tests {
         );
         // Marks inside code are code.
         assert_eq!(shown("`a **b** _c_`", 60), ["[c]a **b** _c_[/]"]);
+    }
+
+    #[test]
+    fn maths_replaces_the_source_in_rows_and_preview() {
+        let sentence = r"Let \(f(x)=x^2\), so its derivative is $f'(x) = 2x$.";
+        let drawn = "Let f(x) = x², so its derivative is f'(x) = 2x.";
+        assert_eq!(shown(sentence, 80), [drawn]);
+        assert_eq!(preview(sentence), drawn);
+        let one_line = r"  \[\sum_{k=1}^{n} \frac{\sqrt{k^2+1}}{k+1} = \frac{\sqrt{2}}{2} + \cdots + \frac{\sqrt{n^2+1}}{n+1}\]";
+        let sum = "∑ₖ₌₁ⁿ √(k²+1)/(k+1) = √2/2 + ⋯ + √(n²+1)/(n+1)";
+        assert_eq!(shown(one_line, 80), [sum]);
+        assert_eq!(preview(one_line), sum);
+        let block = "$$\n x^2 +\n y^2 = z^2\n$$";
+        assert_eq!(shown(block, 80), ["x² + y² = z²"]);
+        assert_eq!(preview(block), "x² + y² = z²");
+    }
+
+    #[test]
+    fn an_unknown_formula_stays_whole_in_rows_and_preview() {
+        for same in [
+            r"before \(\underbrace{a+b}_{n} + x^2\) after",
+            r"before \({}^2x\) after",
+            r"before \(a_1 * b_2 \\ & < >\) after",
+            r"$$\frac{1}{$$",
+            "it costs $5 and $10",
+        ] {
+            assert_eq!(shown(same, 80), [same]);
+            assert_eq!(preview(same), same);
+        }
+        assert_eq!(
+            shown(r"- \(a \unknown\)", 8),
+            [r"- \(a", r"  \unkno", r"  wn\)"]
+        );
+        let display = "  \\[\n*a* + _b_ \\\\\n\\]";
+        assert_eq!(shown(display, 80), display.lines().collect::<Vec<_>>());
+        assert_eq!(preview(display), r"\[");
+        assert_eq!(shown("$$\n*not closed*", 80), ["$$", "[i]not closed[/]"]);
+    }
+
+    #[test]
+    fn maths_wraps_and_copy_joins_follow_the_drawing() {
+        let (drawn, _, kept) = rows_cut(r"\[x^2 + y^2 = z^2\]", 6);
+        let text: Vec<String> = drawn
+            .iter()
+            .map(|row| row.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["x² +", "y² =", "z²"]);
+        assert_eq!(
+            kept,
+            [
+                Some((0, Join::Line)),
+                Some((0, Join::Space)),
+                Some((0, Join::Space))
+            ]
+        );
+        assert_eq!(
+            shown(r"\(\|A\mathbf{x}\|_2 \leq \sigma_1 \|\mathbf{x}\|_2\)", 80),
+            ["‖A[b]x[/]‖₂ ≤ σ₁‖[b]x[/]‖₂"]
+        );
+        assert_eq!(shown(r"**a \(x^2\) b**", 80), ["[b]a x² b[/]"]);
+    }
+
+    #[test]
+    fn a_display_matrix_is_a_box_and_each_row_copies_as_its_own_line() {
+        let source = "$$\n\\begin{bmatrix} 1 & 2 \\\\\n3 & 4 \\end{bmatrix}\n$$";
+        assert_eq!(plain_rows(source, 80), ["┌ 1  2 ┐", "└ 3  4 ┘"]);
+        assert_eq!(
+            rows_cut(source, 80).2,
+            [Some((0, Join::Line)), Some((0, Join::Line))]
+        );
+        assert_eq!(preview(source), "[1 2; 3 4]");
+        let equation = r"\[A\mathbf{x} = \begin{bmatrix} 2 & -1 \\ -1 & 2 \end{bmatrix} \begin{bmatrix} x_1 \\ x_2 \end{bmatrix} = \lambda \mathbf{x}\]";
+        assert_eq!(
+            shown(equation, 80),
+            [
+                "A[b]x[/] = ┌  2  -1 ┐ ┌ x₁ ┐ = λ[b]x[/]",
+                "     └ -1   2 ┘ └ x₂ ┘     "
+            ]
+        );
+    }
+
+    #[test]
+    fn matrices_draw_on_one_row_when_inline_or_too_wide_to_stack() {
+        let matrix = r"\begin{bmatrix}1&200\\30&4\end{bmatrix}";
+        for (source, drawn) in [
+            (format!(r"a \({matrix}\)"), "a [1 200; 30 4]"),
+            (format!(r"a $${matrix}$$"), "a [1 200; 30 4]"),
+            (format!(r"\({matrix}\)"), "[1 200; 30 4]"),
+            (format!(r"$${matrix}$$ after"), "[1 200; 30 4] after"),
+        ] {
+            assert_eq!(plain_rows(&source, 80), [drawn]);
+        }
+        let standalone = format!(r"\[{matrix}\]");
+        assert_eq!(plain_rows(&standalone, 11), ["┌  1  200 ┐", "└ 30    4 ┘"]);
+        assert_eq!(plain_rows(&standalone, 10), ["[1 200; 30", "4]"]);
+        for env in ["array", "gather", "unknown"] {
+            let source = format!(r"\[\begin{{{env}}}x^2&1\\2&3\end{{{env}}}\]");
+            assert_eq!(plain_rows(&source, 80), [source.as_str()]);
+        }
+        let unclosed = r"\[\begin{bmatrix}1&2\\3&4 + x^2\]";
+        assert_eq!(plain_rows(unclosed, 80), [unclosed]);
+    }
+
+    #[test]
+    fn alignment_separates_pairs_without_widening_the_gap_inside_a_pair() {
+        let source = r"\[\begin{aligned} a &= b & c &= d \\ e &= f \end{aligned}\]";
+        assert_eq!(plain_rows(source, 13), ["a = b   c = d", "e = f        "]);
+        assert_eq!(plain_rows(source, 12), wrap_body(source, 12));
+        let three = r"\[\begin{aligned} a &= b & c &= d & e &= f \end{aligned}\]";
+        assert_eq!(plain_rows(three, 80), ["a = b   c = d   e = f"]);
+    }
+
+    #[test]
+    fn a_formula_with_no_visible_drawing_stays_as_written() {
+        for same in [
+            r"\[\begin{aligned} & \\ & \end{aligned}\]",
+            r"\(\text{   }\)",
+        ] {
+            assert_eq!(plain_rows(same, 80), [same]);
+            assert_eq!(preview(same), same);
+        }
+        let empty_block = "\\[\n\\begin{aligned} & \\\\\n& \\end{aligned}\n\\]";
+        assert_eq!(
+            plain_rows(empty_block, 80),
+            empty_block.lines().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn alignments_and_cases_stay_as_written_inline_or_when_too_wide() {
+        for source in [
+            r"\begin{align} xyz &= abc \\ &= d \end{align}",
+            r"\begin{cases} 12345 & \text{never} \\ 0 & \text{otherwise} \end{cases}",
+        ] {
+            let inline = format!(r"See \({source}\).");
+            assert_eq!(plain_rows(&inline, 80), [inline.as_str()]);
+            let display = format!(r"\[{source}\]");
+            assert_eq!(plain_rows(&display, 8), wrap_body(&display, 8));
+            assert_eq!(preview(&display), display);
+        }
     }
 
     #[test]

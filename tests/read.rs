@@ -44,6 +44,7 @@ fn seed(sb: &Sandbox, messages: &[(&str, &str, &str)]) {
                 body: body.into(),
                 reply_to: None,
                 blocker: false,
+                fyi: false,
                 notice: false,
                 final_text: false,
             })

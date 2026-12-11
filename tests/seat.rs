@@ -205,6 +205,7 @@ fn person_can_create_show_update_list_and_remove_seat() {
             body: "keep this history".into(),
             reply_to: None,
             blocker: false,
+            fyi: false,
             notice: false,
             final_text: false,
         })
@@ -1220,6 +1221,81 @@ fn seat_update_refuses_forbidden_folder_grants_without_saving() {
     assert_eq!(
         sb.call("seat.show", json!({"name": "reviewer"})).unwrap(),
         original
+    );
+}
+
+#[test]
+fn manager_can_edit_metadata_but_not_behavior_on_a_seat_with_an_unheld_mcp() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    for name in ["retained", "new-grant"] {
+        write_mcp(&sb.paths.shared_mcps(), name, r#"{"command":"test-mcp"}"#);
+    }
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "manage": true, "dir": sb.dir.path()}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "worker", "lead": "mgr", "mcps": ["retained"]}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+
+    let updated = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({
+            "name": "worker", "summary": "Review helper"
+        }),
+    )
+    .unwrap();
+    assert_eq!(updated["summary"], "Review helper");
+    assert_eq!(updated["mcps"][0]["name"], "retained");
+    assert_eq!(updated["running"], false);
+
+    for patch in [
+        json!({"name": "worker", "soul": "Speak plainly."}),
+        json!({"name": "worker", "responsibilities": "Summarize the review."}),
+        json!({"name": "worker", "dir": sb.dir.path()}),
+        json!({"name": "worker", "manage": true}),
+        json!({"name": "worker", "summary": "Do not save", "soul": "Speak plainly."}),
+    ] {
+        let err =
+            agent_call(&sb, "mgr", "seat.update", patch.clone()).expect_err(&patch.to_string());
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(
+            err.message,
+            "privilege escalation refused: MCP 'retained' is not granted to caller"
+        );
+    }
+
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({
+            "name": "worker", "mcps": ["retained", "new-grant"]
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(
+        err.message,
+        "privilege escalation refused: MCP 'retained' is not granted to caller"
+    );
+    assert_eq!(
+        agent_call(&sb, "mgr", "seat.show", json!({"name": "worker"})).unwrap(),
+        updated
+    );
+    assert_eq!(
+        agent_call(&sb, "mgr", "seat.rm", json!({"name": "worker"}))
+            .unwrap_err()
+            .code,
+        code::REFUSED
     );
 }
 

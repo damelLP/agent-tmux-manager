@@ -14,6 +14,7 @@ mod support;
 use support::agent_id;
 
 use atm_core::message::{CheckExit, Message};
+use atm_core::paths::Paths;
 use atmd::registry::Registry;
 use serde_json::{json, Value};
 use std::fs;
@@ -304,6 +305,38 @@ fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
     assert!(d.sb.dir.path().join("checked").is_file());
     assert!(!d.running("checker"));
     assert!(d.firings("s1").is_empty());
+}
+
+#[test]
+fn another_daemons_check_box_is_not_the_person() {
+    let d = Desk::with(REAL_CHECKS);
+    d.seat("checker");
+    // Daemon B keeps its state in the seat's granted folder, so A's check box can reach B's socket.
+    let mut b = Sandbox::new();
+    b.paths = Paths::at(d.sb.dir.path().join("b"));
+    let _b = b.atmd(&[]);
+    fs::copy(atm_exe(), d.sb.dir.path().join("bin/atm")).unwrap();
+    let cmd = format!(
+        "ATM_CORE_HOME='{}' ./bin/atm me >who.tmp 2>&1; mv who.tmp who.out",
+        b.paths.root.display()
+    );
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--check",
+        &cmd,
+        "checker",
+        "must not wake",
+    ]);
+    let out = d.sb.dir.path().join("who.out");
+    until("the check's answer from daemon B", || out.is_file());
+    let said = fs::read_to_string(out).unwrap();
+    assert!(
+        said.contains("cannot tell who is calling: it runs in a bwrap box"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -817,6 +850,52 @@ fn only_four_checks_run_and_atmd_restarts_unfinished_ones() {
 }
 
 #[test]
+fn a_waking_firing_carries_waiting_fyis_but_a_quiet_check_leaves_them_alone() {
+    let mut d = Desk::new();
+    // Exercise quiet/loud handling, not checked-command sandbox setup.
+    d.daemon = None;
+    fs::write(d.sb.paths.config(), "[sandbox]\nprovider = 'none'\n").unwrap();
+    d.restart();
+    d.seat("checker");
+    d.start("checker");
+    d.atm(&["send", "--fyi", "checker", "context held for a firing"]);
+    let fyi = d.stored().into_iter().find(|m| m.fyi).unwrap();
+    add_due_checks(&mut d, &[("must not wake", "true")]);
+    until("the quiet check finished", || status(&d, 0) == "quiet");
+    assert!(d.running("checker"));
+    assert!(d.firings("s1").is_empty());
+    assert!(d.sb.logged("text").is_empty());
+
+    d.atm(&[
+        "schedule",
+        "add",
+        "checker",
+        "--every",
+        "1h",
+        "say scheduled wake",
+    ]);
+    d.daemon = None;
+    d.rewrite(|diary| schedule(diary, "s2")["next"] = json!(now_ms()));
+    d.restart();
+    until("an answer to the waking firing", || {
+        d.firings("s2").iter().any(|m| !d.answers(&m.id).is_empty())
+    });
+    let firing = d.firings("s2").remove(0);
+    let prompts = d.sb.logged("text");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let prompt = &prompts[0];
+    let context = prompt
+        .find("FYI; no answer needed]\\n> context held for a firing")
+        .unwrap();
+    let wake = prompt
+        .find(&format!("[{}, schedule s2", firing.id))
+        .unwrap();
+    assert!(context < wake, "{prompt}");
+    assert!(d.answers(&fyi.id).is_empty());
+    assert_eq!(d.answers(&firing.id)[0].body, "scheduled wake");
+}
+
+#[test]
 fn done_1_a_one_off_fires_on_time_and_its_answer_goes_to_its_person() {
     let d = Desk::new();
     let me = person();
@@ -1125,6 +1204,146 @@ fn listed_person_schedules_require_the_reachable_assistant_and_an_at_sign() {
     d.atm(&["person", "add", "ada", "--reach", "other"]);
     refuses("helper", "@ada", "helper may not reach @ada");
     assert_eq!(d.atm(&["schedule", "list"]), "");
+}
+
+#[test]
+fn a_due_schedule_rechecks_a_listed_persons_reach_and_assistant() {
+    let mut d = Desk::new();
+    d.seat("helper");
+    d.seat("other");
+    d.start("helper");
+    for name in ["ada", "bea"] {
+        d.atm(&[
+            "person",
+            "add",
+            name,
+            "--reach",
+            "helper",
+            "--reach",
+            "other",
+            "--assistant",
+            "helper",
+        ]);
+    }
+    d.atm(&[
+        "schedule",
+        "add",
+        "helper",
+        "--for",
+        "@ada",
+        "--in",
+        "1h",
+        "--say",
+        "private text",
+    ]);
+    let add = r#""$ATM" schedule add --for @bea --in 1h --check 'echo found | tee unauthorized-check' 'say private answer' 2>&1"#;
+    d.atm(&["send", "--wait", "helper", &format!("run {add} ; say set")]);
+    assert!(d.ran(add).contains(" -> 0: s2"), "{}", d.ran(add));
+
+    d.atm(&["person", "add", "ada", "--reach", "other"]);
+    d.atm(&["person", "assistant", "bea", "other"]);
+    d.daemon = None;
+    d.rewrite(|diary| {
+        let schedules = diary["schedules"].as_array_mut().unwrap();
+        assert_eq!(schedules.len(), 2);
+        for schedule in schedules {
+            schedule["next"] = json!(now_ms());
+        }
+    });
+    d.restart();
+
+    let owner = person();
+    let check_ran = d.sb.dir.path().join("unauthorized-check");
+    until("both denials or an unauthorized firing", || {
+        (!d.told("helper", &owner).is_empty() && !d.told("helper", "helper").is_empty())
+            || check_ran.exists()
+            || d.stored().iter().any(|m| m.body == "private text")
+    });
+    assert!(
+        !d.stored().iter().any(|m| m.body == "private text"),
+        "the no-turn firing sent despite revoked reach"
+    );
+    assert!(!check_ran.exists(), "the check ran for a former assistant");
+    assert!(d.firings("s2").is_empty());
+    let owner_notices = d.told("helper", &owner);
+    assert_eq!(owner_notices.len(), 1, "{owner_notices:?}");
+    assert!(
+        owner_notices[0].contains("Skipped s1")
+            && owner_notices[0].contains("helper may not reach @ada"),
+        "{owner_notices:?}"
+    );
+    let seat_notices = d.told("helper", "helper");
+    assert_eq!(seat_notices.len(), 1, "{seat_notices:?}");
+    assert!(
+        seat_notices[0].contains("Skipped s2")
+            && seat_notices[0].contains("helper is not @bea's assistant"),
+        "{seat_notices:?}"
+    );
+}
+
+#[test]
+fn a_stored_firing_still_due_at_restart_recovers_after_revocation() {
+    let mut d = Desk::new();
+    d.seat("helper");
+    d.seat("other");
+    d.start("helper");
+    d.atm(&[
+        "person",
+        "add",
+        "ada",
+        "--reach",
+        "helper",
+        "--reach",
+        "other",
+        "--assistant",
+        "helper",
+    ]);
+    d.atm(&["send", "helper", &format!("{} ; say first", hold("busy"))]);
+    d.entered("busy");
+    d.atm(&[
+        "schedule",
+        "add",
+        "helper",
+        "--for",
+        "@ada",
+        "--in",
+        "1s",
+        "say recovered after revoke",
+    ]);
+    until("the firing stored", || !d.firings("s1").is_empty());
+    until("its id noted", || status(&d, 0) == "waiting");
+    d.atm(&["person", "assistant", "ada", "other"]);
+    d.atm(&["person", "add", "ada", "--reach", "other"]);
+    d.daemon = None;
+    // Crash window: the firing is already stored, but the diary still shows it Due.
+    d.rewrite(|diary| {
+        schedule(diary, "s1")["occurrence"]["status"] = json!({"kind": "due", "number": 1});
+    });
+    d.restart();
+    d.release("busy");
+
+    let owner = person();
+    until("the recovered answer or a skip", || {
+        d.firings("s1")
+            .first()
+            .is_some_and(|f| !d.answers(&f.id).is_empty())
+            || !d.told("helper", &owner).is_empty()
+    });
+    assert!(
+        d.told("helper", &owner).is_empty(),
+        "already-stored firing was skipped: {:?}",
+        d.told("helper", &owner)
+    );
+    assert_eq!(
+        d.firings("s1").len(),
+        1,
+        "the stored firing was recovered, not duplicated"
+    );
+    let firing = d.firings("s1").remove(0);
+    let answers = d.answers(&firing.id);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].to.to_string(), "@ada");
+    assert_eq!(answers[0].body, "recovered after revoke");
 }
 
 #[test]

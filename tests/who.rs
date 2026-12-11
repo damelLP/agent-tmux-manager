@@ -312,3 +312,67 @@ fn a_caller_that_has_exited_is_refused() {
         (code::REFUSED.to_owned(), UNKNOWN.to_owned())
     );
 }
+
+/// A real `bwrap` box around `argv`, with the host's files and this desk's socket in view, as a schedule check
+/// box of another daemon has them when that daemon's socket is in a granted folder.
+fn boxed(argv: &[&str]) -> Vec<String> {
+    let flags = [
+        "/usr/bin/bwrap",
+        "--die-with-parent",
+        "--unshare-pid",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--",
+    ];
+    flags
+        .iter()
+        .chain(argv)
+        .map(|word| word.to_string())
+        .collect()
+}
+
+#[test]
+fn a_boxed_caller_with_no_launcher_is_refused() {
+    let desk = Desk::new();
+    let argv = boxed(&[&atm(), "stop", "nobody"]);
+    // atmd -> bwrap -> command is how another daemon's schedule check runs: no launcher anywhere above it.
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("ATM_CORE_HOME", &desk.sb.paths.root)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (stream, accepted) = desk.accept();
+    let got = caller(&desk.registry, &stream, &accepted);
+    drop(stream);
+    child.wait().unwrap();
+    let (kind, message) = refusal(got);
+    assert_eq!(kind, code::REFUSED);
+    assert!(
+        message.starts_with(&format!(
+            "{UNKNOWN}: it runs in a bwrap box that no agent of this daemon started"
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_boxed_process_under_a_launcher_is_still_that_agent() {
+    let desk = Desk::new();
+    let argv = boxed(&[&atm(), "stop", "nobody"]);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    // launcher -> bwrap -> bwrap -> atm: the recorded launcher above the box wins.
+    desk.launch("reviewer", &argv);
+    let (stream, accepted) = desk.accept();
+    assert_eq!(
+        caller(&desk.registry, &stream, &accepted)
+            .unwrap()
+            .address(),
+        Address::Agent("reviewer".into())
+    );
+}

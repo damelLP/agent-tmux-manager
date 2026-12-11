@@ -1,15 +1,32 @@
 //! State for the web process, separate from ATM state and the mounts given to an agent.
 
 use atm_core::paths::Paths;
+use atm_protocol::MeResult;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) fn state_dir(paths: &Paths) -> io::Result<PathBuf> {
-    if std::env::var_os("ATM_AGENT").is_some() {
-        return Err(io::Error::other("atm web must run outside an agent"));
+fn require_person(paths: &Paths) -> io::Result<()> {
+    // Use atmd's peer identity, just as `atm me` does. Without it we can't distinguish a
+    // person from an agent, so refuse before creating or modifying any web state.
+    // This CLI guard is advisory: selecting another socket does not grant access to the real
+    // daemon, which independently checks peer identity, or to files hidden by the sandbox.
+    let caller: MeResult =
+        crate::client::call(&paths.socket(), "me", serde_json::json!({}), super::CALL)
+            .map_err(|e| e.to_string())
+            .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()))
+            .map_err(|e| io::Error::other(format!("atm web cannot verify caller identity: {e}")))?;
+    match caller {
+        MeResult::Person { .. } => Ok(()),
+        MeResult::Agent { .. } | MeResult::Seat { .. } => {
+            Err(io::Error::other("atm web must run outside an agent"))
+        }
     }
+}
+
+pub(super) fn state_dir(paths: &Paths) -> io::Result<PathBuf> {
+    require_person(paths)?;
     let home = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)

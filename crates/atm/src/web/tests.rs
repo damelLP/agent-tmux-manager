@@ -6,7 +6,7 @@ use std::{
     net::{Shutdown, TcpStream},
     os::unix::net::UnixListener,
     sync::{mpsc, Arc},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_http::Server;
 
@@ -30,6 +30,7 @@ impl Http {
         .unwrap();
         let app = Arc::new(App {
             policy: config.policy(port).unwrap(),
+            state: dir.path().to_owned(),
             daemon: Daemon {
                 socket: dir.path().join("daemon.sock"),
                 uploads: dir.path().to_owned(),
@@ -135,6 +136,57 @@ fn http_refuses_foreign_host_origin_and_missing_or_different_login() {
     assert!(h
         .raw("GET", "/", &local, LOGIN, "")
         .starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn only_versioned_katex_assets_are_cacheable() {
+    let h = Http::new();
+    for (file, mime, magic) in [
+        (
+            "katex.min.js",
+            "text/javascript; charset=utf-8",
+            b"".as_slice(),
+        ),
+        ("katex.min.css", "text/css; charset=utf-8", b"@font-face"),
+        ("fonts/KaTeX_Main-Regular.woff2", "font/woff2", b"wOF2"),
+    ] {
+        let path = format!("/katex-0.19.1/{file}");
+        let mut stream = h.send("GET", &path, HOST, LOGIN, "");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        let end = reply.windows(4).position(|a| a == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&reply[..end]).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(
+            headers.contains(&format!("Content-Type: {mime}")),
+            "{headers}"
+        );
+        assert!(headers.contains("Cache-Control: public, max-age=31536000, immutable"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(headers.contains("font-src 'self'"));
+        assert!(!headers.contains("'unsafe-inline'") && !headers.contains("no-store"));
+        assert!(!reply[end + 4..].is_empty() && reply[end + 4..].starts_with(magic));
+    }
+    for (method, path, login, status) in [
+        ("GET", "/", LOGIN, "200"),
+        ("GET", "/app.js", LOGIN, "200"),
+        ("GET", "/app.css", LOGIN, "200"),
+        ("GET", "/math.js", LOGIN, "200"),
+        ("GET", "/api/session", LOGIN, "200"),
+        ("GET", "/katex-0.19.1/fonts/not-a-font.woff2", LOGIN, "404"),
+        ("GET", "/katex/katex.min.js", LOGIN, "404"),
+        ("GET", "/katex-0.19.1/katex.min.js", "", "403"),
+        ("POST", "/katex-0.19.1/katex.min.js", POST, "405"),
+    ] {
+        let reply = h.raw(method, path, HOST, login, "");
+        let (headers, _) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status}")),
+            "{headers}"
+        );
+        assert!(headers.contains("Cache-Control: no-store") && !headers.contains("immutable"));
+        assert!(headers.contains("font-src 'self'") && !headers.contains("'unsafe-inline'"));
+    }
 }
 
 #[test]
@@ -269,6 +321,267 @@ fn tiny_http_flushes_small_events_before_the_daemon_stream_ends() {
 }
 
 #[test]
+fn only_the_paired_owner_reads_usage_and_other_requests_keep_running() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let owner = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let other = format!("Tailscale-User-Login: other@example.test\r\nCookie: {cookie}\r\n");
+    for (headers, code) in [(LOGIN, 401), (&other, 403)] {
+        let response = h.raw("GET", "/api/usage", HOST, headers, "");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        assert!(!response.contains("\"rows\""));
+    }
+    assert!(h
+        .raw(
+            "POST",
+            "/api/usage",
+            HOST,
+            &format!("{POST}Cookie: {cookie}\r\n"),
+            ""
+        )
+        .starts_with("HTTP/1.1 405"));
+
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (entered, blocked) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let wait = Duration::from_secs(10);
+    let rows = json!([
+        {"harness":"claude","login":"~/fixture/first","window":"5h","used_percent":96.0,"resets_at":1796750000i64,"binding":true,"error":null},
+        {"harness":"openai","login":"~/fixture/missing","window":null,"used_percent":null,"resets_at":null,"binding":false,"error":"Login could not be read."},
+    ]);
+    let reply = rows.clone();
+    let fake = thread::spawn(move || {
+        let receive = |method| {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            (stream, request.id)
+        };
+        let send = |stream: &mut std::os::unix::net::UnixStream, id: &str, result| {
+            writeln!(stream, "{}", json!({"id": id, "result": result})).unwrap();
+        };
+        let person = || json!({"kind":"person", "address":"@fixture"});
+        let (mut me, id) = receive("me");
+        send(&mut me, &id, person());
+        let (mut status, id) = receive("status");
+        send(&mut status, &id, json!({"agents": []}));
+        let (mut me, me_id) = receive("me");
+        send(&mut me, &me_id, person());
+        let (mut usage, usage_id) = receive("usage");
+        entered.send(()).unwrap();
+        send(
+            &mut status,
+            &id,
+            json!({"agents":[{"id":"awake","harness":"claude","work":{"state":"idle"},"interrupt":true}]}),
+        );
+        hold.recv_timeout(wait).unwrap();
+        send(&mut usage, &usage_id, reply);
+    });
+    let mut status = BufReader::new(h.send("GET", "/api/status", HOST, &owner, ""));
+    let read_to = |stream: &mut BufReader<TcpStream>, needle| {
+        let mut text = String::new();
+        while !text.contains(needle) {
+            assert!(stream.read_line(&mut text).unwrap() > 0, "{text}");
+        }
+    };
+    read_to(&mut status, "event: status\n");
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let before = now();
+    let mut usage = h.send("GET", "/api/usage", HOST, &owner, "");
+    blocked.recv_timeout(wait).unwrap();
+    assert!(h
+        .raw("GET", "/api/session", HOST, &owner, "")
+        .ends_with("\r\n\r\ntrue"));
+    read_to(&mut status, "\"id\":\"awake\"");
+    release.send(()).unwrap();
+    let mut response = String::new();
+    usage.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200") && headers.contains("Cache-Control: no-store"));
+    let answer: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(answer["rows"], rows);
+    assert!((before..=now()).contains(&answer["at"].as_u64().unwrap()));
+    fake.join().unwrap();
+    h.app.pairing.clear().unwrap();
+    status.read_to_string(&mut String::new()).unwrap();
+}
+
+#[test]
+fn file_answers_have_their_own_policy_and_require_the_paired_owner() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let owner = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let other = format!("Tailscale-User-Login: other@example.test\r\nCookie: {cookie}\r\n");
+    let route = "/api/files/m1?path=%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
+    let isolated = |response: &str| {
+        let headers = response.split_once("\r\n\r\n").unwrap().0;
+        for field in [
+            "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+            "Referrer-Policy: no-referrer",
+        ] {
+            assert!(headers.lines().any(|line| line == field), "{headers}");
+        }
+    };
+    let page = h.raw("GET", "/", HOST, LOGIN, "");
+    assert!(page.lines().any(|line| line == "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'"));
+    for (headers, code) in [(LOGIN, 401), (&other, 403)] {
+        let response = h.raw("GET", route, HOST, headers, "");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        isolated(&response);
+        assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+    }
+    for bad in ["path=%GG", "path=%FF", "path=x&path=y", "path="] {
+        let response = h.raw("GET", &format!("/api/files/m1?{bad}"), HOST, &owner, "");
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        isolated(&response);
+    }
+    let wrong_method = h.raw(
+        "POST",
+        route,
+        HOST,
+        &format!("{POST}Cookie: {cookie}\r\n"),
+        "",
+    );
+    assert!(wrong_method.starts_with("HTTP/1.1 405"));
+    isolated(&wrong_method);
+}
+
+#[test]
+fn file_responses_wait_for_the_exact_daemon_stream_and_encode_attachment_names() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let h = Http::new();
+    let owner = format!("{LOGIN}Cookie: {}\r\n", h.pair());
+    let route = "/api/files/m1?path=%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (written, staged) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let html = format!("<!doctype html><p>{}</p>", "x".repeat(70_000));
+    let body = html.clone();
+    let fake = thread::spawn(move || {
+        let receive = |method| {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            (stream, request)
+        };
+        let (start, end) = body.split_at(35_000);
+        for (name, bytes, parts) in [
+            ("report.HTML", body.len(), vec![start, end]),
+            ("quo\"te\né.zip", 7, vec!["content"]),
+            ("empty.txt", 0, vec![]),
+            ("cut.txt", 8, vec!["short"]),
+            ("excess.txt", 3, vec!["abc", "d"]),
+            ("refused.txt", 0, vec![]),
+        ] {
+            let (mut me, request) = receive("me");
+            writeln!(
+                me,
+                "{}",
+                json!({"id":request.id,"result":{"kind":"person","address":"@fixture"}})
+            )
+            .unwrap();
+            let (mut socket, request) = receive("history.file");
+            assert_eq!(
+                request.params,
+                json!({"id":"m1","path":"/demo/résumé &+.html"})
+            );
+            if name == "refused.txt" {
+                writeln!(
+                    socket,
+                    "{}",
+                    json!({"id":request.id,"error":{"code":"refused","message":"the file is gone"}})
+                )
+                .unwrap();
+                continue;
+            }
+            writeln!(
+                socket,
+                "{}",
+                json!({"id":request.id,"result":{"file":{"name":name,"bytes":bytes}}})
+            )
+            .unwrap();
+            for part in parts {
+                writeln!(
+                    socket,
+                    "{}",
+                    json!({"id":request.id,"result":{"chunk":STANDARD.encode(part)}})
+                )
+                .unwrap();
+            }
+            if name == "report.HTML" {
+                written.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+    });
+    let mut reply = h.send("GET", route, HOST, &owner, "");
+    staged.recv_timeout(Duration::from_secs(5)).unwrap();
+    reply
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    assert!(
+        matches!(reply.read(&mut [0]), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+        "HTTP started before the daemon closed"
+    );
+    release.send(()).unwrap();
+    reply
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut response = String::new();
+    reply.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(headers.contains(&format!("Content-Length: {}", html.len())));
+    assert!(!headers.contains("Transfer-Encoding:"));
+    assert!(headers.contains("Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'"));
+    assert_eq!(body, html);
+    let grab = || h.raw("GET", route, HOST, &owner, "");
+    let attachment = grab();
+    assert!(attachment.starts_with("HTTP/1.1 200"));
+    assert!(attachment.contains("Content-Type: application/octet-stream\r\n"));
+    assert!(attachment.contains("X-Content-Type-Options: nosniff\r\n"));
+    assert!(attachment.contains("Content-Disposition: attachment; filename*=UTF-8''%71%75%6F%22%74%65%0A%C3%A9%2E%7A%69%70\r\n"));
+    assert!(attachment.ends_with("\r\n\r\ncontent"));
+    let empty = grab();
+    assert!(empty.starts_with("HTTP/1.1 200"));
+    assert!(empty.contains("Content-Length: 0\r\n"));
+    for (code, reason) in [
+        (502, "atmd returned an incomplete or invalid file"),
+        (502, "atmd returned an incomplete or invalid file"),
+        (403, "the file is gone"),
+    ] {
+        let response = grab();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {code}")),
+            "{response}"
+        );
+        assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(response.contains("Content-Security-Policy: sandbox;"));
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, reason);
+    }
+    fake.join().unwrap();
+}
+
+#[test]
 fn pairing_gate_failures_do_not_spend_a_try() {
     let h = Http::new();
     let code = h.app.pairing.issue().unwrap();
@@ -360,6 +673,344 @@ fn a_wrong_attempt_is_checked_now_and_delays_only_one_reply_at_a_time() {
     assert!(h
         .raw("POST", "/api/pair", HOST, &headers, &input)
         .starts_with("HTTP/1.1 200"));
+}
+
+fn node_available() -> bool {
+    match std::process::Command::new("node")
+        .args([
+            "-e",
+            "process.exit(typeof AbortSignal?.any === 'function' ? 0 : 1)",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        _ => {
+            eprintln!("skipped: node with AbortSignal.any is not installed");
+            false
+        }
+    }
+}
+
+fn run_node_module(script: &str, args: &[&std::path::Path]) {
+    let mut cmd = std::process::Command::new("node");
+    cmd.args(["--input-type=module", "-e", script, "--"]);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn katex_typesets_both_visual_html_and_hidden_mathml() {
+    let css = std::str::from_utf8(assets::get("/katex-0.19.1/katex.min.css").unwrap().1).unwrap();
+    assert!(css.contains(".katex .katex-mathml{"));
+    assert!(css.contains("clip-path:inset(50%)"));
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const [mathPath, katexPath] = process.argv.slice(1);
+const require = createRequire(import.meta.url);
+const katex = require(katexPath);
+
+globalThis.setTimeout = () => 0;
+const calls = [];
+globalThis.window = {
+  katex: {
+    render(tex, target, options) {
+      calls.push({ tex, options });
+      target.html = katex.renderToString(tex, options);
+    },
+  },
+};
+
+const { typesetMath } = await import(pathToFileURL(mathPath).href);
+function makeEl(text, classes) {
+  let replacedWith = null;
+  return {
+    textContent: text,
+    html: '',
+    classList: {
+      set: new Set(classes),
+      contains(name) { return this.set.has(name); },
+      add(name) { this.set.add(name); },
+    },
+    cloneNode() { return makeEl('', [...this.classList.set]); },
+    replaceWith(next) { replacedWith = next; },
+    get replacedWith() { return replacedWith; },
+  };
+}
+const inline = makeEl('$x^2$', ['math']);
+const display = makeEl('$$\\frac{a}{b}$$', ['math', 'display']);
+typesetMath({ querySelectorAll: () => [inline, display] }, fn => fn());
+
+assert.equal(calls.length, 2);
+for (const [i, el] of [inline, display].entries()) {
+  assert.equal(calls[i].options.output, 'htmlAndMathml');
+  const rendered = el.replacedWith;
+  assert.ok(rendered && rendered.classList.contains('typeset'));
+  assert.ok(rendered.html.includes('<span class="katex-mathml"><math '));
+  assert.ok(rendered.html.includes('<span class="katex-html" aria-hidden="true">'));
+}
+"#,
+        &[
+            &assets_dir.join("math.js"),
+            &assets_dir.join("katex/katex.min.js"),
+        ],
+    );
+}
+
+#[test]
+fn usage_meter_keeps_retry_affordance_on_request_failure_but_hides_on_denial() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const [usagePath] = process.argv.slice(1);
+globalThis.document = { hidden: false, addEventListener() {} };
+globalThis.addEventListener = () => {};
+
+const { usagePanel } = await import(pathToFileURL(usagePath).href);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function makeMeter() {
+  const attrs = new Map();
+  return {
+    hidden: true,
+    dataset: {},
+    innerHTML: '',
+    attrs,
+    setAttribute(k, v) { attrs.set(k, v); },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+// 1. First request fails (daemon restart, 503): keep retry affordance visible, retry on open, recover on success.
+{
+  const meter = makeMeter();
+  const calls = [];
+  const panel = usagePanel(meter, {
+    load: () => { const d = deferred(); calls.push(d); return d.promise; },
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  assert.equal(calls.length, 1);
+  assert.equal(meter.hidden, true, 'hidden while first request is in flight');
+
+  calls[0].reject(Object.assign(Error('Not connected to atmd'), { status: 503 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'meter stays visible after first request fails');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  assert.match(meter.attrs.get('aria-label') || '', /retry/i);
+  assert.ok(panel.markup().includes('Not connected to atmd'));
+  assert.ok(panel.markup().includes('data-do="refreshusage"'));
+
+  // Clicking the meter opens the sheet and immediately retries without flickering hidden.
+  panel.open();
+  assert.equal(calls.length, 2);
+  assert.equal(meter.hidden, false, 'meter stays visible while retrying');
+  assert.ok(panel.markup().includes('reading…'));
+
+  calls[1].resolve({
+    at: Date.now(),
+    rows: [{ harness: 'claude', login: '~/fixture', window: '5h', used_percent: 42, resets_at: null, binding: true, error: null }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false);
+  assert.ok(meter.innerHTML.includes('42%'));
+  assert.ok(!panel.markup().includes('Not connected to atmd'));
+
+  // Subsequent 403 hides the meter and clears the old answer.
+  panel.refresh();
+  assert.equal(calls.length, 3);
+  calls[2].reject(Object.assign(Error('only the owner can read usage'), { status: 403 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, '403 hides meter even after an earlier answer');
+  assert.equal(meter.innerHTML, '');
+  assert.ok(panel.markup().includes('only the owner can read usage'));
+  assert.ok(panel.markup().includes('Not read yet'));
+}
+
+// 2. First request denied with 403 or 401: keep meter hidden.
+for (const status of [403, 401]) {
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(Object.assign(Error('denied'), { status })),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, `status ${status} must keep meter hidden`);
+  assert.equal(meter.innerHTML, '');
+}
+
+// 3. Network error without HTTP status keeps the retry affordance; clear() hides it again.
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(new TypeError('Failed to fetch')),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'network error keeps retry affordance visible');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  panel.clear();
+  assert.equal(meter.hidden, true, 'clear hides meter');
+  assert.equal(meter.innerHTML, '');
+}
+
+// 4. Empty rows with 200 stays hidden (no logins configured).
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.resolve({ at: Date.now(), rows: [] }),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true);
+}
+"#,
+        &[&assets_dir.join("usage.js")],
+    );
+}
+
+#[test]
+fn usage_sheet_keeps_keyboard_focus_until_it_closes() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+// Only model the parts of the DOM involved in this interaction. Load the real app so its
+// delegated click handler, global key handler, and usage rerenders all take part.
+function element(action) {
+  return {
+    dataset: { do: action }, listeners: {}, classList: { toggle() {}, contains() { return false; } },
+    content: { querySelector: () => null, querySelectorAll: () => [] }, querySelectorAll: () => [],
+    addEventListener(kind, fn) { this.listeners[kind] = fn; },
+    setAttribute() {}, replaceChildren() {}, remove() {}, blur() {},
+    focus() { document.activeElement = this; },
+    closest(selector) { return selector === '[data-do]' && action ? this : null; },
+  };
+}
+const nodes = new Map([['#usage-meter', element('usage')]]);
+let dialog;
+function find(selector) {
+  if (selector === '.usage-sheet') return dialog;
+  if (!nodes.has(selector)) nodes.set(selector, element());
+  return nodes.get(selector);
+}
+Object.defineProperty(find('#sheet'), 'innerHTML', { set(html) {
+  if (dialog?.contains(document.activeElement)) document.activeElement = document.body;
+  if (!html.includes('usage-sheet')) { dialog = null; return; }
+  const buttons = ['close', 'refreshusage'].map(action => {
+    assert.ok(html.includes(`data-do="${action}"`));
+    return element(action);
+  });
+  dialog = {
+    scrollTop: 0,
+    contains: node => buttons.includes(node),
+    querySelectorAll: selector => selector === 'button' ? buttons : [],
+  };
+} });
+const events = {};
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+Object.assign(globalThis, {
+  document: { body: element(), querySelector: find, createElement: element, addEventListener() {}, hidden: false },
+  window: {}, innerWidth: 900, innerHeight: 800,
+  addEventListener: (kind, fn) => { events[kind] = fn; },
+  matchMedia: () => ({ matches: false }), requestAnimationFrame: () => 1,
+  setTimeout: () => 0, setInterval: () => 0,
+  history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
+});
+const usage = { at: Date.now(), rows: [{ harness: 'fixture', login: 'default', used_percent: 42 }] };
+globalThis.fetch = path => path === '/api/status' ? new Promise(() => {}) : Promise.resolve({
+  ok: true, json: async () => path === '/api/usage' ? usage : true,
+});
+await import(pathToFileURL(process.argv[1]).href);
+const settle = () => new Promise(setImmediate);
+await settle();
+const meter = find('#usage-meter');
+assert.equal(meter.hidden, false, `paired app shows the usage meter: ${find('#pair-status').textContent ?? ''}`);
+const click = target => find('#app').listeners.click({ target });
+const active = () => document.activeElement.dataset.do;
+function key(key, shiftKey = false) {
+  let prevented = false;
+  events.keydown({ key, shiftKey, target: document.activeElement, preventDefault() { prevented = true; } });
+  return prevented;
+}
+
+meter.focus();
+click(meter);
+assert.equal(active(), 'close', 'open moves focus from the meter into the sheet');
+assert.equal(key('Tab', true), true);
+assert.equal(active(), 'refreshusage', 'Shift+Tab wraps from the first control to the last');
+assert.equal(key('Tab'), true);
+assert.equal(active(), 'close', 'Tab wraps from the last control to the first');
+key('Tab');
+assert.equal(active(), 'refreshusage', 'Tab advances within the sheet');
+const refresh = document.activeElement;
+dialog.scrollTop = 12;
+click(refresh);
+await settle();
+assert.notEqual(document.activeElement, refresh, 'refresh replaces the button');
+assert.equal(active(), 'refreshusage', 'refresh keeps focus on the corresponding button');
+assert.equal(dialog.scrollTop, 12);
+key('Escape');
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Escape restores focus to the meter');
+
+click(meter);
+assert.equal(active(), 'close');
+click(document.activeElement);
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Close restores focus to the meter');
+"#,
+        &[&assets_dir.join("app.js")],
+    );
 }
 
 #[test]

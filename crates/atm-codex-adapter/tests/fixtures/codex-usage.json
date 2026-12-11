@@ -1,0 +1,37 @@
+{
+  "id": 3,
+  "result": {
+    "ordinaryUsageAllowed": false,
+    "rateLimits": {
+      "limitId": "codex",
+      "limitName": null,
+      "normalModelSlug": null,
+      "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796572800},
+      "secondary": {"usedPercent": 43, "windowDurationMins": 10080, "resetsAt": 1797004740},
+      "credits": null,
+      "individualLimit": null,
+      "spendControlReached": null,
+      "planType": "plus",
+      "rateLimitReachedType": "rate_limit_reached"
+    },
+    "rateLimitsByLimitId": {
+      "codex": {
+        "limitId": "codex",
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796572800},
+        "secondary": {"usedPercent": 43, "windowDurationMins": 10080, "resetsAt": 1797004740},
+        "rateLimitReachedType": "rate_limit_reached"
+      },
+      "model-bucket": {
+        "limitId": "model-bucket",
+        "limitName": "Sample Model",
+        "normalModelSlug": "sample-model",
+        "primary": null,
+        "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1797004800},
+        "rateLimitReachedType": null
+      }
+    },
+    "rateLimitResetCredits": null,
+    "accountId": null,
+    "rateLimitUpsell": null
+  }
+}

@@ -1,4 +1,4 @@
-//! An ordinary seat's box must not change when plain-command boxes share its builder.
+//! Snapshot the mounts and ordering for an ordinary seat's box.
 
 #![allow(
     clippy::expect_used,
@@ -7,12 +7,13 @@
     clippy::unwrap_used
 )]
 
+use atm_core::paths::Paths;
 use atm_sandbox::{prepare, HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
 use std::fs;
 use std::path::Path;
 
 #[test]
-fn an_offline_seat_with_grants_and_logins_keeps_mains_bwrap_argv() {
+fn an_offline_seat_with_grants_and_logins_masks_state_in_bwrap_argv() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(fixture.path()).unwrap();
     // Login roots cannot be under /tmp, even if the fake home is there.
@@ -43,7 +44,7 @@ fn an_offline_seat_with_grants_and_logins_keeps_mains_bwrap_argv() {
     let prepared = prepare(&SandboxSpec {
         bwrap_program: "/usr/bin/bwrap".into(),
         host_home: home,
-        state_root: state.clone(),
+        paths: Paths::at(&state),
         state_run: state.join("run"),
         scratch_dir: state.join("agents/reviewer/scratch"),
         image_inbox: None,
@@ -72,7 +73,7 @@ fn an_offline_seat_with_grants_and_logins_keeps_mains_bwrap_argv() {
     .unwrap();
 
     let actual = snapshot(&prepared.argv, &root, &accounts_root);
-    // Captured from main b38f916, before the BoxSpec refactor, with the same fixture.
+    // The state mask must precede the run and seat mounts; its read-only remount follows them.
     assert_eq!(actual, include_str!("fixtures/offline-seat.argv"));
 }
 

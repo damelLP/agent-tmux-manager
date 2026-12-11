@@ -7,7 +7,7 @@
 # pane closes, it stops the tmux server and the stand-in and removes the temp folder. It never touches the live ATM.
 #
 # Each stand-in agent works in a small git repo with an uncommitted change, and the demo's PATH has the design's
-# example pane, atm-chat-diff: press `o` in a part and pick `diff` to open it.
+# example pane, atm-chat-diff: press `w` in a part and pick `diff` to open it.
 #
 # The server's environment is clean and its panes run through /bin/sh with no startup file, so the owner's shell
 # startup (which puts the live ATM first on PATH and exports the live ATM_SOCKET) never runs there. Everything here

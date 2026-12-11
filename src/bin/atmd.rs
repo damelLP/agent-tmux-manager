@@ -18,6 +18,15 @@ fn main() -> ExitCode {
                 }
             };
         }
+        if arg == atmd::update::RUN_ARG {
+            return match atmd::update::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("atmd: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         eprintln!("atmd: takes no arguments");
         return ExitCode::FAILURE;
     }

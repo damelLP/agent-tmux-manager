@@ -19,6 +19,7 @@ pub mod seat;
 mod shutdown;
 mod start;
 mod stop;
+mod update;
 mod usage;
 mod view;
 mod watch;
@@ -322,6 +323,7 @@ fn dispatch(
         "schedule.rm" => invoke(params, |p| daemon.schedules().rm(daemon, &caller, p)),
         "schedule.pause" => invoke(params, |p| daemon.schedules().pause(daemon, &caller, p)),
         "schedule.resume" => invoke(params, |p| daemon.schedules().resume(daemon, &caller, p)),
+        "update.install" => invoke(params, |p| update::install(daemon, &caller, p)),
         "usage" => to_value(usage::list(daemon, &caller)),
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.
         "version" => to_value(Ok(VersionResult {

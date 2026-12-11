@@ -494,6 +494,11 @@ const NOT_ITS_OWN: &[(&str, &[&str])] = &[
     ("schedule list", &["schedule", "list"]),
     ("channel list", &["channel", "list"]),
     ("channel stop", &["channel", "stop", "scoped"]),
+    ("version", &["version"]),
+    (
+        "update",
+        &["update", "0123456789abcdef0123456789abcdef01234567"],
+    ),
 ];
 
 #[test]

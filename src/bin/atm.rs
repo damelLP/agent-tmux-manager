@@ -24,7 +24,7 @@ use atm_protocol::{
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
     ScheduleList, ScheduleListParams, ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status,
-    UsageRow, VersionResult, WhenText,
+    UpdateInstallParams, UpdateStarted, UsageRow, VersionResult, WhenText,
 };
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -126,6 +126,18 @@ enum Command {
     Me,
     /// Print what this `atm` and the running `atmd` were built from: the version and, when known, the commit
     Version,
+    /// Have atmd check, build and install one commit of main, restart itself, and go back if that fails
+    #[command(
+        after_help = "Only the owner can update. Set the checkout in config.toml: [update] repo = \"...\".\n\
+            The result arrives as a message. Channel bridges such as atm-wa are not updated."
+    )]
+    Update {
+        /// The full id of the commit to install: forty hex digits, on main
+        commit: String,
+        /// Also send the result, with its reason and log, to this agent or @person
+        #[arg(long, value_name = "NAME")]
+        notify: Vec<String>,
+    },
     /// The chat client: agents, profile, conversation and trace in tmux; or run one part alone
     #[command(
         after_help = "atm chat NAME [ARGS] runs the program atm-chat-NAME from PATH: a pane of your own."
@@ -975,6 +987,18 @@ fn run(
         Command::Me => {
             let me: MeResult = call(paths, "me", &serde_json::json!({}), FIRST_LINE_WAIT)?;
             say(out, me_lines(&me, tty))?;
+        }
+        Command::Update { commit, notify } => {
+            let params = UpdateInstallParams { commit, notify };
+            let r: UpdateStarted = call(paths, "update.install", &params, FIRST_LINE_WAIT)?;
+            say(
+                out,
+                format!(
+                    "updating to {}\nlog: {}\nThe result arrives as a message. \
+                     Channel bridges such as atm-wa are not updated.",
+                    r.commit, r.log
+                ),
+            )?;
         }
         Command::Version => {
             say(out, format!("atm {}", version_line()))?;

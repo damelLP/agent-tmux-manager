@@ -136,6 +136,27 @@ pub struct VersionResult {
     pub commit: Option<String>,
 }
 
+/// Parameters of `update.install`: the owner has `atmd` install one commit of main.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateInstallParams {
+    /// The full id of the commit the owner approved: forty lowercase hex digits, never a branch or a short id.
+    pub commit: String,
+    /// Agents and people who are sent the outcome with its reason and log path. The owner is always told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notify: Vec<String>,
+}
+
+/// The update was started. Its outcome arrives later as a message.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct UpdateStarted {
+    pub commit: String,
+    /// The systemd user unit the updater runs in.
+    pub unit: String,
+    /// The file the updater writes its steps to.
+    pub log: String,
+}
+
 /// A row returned by `usage`: one subscription window, or an explanation instead.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UsageRow {

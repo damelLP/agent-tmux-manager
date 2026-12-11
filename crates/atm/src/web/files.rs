@@ -1,27 +1,38 @@
 //! Message-named files have their own sandbox, including when opened as top-level documents.
 
-use super::{http_header, Daemon, Fault};
+use super::{document, http_header, Daemon, Fault, Reply};
 use crate::chat::markdown;
 use atm_core::{address::Address, message::Message};
 use atm_protocol::{HistoryFileLine, HistoryFileParams};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
 use std::{
-    fs::File,
-    io::{Seek, Write},
+    io::{Read, Seek, Write},
     path::{Component, Path},
     time::Duration,
 };
 use tiny_http::{Header, Request, Response, StatusCode};
 
-const PREFIX: &str = "/api/files/";
+const HTML: &str = "text/html; charset=utf-8";
 const CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
 const WAIT: Duration = Duration::from_secs(3);
 const TEXT: &str = "text/plain; charset=utf-8";
+const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 
-pub(super) fn route(path: &str) -> Option<&str> {
-    path.strip_prefix(PREFIX)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    Raw,
+    Document,
+}
+
+pub(super) fn route(path: &str) -> Option<(&str, Form)> {
+    if let Some(id) = path.strip_prefix("/api/files/") {
+        Some((id, Form::Raw))
+    } else {
+        path.strip_prefix("/api/docs/")
+            .map(|id| (id, Form::Document))
+    }
 }
 
 pub(super) fn is_request(request: &Request) -> bool {
@@ -55,7 +66,8 @@ pub(super) fn prepare(
     state: &Path,
     id: &str,
     query: &str,
-) -> Result<Response<File>, Fault> {
+    form: Form,
+) -> Result<Reply, Fault> {
     let id = id.parse().map_err(|_| Fault::bad("invalid message id"))?;
     let path = query
         .strip_prefix("path=")
@@ -72,6 +84,22 @@ pub(super) fn prepare(
     else {
         return Err(bad());
     };
+    let (mime, kind) = media(&name);
+    if form == Form::Document {
+        if kind != Kind::Document {
+            return Err(Fault(
+                415,
+                "only Markdown files can be rendered as documents".into(),
+            ));
+        }
+        // Only rendering needs the entire source in memory. Raw Source stays on disk.
+        if bytes > MAX_DOCUMENT {
+            return Err(Fault(
+                413,
+                "This document is larger than 8 MiB; use Source to open it.".into(),
+            ));
+        }
+    }
     let length = usize::try_from(bytes).map_err(|_| bad())?;
     let disk = |_| {
         Fault(
@@ -98,7 +126,16 @@ pub(super) fn prepare(
         return Err(bad());
     }
     file.rewind().map_err(disk)?;
-    let (mime, kind) = media(&name);
+    if form == Form::Document {
+        let mut source = Vec::new();
+        file.read_to_end(&mut source).map_err(disk)?;
+        let html = document::html(&String::from_utf8_lossy(&source));
+        let response = headers(HTML)?.into_iter().fold(
+            Response::from_data(html.into_bytes()).with_chunked_threshold(usize::MAX),
+            Response::with_header,
+        );
+        return Ok(Reply::Body(response));
+    }
     let mut headers = headers(mime)?;
     if kind == Kind::Download {
         let mut disposition = "attachment; filename*=UTF-8''".to_owned();
@@ -108,10 +145,10 @@ pub(super) fn prepare(
         }
         headers.push(http_header("Content-Disposition", &disposition)?);
     }
-    Ok(
+    Ok(Reply::File(
         Response::new(StatusCode(200), headers, file, Some(length), None)
             .with_chunked_threshold(usize::MAX),
-    )
+    ))
 }
 
 fn decode(value: &str) -> Option<String> {
@@ -134,6 +171,7 @@ fn decode(value: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
+    Document,
     Preview,
     Picture,
     Download,
@@ -144,14 +182,13 @@ fn media(name: &str) -> (&'static str, Kind) {
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("html" | "htm") => ("text/html; charset=utf-8", Kind::Preview),
+        Some("html" | "htm") => (HTML, Kind::Preview),
+        Some("md" | "markdown") => (TEXT, Kind::Document),
         Some("png") => ("image/png", Kind::Picture),
         Some("jpg" | "jpeg") => ("image/jpeg", Kind::Picture),
         Some("gif") => ("image/gif", Kind::Picture),
         Some("webp") => ("image/webp", Kind::Picture),
-        Some("md" | "txt" | "log" | "json" | "csv" | "toml" | "yaml" | "yml") => {
-            (TEXT, Kind::Preview)
-        }
+        Some("txt" | "log" | "json" | "csv" | "toml" | "yaml" | "yml") => (TEXT, Kind::Preview),
         _ => ("application/octet-stream", Kind::Download),
     }
 }

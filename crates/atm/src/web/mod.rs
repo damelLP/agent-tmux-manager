@@ -3,7 +3,6 @@
 mod assets;
 mod config;
 mod daemon;
-#[cfg(test)]
 mod document;
 mod events;
 mod files;
@@ -271,15 +270,15 @@ impl App {
             }
             return self.trace(path, query, cookie);
         }
-        if let Some(id) = files::route(path) {
+        if let Some((id, form)) = files::route(path) {
             if !self.policy.is_owner(login) {
                 return Err(Fault(403, "only the owner can read message files".into()));
             }
-            let file = files::prepare(&self.daemon, &self.state, id, query);
+            let file = files::prepare(&self.daemon, &self.state, id, query, form);
             if !self.pairing.valid(cookie.as_deref()) {
                 return Err(Fault(401, "device not paired".into()));
             }
-            return Ok(Reply::File(file?));
+            return file;
         }
         if let Some(path) = path.strip_prefix("/api/pictures/") {
             let (id, number) = path

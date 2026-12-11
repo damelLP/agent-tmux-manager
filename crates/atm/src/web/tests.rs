@@ -436,29 +436,32 @@ fn file_answers_have_their_own_policy_and_require_the_paired_owner() {
     };
     let page = h.raw("GET", "/", HOST, LOGIN, "");
     assert!(page.lines().any(|line| line == "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'"));
-    for (headers, code) in [(LOGIN, 401), (&other, 403)] {
-        let response = h.raw("GET", route, HOST, headers, "");
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {code}")),
-            "{response}"
+    for route in [route, "/api/docs/m1?path=%2Fdemo%2Fnotes.md"] {
+        for (headers, code) in [(LOGIN, 401), (&other, 403)] {
+            let response = h.raw("GET", route, HOST, headers, "");
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {code}")),
+                "{response}"
+            );
+            isolated(&response);
+            assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        }
+        let (path, _) = route.split_once('?').unwrap();
+        for bad in ["path=%GG", "path=%FF", "path=x&path=y", "path="] {
+            let response = h.raw("GET", &format!("{path}?{bad}"), HOST, &owner, "");
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            isolated(&response);
+        }
+        let wrong_method = h.raw(
+            "POST",
+            route,
+            HOST,
+            &format!("{POST}Cookie: {cookie}\r\n"),
+            "",
         );
-        isolated(&response);
-        assert!(response.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(wrong_method.starts_with("HTTP/1.1 405"));
+        isolated(&wrong_method);
     }
-    for bad in ["path=%GG", "path=%FF", "path=x&path=y", "path="] {
-        let response = h.raw("GET", &format!("/api/files/m1?{bad}"), HOST, &owner, "");
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        isolated(&response);
-    }
-    let wrong_method = h.raw(
-        "POST",
-        route,
-        HOST,
-        &format!("{POST}Cookie: {cookie}\r\n"),
-        "",
-    );
-    assert!(wrong_method.starts_with("HTTP/1.1 405"));
-    isolated(&wrong_method);
 }
 
 #[test]
@@ -578,6 +581,153 @@ fn file_responses_wait_for_the_exact_daemon_stream_and_encode_attachment_names()
         assert!(response.contains("Content-Security-Policy: sandbox;"));
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, reason);
     }
+    fake.join().unwrap();
+}
+
+#[test]
+fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let h = Http::new();
+    let owner = format!("{LOGIN}Cookie: {}\r\n", h.pair());
+    let markdown = b"# Note\n\nA \xff value.\n\n<script>raw</script>";
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let fake = thread::spawn(move || {
+        let receive = |method| {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, method);
+            (stream, request)
+        };
+        for (name, length, body) in [
+            ("notes.MARKDOWN", markdown.len(), markdown.as_slice()),
+            ("notes.MARKDOWN", markdown.len(), markdown.as_slice()),
+            ("short.md", 10, b"short".as_slice()),
+            ("other.txt", 0, b"".as_slice()),
+            ("gone.md", 0, b"".as_slice()),
+            // Above the render limit: the header is enough; no chunks are needed.
+            ("large.md", 8 * 1024 * 1024 + 1, b"".as_slice()),
+            ("large.md", 8 * 1024 * 1024 + 1, b"".as_slice()),
+        ] {
+            let (mut me, request) = receive("me");
+            writeln!(
+                me,
+                "{}",
+                json!({"id":request.id,"result":{"kind":"person","address":"@fixture"}})
+            )
+            .unwrap();
+            let (mut file, request) = receive("history.file");
+            let name = name.to_owned();
+            assert_eq!(
+                request.params,
+                json!({"id":"m1","path":format!("/demo/{name}")})
+            );
+            if name == "gone.md" {
+                writeln!(
+                    file,
+                    "{}",
+                    json!({"id":request.id,"error":{"code":"refused","message":"the file is gone"}})
+                )
+                .unwrap();
+                continue;
+            }
+            writeln!(
+                file,
+                "{}",
+                json!({"id":request.id,"result":{"file":{"name":name,"bytes":length}}})
+            )
+            .unwrap();
+            for part in body.chunks(7) {
+                writeln!(
+                    file,
+                    "{}",
+                    json!({"id":request.id,"result":{"chunk":STANDARD.encode(part)}})
+                )
+                .unwrap();
+            }
+        }
+    });
+    let rendered = h.raw(
+        "GET",
+        "/api/docs/m1?path=%2Fdemo%2Fnotes.MARKDOWN",
+        HOST,
+        &owner,
+        "",
+    );
+    let (headers, body) = rendered.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+    for header in ["Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'", "Cache-Control: no-store", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff"] {
+        assert!(headers.lines().any(|line| line == header), "{headers}");
+    }
+    assert_eq!(
+        body,
+        "<h1>Note</h1><p>A � value.</p><pre>&lt;script&gt;raw&lt;/script&gt;</pre>"
+    );
+    let mut raw = Vec::new();
+    h.send(
+        "GET",
+        "/api/files/m1?path=%2Fdemo%2Fnotes.MARKDOWN",
+        HOST,
+        &owner,
+        "",
+    )
+    .read_to_end(&mut raw)
+    .unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let headers = std::str::from_utf8(&raw[..split]).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers.contains("Content-Type: text/plain; charset=utf-8"));
+    assert!(headers.contains("Content-Security-Policy: sandbox;"));
+    assert!(!headers.contains("Content-Disposition:"));
+    assert_eq!(&raw[split + 4..], markdown);
+    for (name, status, reason) in [
+        (
+            "short.md",
+            502,
+            "atmd returned an incomplete or invalid file",
+        ),
+        (
+            "other.txt",
+            415,
+            "only Markdown files can be rendered as documents",
+        ),
+        ("gone.md", 403, "the file is gone"),
+        (
+            "large.md",
+            413,
+            "This document is larger than 8 MiB; use Source to open it.",
+        ),
+    ] {
+        let reply = h.raw(
+            "GET",
+            &format!("/api/docs/m1?path=%2Fdemo%2F{name}"),
+            HOST,
+            &owner,
+            "",
+        );
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status}")),
+            "{headers}"
+        );
+        assert!(headers.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(headers.contains("Content-Security-Policy: sandbox;"));
+        assert_eq!(body, reason);
+    }
+    // Raw Source looks for chunks at the same declared size instead of refusing by size.
+    let raw = h.raw(
+        "GET",
+        "/api/files/m1?path=%2Fdemo%2Flarge.md",
+        HOST,
+        &owner,
+        "",
+    );
+    assert!(raw.starts_with("HTTP/1.1 502"));
+    assert!(raw.ends_with("\r\n\r\natmd returned an incomplete or invalid file"));
     fake.join().unwrap();
 }
 

@@ -6,6 +6,7 @@ use super::{
     CODE, ITALIC,
 };
 use ratatui::style::{Modifier, Style};
+use std::ops::Range;
 
 pub(crate) fn html(body: &str) -> String {
     render(&clean(body))
@@ -165,34 +166,33 @@ fn inline(out: &mut String, text: &str, base: Style, paragraphs: bool) {
     let mut formulas = Vec::new();
     let tokens = styled_with_math(text, base, &mut targets, &mut formulas);
     let mut at = 0;
+    let mut inline_formulas = Vec::new();
     let mut paragraph = false;
     for (span, kind) in formulas {
+        if !kind.display() {
+            inline_formulas.push(span);
+            continue;
+        }
         if let Some(before) = tokens.get(at..span.start).filter(|run| !run.is_empty()) {
             open_paragraph(out, paragraphs, &mut paragraph);
-            runs(out, before, &targets);
+            runs(out, before, at, &inline_formulas, &targets);
         }
+        inline_formulas.clear();
         at = span.end;
         let Some(formula) = tokens.get(span) else {
             continue;
         };
-        if kind.display() {
-            close_paragraph(out, &mut paragraph);
+        close_paragraph(out, &mut paragraph);
+        let target = formula.first().and_then(|&(_, _, target)| target);
+        linked(out, target, &targets, |out| {
             out.push_str("<div class=\"math display\">");
             characters(out, formula);
             out.push_str("</div>");
-        } else {
-            open_paragraph(out, paragraphs, &mut paragraph);
-            let style = formula.first().map_or(base, |&(_, style, _)| style);
-            styled_run(out, style, |out| {
-                out.push_str("<span class=\"math\">");
-                characters(out, formula);
-                out.push_str("</span>");
-            });
-        }
+        });
     }
     if let Some(after) = tokens.get(at..).filter(|run| !run.is_empty()) {
         open_paragraph(out, paragraphs, &mut paragraph);
-        runs(out, after, &targets);
+        runs(out, after, at, &inline_formulas, &targets);
     }
     close_paragraph(out, &mut paragraph);
 }
@@ -211,27 +211,79 @@ fn close_paragraph(out: &mut String, open: &mut bool) {
     }
 }
 
-fn runs(out: &mut String, tokens: &[Shown], targets: &[String]) {
+fn runs(
+    out: &mut String,
+    tokens: &[Shown],
+    offset: usize,
+    formulas: &[Range<usize>],
+    targets: &[String],
+) {
+    let mut at = offset;
+    let mut fi = 0;
     for link in tokens.chunk_by(|a, b| a.2 == b.2) {
-        let href = link
-            .first()
-            .and_then(|&(_, _, target)| target)
-            .and_then(|n| targets.get(n))
-            .filter(|url| links::web(url));
-        if let Some(url) = href {
-            out.push_str("<a href=\"");
-            escaped(out, url);
-            out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-        }
-        for run in link.chunk_by(|a, b| a.1 == b.1) {
-            let Some(&(_, style, _)) = run.first() else {
-                continue;
-            };
-            styled_run(out, style, |out| characters(out, run));
-        }
-        if href.is_some() {
-            out.push_str("</a>");
-        }
+        let end = at + link.len();
+        let target = link.first().and_then(|&(_, _, target)| target);
+        linked(out, target, targets, |out| {
+            let mut pos = at;
+            while let Some(span) = formulas.get(fi).filter(|span| span.start < end) {
+                if let Some(before) = pos
+                    .checked_sub(at)
+                    .zip(span.start.checked_sub(at))
+                    .and_then(|(from, to)| link.get(from..to))
+                {
+                    styled_runs(out, before);
+                }
+                if let Some(formula) = span
+                    .start
+                    .checked_sub(at)
+                    .zip(span.end.checked_sub(at))
+                    .and_then(|(from, to)| link.get(from..to))
+                {
+                    if let Some(&(_, style, _)) = formula.first() {
+                        styled_run(out, style, |out| {
+                            out.push_str("<span class=\"math\">");
+                            characters(out, formula);
+                            out.push_str("</span>");
+                        });
+                    }
+                }
+                pos = span.end.min(end);
+                fi += 1;
+            }
+            if let Some(after) = pos.checked_sub(at).and_then(|from| link.get(from..)) {
+                styled_runs(out, after);
+            }
+        });
+        at = end;
+    }
+}
+
+fn linked(
+    out: &mut String,
+    target: Option<usize>,
+    targets: &[String],
+    content: impl FnOnce(&mut String),
+) {
+    let href = target
+        .and_then(|n| targets.get(n))
+        .filter(|url| links::web(url));
+    if let Some(url) = href {
+        out.push_str("<a href=\"");
+        escaped(out, url);
+        out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+    }
+    content(out);
+    if href.is_some() {
+        out.push_str("</a>");
+    }
+}
+
+fn styled_runs(out: &mut String, tokens: &[Shown]) {
+    for run in tokens.chunk_by(|a, b| a.1 == b.1) {
+        let Some(&(_, style, _)) = run.first() else {
+            continue;
+        };
+        styled_run(out, style, |out| characters(out, run));
     }
 }
 
@@ -469,6 +521,44 @@ mod tests {
             html("- $x$ then $$y$$\n\na|b\n-| -\n\\(a\\|b\\)|$z$"),
             r#"<ul><li><span class="math">$x$</span> then <div class="math display">$$y$$</div></li></ul><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td><span class="math">\(a\|b\)</span></td><td><span class="math">$z$</span></td></tr></tbody></table>"#
         );
+    }
+
+    #[test]
+    fn linked_formulae_keep_their_checked_anchors() {
+        assert_eq!(
+            html("[$x$](https://example.test)"),
+            r#"<p><a href="https://example.test" target="_blank" rel="noopener noreferrer"><span class="math">$x$</span></a></p>"#
+        );
+        assert_eq!(
+            html("[**$x$**](https://example.test)"),
+            r#"<p><a href="https://example.test" target="_blank" rel="noopener noreferrer"><strong><span class="math">$x$</span></strong></a></p>"#
+        );
+        assert_eq!(
+            html(r#"[see $x$ and $y$](https://example.test/?q="<&1)"#),
+            r#"<p><a href="https://example.test/?q=&quot;&lt;&amp;1" target="_blank" rel="noopener noreferrer">see <span class="math">$x$</span> and <span class="math">$y$</span></a></p>"#
+        );
+        assert_eq!(
+            html("[$x$](https://a.test)[$y$](https://b.test)"),
+            r#"<p><a href="https://a.test" target="_blank" rel="noopener noreferrer"><span class="math">$x$</span></a><a href="https://b.test" target="_blank" rel="noopener noreferrer"><span class="math">$y$</span></a></p>"#
+        );
+        assert_eq!(
+            html("[$$x$$](https://example.test)"),
+            r#"<a href="https://example.test" target="_blank" rel="noopener noreferrer"><div class="math display">$$x$$</div></a>"#
+        );
+        assert_eq!(
+            html("[see $$x$$ here](https://example.test)"),
+            r#"<p><a href="https://example.test" target="_blank" rel="noopener noreferrer">see </a></p><a href="https://example.test" target="_blank" rel="noopener noreferrer"><div class="math display">$$x$$</div></a><p><a href="https://example.test" target="_blank" rel="noopener noreferrer"> here</a></p>"#
+        );
+        assert_eq!(
+            html("- [$x$](https://example.test)"),
+            r#"<ul><li><a href="https://example.test" target="_blank" rel="noopener noreferrer"><span class="math">$x$</span></a></li></ul>"#
+        );
+        let unsafe_link = html("[$x$](javascript:alert(1))");
+        assert_eq!(
+            unsafe_link,
+            r#"<p>[<span class="math">$x$</span>](javascript:alert(1))</p>"#
+        );
+        assert!(!unsafe_link.contains("<a "));
     }
 
     #[test]

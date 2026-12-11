@@ -78,7 +78,9 @@ atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 ```
 
 Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
-such as a schedule's `--check` or what a usage probe runs. That last refusal stops only a command that stays
+such as a schedule's `--check` or what a usage probe runs. A channel that acts as you, such as a WhatsApp bridge,
+is refused as well unless its table says `update = true`; that is meant for `atm web` alone, see
+[the button below](#the-update-button-in-atm-web). That last refusal stops only a command that stays
 below `atmd`: one that outlives the process that started it (`nohup`, a double fork) or that asks systemd to run
 something is no longer below `atmd`, and is taken for you. The box is the boundary: an agent in a box can do
 neither, and with `sandbox = "none"` an agent acts as you in this as in everything.
@@ -96,7 +98,8 @@ its state folder and works only on that copy:
 If a check or the build fails, nothing is replaced. If the restarted daemon does not come up as that commit, the
 kept binaries are put back and `atmd` is restarted again. You get one line, `atm 0.9.0 (0123456789ab) live`,
 `rolled back` or `not installed`; those you named with `--notify` get the reason and the path of the log, which
-is `update/logs/<commit>.log`.
+is `update/logs/<commit>.log`. To have the same people told of every update that names nobody itself, list them
+in the settings: `notify = ["reviewer"]` in the `[update]` table.
 
 The steps before the new binaries take their place have two hours in all. A step still running then is killed
 with everything it started, and the result is `not installed` with `timed out` as the reason. Each restart has
@@ -125,6 +128,38 @@ cannot update: the build happens inside it, and the test suite's boxes refuse fo
 `atm version` prints what `atm` and the running `atmd` were built from. A build that `atm update` made names its
 commit, `atm 0.9.0 (<commit>)`; to get the same from a build of your own, set `ATM_BUILD_COMMIT` to the full
 commit id when you run `cargo install`.
+
+### The update button in `atm web`
+
+To give the OK from a browser or the phone, mark the [web channel](#web-chat-on-desktop-and-phone) in
+`config.toml`, then run `atm channel start web` again, which restarts it with the new settings:
+
+```toml
+[[channel]]
+name = "web"
+command = "/absolute/path/to/atm"
+args = ["web"]
+update = true
+```
+
+`update = true` lets that channel ask for an update as you. Leave it out of every other channel; one with a
+`people` line cannot have it.
+
+The page then shows the running version under **atm**, above the agents. Tap it: `atmd` fetches `main` of the
+checkout itself and the sheet shows what is live, the full id and the subject of the head of `main`, and how many
+commits it is after what is live. Both are read from the commit itself, never from a message an agent sent; the
+subject is still only what the commit's author wrote, and the id is what names the code. **Install** and then
+**Yes, install** send back exactly the id that was shown. If `main` has moved since, or that commit is already
+live, nothing is installed and the page says so; look again and decide again. Only the head of `main` can be
+installed here; an earlier commit stays a job for `atm update`.
+
+After the tap the sheet follows the update: the step it is at, then the same line you are sent, with the reason
+if it did not go live. `atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it
+keeps asking. If the updater's unit could not be started, the page says why; if it was started and nothing is
+seen of it, the page says that and names `journalctl --user -u atm-update`, where the unit's own words are.
+
+As with Trace, the button needs a paired browser with the configured owner login, and the page of another site
+cannot press it.
 
 ## Running agents without a sandbox
 

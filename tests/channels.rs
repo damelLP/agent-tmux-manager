@@ -73,7 +73,8 @@ while True:
 /// A bridge that tries `atm` commands and logs how each one ended, as `<mode> <label> -> <exit>: <last line>`.
 /// The mode is in the line because a channel's log is kept across its starts. A label starting with `read`
 /// logs the history lines it printed instead, each as `from>to:body`. `follow` keeps its one command running
-/// and logs each history line as it comes.
+/// and logs each history line as it comes. `loop` asks who it is over and over, from the bridge and from a child
+/// in a session of its own, and logs `escaped` if the answer is ever anything but its channel.
 /// `orphan` runs its commands from a grandchild that has left the bridge's session and lost its parent.
 const TRY_SCRIPT: &str = r#"
 import json, os, signal, subprocess, sys
@@ -104,6 +105,21 @@ if mode == 'orphan':
         os._exit(0)
     os.close(hold)
     os.wait()
+elif mode == 'loop':
+    role = 'bridge'
+    if os.fork() == 0:
+        os.setsid()
+        role = 'session'
+    with open('/proc/self/stat') as f:
+        start = f.read().rsplit(')', 1)[1].split()[19]
+    asked = False
+    while True:
+        done = subprocess.run([atm, 'me'], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if done.returncode == 0 and not done.stdout.startswith('channel '):
+            print(f'escaped {role}: {done.stdout.strip()}', flush=True)
+        if not asked:
+            print(f'proc {role} {os.getpid()} {start}', flush=True)
+            asked = True
 elif mode == 'follow':
     following = subprocess.Popen([atm, *commands[0][1]], stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     for line in following.stdout:
@@ -304,6 +320,8 @@ impl Drop for Desk {
                     .load(&entry.path())
                     .and_then(|r| Held::open(r.process).ok().flatten())
                 {
+                    // The bridge first: with its keeper gone and no daemon to notice, it would be left running.
+                    atmd::procid::kill_tree(held.id().pid);
                     let _ = held.signal(libc::SIGKILL);
                     let _ = held.exited(Duration::from_secs(1));
                 }
@@ -750,6 +768,37 @@ fn a_scoped_channel_follows_only_its_people_and_only_while_they_are_listed() {
             "reader>@dora:to-dora"
         ]
     );
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn what_a_killed_keeper_leaves_is_ended_and_is_never_the_owner() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    d.trying("scoped", Some(&["ada"]), "loop", &[("me", ["me"])]);
+    d.atm(&["channel", "start", "scoped"]);
+    let keeper = d.pid("scoped");
+    let mut left = Vec::new();
+    until("the bridge and its child", Duration::from_secs(30), || {
+        left = process_lines(&d.log("scoped")).map(|(_, id)| id).collect();
+        left.len() == 2
+    });
+
+    // As the kernel does when memory runs out: no TERM, and nothing the keeper could do about it.
+    Held::open(keeper)
+        .unwrap()
+        .unwrap()
+        .signal(libc::SIGKILL)
+        .unwrap();
+    until("what the keeper left", Duration::from_secs(30), || {
+        !left.iter().any(|&id| alive(id))
+    });
+    until("a new keeper", Duration::from_secs(30), || {
+        d.load(&d.record("scoped"))
+            .is_some_and(|record| record.process != keeper)
+    });
+    d.atm(&["channel", "stop", "scoped"]);
+    assert!(!d.log("scoped").contains("escaped"), "{}", d.log("scoped"));
     shutdown(&mut daemon, Duration::from_secs(30));
 }
 

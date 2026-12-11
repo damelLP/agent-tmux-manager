@@ -9,6 +9,12 @@
 //! keeper. It is not a box: a bridge runs as the owner's login, and code that sets out to leave the keeper (by
 //! having another service start a process for it) is taken for the owner like any other of his processes.
 //!
+//! A keeper can be killed outright (out of memory, or a `kill -9` that matches its arguments). What it leaves
+//! then has no keeper above it. `atmd` kills those processes before it reaps the keeper, and until it has, a
+//! caller in the session of a listed keeper that is not above it is refused. Two cases are not covered: a keeper
+//! killed while `atmd` itself is not running, and a process that had both left the bridge's session and lost its
+//! parent before the keeper was killed. Both are taken for the owner.
+//!
 //! Whatever cannot be read is a refusal, never a person. So is a caller in a bwrap box with no launcher of the
 //! registry above it: another daemon's schedule check box has none, and may still reach this daemon's socket.
 //!
@@ -189,7 +195,9 @@ fn above(
     let mut pid = caller.pid;
     let mut found = procid::stat(pid).ok_or_else(unknown)?;
     let mut boxes = Vec::new();
+    let mut sessions = Vec::new();
     for _ in 0..STEPS {
+        sessions.push(found.sid);
         if let Some(record) = launchers.remove(&(pid, found.start)) {
             return Ok(Above::Agent(Box::new(record)));
         }
@@ -210,6 +218,12 @@ fn above(
             });
         }
         if found.ppid == 0 {
+            // A keeper adopts whatever its tree orphans, so while it lives it is above every member of its
+            // session and was passed on the way up. A member with no keeper above is what a killed keeper
+            // left: not the owner. A listed keeper is not reaped yet, so its pid is still its session's alone.
+            if keepers.keys().any(|(keeper, _)| sessions.contains(keeper)) {
+                return Err(unknown());
+            }
             return Ok(Above::Top(boxes));
         }
         let parent = procid::stat(found.ppid).ok_or_else(unknown)?;
@@ -399,6 +413,23 @@ mod tests {
         let me = this_process();
         let found = walk([((me.pid, me.start), Keeper::Owner)]);
         assert!(!matches!(found, Ok(Above::Channel(_))));
+    }
+
+    #[test]
+    fn a_caller_in_a_listed_keepers_session_with_no_keeper_above_is_refused() {
+        // With no keepers this test's process is the owner's: the walk reaches the top.
+        assert!(matches!(walk([]), Ok(Above::Top(_))));
+        // The same walk when this session is that of a listed keeper which is not above us (it was killed).
+        let session = procid::stat(std::process::id()).unwrap().sid;
+        for keeper in [Keeper::Owner, Keeper::Scoped(scoped())] {
+            let error = walk([((session, 0), keeper)]).err().unwrap();
+            assert_eq!(error.message, UNKNOWN);
+        }
+        // Another keeper's session is not ours.
+        assert!(matches!(
+            walk([((u32::MAX, 0), Keeper::Scoped(scoped()))]),
+            Ok(Above::Top(_))
+        ));
     }
 
     #[test]

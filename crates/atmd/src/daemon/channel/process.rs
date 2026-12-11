@@ -1,6 +1,9 @@
 //! Channel config, output and process identity. Only the daemon holding the state lock writes these files.
 
-use crate::{fs_atomic, procid::Held};
+use crate::{
+    fs_atomic,
+    procid::{self, Held},
+};
 use atm_core::{id::ValidId, paths::Paths, procid::ProcId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,7 +74,22 @@ impl Process {
         self.held.as_ref().map(Held::id)
     }
 
+    /// The keeper's exit status, once it has exited and nothing of its tree is left.
+    ///
+    /// A keeper normally exits only when its whole tree has. One that is killed outright leaves the bridge
+    /// running with no keeper above it, where `who` would take it for the owner. So before the keeper is
+    /// reaped, what is left in its session is killed, a pass per call, and the keeper counts as running until a
+    /// pass finds nothing it can signal. All that time it stays listed for `who`, which refuses a caller in
+    /// the session of a listed keeper that is not above it.
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(held) = &self.held {
+            if !held.exited(Duration::ZERO)? {
+                return Ok(None);
+            }
+            if procid::kill_left_by_unreaped(held.id().pid) > 0 {
+                return Ok(None);
+            }
+        }
         self.child.try_wait()
     }
 

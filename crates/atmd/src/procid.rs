@@ -375,6 +375,28 @@ pub(crate) fn signal_tree(root: u32, signal: i32) -> usize {
         .count()
 }
 
+/// SIGKILLs, in one pass, what a session leader that died left behind: the live members of its session and
+/// everything below them, also what has since moved to a session of its own. Returns how many were signalled.
+///
+/// The caller is the leader's parent and has not reaped it yet. Until it does, the leader's pid, which is the
+/// session's number, cannot go to another process, so every member found is the leader's own.
+pub fn kill_left_by_unreaped(leader: u32) -> usize {
+    let members = scan().unwrap_or_default().into_iter();
+    let members =
+        members.filter(|(pid, found)| found.sid == leader && !found.zombie && *pid != leader);
+    let mut killed = 0;
+    for (pid, _) in members {
+        // What is below it first: once the member is gone, nothing leads to them any more.
+        killed += signal_tree(pid, libc::SIGKILL);
+        if let Ok(Some((held, found))) = open_stat(pid) {
+            if found.sid == leader && held.signal(libc::SIGKILL).is_ok() {
+                killed += 1;
+            }
+        }
+    }
+    killed
+}
+
 /// What one `kill_session` pass did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sweep {
@@ -640,6 +662,38 @@ mod tests {
         let sleep = kid.others[0];
         assert_eq!(kill_tree(sh), 1);
         until("the sleep to end", || ProcId::of(sleep).is_none());
+    }
+
+    #[test]
+    fn what_an_unreaped_leader_left_is_killed_in_its_session_and_below_it() {
+        // The leader has one member, which has a child in a session of its own.
+        let inner = "setsid sleep 30 & echo $!; exec sleep 30";
+        let script = format!("sh -c '{inner}' & echo $!; wait");
+        let mut kid = Kid::spawn("setsid", &["sh", "-c", &script]);
+        let leader = kid.pid();
+        let mut lines = BufReader::new(kid.child.stdout.take().unwrap()).lines();
+        let mut pid = || lines.next().unwrap().unwrap().parse::<u32>().unwrap();
+        kid.others = vec![pid(), pid()];
+        let own_session = |pid: u32| stat(pid).is_some_and(|s| s.sid == pid);
+        until("the child's own session", || {
+            kid.others.iter().any(|&pid| own_session(pid))
+        });
+        let (outside, member): (Vec<u32>, Vec<u32>) =
+            kid.others.iter().partition(|&&pid| own_session(pid));
+        let (outside, member) = (outside[0], member[0]);
+        assert_eq!(stat(member).unwrap().sid, leader);
+        assert_eq!(stat(outside).unwrap().ppid, member);
+
+        // SAFETY: plain syscall on a process this test started. It is not reaped: `kid` still holds it.
+        unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) };
+        until("the leader to die", || {
+            stat(leader).is_some_and(|s| s.zombie)
+        });
+        assert_eq!(kill_left_by_unreaped(leader), 2);
+        until("both to end", || {
+            ProcId::of(member).is_none() && ProcId::of(outside).is_none()
+        });
+        assert_eq!(kill_left_by_unreaped(leader), 0);
     }
 
     #[test]

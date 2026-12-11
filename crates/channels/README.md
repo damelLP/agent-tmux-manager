@@ -58,6 +58,10 @@ The scope stops mistakes and steered text, not hostile code.
   ATM can read ATM's files directly, change `config.toml`, or have another service start a process that ATM
   takes for you. Run only connector code you have read or trust. Running a connector inside a box is planned
   separately.
+- If the keeper above a connector is killed outright (the machine runs out of memory, or a `kill -9` hits
+  it), `atmd` ends what the keeper left and starts the channel again, and refuses those processes meanwhile.
+  Two cases are not covered and leave a process that ATM takes for you: the keeper is killed while `atmd`
+  itself is not running, or the process had already left the connector's session and lost its parent.
 
 Use the `atm` command line to exchange messages, as described in the contract below.
 

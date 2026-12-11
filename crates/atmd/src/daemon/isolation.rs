@@ -2,9 +2,10 @@
 //! path can build a command without asking it.
 
 use super::{internal, refused, sandbox_error, Daemon};
+use crate::seats::SeatStore;
 use atm_core::{
     id::{AgentId, SeatName},
-    paths::Paths,
+    paths::{expand_tilde, Paths},
     registry::Record,
 };
 use atm_protocol::WireError;
@@ -14,6 +15,8 @@ use atm_sandbox::{
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeSet,
+    env,
     fs::{self, DirBuilder},
     io,
     os::{fd::OwnedFd, unix::fs::DirBuilderExt},
@@ -211,6 +214,39 @@ fn direct_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErr
     })
 }
 
+/// Shared inventory for check masks and the agent package policy, besides each harness's defaults.
+pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, &'static str> {
+    let mut paths: BTreeSet<_> = d.logins.known_paths().into_iter().collect();
+    for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"] {
+        if let Some(value) = env::var_os(var).filter(|value| !value.is_empty()) {
+            let path = expand_tilde(Path::new(&value), &d.config().host_home);
+            if path.is_absolute() {
+                paths.insert(path);
+            } else if let Ok(cwd) = env::current_dir() {
+                paths.insert(cwd.join(path));
+            }
+        }
+    }
+    for seat in seats
+        .list_names()
+        .map_err(|_| "cannot list seat login configurations")?
+    {
+        if let Ok(cfg) = seats.load_config(&seat) {
+            paths.extend(cfg.sandbox.logins.into_iter().flatten());
+            paths.extend(cfg.sandbox.auth_dir);
+        }
+    }
+    for record in d.registry().all().into_iter().flatten() {
+        paths.extend(record.grants.active_login);
+        paths.extend(record.grants.custom_auth_dir);
+        paths.extend(record.grants.hidden_logins);
+        paths.extend(record.grants.logins.into_iter().flatten());
+        paths.extend(record.sandbox.auth_dir);
+        paths.extend(record.sandbox.logins.into_iter().flatten());
+    }
+    Ok(paths.into_iter().collect())
+}
+
 fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireError> {
     let c = d.config();
     let Agent {
@@ -222,6 +258,23 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
     let mounts = agent
         .mounts
         .ok_or_else(|| internal("boxed launch has no mount plan"))?;
+    let known_logins = {
+        let _tree = d.lock_seat_tree();
+        known_logins(d, &SeatStore::new(c.paths.clone())).map_err(internal)?
+    };
+    let parent = manager.or(replacement.map(|(old, _)| old));
+    let login_masks = mounts
+        .logins
+        .iter()
+        .flatten()
+        .chain(parent.into_iter().flat_map(|p| {
+            p.grants
+                .hidden_logins
+                .iter()
+                .chain(p.grants.logins.iter().flatten())
+        }))
+        .cloned()
+        .collect();
     let spec = SandboxSpec {
         bwrap_program: c.bwrap_exe.clone(),
         host_home: c.host_home.clone(),
@@ -238,6 +291,8 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
         harness_argv: agent.argv,
         manage: agent.manage,
         config: mounts.config,
+        known_logins,
+        login_masks,
         agent: Some((agent.id.clone(), agent.seat.cloned())),
         seat: mounts.seat,
     };
@@ -259,20 +314,8 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
                 child.has_wrapper = false;
                 atm_sandbox::check_bounds(&old.grants, &child)?;
             }
-            let parent = manager.or(replacement.map(|(old, _)| old));
-            let masks = mounts
-                .logins
-                .iter()
-                .flatten()
-                .chain(parent.into_iter().flat_map(|p| {
-                    p.grants
-                        .hidden_logins
-                        .iter()
-                        .chain(p.grants.logins.iter().flatten())
-                }));
-            Ok(resolved.with_login_masks(masks.cloned()))
+            resolved.prepare()
         })
-        .and_then(|resolved| resolved.prepare())
         .map_err(sandbox_error)?;
     if replacement
         .is_some_and(|(_, target)| prepared.grants.active_login.as_deref() != Some(target))
@@ -331,6 +374,8 @@ pub(super) fn seat_grants(
         harness_argv: Vec::new(),
         manage,
         config: config.clone(),
+        known_logins: Vec::new(),
+        login_masks: Vec::new(),
         agent: None,
         seat: None,
     };

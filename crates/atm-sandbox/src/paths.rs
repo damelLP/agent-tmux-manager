@@ -362,7 +362,7 @@ pub(crate) fn folder_links(link: &Path, value: &Path) -> Vec<(PathBuf, PathBuf)>
 /// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
 /// a folder that is or holds home, that is, holds or sits in atm state, atm config or a sensitive dot-folder
 /// (`~/.cargo` holds cargo's credentials; `atm` itself is mounted there as one file, never by its folder), or one
-/// that is, holds or sits in a harness login folder ([`LOGINS`]).
+/// that is, holds or sits in a default ([`LOGINS`]) or otherwise known harness login folder.
 /// A launch link, or a venv's `python`, that leads into a login folder would otherwise have it mounted as the
 /// binary's package: readable in a box that was never given that login. `own_login`, the login folder this box is
 /// given, is the exception: a harness installed inside it (Claude Code's old local install is `~/.claude/local`) must
@@ -372,24 +372,43 @@ pub(crate) fn check_package_dir(
     host_home: &Path,
     paths: &Paths,
     own_login: Option<&Path>,
+    known_logins: &[PathBuf],
 ) -> Result<(), SandboxError> {
     check_config_dir(canonical, paths)?;
-    let why = forbidden_root(canonical, host_home, &paths.root, Mountable::Package).or_else(|| {
-        if own_login.is_some_and(|own| canonical.starts_with(own)) {
-            return None;
-        }
-        let canonical_home =
-            fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
-        // A login kept elsewhere behind a link is the same login.
-        let login = LOGINS.iter().find(|name| {
-            [host_home, &canonical_home].iter().any(|home| {
-                let login = home.join(name);
-                overlaps(canonical, &login)
-                    || fs::canonicalize(&login).is_ok_and(|real| overlaps(canonical, &real))
-            })
-        })?;
-        Some(format!("harness login folder ~/{login}"))
-    });
+    let in_own_login = own_login.is_some_and(|own| canonical.starts_with(own));
+    let why = forbidden_root(canonical, host_home, &paths.root, Mountable::Package)
+        .or_else(|| {
+            if in_own_login {
+                return None;
+            }
+            let canonical_home =
+                fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
+            let login = LOGINS.iter().find(|name| {
+                [host_home, &canonical_home].iter().any(|home| {
+                    let login = home.join(name);
+                    overlaps(canonical, &login)
+                        || fs::canonicalize(&login).is_ok_and(|real| overlaps(canonical, &real))
+                })
+            })?;
+            Some(format!("harness login folder ~/{login}"))
+        })
+        .or_else(|| {
+            known_logins
+                .iter()
+                .any(|raw| {
+                    let login = expand_tilde(raw, host_home);
+                    if !login.is_absolute() {
+                        return false;
+                    }
+                    let real = canonical_prefix(&login);
+                    if in_own_login && own_login == Some(real.as_deref().unwrap_or(&login)) {
+                        return false;
+                    }
+                    overlaps(canonical, &login)
+                        || real.is_some_and(|real| overlaps(canonical, &real))
+                })
+                .then(|| "overlaps a known harness login folder".into())
+        });
     match why {
         Some(why) => Err(forbidden(
             canonical,
@@ -549,7 +568,7 @@ mod tests {
         for dir in [moved.parent().unwrap(), &moved, &moved.join("child")] {
             for err in [
                 check_login_dir(dir, &home, &paths).unwrap_err(),
-                check_package_dir(dir, &home, &paths, None).unwrap_err(),
+                check_package_dir(dir, &home, &paths, None, &[]).unwrap_err(),
                 check_grant_dir(dir, &home, &paths).unwrap_err(),
             ] {
                 assert!(err.to_string().contains("atm config folder"), "{err}");
@@ -724,7 +743,7 @@ mod tests {
         ];
         for dir in &ok {
             assert!(
-                check_package_dir(dir, &home, &paths, None).is_ok(),
+                check_package_dir(dir, &home, &paths, None, &[]).is_ok(),
                 "{}",
                 dir.display()
             );
@@ -742,12 +761,35 @@ mod tests {
         for dir in &refused {
             assert!(
                 matches!(
-                    check_package_dir(dir, &home, &paths, None),
+                    check_package_dir(dir, &home, &paths, None, &[]),
                     Err(SandboxError::ForbiddenPath { .. })
                 ),
                 "{}",
                 dir.display()
             );
+        }
+    }
+
+    #[test]
+    fn package_policy_checks_known_logins_without_exempting_other_accounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap().join("home");
+        let paths = Paths::at(home.join("state"));
+        let own = home.join("accounts/current");
+        let other = own.join("other");
+        fs::create_dir_all(&other).unwrap();
+        symlink(&other, home.join("login-alias")).unwrap();
+        let known = [own.clone(), PathBuf::from("~/login-alias")];
+        for (package, allowed_login, ok) in [
+            (own.clone(), Some(own.as_path()), false),
+            (other.join("modules"), Some(own.as_path()), false),
+            (other, Some(own.as_path()), false),
+            (own.join("tool"), Some(own.as_path()), true),
+            (own.join("tool"), None, false),
+            (home.join("accounts/unrelated"), None, true),
+        ] {
+            let result = check_package_dir(&package, &home, &paths, allowed_login, &known);
+            assert_eq!(result.is_ok(), ok, "{}: {result:?}", package.display());
         }
     }
 
@@ -777,7 +819,7 @@ mod tests {
             elsewhere.join("sessions"),
         ];
         for dir in &refused {
-            match check_package_dir(dir, &home, &paths, None) {
+            match check_package_dir(dir, &home, &paths, None, &[]) {
                 Err(SandboxError::ForbiddenPath { why, .. }) => {
                     assert!(why.contains("harness login folder"), "{why}")
                 }
@@ -792,11 +834,11 @@ mod tests {
             (home.join(".freehand"), false),
             (elsewhere.clone(), false),
         ] {
-            let checked = check_package_dir(&dir, &home, &paths, Some(&own));
+            let checked = check_package_dir(&dir, &home, &paths, Some(&own), &[]);
             assert_eq!(checked.is_ok(), ok, "{}: {checked:?}", dir.display());
         }
         let gemini = home.join(".gemini/antigravity-cli");
-        let beside = check_package_dir(&home.join(".gemini"), &home, &paths, Some(&gemini));
+        let beside = check_package_dir(&home.join(".gemini"), &home, &paths, Some(&gemini), &[]);
         assert!(
             beside.is_err(),
             "the folder holding a login shows what is beside it"
@@ -807,7 +849,7 @@ mod tests {
             root.join("accounts/other"),
         ] {
             assert!(
-                check_package_dir(&dir, &home, &paths, None).is_ok(),
+                check_package_dir(&dir, &home, &paths, None, &[]).is_ok(),
                 "{}",
                 dir.display()
             );

@@ -63,6 +63,8 @@ fn an_offline_seat_with_grants_and_logins_masks_state_in_bwrap_argv() {
             env: [("SEAT_FIXTURE".into(), "value".into())].into(),
             ..Default::default()
         },
+        known_logins: Vec::new(),
+        login_masks: Vec::new(),
         agent: None,
         seat: Some(SeatMounts {
             rw_paths: vec![seat.join("notes"), seat.join("skills")],

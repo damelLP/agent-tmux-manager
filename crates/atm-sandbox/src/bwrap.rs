@@ -206,21 +206,17 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         .transpose()?;
     let mut hidden_logins = logins.clone().unwrap_or_default();
     let custom_auth_dir = match spec.run {
-        Run::Agent(_) => auth_override.or_else(|| logins.as_ref()?.first().cloned()),
+        Run::Agent(agent) => {
+            for path in &agent.login_masks {
+                push_unique(&mut hidden_logins, path.clone());
+            }
+            auth_override.or_else(|| logins.as_ref()?.first().cloned())
+        }
         Run::Check(check) => {
             if let Some(path) = auth_override {
                 push_unique(&mut hidden_logins, path);
             }
-            let defaults = [
-                HarnessKind::Claude,
-                HarnessKind::Pi,
-                HarnessKind::Codex,
-                HarnessKind::Agy,
-                HarnessKind::Freehand,
-            ];
-            for path in defaults
-                .into_iter()
-                .map(|kind| default_auth_path(kind, home))
+            for path in default_login_roots(home)
                 // agy's login is below ~/.gemini. Its siblings can also contain credentials if
                 // that entire top-level folder resolves outside the home mask.
                 .chain([home.join(".gemini")])
@@ -251,6 +247,19 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         let dir = active_login.as_ref()?;
         (boxed_login(agent.harness, dir, home) == *dir).then(|| dir.clone())
     });
+    if let Some(agent) = agent {
+        // Check the individual defaults too: one may be redirected inside a different, selected login.
+        files.known_logins.extend(
+            default_login_roots(home).chain(
+                agent
+                    .known_logins
+                    .iter()
+                    .chain(&hidden_logins)
+                    .chain(&active_login)
+                    .cloned(),
+            ),
+        );
+    }
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
         .transpose()?
@@ -353,6 +362,18 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         check,
         grants,
     })
+}
+
+fn default_login_roots(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    [
+        HarnessKind::Claude,
+        HarnessKind::Pi,
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+        HarnessKind::Freehand,
+    ]
+    .into_iter()
+    .map(move |kind| default_auth_path(kind, home))
 }
 
 fn login_mask_root(path: PathBuf, home: &Path) -> Result<Option<PathBuf>, SandboxError> {
@@ -1123,6 +1144,7 @@ struct FileMounts<'a> {
     paths: &'a Paths,
     /// Canonical, as the package folders it is compared with are. See [`check_package_dir`].
     own_login: Option<PathBuf>,
+    known_logins: Vec<PathBuf>,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,
     files: Vec<Mount>,
@@ -1135,6 +1157,7 @@ impl<'a> FileMounts<'a> {
             state,
             paths,
             own_login: None,
+            known_logins: Vec::new(),
             trees: tool_trees(home),
             links: Vec::new(),
             files: Vec::new(),
@@ -1171,7 +1194,7 @@ impl<'a> FileMounts<'a> {
         };
         if self.missing(&file) {
             if binary {
-                check_package_dir(&file, self.home, self.paths, self.own_login.as_deref())?;
+                self.check_package_dir(&file)?;
             }
             // A package below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
@@ -1208,10 +1231,20 @@ impl<'a> FileMounts<'a> {
         }
         if self.missing(&chain.target) && !chain.target.starts_with(venv) {
             let dir = interpreter_dir(&chain.target);
-            check_package_dir(&dir, self.home, self.paths, self.own_login.as_deref())?;
+            self.check_package_dir(&dir)?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
         Ok(true)
+    }
+
+    fn check_package_dir(&self, dir: &Path) -> Result<(), SandboxError> {
+        check_package_dir(
+            dir,
+            self.home,
+            self.paths,
+            self.own_login.as_deref(),
+            &self.known_logins,
+        )
     }
 
     /// Links before files: a file mounted over a link's folder covers it, while a link made inside a read-only mount
@@ -1379,6 +1412,20 @@ impl Args {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn own_login_exception_does_not_exempt_a_different_default_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let own = home.join(".claude");
+        let other = own.join("other-account");
+        fs::create_dir_all(&other).unwrap();
+        symlink(&other, home.join(".codex")).unwrap();
+        let paths = Paths::at(home.join("state"));
+        let known: Vec<_> = default_login_roots(&home).collect();
+        assert!(check_package_dir(&other, &home, &paths, Some(&own), &known).is_err());
+        assert!(check_package_dir(&own.join("local"), &home, &paths, Some(&own), &known).is_ok());
+    }
 
     #[test]
     fn pin_takes_only_the_object_at_the_checked_path() {

@@ -1,7 +1,7 @@
 //! Runs a scheduled plain command as a direct child of atmd, never as an agent.
 
 use super::{
-    isolation::{Check, Job, Ready},
+    isolation::{known_logins, Check, Job, Ready},
     Daemon,
 };
 use crate::{launcher, seats::SeatStore};
@@ -9,7 +9,6 @@ use atm_core::{
     id::SeatName,
     message::{CheckExit, CheckResult},
 };
-use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::os::{
@@ -19,7 +18,7 @@ use std::os::{
         process::{CommandExt, ExitStatusExt},
     },
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -77,28 +76,6 @@ fn ensure_check_folder(path: &Path) -> io::Result<()> {
         }
         Err(e) => Err(e),
     }
-}
-
-fn known_logins(daemon: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, &'static str> {
-    let mut paths: BTreeSet<_> = daemon.logins.known_paths().into_iter().collect();
-    for seat in seats
-        .list_names()
-        .map_err(|_| "cannot list seat login configurations")?
-    {
-        if let Ok(cfg) = seats.load_config(&seat) {
-            paths.extend(cfg.sandbox.logins.into_iter().flatten());
-            paths.extend(cfg.sandbox.auth_dir);
-        }
-    }
-    for record in daemon.registry().all().into_iter().flatten() {
-        paths.extend(record.grants.active_login);
-        paths.extend(record.grants.custom_auth_dir);
-        paths.extend(record.grants.hidden_logins);
-        paths.extend(record.grants.logins.into_iter().flatten());
-        paths.extend(record.sandbox.auth_dir);
-        paths.extend(record.sandbox.logins.into_iter().flatten());
-    }
-    Ok(paths.into_iter().collect())
 }
 
 fn run_ready(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'static str> {

@@ -75,6 +75,8 @@ impl Host {
             harness_argv: vec![SH.into(), "-c".into(), script.into()],
             manage: false,
             config,
+            known_logins: Vec::new(),
+            login_masks: Vec::new(),
             agent: None,
             seat: None,
         }
@@ -1505,6 +1507,7 @@ fn real_bwrap_runs_a_harness_installed_inside_the_login_folder_its_box_has() {
     symlink(&tool, &bin).unwrap();
     let spec_for = |config: SandboxConfig| {
         let mut spec = host.spec(&dir, "", config);
+        spec.known_logins = vec![host.home.join(".claude"), host.home.join(".other-login")];
         spec.harness_bin = bin.clone();
         spec.harness_argv = vec![bin.to_str().unwrap().to_owned()];
         spec

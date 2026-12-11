@@ -92,6 +92,10 @@ pub struct SandboxSpec {
     pub harness_argv: Vec<String>,
     pub manage: bool,
     pub config: SandboxConfig,
+    /// Other login roots known to the daemon. Not granted or masked by this list, but never added as packages.
+    pub known_logins: Vec<PathBuf>,
+    /// Canonical inherited or unselected logins to mask, also protected from package mounts.
+    pub login_masks: Vec<PathBuf>,
     /// Run identity for trace attribution, not part of the configured environment grants.
     pub agent: Option<(AgentId, Option<SeatName>)>,
     /// The seat's mounts; for a throwaway, only `mask_harness_personal`, or `None` when it sees the owner's personal
@@ -140,17 +144,6 @@ impl Resolved<'_> {
     /// The canonical grants the box will get.
     pub fn grants(&self) -> &EffectiveGrants {
         &self.checked.grants
-    }
-
-    /// Carry actual exclusions through narrowed grants; removing a login from a child's
-    /// list must not expose it via the read-only root or another bind.
-    pub fn with_login_masks(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
-        for p in dirs {
-            if !self.checked.grants.hidden_logins.contains(&p) {
-                self.checked.grants.hidden_logins.push(p);
-            }
-        }
-        self
     }
 
     /// Makes the placeholders and scratch folder, opens the mount descriptors and builds the `bwrap` command line.

@@ -2415,6 +2415,30 @@ fn an_opening_saved_unsent_goes_out_once_after_a_restart() {
 }
 
 #[test]
+fn an_opening_in_a_state_saved_without_its_marker_is_still_not_made_twice() {
+    for uncertain in [false, true] {
+        let mut fifo = Fifo::new();
+        let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+        w.dispatch(now_ms()).unwrap();
+        // As saved before the marker was kept: the opening is in the pipe, and nothing names it.
+        w.state.opening = None;
+        w.state.pipe.pending[0].uncertain = uncertain;
+        w.checkpoint().unwrap();
+        drop(w);
+        let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+        recover(&mut w);
+        let opening = format!("open {}\n", fifo.record.dir.display());
+        let written = if uncertain {
+            format!("\n{opening}")
+        } else {
+            opening
+        };
+        assert_eq!(fifo.read_pipe(), written);
+        assert_eq!(round(&mut w, &mut fifo), "", "not opened a second time");
+    }
+}
+
+#[test]
 fn nothing_is_written_into_the_open_turn_of_a_harness_that_takes_nothing_mid_turn() {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);

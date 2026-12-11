@@ -377,10 +377,20 @@ impl Worker {
         if session.opened() {
             return true;
         }
+        self.adopt_opening();
         if self.state.opening.is_none() {
             self.open_session(false);
         }
         false
+    }
+
+    /// Names an opening that is in the pipe though the saved state names none: one saved before the marker was
+    /// kept. Without a session the pipe holds nothing else (an interrupt needs an open turn, the after-turn question
+    /// an ended one), so what is in it is the opening and is not made a second time.
+    fn adopt_opening(&mut self) {
+        if self.state.opening.is_none() && self.dialect.session().is_some_and(|s| !s.opened()) {
+            self.state.opening = self.state.pipe.pending.front().map(|p| p.marker.clone());
+        }
     }
 
     /// Queues the dialect's opening lines. `again`: after an opening that may be in the pipe in part, so a newline
@@ -1334,6 +1344,7 @@ impl Worker {
     }
 
     fn repair_pending(&mut self) -> io::Result<()> {
+        self.adopt_opening();
         let queued = |w: &Self| {
             let opening = w.state.opening.as_deref();
             opening.is_some_and(|marker| w.state.pipe.pending.iter().any(|p| p.marker == marker))

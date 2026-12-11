@@ -120,15 +120,111 @@ pub fn stat(pid: u32) -> Option<Stat> {
 }
 
 /// Reads `/proc/<pid>/stat` for the pass over what a dead keeper left, where a process that cannot be read
-/// must not pass for one that is gone. `None` when no process has this pid, and for one this user may not
-/// read: that one runs as another user, and `atmd` takes no caller of another user for the owner.
+/// must not pass for one that is gone. `None` when no process has this pid, and for one of another user that
+/// this user may not read.
 fn stat_or_error(pid: u32) -> io::Result<Option<Stat>> {
     match fs::read(format!("/proc/{pid}/stat")) {
         Ok(line) => Ok(parse(&String::from_utf8_lossy(&line))),
         Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(None),
-        Err(err) if matches!(err.kind(), NotFound | PermissionDenied) => Ok(None),
+        Err(err) if err.kind() == NotFound => Ok(None),
+        Err(err) if err.kind() == PermissionDenied => unreadable(pid, err),
         Err(err) => Err(err),
     }
+}
+
+/// What the pass makes of a process whose stat it was `denied`: `None` for one of another user, an error for
+/// one of this user.
+///
+/// Where `/proc` hides processes (`hidepid`), this user's own process is hidden too once it has marked itself
+/// not dumpable. It may be below the dead keeper, and a child of it in a session of its own would lead nowhere
+/// once it exits, so it must not be passed over as if it were someone else's. `atmd` takes no caller of
+/// another user for the owner, so those are passed over.
+fn unreadable(pid: u32, denied: io::Error) -> io::Result<Option<Stat>> {
+    let Some(fd) = pidfd(pid)? else {
+        return Ok(None);
+    };
+    // The start time cannot be read either. This hold is used only to ask about the process, and is dropped.
+    let held = Held {
+        fd,
+        id: ProcId { pid, start: 0 },
+    };
+    let may_signal = || held.signal(0).is_ok();
+    if of_another_user(real_uid(&held)?, may_signal) || held.exited(Duration::ZERO)? {
+        return Ok(None);
+    }
+    let why = format!("cannot read process {pid} of this user: {denied}");
+    Err(io::Error::new(PermissionDenied, why))
+}
+
+/// Whether a process is another user's: by its real uid, and where that cannot be had, by whether this user
+/// may signal it at all. (That second answer is also "no" for a process of this user that a security module
+/// shields from signals; it is only asked on kernels that cannot give the real uid of a hidden process.)
+fn of_another_user(real_uid: Option<u32>, may_signal: impl FnOnce() -> bool) -> bool {
+    // SAFETY: getuid takes nothing and cannot fail.
+    let me = unsafe { libc::getuid() };
+    real_uid.map_or_else(|| !may_signal(), |uid| uid != me)
+}
+
+/// The real uid of the held process: from its pidfd (Linux 6.13), else from `/proc`. `None` when neither
+/// says, as for a process that `/proc` hides on an older kernel, and for one that is gone.
+fn real_uid(held: &Held) -> io::Result<Option<u32>> {
+    /// `struct pidfd_info` as first published (`PIDFD_INFO_SIZE_VER0`); the kernel fills what it is given.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        mask: u64,
+        cgroupid: u64,
+        pid: u32,
+        tgid: u32,
+        ppid: u32,
+        ruid: u32,
+        rest: [u32; 8],
+    }
+    /// `PIDFD_GET_INFO`, which is `_IOWR(0xFF, 11, struct pidfd_info)`, for a struct of 64 bytes.
+    const GET_INFO: u32 = 0xC040_FF0B;
+    /// `PIDFD_INFO_CREDS`.
+    const CREDS: u64 = 1 << 1;
+    const _: () = assert!(std::mem::size_of::<Info>() == 64);
+
+    let mut info = Info {
+        mask: CREDS,
+        ..Info::default()
+    };
+    // SAFETY: an owned pidfd, and a pointer to a live struct of the size the request number names.
+    if unsafe { libc::ioctl(held.fd.as_raw_fd(), GET_INFO as libc::Ioctl, &mut info) } == 0 {
+        return Ok((info.mask & CREDS != 0).then_some(info.ruid));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        // A kernel that does not know the request. The first field of `Uid:` is the real uid.
+        Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS) => {
+            let status = fs::read_to_string(format!("/proc/{}/status", held.id.pid)).ok();
+            let uids = status.as_deref().and_then(|status| {
+                let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+                line.split_ascii_whitespace().next()?.parse().ok()
+            });
+            // Read by pid: it is this process's only if it is still alive after the read.
+            Ok(uids.filter(|_| !held.exited(Duration::ZERO).unwrap_or(true)))
+        }
+        Some(libc::ESRCH) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+/// Opens a pidfd for `pid`. `None` when no process has this pid.
+fn pidfd(pid: u32) -> io::Result<Option<OwnedFd>> {
+    // SAFETY: pidfd_open takes two integers and touches no memory of ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: a successful pidfd_open returns a new descriptor that nothing else owns.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
 }
 
 /// Fields are counted after the last `)`: the name (field 2) can hold spaces and parentheses.
@@ -319,18 +415,9 @@ fn open_with(
     pid: u32,
     read: impl FnOnce(u32) -> io::Result<Option<Stat>>,
 ) -> io::Result<Option<(Held, Stat)>> {
-    // SAFETY: pidfd_open takes two integers and touches no memory of ours.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        return if err.raw_os_error() == Some(libc::ESRCH) {
-            Ok(None)
-        } else {
-            Err(err)
-        };
-    }
-    // SAFETY: a successful pidfd_open returns a new descriptor that nothing else owns.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let Some(fd) = pidfd(pid)? else {
+        return Ok(None);
+    };
     let live = read(pid)?.filter(|found| !found.zombie);
     Ok(live.map(|found| {
         (
@@ -411,11 +498,12 @@ pub(crate) fn signal_tree(root: u32, signal: i32) -> usize {
 ///
 /// It reads `/proc` once, and here a process that cannot be read is an error, not a gap. Every process is held
 /// before it is signalled and checked again: a member by its session, one below by a parent that is held and
-/// still alive. A process that may not be signalled runs as another user (it went through `sudo`, say) and is
-/// not counted: `atmd` takes no caller of another user for the owner.
+/// still alive. A process of another user (one that went through `sudo`, say) may be unreadable or refuse the
+/// signal; it is passed over and not counted, because `atmd` takes no caller of another user for the owner.
+/// One of this user that cannot be read or signalled is an error.
 ///
-/// Nothing is stopped first, so a process in a session of its own can start a child between the scan and its
-/// own death; that child is in no session this pass looks at and has no parent left. `who` names this case.
+/// A process in a session of its own is found only through its parent. If the parent was gone before a pass
+/// held it, the process is in no session this pass looks at and has no parent left. `who` names this case.
 pub fn kill_left_by_unreaped(leader: u32) -> io::Result<usize> {
     let mut tree = HashMap::new();
     let looked = hold_left(leader, &mut tree);
@@ -461,11 +549,17 @@ fn kill_held(tree: &HashMap<u32, Held>, looked: io::Result<()>) -> io::Result<us
     for held in tree.values() {
         match held.signal(libc::SIGKILL) {
             Ok(()) => killed += 1,
-            Err(err) if err.kind() == PermissionDenied => {}
+            // Another user's is passed over. This user's own that refuses the signal is still there.
+            Err(err) if err.kind() == PermissionDenied && another_users(held) => {}
             Err(err) => failed = failed.or(Some(err)),
         }
     }
     failed.map_or(Ok(killed), Err)
+}
+
+/// Whether the held process is known to be another user's, by its real uid.
+fn another_users(held: &Held) -> bool {
+    matches!(real_uid(held), Ok(Some(uid)) if of_another_user(Some(uid), || true))
 }
 
 /// What one `kill_session` pass did.
@@ -765,6 +859,58 @@ mod tests {
             ProcId::of(member).is_none() && ProcId::of(outside).is_none()
         });
         assert_eq!(kill_left_by_unreaped(leader).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_process_is_another_users_by_its_real_uid_or_else_by_refusing_a_signal() {
+        // SAFETY: getuid takes nothing and cannot fail.
+        let me = unsafe { libc::getuid() };
+        assert!(!of_another_user(Some(me), || false));
+        assert!(of_another_user(Some(me + 1), || true));
+        // No real uid to be had: this user's own if it may be signalled.
+        assert!(!of_another_user(None, || true));
+        assert!(of_another_user(None, || false));
+    }
+
+    #[test]
+    fn the_real_uid_is_read_for_this_users_process_and_for_anothers() {
+        // SAFETY: getuid takes nothing and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let kid = Kid::spawn("sleep", &["60"]);
+        let held = Held::open_pid(kid.pid()).unwrap().unwrap();
+        assert_eq!(real_uid(&held).unwrap(), Some(me));
+        assert!(!another_users(&held));
+        // Process 1 is root's on a plain machine and this user's in a box: either way what `/proc` says.
+        let first = Held::open_pid(1).unwrap().unwrap();
+        assert_eq!(real_uid(&first).unwrap(), Some(uid_of_the_first()));
+        assert_eq!(another_users(&first), uid_of_the_first() != me);
+    }
+
+    /// The real uid of process 1, which is only ever asked about, never signalled.
+    fn uid_of_the_first() -> u32 {
+        let status = fs::read_to_string("/proc/1/status").unwrap();
+        let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+        let real = uids.unwrap().split_ascii_whitespace().next().unwrap();
+        real.parse().unwrap()
+    }
+
+    #[test]
+    fn an_unreadable_process_of_this_user_is_an_error_and_anothers_is_passed_over() {
+        // SAFETY: getuid takes nothing and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let denied = || io::Error::from_raw_os_error(libc::EACCES);
+        let mut kid = Kid::spawn("sleep", &["60"]);
+        let error = unreadable(kid.pid(), denied()).unwrap_err();
+        assert_eq!(error.kind(), PermissionDenied);
+        let said = format!("cannot read process {} of this user", kid.pid());
+        assert!(error.to_string().starts_with(&said), "{error}");
+        if uid_of_the_first() != me {
+            assert_eq!(unreadable(1, denied()).unwrap(), None);
+        }
+        // One that is gone is nobody's.
+        kid.child.kill().unwrap();
+        kid.child.wait().unwrap();
+        assert_eq!(unreadable(kid.pid(), denied()).unwrap(), None);
     }
 
     #[test]

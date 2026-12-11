@@ -675,6 +675,103 @@ fn a_wrong_attempt_is_checked_now_and_delays_only_one_reply_at_a_time() {
         .starts_with("HTTP/1.1 200"));
 }
 
+fn node_available() -> bool {
+    match std::process::Command::new("node")
+        .args([
+            "-e",
+            "process.exit(typeof AbortSignal?.any === 'function' ? 0 : 1)",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        _ => {
+            eprintln!("skipped: node with AbortSignal.any is not installed");
+            false
+        }
+    }
+}
+
+fn run_node_module(script: &str, args: &[&std::path::Path]) {
+    let mut cmd = std::process::Command::new("node");
+    cmd.args(["--input-type=module", "-e", script, "--"]);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn katex_typesets_both_visual_html_and_hidden_mathml() {
+    let css = std::str::from_utf8(assets::get("/katex-0.19.1/katex.min.css").unwrap().1).unwrap();
+    assert!(css.contains(".katex .katex-mathml{"));
+    assert!(css.contains("clip-path:inset(50%)"));
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const [mathPath, katexPath] = process.argv.slice(1);
+const require = createRequire(import.meta.url);
+const katex = require(katexPath);
+
+globalThis.setTimeout = () => 0;
+const calls = [];
+globalThis.window = {
+  katex: {
+    render(tex, target, options) {
+      calls.push({ tex, options });
+      target.html = katex.renderToString(tex, options);
+    },
+  },
+};
+
+const { typesetMath } = await import(pathToFileURL(mathPath).href);
+function makeEl(text, classes) {
+  let replacedWith = null;
+  return {
+    textContent: text,
+    html: '',
+    classList: {
+      set: new Set(classes),
+      contains(name) { return this.set.has(name); },
+      add(name) { this.set.add(name); },
+    },
+    cloneNode() { return makeEl('', [...this.classList.set]); },
+    replaceWith(next) { replacedWith = next; },
+    get replacedWith() { return replacedWith; },
+  };
+}
+const inline = makeEl('$x^2$', ['math']);
+const display = makeEl('$$\\frac{a}{b}$$', ['math', 'display']);
+typesetMath({ querySelectorAll: () => [inline, display] }, fn => fn());
+
+assert.equal(calls.length, 2);
+for (const [i, el] of [inline, display].entries()) {
+  assert.equal(calls[i].options.output, 'htmlAndMathml');
+  const rendered = el.replacedWith;
+  assert.ok(rendered && rendered.classList.contains('typeset'));
+  assert.ok(rendered.html.includes('<span class="katex-mathml"><math '));
+  assert.ok(rendered.html.includes('<span class="katex-html" aria-hidden="true">'));
+}
+"#,
+        &[
+            &assets_dir.join("math.js"),
+            &assets_dir.join("katex/katex.min.js"),
+        ],
+    );
+}
+
 #[test]
 fn pairing_public_url_needs_a_dedicated_name_even_on_another_port() {
     for (name, expected) in [

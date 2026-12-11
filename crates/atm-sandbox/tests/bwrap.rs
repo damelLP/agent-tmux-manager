@@ -1662,9 +1662,13 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
         ".codex",
         ".gemini/antigravity-cli",
         ".gemini/config/projects",
+        ".freehand",
     ] {
         fs::create_dir_all(home.join(d)).unwrap();
     }
+    let freehand_settings = r#"{"hooks":{"pre_bash":["mine"]}}"#;
+    fs::write(home.join(".freehand/config.json"), freehand_settings).unwrap();
+    fs::write(home.join(".freehand/AGENTS.md"), "mine").unwrap();
     let agy_files = [
         ("skills.json", r#"{"entries":[{"path":"/mine"}]}"#),
         ("rules.json", r#"{"entries":[{"path":"/mine"}]}"#),
@@ -1683,7 +1687,7 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
     }
     fs::write(home.join(".gemini/GEMINI.md"), "mine").unwrap();
 
-    let cases: [(HarnessKind, PathBuf, &[&str]); 4] = [
+    let cases: [(HarnessKind, PathBuf, &[&str]); 5] = [
         (
             HarnessKind::Claude,
             claude.clone(),
@@ -1719,6 +1723,11 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
                 "global_workflows",
             ],
         ),
+        (
+            HarnessKind::Freehand,
+            home.join(".freehand"),
+            &["skills", "commands"],
+        ),
     ];
     for (kind, root, folders) in cases {
         for name in folders {
@@ -1742,6 +1751,19 @@ if {{ echo x > workflows.json; }} 2>/dev/null; then exit 25; fi
 [ -e '{gemini_md}' ] && [ ! -s '{gemini_md}' ] || exit 26
 if {{ echo x > '{gemini_md}'; }} 2>/dev/null; then exit 27; fi"#,
                 gemini_md = home.join(".gemini/GEMINI.md").display(),
+            ),
+            // The login is found and writable; the settings are the owner's and cannot be written or replaced
+            // (Freehand writes them through a temporary file renamed over them); the owner's instructions are gone.
+            HarnessKind::Freehand => format!(
+                r#"[ "$FREEHAND_HOME" = "$PWD" ] || exit 30
+echo '{{}}' > auth.json || exit 31
+mkdir -p sessions/s1 || exit 32
+[ "$(cat config.json)" = '{freehand_settings}' ] || exit 33
+if {{ echo x > config.json; }} 2>/dev/null; then exit 34; fi
+echo '{{}}' > .config.json.tmp || exit 35
+if mv .config.json.tmp config.json 2>/dev/null; then exit 36; fi
+[ -e AGENTS.md ] && [ ! -s AGENTS.md ] || exit 37
+if {{ echo x > AGENTS.md; }} 2>/dev/null; then exit 38; fi"#
             ),
             _ => String::new(),
         };

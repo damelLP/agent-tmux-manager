@@ -103,6 +103,7 @@ pub(crate) fn prepare_harness(
                 &["builtin"],
             )?;
         }
+        HarnessKind::Freehand => freehand(&mut m, &auth_dir)?,
     }
     if mask_personal {
         // pi's login folder is mounted at `~/.pi` whatever its host path; the others where they are.
@@ -181,6 +182,13 @@ fn personal(kind: HarnessKind) -> Personal {
         HarnessKind::Agy => Personal {
             folders: &[],
             files: &[],
+            emptied: &[],
+        },
+        // Known gap: the owner's MCP servers are named in `config.json` beside the provider and model settings a
+        // session needs, so a seat's Freehand still sees them.
+        HarnessKind::Freehand => Personal {
+            folders: &["skills", "commands"],
+            files: &["AGENTS.md"],
             emptied: &[],
         },
     }
@@ -566,6 +574,25 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// From freehand 0.1.5's docs (`config.md`, `usage.md`, `security.md`) and source, 2026-12-11; UNVERIFIED against a
+/// real `~/.freehand`. Everything lives in the login folder, found through `FREEHAND_HOME`. `auth.json` (the sign-in,
+/// refreshed in place), `sessions/` and `models.json` stay writable. Locked: `config.json`, whose `hooks` and
+/// `mcp_servers` are commands the owner's own Freehand runs, whose `gateway` says where requests and their
+/// credentials go, and whose `projects` says which folders' instructions are trusted; `AGENTS.md`, `skills/` and
+/// `commands/`, which go into every session. Freehand rewrites `config.json` only when the person changes a setting
+/// (`save_setting`), through a temporary file renamed over it, which a mount point refuses.
+/// The empty `AGENTS.md` placeholder is not quite nothing: Freehand opens a session with an empty
+/// `<user_instructions>` block for it. Without it the box could write the owner's instructions.
+/// Known gap: every Freehand box reads and writes all of `sessions/`, the owner's and other seats' included.
+fn freehand(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
+    m.rw_binds
+        .push((auth_dir.to_path_buf(), auth_dir.to_path_buf()));
+    let files = [("config.json", "{}"), ("AGENTS.md", "")];
+    lock(m, auth_dir, auth_dir, &["skills", "commands"], &files, &[])?;
+    m.envs.push(("FREEHAND_HOME".into(), path_env(auth_dir)));
+    Ok(())
+}
+
 /// Captured: pi 1.6.1, 2026-12-02 (`atm-sandbox-seat` v10–v11); lists checked against the names in this host's
 /// `~/.pi/agent` on 2026-12-02. `auth_dir` is always mounted at `~/.pi`. `bin` holds downloaded tools and `git` holds
 /// packages installed from git. `SYSTEM.md` and `models.json` get no placeholder: an empty one would change the host's
@@ -740,6 +767,7 @@ pub(crate) fn default_auth_path(kind: HarnessKind, host_home: &Path) -> PathBuf 
         HarnessKind::Pi => ".pi",
         HarnessKind::Codex => ".codex",
         HarnessKind::Agy => ".gemini/antigravity-cli",
+        HarnessKind::Freehand => ".freehand",
     })
 }
 
@@ -1239,6 +1267,69 @@ mod tests {
     }
 
     #[test]
+    fn freehand_locks_what_its_sessions_load_while_keeping_the_login_rw() {
+        let e = env();
+        let err = prepare_harness(
+            HarnessKind::Freehand,
+            &e.home,
+            None,
+            &e.state,
+            &e.work,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SandboxError::MissingDir { .. }));
+
+        let login = e.home.join(".freehand");
+        write(&login.join("auth.json"), "{}");
+        write(&login.join("sessions/s1/config.json"), "{}");
+        let settings = r#"{"hooks":{"pre_bash":["~/check.sh"]},"model":"m"}"#;
+        write(&login.join("config.json"), settings);
+        let m = prepare_harness(
+            HarnessKind::Freehand,
+            &e.home,
+            None,
+            &e.state,
+            &e.work,
+            false,
+        )
+        .unwrap();
+        assert_eq!(m.rw_binds, vec![(login.clone(), login.clone())]);
+        assert_eq!(env_var(&m, "FREEHAND_HOME"), login.to_str());
+        let ro = ro_dsts(&m);
+        for name in ["config.json", "AGENTS.md", "skills", "commands"] {
+            assert!(login.join(name).exists(), "{name} placeholder");
+            assert!(ro.contains(&login.join(name)), "{name}");
+        }
+        assert_eq!(
+            fs::read_to_string(login.join("config.json")).unwrap(),
+            settings,
+            "the owner's settings are locked as they are"
+        );
+        assert_eq!(fs::read_to_string(login.join("AGENTS.md")).unwrap(), "");
+        for name in ["auth.json", "sessions", "sessions/s1/config.json"] {
+            assert!(!ro.contains(&login.join(name)), "{name} stays writable");
+        }
+        assert!(m.tmpfs_dirs.is_empty() && m.masks.is_empty());
+
+        // Another login folder is found through FREEHAND_HOME, and a missing settings file reads as none.
+        let other = e.home.join(".freehand-b");
+        fs::create_dir_all(&other).unwrap();
+        let m = prepare_harness(
+            HarnessKind::Freehand,
+            &e.home,
+            Some(&other),
+            &e.state,
+            &e.work,
+            false,
+        )
+        .unwrap();
+        assert_eq!(m.rw_binds, vec![(other.clone(), other.clone())]);
+        assert_eq!(env_var(&m, "FREEHAND_HOME"), other.to_str());
+        assert_eq!(fs::read_to_string(other.join("config.json")).unwrap(), "{}");
+    }
+
+    #[test]
     fn codex_and_agy_lock_configs_while_keeping_auth_dir_rw() {
         let e = env();
         for kind in [HarnessKind::Codex, HarnessKind::Agy] {
@@ -1494,12 +1585,14 @@ mod tests {
         fs::create_dir_all(e.home.join(".pi")).unwrap();
         fs::create_dir_all(e.home.join(".codex")).unwrap();
         fs::create_dir_all(e.home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(e.home.join(".freehand")).unwrap();
         let null = PathBuf::from("/dev/null");
         let cases = [
             (HarnessKind::Claude, ".claude", "settings.json"),
             (HarnessKind::Pi, ".pi", "agent/settings.json"),
             (HarnessKind::Codex, ".codex", "config.toml"),
             (HarnessKind::Agy, ".gemini/antigravity-cli", "settings.json"),
+            (HarnessKind::Freehand, ".freehand", "config.json"),
         ];
         for (kind, root, kept) in cases {
             let root = e.home.join(root);

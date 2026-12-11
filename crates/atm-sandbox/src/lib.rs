@@ -349,6 +349,7 @@ mod tests {
             (HarnessKind::Pi, "pi"),
             (HarnessKind::Codex, "codex"),
             (HarnessKind::Agy, "agy"),
+            (HarnessKind::Freehand, "freehand"),
         ] {
             let json = serde_json::to_string(&kind).unwrap();
             assert_eq!(json, format!("\"{name}\""));

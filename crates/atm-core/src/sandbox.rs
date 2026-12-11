@@ -11,6 +11,7 @@ pub enum HarnessKind {
     Pi,
     Codex,
     Agy,
+    Freehand,
 }
 
 /// The `[sandbox]` table of an agent definition file.

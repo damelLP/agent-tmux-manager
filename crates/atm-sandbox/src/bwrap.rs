@@ -239,6 +239,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
                 HarnessKind::Pi,
                 HarnessKind::Codex,
                 HarnessKind::Agy,
+                HarnessKind::Freehand,
             ];
             for path in defaults
                 .into_iter()

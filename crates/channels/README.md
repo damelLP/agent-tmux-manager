@@ -72,6 +72,15 @@ The scope stops mistakes and steered text, not hostile code.
   cases are not covered and leave a process that ATM takes for you: the keeper is killed while `atmd` itself
   is not running, or a process has left the connector's session and its parent was gone before `atmd` got
   hold of that parent (before the keeper was killed, or in the moments after).
+- Two more limits of that clean-up depend on how the machine mounts `/proc`, and concern processes of yours
+  that the kernel does not let you inspect: `ssh-agent` and `gpg-agent` ask for that, and a setuid program
+  has it while it runs. With `hidepid=1`, `atmd` sees such a process but cannot read it, so it cannot tell
+  whether the process belongs to the dead keeper. While one runs, anywhere on the machine, `atmd` never
+  counts the clean-up as done: the killed channel stays down, and `atm channel start` and `stop` for it
+  wait, until `atmd` is restarted. The channel's log names the process. With `hidepid=2` or `4` (systemd's
+  `ProtectProc=invisible` or `ptraceable`), `atmd` does not see such a process at all. One that the
+  connector started is then not ended, and a process it starts in a session of its own is taken for you, as
+  in the second case above. With the default mount (`hidepid=0`) neither applies.
 
 Use the `atm` command line to exchange messages, as described in the contract below.
 

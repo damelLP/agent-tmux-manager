@@ -18,6 +18,13 @@
 //! its session, and may have gone before the keeper was killed, while the next pass was awaited, or between
 //! a pass's scan and its hold. Both are taken for the owner.
 //!
+//! How `/proc` is mounted changes what a pass can see of the owner's own processes that are not dumpable (a
+//! key agent, a setuid program). With `hidepid=1` they are listed but cannot be read: while one runs, anywhere
+//! on the machine, every pass is an error and the keeper stays listed, until `atmd` is restarted. With
+//! `hidepid=2` or `4` (systemd's `ProtectProc=invisible` and `ptraceable`) they are not in `/proc` at all for
+//! `atmd`: the pass does not know of one below the dead keeper, does not end it, and a child of it in a session
+//! of its own is the second case above.
+//!
 //! Whatever cannot be read is a refusal, never a person. So is a caller in a bwrap box with no launcher of the
 //! registry above it: another daemon's schedule check box has none, and may still reach this daemon's socket.
 //!

@@ -135,10 +135,11 @@ fn stat_or_error(pid: u32) -> io::Result<Option<Stat>> {
 /// What the pass makes of a process whose stat it was `denied`: `None` for one of another user, an error for
 /// one of this user.
 ///
-/// Where `/proc` hides processes (`hidepid`), this user's own process is hidden too once it has marked itself
-/// not dumpable. It may be below the dead keeper, and a child of it in a session of its own would lead nowhere
-/// once it exits, so it must not be passed over as if it were someone else's. `atmd` takes no caller of
-/// another user for the owner, so those are passed over.
+/// Where `/proc` lists processes but denies reading them (`hidepid=1`), this user's own process is denied too
+/// once it is not dumpable. It may be below the dead keeper, and a child of it in a session of its own would
+/// lead nowhere once it exits, so it must not be passed over as if it were someone else's. `atmd` takes no
+/// caller of another user for the owner, so those are passed over. Where `/proc` leaves such processes out
+/// altogether (`hidepid=2` or `4`), nothing is denied and this is never reached: `who` names that case.
 fn unreadable(pid: u32, denied: io::Error) -> io::Result<Option<Stat>> {
     let Some(fd) = pidfd(pid)? else {
         return Ok(None);

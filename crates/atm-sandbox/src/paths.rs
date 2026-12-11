@@ -2,6 +2,7 @@
 
 use crate::SandboxError;
 use atm_core::paths::{expand_tilde, Paths};
+use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -248,12 +249,21 @@ fn is_strictly_under(path: &Path, root: &Path) -> bool {
 /// A binary's or config file's symlink hops and where they end.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LinkChain {
-    /// Each `(link, value)`: the first link as given, later ones in their canonical folder. The box
-    /// gets each one as that same link (`--symlink <value> <link>`), so a program that follows its own links (node's
-    /// `realpath`) lands where it does on the host.
+    /// File links in canonical parent directories, and their literal values for `--symlink`.
     pub hops: Vec<(PathBuf, PathBuf)>,
+    /// Directory links followed along the way, including those in other links' targets.
+    pub folder_hops: Vec<(PathBuf, PathBuf)>,
     /// The canonical file the last hop leads to.
     pub target: PathBuf,
+}
+
+impl LinkChain {
+    pub(crate) fn link_paths(&self) -> impl Iterator<Item = &Path> {
+        self.hops
+            .iter()
+            .chain(&self.folder_hops)
+            .map(|(link, _)| link.as_path())
+    }
 }
 
 /// Follows `path` hop by hop, at most [`MAX_SYMLINK_HOPS`].
@@ -263,30 +273,60 @@ pub(crate) struct LinkChain {
 /// creates the missing folders above the link.
 pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
     let mut hops = Vec::new();
-    let mut current = path.to_path_buf();
-    for _ in 0..=MAX_SYMLINK_HOPS {
-        let meta = fs::symlink_metadata(&current).map_err(|e| missing_bin(path, e))?;
-        if !meta.file_type().is_symlink() {
-            let target = fs::canonicalize(&current).map_err(|e| missing_bin(path, e))?;
-            return Ok(LinkChain { hops, target });
-        }
-        let value = fs::read_link(&current).map_err(|e| missing_bin(path, e))?;
-        let joined = current.parent().unwrap_or(Path::new("")).join(&value);
-        // Where the kernel goes next, with no `..` or link above it: whether a hop sits in a folder the box already
-        // has is decided on this path.
-        let next = match (joined.parent(), joined.file_name()) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                fs::canonicalize(parent).map_or_else(|_| joined.clone(), |p| p.join(name))
+    let mut folder_hops = Vec::new();
+    let mut next: VecDeque<_> = path
+        .components()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut target = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().map_err(|e| missing_bin(path, e))?
+    };
+    while let Some(part) = next.pop_front() {
+        match part.as_bytes() {
+            b"/" => target = PathBuf::from("/"),
+            b"." => (),
+            b".." => {
+                target.pop();
             }
-            _ => joined,
-        };
-        hops.push((current, value));
-        current = next;
+            _ => {
+                target.push(&part);
+                let meta = fs::symlink_metadata(&target).map_err(|e| missing_bin(path, e))?;
+                if meta.file_type().is_symlink() {
+                    if hops.len() + folder_hops.len() >= MAX_SYMLINK_HOPS {
+                        return Err(missing_bin(
+                            path,
+                            format!("exceeded {MAX_SYMLINK_HOPS} symlink hops"),
+                        ));
+                    }
+                    let value = fs::read_link(&target).map_err(|e| missing_bin(path, e))?;
+                    let links = if next.is_empty() {
+                        &mut hops
+                    } else {
+                        &mut folder_hops
+                    };
+                    for part in value.components().rev() {
+                        next.push_front(part.as_os_str().to_owned());
+                    }
+                    links.push((target.clone(), value));
+                    target.pop();
+                } else if !next.is_empty() && !meta.is_dir() {
+                    return Err(missing_bin(path, "a parent is not a directory"));
+                }
+            }
+        }
     }
-    Err(missing_bin(
-        path,
-        format!("exceeded {MAX_SYMLINK_HOPS} symlink hops"),
-    ))
+    // Validate the walk against the kernel (e.g. a trailing slash on a file is invalid). The policy uses only
+    // the links from the walk that selected `target`, never a second traversal to decide whether they are writable.
+    if fs::canonicalize(path).map_err(|e| missing_bin(path, e))? != target {
+        return Err(missing_bin(path, "changed while resolving links"));
+    }
+    Ok(LinkChain {
+        hops,
+        folder_hops,
+        target,
+    })
 }
 
 /// The folder a binary needs beside it (chief m691039): the one holding the topmost `node_modules` in `target`, else
@@ -363,39 +403,6 @@ pub(crate) fn check_interpreter_dir(
     } else {
         Err(forbidden(root, "not a Python interpreter installation"))
     }
-}
-
-/// The folder links the kernel passes on its way to what the link `link` names with `value`: each as (where it is,
-/// its own value), outermost first. [`link_chain`] follows the last name of a path only, and a link that names its
-/// target through a folder link works in the box only if that folder link is there too.
-/// A folder link that itself leads through another one is followed, but only the first is given.
-/// Captured: uv 0.13.12, 2026-12-11 — `<uv python dir>/cpython-3.12-linux-x86_64-gnu`, a link to the folder of the
-/// installed patch release beside it, is the name uv gives an interpreter that upgrades in place.
-pub(crate) fn folder_links(link: &Path, value: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let named = link.parent().unwrap_or(Path::new("")).join(value);
-    let mut parts = named.components().peekable();
-    let mut links = Vec::new();
-    // Always a real path: `..` then means what it means to the kernel.
-    let mut at = PathBuf::new();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::ParentDir => {
-                at.pop();
-            }
-            Component::CurDir => {}
-            _ => at.push(part),
-        }
-        if parts.peek().is_none() {
-            break;
-        }
-        if fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            let (Ok(value), Ok(real)) = (fs::read_link(&at), fs::canonicalize(&at)) else {
-                break;
-            };
-            links.push((std::mem::replace(&mut at, real), value));
-        }
-    }
-    links
 }
 
 /// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
@@ -628,6 +635,7 @@ mod tests {
 
         let chain = |hops: Vec<(PathBuf, PathBuf)>| LinkChain {
             hops,
+            folder_hops: Vec::new(),
             target: real_file.clone(),
         };
         assert_eq!(
@@ -719,29 +727,25 @@ mod tests {
     fn folder_links_on_the_way_to_a_links_target_are_found_outermost_first() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
-        fs::create_dir_all(root.join("python/cpython-3.12.16/bin")).unwrap();
+        let target = root.join("python/version/bin/python3.12");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "test interpreter").unwrap();
         fs::create_dir_all(root.join("venv/bin")).unwrap();
-        symlink(root.join("python"), root.join("py")).unwrap();
-        symlink("cpython-3.12.16", root.join("python/cpython-3.12")).unwrap();
+        symlink("release", root.join("py")).unwrap();
+        symlink("python/version", root.join("release")).unwrap();
         let link = root.join("venv/bin/python");
-        let through_both = [
-            (root.join("py"), root.join("python")),
-            (
-                root.join("python/cpython-3.12"),
-                PathBuf::from("cpython-3.12.16"),
-            ),
-        ];
-        for value in [
-            root.join("py/cpython-3.12/bin/python3.12"),
-            PathBuf::from("../../py/cpython-3.12/bin/python3.12"),
-        ] {
-            assert_eq!(folder_links(&link, &value), through_both, "{value:?}");
-        }
-        // The last name is the chain's own next hop, and plain folders are no links.
-        let direct = root.join("python/cpython-3.12.16/bin/python3.12");
-        assert_eq!(folder_links(&link, &direct), []);
-        assert_eq!(folder_links(&link, &root.join("py")), []);
-        assert_eq!(folder_links(&link, Path::new("/nowhere/at/all")), []);
+        let value = PathBuf::from("../../py/bin/python3.12");
+        symlink(&value, &link).unwrap();
+        let chain = link_chain(&link).unwrap();
+        assert_eq!(chain.target, target);
+        assert_eq!(chain.hops, [(link, value)]);
+        assert_eq!(
+            chain.folder_hops,
+            [
+                (root.join("py"), "release".into()),
+                (root.join("release"), "python/version".into()),
+            ]
+        );
     }
 
     #[test]

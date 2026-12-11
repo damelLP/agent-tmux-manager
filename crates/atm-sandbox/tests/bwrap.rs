@@ -1329,6 +1329,36 @@ fn real_bwrap_runs_a_uv_tool_with_its_venv_and_its_interpreter() {
     assert!(!venv.join("new").exists() && !python_root.join("new").exists());
 }
 
+#[test]
+fn real_bwrap_runs_a_workspace_tool_on_an_already_visible_interpreter() {
+    let host = Host::new();
+    let work = host.work("project");
+    let venv = work.join(".venv");
+    let bin = venv.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        "include-system-site-packages = false\n",
+    )
+    .unwrap();
+    symlink(SH, bin.join("python")).unwrap();
+    let tool = bin.join("tool");
+    fs::write(
+        &tool,
+        format!("#!{}/python\necho workspace-ok\n", bin.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = host.spec(&work, "", SandboxConfig::default());
+    spec.harness_bin = tool.clone();
+    spec.harness_argv = vec![tool.to_str().unwrap().into()];
+    let prepared = prepare(&spec).unwrap();
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(out.stdout, b"workspace-ok\n");
+    assert!(pos(&prepared.argv, mount("--ro-bind-fd", Path::new("/usr"))).is_empty());
+}
+
 /// A venv on the system's own interpreter needs nothing more than the venv: the box already has `/usr`.
 #[test]
 fn real_bwrap_runs_a_uv_tool_on_a_system_interpreter() {

@@ -17,8 +17,8 @@ use crate::harness::{
     boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness,
 };
 use crate::paths::{
-    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, folder_links,
-    interpreter_dir, link_chain, overlaps, package_dir, venv_root,
+    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, interpreter_dir,
+    link_chain, overlaps, package_dir, venv_root, LinkChain,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -234,57 +234,6 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             None
         }
     };
-    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
-    // A grant preview may not have a default login on disk yet. Preparing a real box must find the same login.
-    let active_login = agent.and_then(|agent| {
-        custom_auth_dir
-            .clone()
-            .or_else(|| default_auth_dir(agent.harness, home).ok())
-    });
-    // Exempt the checked login only when the box sees it where it is on the host: mounted elsewhere, what is locked
-    // and hidden there would be open at the package folder's own path.
-    files.own_login = agent.and_then(|agent| {
-        let dir = active_login.as_ref()?;
-        (boxed_login(agent.harness, dir, home) == *dir).then(|| dir.clone())
-    });
-    if let Some(agent) = agent {
-        // Check the individual defaults too: one may be redirected inside a different, selected login.
-        files.known_logins.extend(
-            default_login_roots(home).chain(
-                agent
-                    .known_logins
-                    .iter()
-                    .chain(&hidden_logins)
-                    .chain(&active_login)
-                    .cloned(),
-            ),
-        );
-    }
-    let wrapper_program = agent
-        .map(|agent| agent_files(agent, &mut files))
-        .transpose()?
-        .flatten();
-    // Single files only: `~/.config/git` also holds git-credential-store's `credentials`. rustup's proxies, never the
-    // rest of `~/.cargo/bin`, which holds whatever else the owner installed.
-    let configs = [
-        ".gitconfig",
-        ".gitconfig-public",
-        ".config/git/config",
-        ".config/git/ignore",
-        ".config/git/attributes",
-    ];
-    let proxies = ["cargo", "rustc", "rustfmt", "cargo-clippy"].map(|t| format!(".cargo/bin/{t}"));
-    for name in configs
-        .iter()
-        .copied()
-        .chain(proxies.iter().map(String::as_str))
-    {
-        let path = home.join(name);
-        if fs::symlink_metadata(&path).is_ok() {
-            files.add(&path, false)?;
-        }
-    }
-    let bin_mounts = files.into_mounts();
     if let Some(check) = &check {
         hidden_logins.sort_by_key(|path| path.components().count());
         let roots = std::mem::take(&mut hidden_logins);
@@ -333,6 +282,46 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
     for path in rw.iter().chain(&git_rw) {
         push_unique(&mut writable, path.clone());
     }
+    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
+    // A grant preview may not have a default login on disk yet. Preparing a real box must find the same login.
+    let active_login = agent.and_then(|agent| {
+        custom_auth_dir
+            .clone()
+            .or_else(|| default_auth_dir(agent.harness, home).ok())
+    });
+    // Exempt the checked login only when the box sees it where it is on the host: mounted elsewhere, what is locked
+    // and hidden there would be open at the package folder's own path.
+    files.own_login = agent.and_then(|agent| {
+        let dir = active_login.as_ref()?;
+        (boxed_login(agent.harness, dir, home) == *dir).then(|| dir.clone())
+    });
+    if let Some(agent) = agent {
+        // The login source is mutable even when the box sees it under a different name.
+        files.writable.extend(
+            writable
+                .iter()
+                .chain(&seat_rw)
+                .chain(&active_login)
+                .cloned(),
+        );
+        // Check the individual defaults too: one may be redirected inside a different, selected login.
+        files.known_logins.extend(
+            default_login_roots(home).chain(
+                agent
+                    .known_logins
+                    .iter()
+                    .chain(&hidden_logins)
+                    .chain(&active_login)
+                    .cloned(),
+            ),
+        );
+    }
+    let wrapper_program = agent
+        .map(|agent| agent_files(agent, &mut files))
+        .transpose()?
+        .flatten();
+    add_host_configs(&mut files)?;
+    let bin_mounts = files.into_mounts();
     let grants = EffectiveGrants {
         env: spec.config.env.clone(),
         readable: ro.clone(),
@@ -391,6 +380,30 @@ fn login_mask_root(path: PathBuf, home: &Path) -> Result<Option<PathBuf>, Sandbo
     }
 }
 
+fn add_host_configs(files: &mut FileMounts<'_>) -> Result<(), SandboxError> {
+    // Single files only: `~/.config/git` also holds git-credential-store's `credentials`. rustup's proxies, never the
+    // rest of `~/.cargo/bin`, which holds whatever else the owner installed.
+    let configs = [
+        ".gitconfig",
+        ".gitconfig-public",
+        ".config/git/config",
+        ".config/git/ignore",
+        ".config/git/attributes",
+    ];
+    let proxies = ["cargo", "rustc", "rustfmt", "cargo-clippy"].map(|t| format!(".cargo/bin/{t}"));
+    for name in configs
+        .iter()
+        .copied()
+        .chain(proxies.iter().map(String::as_str))
+    {
+        let path = files.home.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            files.add(&path, false)?;
+        }
+    }
+    Ok(())
+}
+
 fn agent_files(
     spec: &SandboxSpec,
     files: &mut FileMounts<'_>,
@@ -402,7 +415,7 @@ fn agent_files(
     if !fs::metadata(&atm.target).is_ok_and(|meta| meta.is_file())
         || spec.atm_bin.starts_with(state)
         || atm.target.starts_with(state)
-        || atm.hops.iter().any(|(link, _)| link.starts_with(state))
+        || atm.link_paths().any(|link| link.starts_with(state))
     {
         return Err(SandboxError::ForbiddenPath {
             path: spec.atm_bin.clone(),
@@ -1145,6 +1158,7 @@ struct FileMounts<'a> {
     /// Canonical, as the package folders it is compared with are. See [`check_package_dir`].
     own_login: Option<PathBuf>,
     known_logins: Vec<PathBuf>,
+    writable: Vec<PathBuf>,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,
     files: Vec<Mount>,
@@ -1158,6 +1172,7 @@ impl<'a> FileMounts<'a> {
             paths,
             own_login: None,
             known_logins: Vec::new(),
+            writable: Vec::new(),
             trees: tool_trees(home),
             links: Vec::new(),
             files: Vec::new(),
@@ -1172,29 +1187,21 @@ impl<'a> FileMounts<'a> {
     /// otherwise only that file.
     fn add(&mut self, path: &Path, binary: bool) -> Result<(), SandboxError> {
         let chain = link_chain(path)?;
-        if binary
-            && (path.starts_with(self.state)
-                || chain.target.starts_with(self.state)
-                || chain
-                    .hops
-                    .iter()
-                    .any(|(link, _)| link.starts_with(self.state)))
-        {
-            return Err(SandboxError::AgentState("contains a launch executable"));
+        if binary {
+            self.check_launch_state(path, &chain)?;
         }
-        for (link, value) in chain.hops {
-            if self.missing(&link) {
-                push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
-            }
-        }
+        let from_writable = binary && self.writable_chain(path, &chain);
         let file = match venv_root(&chain.target).filter(|_| binary) {
-            Some(venv) if self.add_interpreter(&venv)? => venv,
+            Some(venv) if self.add_interpreter(&venv, from_writable)? => venv,
             _ if binary => package_dir(&chain.target),
             _ => chain.target,
         };
+        let folders = chain.folder_hops.into_iter().filter(|_| binary);
+        self.add_links(folders.chain(chain.hops), None);
         if self.missing(&file) {
             if binary {
                 self.check_package_dir(&file)?;
+                check_writable_package(from_writable, &file, &self.writable)?;
             }
             // A package below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
@@ -1208,35 +1215,66 @@ impl<'a> FileMounts<'a> {
     /// the venv itself.
     /// `false`: `bin/python` is missing or leads nowhere, so this is no venv to complete and the plain package rule
     /// applies.
-    fn add_interpreter(&mut self, venv: &Path) -> Result<bool, SandboxError> {
-        let Ok(chain) = link_chain(&venv.join("bin/python")) else {
+    fn add_interpreter(
+        &mut self,
+        venv: &Path,
+        launch_from_writable: bool,
+    ) -> Result<bool, SandboxError> {
+        let python = venv.join("bin/python");
+        let Ok(chain) = link_chain(&python) else {
             return Ok(false);
         };
-        if chain.target.starts_with(self.state)
-            || chain
-                .hops
-                .iter()
-                .any(|(link, _)| link.starts_with(self.state))
-        {
-            return Err(SandboxError::AgentState("contains a launch executable"));
-        }
-        for (link, value) in chain.hops {
-            for (folder, value) in folder_links(&link, &value) {
-                if self.missing(&folder) && !folder.starts_with(venv) {
-                    push_unique(&mut self.links, Mount::new(Kind::Symlink, value, folder));
-                }
-            }
-            if self.missing(&link) && !link.starts_with(venv) {
-                push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
-            }
-        }
+        self.check_launch_state(&python, &chain)?;
         if self.missing(&chain.target) && !chain.target.starts_with(venv) {
             let dir = interpreter_dir(&chain.target);
             self.check_package_dir(&dir)?;
+            check_writable_package(
+                launch_from_writable || self.writable_chain(&python, &chain),
+                &dir,
+                &self.writable,
+            )?;
             check_interpreter_dir(&chain.target, &dir, self.home)?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
+        self.add_links(chain.folder_hops.into_iter().chain(chain.hops), Some(venv));
         Ok(true)
+    }
+
+    fn launch_paths<'b>(
+        &self,
+        path: &'b Path,
+        chain: &'b LinkChain,
+    ) -> impl Iterator<Item = &'b Path> {
+        std::iter::once(path)
+            .chain(chain.link_paths())
+            .chain(std::iter::once(chain.target.as_path()))
+    }
+
+    fn check_launch_state(&self, path: &Path, chain: &LinkChain) -> Result<(), SandboxError> {
+        if self
+            .launch_paths(path, chain)
+            .any(|hop| hop.starts_with(self.state))
+        {
+            return Err(SandboxError::AgentState("contains a launch executable"));
+        }
+        Ok(())
+    }
+
+    fn writable_chain(&self, path: &Path, chain: &LinkChain) -> bool {
+        self.launch_paths(path, chain)
+            .any(|hop| self.writable.iter().any(|root| hop.starts_with(root)))
+    }
+
+    fn add_links(
+        &mut self,
+        links: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+        skip: Option<&Path>,
+    ) {
+        for (link, value) in links {
+            if self.missing(&link) && !skip.is_some_and(|root| link.starts_with(root)) {
+                push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
+            }
+        }
     }
 
     fn check_package_dir(&self, dir: &Path) -> Result<(), SandboxError> {
@@ -1254,6 +1292,22 @@ impl<'a> FileMounts<'a> {
     fn into_mounts(self) -> Vec<Mount> {
         self.links.into_iter().chain(self.files).collect()
     }
+}
+
+/// Mutable launch paths may only select extra directory mounts inside roots already granted writable.
+/// A system binary already visible through the root bind does not select an extra mount.
+fn check_writable_package(
+    from_writable: bool,
+    dir: &Path,
+    writable: &[PathBuf],
+) -> Result<(), SandboxError> {
+    if from_writable && !writable.iter().any(|root| dir.starts_with(root)) {
+        return Err(SandboxError::ForbiddenPath {
+            path: dir.to_path_buf(),
+            why: "a writable launch path cannot mount a package outside its writable grants".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Whether `path` lies under one of the box's fresh tmpfs mounts (`/tmp`, `/run`, home) and so must be mounted to be
@@ -1414,6 +1468,47 @@ impl Args {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn directory_and_file_hops_each_count_as_writable_launch_sources() {
+        let home = Path::new("/fixture/home");
+        let paths = Paths::at("/fixture/state");
+        let mut files = FileMounts::new(home, &paths.root, &paths);
+        files.writable = vec![home.join("work")];
+        let link = (home.join("work/tool"), PathBuf::from("destination"));
+        let requested = home.join("bin/tool");
+        let target = home.join("tools/bin/tool");
+        for (hops, folder_hops, expected) in [
+            (vec![], vec![], false),
+            (vec![link.clone()], vec![], true),
+            (vec![], vec![link], true),
+        ] {
+            let chain = LinkChain {
+                hops,
+                folder_hops,
+                target: target.clone(),
+            };
+            assert_eq!(files.writable_chain(&requested, &chain), expected);
+        }
+    }
+
+    #[test]
+    fn writable_launch_sources_cannot_add_package_roots_outside_their_grants() {
+        let writable = [
+            PathBuf::from("/fixture/work"),
+            PathBuf::from("/fixture/tools"),
+        ];
+        for (from_writable, dir, ok) in [
+            (true, "/fixture/work/pkg", true),
+            (true, "/fixture/tools", true),
+            (true, "/fixture/toolsmith", false),
+            (true, "/fixture", false),
+            (false, "/fixture/unrelated", true),
+        ] {
+            let checked = check_writable_package(from_writable, Path::new(dir), &writable);
+            assert_eq!(checked.is_ok(), ok, "{dir}: {checked:?}");
+        }
+    }
 
     #[test]
     fn own_login_exception_does_not_exempt_a_different_default_login() {

@@ -37,6 +37,10 @@ const CANCEL: &str = "cancel:";
 /// JSON-RPC's internal error. Freehand answers a prompt with it when the turn it ran failed; every other error code
 /// refuses the prompt before anything was recorded.
 const INTERNAL_ERROR: i64 = -32603;
+/// The one internal error that is no failed turn. From freehand 0.1.5's `Server.receive` (acp.py), not seen in a
+/// run: its answer when handling a request threw something unforeseen, which for a prompt is before its turn was
+/// started. Its text is all that tells it from a failed turn, so any other text is taken for one.
+const NOT_STARTED: &str = "Freehand could not complete the request.";
 
 /// What Freehand's ACP lines mean to atmd. Saved whole.
 #[derive(Default, Serialize, Deserialize)]
@@ -263,10 +267,13 @@ impl Freehand {
             return Vec::new();
         }
         let code = value.pointer("/error/code").and_then(Value::as_i64);
-        let failed = code == Some(INTERNAL_ERROR);
+        let failed = code == Some(INTERNAL_ERROR) && error.as_deref() != Some(NOT_STARTED);
         if let (Some(why), false) = (&error, running || failed) {
             // Captured: freehand 0.1.5, 2026-12-11: -32000 "Authentication required. Run `freehand login` in a
-            // terminal first." and -32602 for a bad request, both at once and with nothing recorded.
+            // terminal first." and -32602 for a bad request, both at once and with nothing recorded. Its source
+            // says the same of every -32000 ("nothing was recorded, so the client may resend"). A refusal is tried
+            // again; a failed turn is not, since its message is in the session and a second try would add it twice,
+            // and would be no use against a usage limit, which the same error covers.
             self.sent.retain(|sent| sent != marker);
             let why = match &self.failed {
                 Some(failed) => format!("freehand opened no session: {failed}"),

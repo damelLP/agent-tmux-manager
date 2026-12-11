@@ -230,6 +230,46 @@ fn a_cancelled_turn_ends_aborted_and_a_failed_one_with_freehands_error() {
             [taken("p1"), answered("", Some(error))]
         );
     }
+    // A turn that failed before it showed anything is a failed turn all the same: its message was recorded.
+    written(&mut freehand, "p1");
+    assert_eq!(
+        freehand.read(FAILED),
+        [
+            taken("p1"),
+            answered(
+                "",
+                Some("The Freehand turn failed or reached a usage limit.")
+            )
+        ]
+    );
+}
+
+#[test]
+fn a_prompt_freehand_could_not_start_is_refused_so_that_it_is_tried_again() {
+    let mut freehand = opened();
+    written(&mut freehand, "p1");
+    let not_started = FAILED.replace(
+        "The Freehand turn failed or reached a usage limit.",
+        "Freehand could not complete the request.",
+    );
+    assert_ne!(not_started, FAILED);
+    assert_eq!(
+        freehand.read(&not_started),
+        [Event::Refused {
+            marker: "p1".into(),
+            why: "Freehand could not complete the request.".into()
+        }]
+    );
+    // Once the turn has shown something it has started, whatever the error says.
+    written(&mut freehand, "p1");
+    assert_eq!(freehand.read(&chunk("Half")), [taken("p1")]);
+    assert_eq!(
+        freehand.read(&not_started),
+        [answered(
+            "Half",
+            Some("Freehand could not complete the request.")
+        )]
+    );
 }
 
 #[test]

@@ -49,7 +49,8 @@ impl Router {
             .map(|handle| handle.endpoint().clone())
     }
 
-    /// Look up and append an occurrence under the same routing gate as a worker's recovery cut.
+    /// Look up and append an occurrence under the same routing gate as a worker's recovery cut. A new
+    /// one is appended only if `admit` allows it under that gate; one already stored was admitted.
     pub(super) fn store_firing(
         &self,
         store: &Store,
@@ -57,7 +58,8 @@ impl Router {
         seat: Address,
         text: String,
         mark: atm_core::message::Firing,
-    ) -> io::Result<Message> {
+        admit: impl FnOnce() -> Result<(), WireError>,
+    ) -> io::Result<Result<Message, WireError>> {
         let _route = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found = None;
         store.each(&mut |m| {
@@ -68,9 +70,14 @@ impl Router {
                 found = Some(m.clone());
             }
         });
-        match found {
-            Some(message) => Ok(message),
-            None => store.append(Draft {
+        if let Some(message) = found {
+            return Ok(Ok(message));
+        }
+        if let Err(error) = admit() {
+            return Ok(Err(error));
+        }
+        store
+            .append(Draft {
                 from,
                 to: seat,
                 body: text,
@@ -81,8 +88,8 @@ impl Router {
                 final_text: false,
                 firing: Some(mark),
                 sent_at: None,
-            }),
-        }
+            })
+            .map(Ok)
     }
 }
 

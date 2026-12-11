@@ -71,16 +71,25 @@ while True:
 "#;
 
 /// A bridge that tries `atm` commands and logs how each one ended, as `<mode> <label> -> <exit>: <last line>`.
-/// The mode is in the line because a channel's log is kept across its starts.
+/// The mode is in the line because a channel's log is kept across its starts. A label starting with `read`
+/// logs the history lines it printed instead, each as `from>to:body`. `follow` keeps its one command running
+/// and logs each history line as it comes.
 /// `orphan` runs its commands from a grandchild that has left the bridge's session and lost its parent.
 const TRY_SCRIPT: &str = r#"
 import json, os, signal, subprocess, sys
 atm, mode, commands = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 
+def shown(line):
+    message = json.loads(line)
+    return f"{message['from']}>{message['to']}:{message['body']}"
+
 def attempt(label, args):
     done = subprocess.run([atm, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     said = (done.stderr or done.stdout).strip().splitlines()
-    print(f'{mode} {label} -> {done.returncode}: {said[-1] if said else ""}', flush=True)
+    said = said[-1] if said else ""
+    if label.startswith('read') and done.returncode == 0:
+        said = json.dumps([shown(line) for line in done.stdout.splitlines()])
+    print(f'{mode} {label} -> {done.returncode}: {said}', flush=True)
 
 if mode == 'orphan':
     gone, hold = os.pipe()
@@ -95,6 +104,10 @@ if mode == 'orphan':
         os._exit(0)
     os.close(hold)
     os.wait()
+elif mode == 'follow':
+    following = subprocess.Popen([atm, *commands[0][1]], stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+    for line in following.stdout:
+        print('follow line -> ' + shown(line), flush=True)
 else:
     for label, args in commands:
         attempt(label, args)
@@ -159,12 +172,12 @@ impl Desk {
     }
 
     /// A channel running [`TRY_SCRIPT`] on `commands`, with a `people` line unless `people` is `None`.
-    fn trying(
+    fn trying<A: serde::Serialize>(
         &self,
         name: &str,
         people: Option<&[&str]>,
         mode: &str,
-        commands: &[(&str, &[&str])],
+        commands: &[(&str, A)],
     ) {
         let args = [
             "-c".to_owned(),
@@ -438,13 +451,10 @@ fn channel_sends_as_person_and_start_reloads_config() {
     assert!(!d.record("relay").exists());
 }
 
-/// Every kind of request the command line can make, one of each: what a scoped channel must not reach.
-const EVERYTHING: &[(&str, &[&str])] = &[
-    ("me", &["me"]),
+/// Every kind of request the command line can make but the three a scoped channel has, one of each.
+const NOT_ITS_OWN: &[(&str, &[&str])] = &[
     ("send", &["send", "reader", "as the owner"]),
-    ("send as", &["send", "--as", "@ada", "reader", "as ada"]),
     ("send fyi", &["send", "--fyi", "reader", "an fyi"]),
-    ("history", &["history", "--json"]),
     ("list", &["list"]),
     ("status", &["status"]),
     ("usage", &["usage"]),
@@ -470,10 +480,10 @@ fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
     d.atm(&["person", "add", "ada", "--reach", "reader"]);
     let stored = fs::read_to_string(d.0.paths.log()).unwrap_or_default();
 
-    d.trying("scoped", Some(&["ada"]), "bridge", EVERYTHING);
+    d.trying("scoped", Some(&["ada"]), "bridge", NOT_ITS_OWN);
     d.atm(&["channel", "start", "scoped"]);
     d.ready("scoped", "bridge");
-    for (label, _) in EVERYTHING {
+    for (label, _) in NOT_ITS_OWN {
         let ended = d.tried("scoped", "bridge", label);
         assert!(
             ended.starts_with("1: atm: channel 'scoped' may not use '"),
@@ -485,10 +495,10 @@ fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
         .contains("\nacts as: @ada\n"));
 
     // A process that left the bridge's session and lost its parent is still the channel: the keeper adopts it.
-    d.trying("scoped", Some(&[]), "orphan", EVERYTHING);
+    d.trying("scoped", Some(&[]), "orphan", NOT_ITS_OWN);
     d.atm(&["channel", "start", "scoped"]);
     d.ready("scoped", "orphan");
-    for (label, _) in EVERYTHING {
+    for (label, _) in NOT_ITS_OWN {
         let ended = d.tried("scoped", "orphan", label);
         assert!(
             ended.starts_with("1: atm: channel 'scoped' may not use '"),
@@ -513,7 +523,7 @@ fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
         "scoped",
         None,
         "owner",
-        &[("me", &["me"]), ("list", &["list"])],
+        &[("me", ["me"]), ("list", ["list"])],
     );
     d.atm(&["channel", "start", "scoped"]);
     d.ready("scoped", "owner");
@@ -522,6 +532,224 @@ fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
     assert!(d
         .atm(&["channel", "show", "scoped"])
         .contains("\nacts as: the owner (no people line: it can do all the owner can)\n"));
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+/// The first word `atm send` printed: the new message's id.
+fn sent(output: &str) -> String {
+    output.split_whitespace().next().unwrap().to_owned()
+}
+
+/// The stored messages, each as `from>to:body`.
+fn stored(d: &Desk) -> Vec<String> {
+    fs::read_to_string(d.0.paths.log())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Message>(line).unwrap())
+        .map(|m| format!("{}>{}:{}", m.from, m.to, m.body))
+        .collect()
+}
+
+#[test]
+fn a_scoped_channel_sends_as_its_people_and_reads_only_their_conversations() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    for agent in ["reader", "other"] {
+        d.0.call("start", json!({"id": agent, "dir": d.0.dir.path()}))
+            .unwrap();
+    }
+    for person in ["ada", "bob"] {
+        d.atm(&["person", "add", person, "--reach", "reader"]);
+    }
+    // One finished conversation each for the owner, for a person of another channel, and for the channel's own.
+    let of_owner = sent(&d.atm(&["send", "--wait", "reader", "say to-owner"]));
+    let of_bob = sent(&d.atm(&["send", "--as", "@bob", "--wait", "reader", "say to-bob"]));
+    let of_ada = sent(&d.atm(&["send", "--as", "@ada", "--wait", "reader", "say to-ada"]));
+    let before = stored(&d);
+
+    let as_ada = |rest: &[&'static str]| [&["send", "--as", "@ada"], rest].concat();
+    fn reply(id: &str) -> Vec<&str> {
+        vec!["send", "--as", "@ada", "--reply-to", id, "no"]
+    }
+    let commands: Vec<(&str, Vec<&str>)> = vec![
+        ("me", vec!["me"]),
+        ("read all", vec!["history", "--json"]),
+        (
+            "read after",
+            vec!["history", "--json", "--after", &of_owner],
+        ),
+        ("read reader", vec!["history", "--json", "--", "reader"]),
+        (
+            "read ada",
+            vec!["history", "--json", "--", "@ada", "reader"],
+        ),
+        (
+            "read bob",
+            vec!["history", "--json", "--", "@bob", "reader"],
+        ),
+        ("read bob alone", vec!["history", "--json", "--", "@bob"]),
+        (
+            "read owner",
+            vec!["history", "--json", "--", &owner, "reader"],
+        ),
+        ("read other", vec!["history", "--json", "--", "other"]),
+        // Refused sends first, so that nothing below changes what was stored before the good ones.
+        ("send none", vec!["send", "reader", "no"]),
+        ("send bob", vec!["send", "--as", "@bob", "reader", "no"]),
+        ("send owner", vec!["send", "--as", &owner, "reader", "no"]),
+        ("send carol", vec!["send", "--as", "@carol", "reader", "no"]),
+        ("send eve", vec!["send", "--as", "@eve", "reader", "no"]),
+        ("send agent", vec!["send", "--as", "other", "reader", "no"]),
+        ("send reach", as_ada(&["other", "no"])),
+        (
+            "send blocker",
+            as_ada(&["--blocker", "--no-wait", "reader", "no"]),
+        ),
+        ("send wait", as_ada(&["--wait", "reader", "no"])),
+        ("reply bob", reply(&of_bob)),
+        ("reply owner", reply(&of_owner)),
+        ("reply missing", reply("m999")),
+        (
+            "send ada",
+            as_ada(&["--sent-at", "5", "reader", "say from-bridge"]),
+        ),
+        (
+            "reply ada",
+            vec![
+                "send",
+                "--as",
+                "@ada",
+                "--reply-to",
+                &of_ada,
+                "say follow-up",
+            ],
+        ),
+    ];
+    // carol is on the line but the owner never listed her; eve is neither.
+    d.trying("scoped", Some(&["ada", "carol"]), "bridge", &commands);
+    d.atm(&["channel", "start", "scoped"]);
+    d.ready("scoped", "bridge");
+    let ended = |label: &str| d.tried("scoped", "bridge", label);
+
+    assert_eq!(ended("me"), "0: channel scoped, speaking as @ada, @carol");
+    let hers = r#"0: ["@ada>reader:say to-ada", "reader>@ada:to-ada"]"#;
+    for label in ["read all", "read after", "read reader", "read ada"] {
+        assert_eq!(ended(label), hers, "{label}");
+    }
+    for label in ["read bob", "read bob alone", "read owner", "read other"] {
+        assert_eq!(ended(label), "0: []", "{label}");
+    }
+
+    assert!(ended("send none").contains("may not use 'send': it sends only with --as"));
+    for label in [
+        "send bob",
+        "send owner",
+        "send carol",
+        "send eve",
+        "send agent",
+    ] {
+        let ended = ended(label);
+        assert!(
+            ended.starts_with("1: atm: channel 'scoped' may not speak as "),
+            "{label}: {ended}"
+        );
+    }
+    assert_eq!(ended("send reach"), "1: atm: @ada may not reach other");
+    for label in ["send blocker", "send wait"] {
+        let ended = ended(label);
+        assert!(
+            ended.contains("sends plain messages only"),
+            "{label}: {ended}"
+        );
+    }
+    for (label, id) in [
+        ("reply bob", of_bob.as_str()),
+        ("reply owner", of_owner.as_str()),
+        ("reply missing", "m999"),
+    ] {
+        assert_eq!(
+            ended(label),
+            format!("1: atm: {id} is not a message to or from @ada")
+        );
+    }
+    assert!(ended("send ada").ends_with(" sent to reader"));
+    assert!(ended("reply ada").ends_with(" sent to reader"));
+
+    // Only the two good sends were stored, both from her. The agent's answers may still be on their way.
+    let added: Vec<String> = stored(&d)
+        .into_iter()
+        .skip(before.len())
+        .filter(|line| !line.starts_with("reader>"))
+        .collect();
+    assert_eq!(
+        added,
+        ["@ada>reader:say from-bridge", "@ada>reader:say follow-up"]
+    );
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn a_scoped_channel_follows_only_its_people_and_only_while_they_are_listed() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    d.0.call("start", json!({"id": "reader", "dir": d.0.dir.path()}))
+        .unwrap();
+    for person in ["ada", "bob", "dora"] {
+        d.atm(&["person", "add", person, "--reach", "reader"]);
+    }
+    let start = sent(&d.atm(&["send", "--wait", "reader", "say start"]));
+    let follow = ["history", "--follow", "--json", "--after", &start];
+    d.trying(
+        "scoped",
+        Some(&["ada", "dora"]),
+        "follow",
+        &[("follow", follow)],
+    );
+    d.atm(&["channel", "start", "scoped"]);
+    let followed = || -> Vec<String> {
+        d.log("scoped")
+            .lines()
+            .filter_map(|line| line.strip_prefix("follow line -> "))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    d.atm(&["send", "--wait", "reader", "say to-owner"]);
+    d.atm(&["send", "--as", "@bob", "--wait", "reader", "say to-bob"]);
+    d.atm(&["send", "--as", "@ada", "--wait", "reader", "say to-ada"]);
+    until("ada's lines", Duration::from_secs(30), || {
+        followed().len() >= 2
+    });
+    assert_eq!(followed(), ["@ada>reader:say to-ada", "reader>@ada:to-ada"]);
+
+    // Her message is taken while she is listed and answered after the owner removed her. The answer is stored,
+    // but the channel is no longer shown it: the list is asked for every message, not once at the start.
+    let gate = d.0.dir.path().join("held");
+    d.atm(&["send", "--as", "@ada", "reader", "gate held ; say late"]);
+    until("the agent's turn", Duration::from_secs(30), || {
+        gate.with_extension("entered").exists()
+    });
+    until("the held message", Duration::from_secs(30), || {
+        followed().len() >= 3
+    });
+    d.atm(&["person", "remove", "ada"]);
+    fs::write(gate.with_extension("release"), "").unwrap();
+    d.atm(&["send", "--as", "@dora", "--wait", "reader", "say to-dora"]);
+    until("dora's lines", Duration::from_secs(30), || {
+        followed().iter().any(|line| line == "reader>@dora:to-dora")
+    });
+    assert!(stored(&d).iter().any(|line| line == "reader>@ada:late"));
+    assert_eq!(
+        followed(),
+        [
+            "@ada>reader:say to-ada",
+            "reader>@ada:to-ada",
+            "@ada>reader:gate held ; say late",
+            "@dora>reader:say to-dora",
+            "reader>@dora:to-dora"
+        ]
+    );
     shutdown(&mut daemon, Duration::from_secs(30));
 }
 

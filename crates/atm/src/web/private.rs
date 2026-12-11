@@ -22,6 +22,9 @@ fn require_person(paths: &Paths) -> io::Result<()> {
         MeResult::Agent { .. } | MeResult::Seat { .. } => {
             Err(io::Error::other("atm web must run outside an agent"))
         }
+        MeResult::Channel { .. } => Err(io::Error::other(
+            "atm web must run as the owner: as a channel, leave out its people line",
+        )),
     }
 }
 

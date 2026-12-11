@@ -13,6 +13,52 @@ The old `~/.local/state/atm-core/config.toml` still works for now if the new fil
 
 `command` must be an absolute executable path; `args` is optional. Run `atm channel start relay` to start it. The program runs outside any agent, as the user who runs `atmd`, with that user's home directory as its working directory.
 
+## Who a channel is
+
+Add a `people` line and the channel is *scoped*: ATM holds it to the listed people it names.
+
+```toml
+[[channel]]
+name = "relay"
+command = "/absolute/path/to/relay"
+people = ["ada", "grace"]
+```
+
+ATM knows a scoped channel by the process that calls, not by anything the call says: `atmd` starts each
+channel below a keeper process of its own, and whatever runs below that keeper is that channel. A scoped
+channel can do three things, and `atmd` itself enforces each of them:
+
+- **Send as one of its people**: `atm send --as @ada ...`. The name must be on its `people` line and be a
+  person the owner has listed (`atm person add`). Where she can send is her own reach. A plain send without
+  `--as`, another name, the owner's name, `--blocker`, `--wait`, `--fyi`, `--edits` and pictures are refused.
+  With `--reply-to`, she must be the sender or the recipient of that message.
+- **Read its people's conversations**: `atm history` shows a scoped channel only messages that one of its
+  people sent or received, whatever addresses it asks for, also while following. A person the owner removes
+  from the list is no longer shown from that moment.
+- **Ask who it is**: `atm me` prints `channel relay, speaking as @ada, @grace`.
+
+Everything else is refused, including `atm list`, `atm person`, `atm start` and `atm stop`. A new command is
+closed to scoped channels until it is opened to them on purpose. The owner's own name can never be on a
+`people` line. The line is read when the channel starts: after editing it, run `atm channel start relay`.
+`atm channel show relay` prints whom a channel acts as.
+
+Without a `people` line a channel **acts as the owner** and can do all the owner can: start and stop agents,
+read every conversation, add people. Use that only for a connector you trust as you trust yourself.
+
+### What the scope does and does not protect against
+
+The scope stops mistakes and steered text, not hostile code.
+
+- It does stop a connector with a bug, or one that a remote person's text has talked into something, from
+  speaking as anyone else, reading other conversations or managing agents, as long as it does so through `atm`.
+- It does not stop what its people may do anyway: a scoped connector can send any text, and a lot of it, as
+  its people to the agents they reach, read those conversations and pass them on to anywhere. An agent may act
+  on what such a message says. The reach of the people you put on the line is the real limit.
+- It is not a sandbox. The connector runs as your login, outside any box. Code that sets out to get around
+  ATM can read ATM's files directly, change `config.toml`, or have another service start a process that ATM
+  takes for you. Run only connector code you have read or trust. Running a connector inside a box is planned
+  separately.
+
 Use the `atm` command line to exchange messages, as described in the contract below.
 
 ## Connector contract 1
@@ -91,8 +137,9 @@ A connector that keeps a list of messages waiting for an answer must clear `repl
 `also_answers`; reading `reply_to` alone leaves the others waiting for ever.
 
 Edits concern messages to an agent only. A sender may replace a message that has not reached its agent yet: the
-replacement is a new line with `edits` naming the old id, and the old message reads `withdrawn: true` when it is
-printed again later.
+replacement is a new line with `edits` naming the old id. The old message is not printed again: `withdrawn` is
+set on it where it is stored, so it reads `withdrawn: true` only in a later reading of the same range. A reader
+that follows, or resumes with `--after`, has already passed it and must act on the `edits` line itself.
 
 ### Into ATM: `atm send`
 
@@ -101,13 +148,16 @@ printf '%s' "$TEXT" | atm send --as @ada --sent-at 1765480000000 -- helper
 printf '%s' "$TEXT" | atm send --as @ada --reply-to m17
 ```
 
-- `--as @ada` sends as that listed person. Without it the message is from the caller itself.
+- `--as @ada` sends as that listed person. Without it the message is from the caller itself, which a scoped
+  channel may not do.
 - The recipient is one agent id, or `--reply-to ID` and no name: the message then goes to the other side of that
   message and is stored as its follow-up.
 - The text is read from standard input when no text argument is given. Use that for anything a remote person
   typed, so that no shell reads it. Line ends at the very end are dropped. An empty text and a text over
   262144 bytes are refused.
-- `--sent-at EPOCH_MS` is optional: the time the person sent it, if the other service knows.
+- `--sent-at EPOCH_MS` is optional: the time the person sent it, if the other service knows. ATM does not
+  check it beyond never letting it be later than the time of storing, so a sender can make a message look older
+  than it is. The order of messages and `at` are not affected.
 - On success it exits 0 and the first word on standard output is the new message's id (`m18 sent to helper`).
   Any other exit status means nothing was stored; the reason is on standard error, and its wording is not part
   of the contract.
@@ -119,7 +169,7 @@ they do; they are outside this contract.
 
 ### People and reach
 
-A person a connector speaks for must be listed first, by the owner:
+A person a connector speaks for must be listed first, by the owner (a scoped channel cannot do this):
 
 ```sh
 atm person add ada --reach helper     # repeat --reach for more agents; this replaces her reach

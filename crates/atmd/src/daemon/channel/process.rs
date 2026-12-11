@@ -55,6 +55,8 @@ struct Record {
 pub(super) struct Files {
     pub(super) paths: Paths,
     home: PathBuf,
+    /// The owner's login, which no `people` line may name.
+    owner: Option<String>,
 }
 
 /// A session keeper, not the bridge executable itself. The keeper does not exit until its tree is gone.
@@ -93,7 +95,11 @@ impl Process {
 
 impl Files {
     pub(super) fn new(paths: Paths, home: PathBuf) -> Self {
-        Self { paths, home }
+        Self {
+            paths,
+            home,
+            owner: crate::procid::own_login(),
+        }
     }
 
     pub(super) fn legacy_config_path(&self) -> PathBuf {
@@ -102,8 +108,9 @@ impl Files {
 
     pub(super) fn read_config(&self, config: &Path) -> io::Result<Specs> {
         let legacy = self.legacy_config_path();
-        let mut specs = read_specs(config, false)?;
-        for (name, spec) in read_specs(&legacy, true)? {
+        let owner = self.owner.as_deref();
+        let mut specs = read_specs(config, false, owner)?;
+        for (name, spec) in read_specs(&legacy, true, owner)? {
             if specs.insert(name.clone(), spec).is_some() {
                 return Err(io::Error::other(format!(
                     "duplicate channel '{name}' in {} and {}",
@@ -344,7 +351,7 @@ impl Files {
     }
 }
 
-fn read_specs(path: &Path, strict_top_level: bool) -> io::Result<Specs> {
+fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::Result<Specs> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Specs::new()),
@@ -372,6 +379,19 @@ fn read_specs(path: &Path, strict_top_level: bool) -> io::Result<Specs> {
             return Err(at(
                 path,
                 format!("{name}: command and args cannot contain NUL"),
+            ));
+        }
+        // A scoped channel is never the owner. One that should be leaves the line out.
+        if let Some(owner) = owner.filter(|owner| {
+            let named = |person: &ValidId| person.as_str() == *owner;
+            spec.people.iter().flatten().any(named)
+        }) {
+            return Err(at(
+                path,
+                format!(
+                    "{name}: people cannot name the owner ({owner}); only a channel with no people line \
+                     acts as the owner"
+                ),
             ));
         }
         if specs.insert(name.clone(), spec).is_some() {
@@ -445,6 +465,24 @@ mod tests {
             "people = true\n",
         ] {
             assert!(people(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_people_line_cannot_name_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, format!("{RELAY}people = ['grace', 'ada']\n")).unwrap();
+        for strict in [false, true] {
+            let error = read_specs(&path, strict, Some("ada"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with("relay: people cannot name the owner (ada); only a channel with no people line acts as the owner"),
+                "{error}"
+            );
+            assert!(read_specs(&path, strict, Some("someone-else")).is_ok());
+            assert!(read_specs(&path, strict, None).is_ok());
         }
     }
 

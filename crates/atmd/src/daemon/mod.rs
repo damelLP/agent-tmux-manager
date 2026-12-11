@@ -295,10 +295,7 @@ fn dispatch(
         Ok(who::Who::Local(caller)) => caller,
         // A scoped channel never reaches the table below: it has its own.
         Ok(who::Who::Channel(channel)) => {
-            return match channel::dispatch(&channel, &method) {
-                Ok(value) => out.write(Body::Result(value)),
-                Err(error) => out.error(error),
-            }
+            return channel::dispatch(daemon, &channel, &method, params, &mut out);
         }
         Err(error) => return out.error(error),
     };

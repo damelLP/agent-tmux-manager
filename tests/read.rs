@@ -449,6 +449,19 @@ fn after_an_id_the_store_does_not_hold_is_refused() {
     }
 }
 
+#[test]
+fn after_and_last_together_are_refused_by_the_daemon_too() {
+    let sb = Sandbox::new();
+    seed(&sb, &[("a", "b", "only")]);
+    let _daemon = sb.atmd(&[]);
+    let mut lines = history(&sb, json!({"after": "m1", "last": 5}));
+    assert!(matches!(
+        lines.next(Some(SECOND)),
+        Err(CallError::Daemon(error))
+            if error.code == code::INVALID_PARAMS && error.message == "give --after or --last, not both"
+    ));
+}
+
 fn wait_for_threads(pid: u32, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

@@ -485,7 +485,7 @@ struct SendArgs {
     /// Replace one of your messages that has not reached its agent yet
     #[arg(long, value_name = "ID", conflicts_with_all = ["reply_to", "as_", "blocker", "wait"])]
     edits: Option<String>,
-    /// Relay a listed person's message (owner only)
+    /// Relay a listed person's message (the owner, or a channel for the people on its people line)
     #[arg(long = "as", value_name = "@NAME")]
     as_: Option<String>,
     /// Original send time in milliseconds since the Unix epoch (person callers only)
@@ -1534,6 +1534,17 @@ fn push_context(text: &mut String, context: Option<ContextUsage>) {
 /// own folders. An agent also gets its own context usage when known.
 fn me_lines(me: &MeResult, tty: bool) -> String {
     match me {
+        MeResult::Channel { name, people } => {
+            let people = people
+                .iter()
+                .map(|name| format!("@{name}"))
+                .collect::<Vec<_>>();
+            if people.is_empty() {
+                format!("channel {name}, speaking as nobody (an empty people line)")
+            } else {
+                format!("channel {name}, speaking as {}", people.join(", "))
+            }
+        }
         MeResult::Person { address, unboxed } => {
             let mut text = line_shown(address, tty).into_owned();
             if *unboxed {

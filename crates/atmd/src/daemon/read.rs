@@ -1,5 +1,6 @@
 //! Read the message store and the running-agent registry.
 
+use super::channel::Scoped;
 use super::{invalid_params, Daemon, Reply};
 use crate::{images, seats::SeatStore};
 use atm_core::address::Address;
@@ -51,7 +52,46 @@ pub fn history(
                 [a, b, ..] => m.between(a, b),
             }
     };
+    stream(d, params, keep, out)
+}
 
+/// A scoped channel's history: only messages that one of its people is a side of, whatever it asks for. The
+/// addresses it gives can only narrow that. The check is made on every message as it is read, also while
+/// following, so a person the owner removes from the list stops being read from that moment.
+pub(super) fn channel_history(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    params: HistoryParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if params.with.len() > 2 {
+        return out.error(invalid_params("history takes at most two addresses"));
+    }
+    let with: Vec<Address> = match params.with.iter().map(|s| s.parse()).collect() {
+        Ok(with) => with,
+        Err(error) => return out.error(invalid_params(error)),
+    };
+    let keep = |m: &Message| {
+        channel.can_read(d, m)
+            && match with.as_slice() {
+                [] => true,
+                [one] => m.answer_to() == one || &m.to == one,
+                [a, b, ..] => m.between(a, b),
+            }
+    };
+    stream(d, params, keep, out)
+}
+
+/// Sends the messages `keep` picks: the latest ones or those after an id, then new ones if asked to follow.
+fn stream(
+    d: &Arc<Daemon>,
+    params: HistoryParams,
+    keep: impl Fn(&Message) -> bool,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if params.after.is_some() && params.last.is_some() {
+        return out.error(invalid_params("give --after or --last, not both"));
+    }
     if params.follow {
         // Bounded like every follower: one that stops reading is dropped, and nothing waits on it.
         out.follow(d.config().limits.follow_write)?;

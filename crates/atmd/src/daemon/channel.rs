@@ -9,9 +9,11 @@ mod process;
 pub use keeper::child as channel_child;
 pub use process::CHILD_ARG;
 
-use super::{internal, not_found, refused, Caller, Daemon};
-use atm_core::{id::ValidId, paths::Paths};
-use atm_protocol::{code, ChannelEntry, ChannelParams, ChannelState, ChannelView, WireError};
+use super::{internal, not_found, read, refused, route, with_params, Caller, Daemon, Reply};
+use atm_core::{address::Address, id::ValidId, message::Message, paths::Paths};
+use atm_protocol::{
+    code, ChannelEntry, ChannelParams, ChannelState, ChannelView, MeResult, WireError,
+};
 use process::{Files, Process, Spec};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -65,6 +67,27 @@ pub struct Scoped {
     pub name: ValidId,
     /// The listed people it may speak as.
     pub people: Vec<ValidId>,
+}
+
+impl Scoped {
+    /// Whether `address` is one of its people and is, at this moment, a listed person. The owner is never one,
+    /// whatever the line says, and neither is a name the owner has not listed or has removed.
+    pub(super) fn speaks_for(&self, d: &Daemon, address: &Address) -> bool {
+        let Address::Person(name) = address else {
+            return false;
+        };
+        self.people.iter().any(|person| person.as_str() == name)
+            && !d.people().is_owner(name)
+            && d.people().is_listed(name)
+    }
+
+    /// Whether it may read `message`: one of its people is a side of the conversation. Being the one who set a
+    /// schedule is not being a side of what the schedule fires.
+    pub(super) fn can_read(&self, d: &Daemon, message: &Message) -> bool {
+        [message.answer_to(), &message.to]
+            .into_iter()
+            .any(|side| self.speaks_for(d, side))
+    }
 }
 
 impl Channels {
@@ -435,11 +458,31 @@ pub(super) fn stop(
 /// The requests of a scoped channel: a table of its own, apart from the owner's and the agents' in
 /// `daemon/mod.rs`. A request that is not named here is refused, so one added there later stays closed to
 /// channels until it is added here on purpose.
-pub(super) fn dispatch(channel: &Scoped, method: &str) -> Result<serde_json::Value, WireError> {
-    Err(refused(format!(
-        "channel '{}' may not use '{method}'",
-        channel.name
-    )))
+pub(super) fn dispatch(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    method: &str,
+    params: serde_json::Value,
+    out: &mut Reply<'_>,
+) -> io::Result<()> {
+    match method {
+        "me" => out.result(&MeResult::Channel {
+            name: channel.name.clone(),
+            people: channel.people.clone(),
+        }),
+        "send.as" => with_params(params, out, |p, out| route::send_as(d, channel, p, out)),
+        "history" => with_params(params, out, |p, out| {
+            read::channel_history(d, channel, p, out)
+        }),
+        "send" | "send.fyi" => out.error(refused(format!(
+            "channel '{}' may not use '{method}': it sends only with --as one of its people",
+            channel.name
+        ))),
+        _ => out.error(refused(format!(
+            "channel '{}' may not use '{method}'",
+            channel.name
+        ))),
+    }
 }
 
 fn claim<'a>(d: &'a Daemon, name: &ValidId) -> Result<super::Claim<'a>, WireError> {

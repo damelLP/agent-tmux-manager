@@ -4,6 +4,7 @@
 //! `skip`) as one step, under the routing gate. Locks are taken in one order: the gate, then
 //! `waiters`, then `agents`. Nothing waits, joins a thread or writes to a client while it holds the gate.
 
+use super::channel::Scoped;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
 use crate::{harness, images, store::Store};
 use atm_core::address::Address;
@@ -281,6 +282,62 @@ pub fn send(
         Ok(from) => from,
         Err(error) => return out.error(error),
     };
+    deliver(d, from, params, out)
+}
+
+/// A scoped channel's send: as one of its people, and nothing but a plain message. Who it is from comes from the
+/// channel's own settings and the people list, never from the request alone: `--as` only picks among them.
+pub(super) fn send_as(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    params: SendParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    match channel_sender(d, channel, &params) {
+        Ok(from) => deliver(d, from, params, out),
+        Err(error) => out.error(error),
+    }
+}
+
+fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
+    if params.blocker
+        || params.wait
+        || params.fyi
+        || params.edits.is_some()
+        || !params.images.is_empty()
+    {
+        return Err(refused(format!(
+            "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or pictures",
+            channel.name
+        )));
+    }
+    // No fallback: a channel has no address of its own to send from.
+    let as_ = params.as_.as_deref().ok_or_else(|| {
+        refused(format!(
+            "channel '{}' sends only with --as one of its people",
+            channel.name
+        ))
+    })?;
+    let from = as_.parse::<Address>().map_err(invalid_params)?;
+    if !channel.speaks_for(d, &from) {
+        return Err(refused(format!(
+            "channel '{}' may not speak as {from}: not a listed person on its people line",
+            channel.name
+        )));
+    }
+    // A follow-up goes to the other side of the message it points at, so the person must be a side of it:
+    // otherwise naming someone else's message would pick the recipient.
+    if let Some(id) = &params.reply_to {
+        let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
+        if !earlier.is_some_and(|m| m.answer_to() == &from || m.to == from) {
+            return Err(refused(format!("{id} is not a message to or from {from}")));
+        }
+    }
+    Ok(from)
+}
+
+/// Stores and routes a message from `from`, already known to be who the caller may send as.
+fn deliver(d: &Arc<Daemon>, from: Address, params: SendParams, out: &mut Reply) -> io::Result<()> {
     let (to, earlier) = match recipient(d, &from, &params) {
         Ok(found) => found,
         Err(error) => return out.error(error),

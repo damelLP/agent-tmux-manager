@@ -778,6 +778,8 @@ pub enum MeResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         schedules: Vec<ScheduleView>,
     },
+    /// A channel with a `people` line: its name and the listed people it may speak as.
+    Channel { name: ValidId, people: Vec<ValidId> },
 }
 
 /// The latest context measurement reported by the harness.

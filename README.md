@@ -159,8 +159,23 @@ Use an absolute executable path and list arguments separately. The bridge runs i
 owner, from the owner's home directory. `atmd` removes inherited `ATM_*` variables, then sets `ATM_CORE_HOME`
 only if the daemon itself uses an override. The bridge's `atm` commands go to that daemon and act as the owner.
 
+To hold a bridge to certain people instead, add a `people` line with listed people (`atm person add`):
+
+```toml
+[[channel]]
+name = "relay"
+command = "/absolute/path/to/bridge"
+people = ["ada"]
+```
+
+Such a bridge can only send as those people (`atm send --as @ada`), read their conversations and run
+`atm me`; `atmd` refuses it everything else. The owner's own name cannot be on the line. This stops a bridge's
+mistakes and text that steers it, not hostile code: the bridge still runs as your login, outside any box.
+[How to write a channel](crates/channels/README.md) has the details.
+
 - `atm channel list` shows the channels and their state. `atm list` still shows agents only.
-- `atm channel show relay` shows the command, log path, and recent output.
+- `atm channel show relay` shows the command, whom it acts as (`acts as: the owner` or its people), the log
+  path, and recent output.
 - `atm channel stop relay` stops it until a manual start or the next daemon restart. Stop it before pairing
   it by hand.
 - `atm channel start relay` reads that channel's settings again and starts it. A running channel with changed

@@ -303,9 +303,10 @@ fn boxed_agent_checks_all_known_login_sources_before_mounting_a_package() {
             json!([d.home.join("other-account"), package]).to_string(),
         ),
     ] {
+        // Unrelated schema and seat-policy errors do not make these login paths unreadable.
         fs::write(
             &config,
-            format!("dir = {dir}\n[sandbox]\n{field} = {value}\n"),
+            format!("dir = {dir}\nlead = 'reader'\nfuture_field = true\n[sandbox]\nro = false\n{field} = {value}\n"),
         )
         .unwrap();
         refused_package(&d);
@@ -326,11 +327,11 @@ fn boxed_agent_refuses_an_incomplete_login_inventory() {
     for (fixture, diagnostic) in [
         (
             "auth_dir = [\"malformed-login-fixture\"]",
-            "cannot read a seat's login configuration",
+            "cannot read seat 'reader' login configuration",
         ),
         (
             "auth_dir = \"relative-login-fixture\"",
-            "a known login root must be absolute",
+            "seat 'reader': a known login root must be absolute",
         ),
     ] {
         fs::write(&config, format!("dir = {dir}\n[sandbox]\n{fixture}\n")).unwrap();

@@ -192,6 +192,32 @@ impl SeatStore {
         doc.get("lead")?.as_str()?.parse().ok()
     }
 
+    /// Read both login fields for inventory checks, even if this seat cannot be started.
+    pub(crate) fn load_login_paths(&self, name: &SeatName) -> Result<Vec<PathBuf>, SeatError> {
+        #[derive(serde::Deserialize)]
+        struct Config {
+            #[serde(default)]
+            sandbox: LoginPaths,
+        }
+        #[derive(Default, serde::Deserialize)]
+        struct LoginPaths {
+            auth_dir: Option<PathBuf>,
+            #[serde(default)]
+            logins: Vec<PathBuf>,
+        }
+        let raw = self.read_config(name)?;
+        let cfg: Config = toml::from_str(&raw).map_err(|error| SeatError::ConfigToml {
+            path: self.paths.seat_config(name),
+            error,
+        })?;
+        Ok(cfg
+            .sandbox
+            .auth_dir
+            .into_iter()
+            .chain(cfg.sandbox.logins)
+            .collect())
+    }
+
     fn read_config(&self, name: &SeatName) -> Result<String, SeatError> {
         let missing = || SeatError::NotFound(name.to_string());
         if !check_strict(&self.paths.seats(), EntryKind::Dir)?

@@ -215,7 +215,7 @@ fn direct_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErr
 }
 
 /// Shared inventory for check masks and the agent package policy, besides each harness's defaults.
-pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, &'static str> {
+pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, String> {
     let mut paths: BTreeSet<_> = d.logins.known_paths().into_iter().collect();
     for var in [
         "CLAUDE_CONFIG_DIR",
@@ -227,16 +227,6 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
             paths.insert(PathBuf::from(value));
         }
     }
-    for seat in seats
-        .list_names()
-        .map_err(|_| "cannot list seat login configurations")?
-    {
-        let cfg = seats
-            .load_config(&seat)
-            .map_err(|_| "cannot read a seat's login configuration")?;
-        paths.extend(cfg.sandbox.logins.into_iter().flatten());
-        paths.extend(cfg.sandbox.auth_dir);
-    }
     for record in d.registry().all().into_iter().flatten() {
         paths.extend(record.grants.active_login);
         paths.extend(record.grants.custom_auth_dir);
@@ -245,15 +235,28 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
         paths.extend(record.sandbox.auth_dir);
         paths.extend(record.sandbox.logins.into_iter().flatten());
     }
-    let mut absolute = BTreeSet::new();
-    for path in paths {
+    let absolute = |path: PathBuf| {
         let path = expand_tilde(&path, &d.config().host_home);
-        if !path.is_absolute() {
-            return Err("a known login root must be absolute or start with ~/");
+        path.is_absolute()
+            .then_some(path)
+            .ok_or("a known login root must be absolute or start with ~/")
+    };
+    let mut known = paths
+        .into_iter()
+        .map(absolute)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for seat in seats
+        .list_names()
+        .map_err(|_| "cannot list seat login configurations")?
+    {
+        let logins = seats
+            .load_login_paths(&seat)
+            .map_err(|_| format!("cannot read seat '{seat}' login configuration"))?;
+        for path in logins {
+            known.insert(absolute(path).map_err(|why| format!("seat '{seat}': {why}"))?);
         }
-        absolute.insert(path);
     }
-    Ok(absolute.into_iter().collect())
+    Ok(known.into_iter().collect())
 }
 
 fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireError> {

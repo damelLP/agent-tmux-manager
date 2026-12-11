@@ -5,7 +5,7 @@ use std::path::Path;
 
 use atm_core::harness::{
     command_label, label, snapshot, AckMode, Commands, Dialect, Event, QueueTrack, Steps,
-    WritePolicy,
+    ToolBodyDialect, WritePolicy,
 };
 use atm_core::step::StepKind;
 use serde_json::{json, Map, Value};
@@ -176,6 +176,10 @@ impl Dialect for Agy {
         Commands::Only(&["/compact"])
     }
 
+    fn tool_bodies(&self) -> Option<&dyn ToolBodyDialect> {
+        Some(self)
+    }
+
     fn read(&mut self, line: &str) -> Vec<Event> {
         let Ok(value) = serde_json::from_str(line) else {
             return Vec::new();
@@ -211,6 +215,15 @@ impl Dialect for Agy {
     }
 }
 
+impl ToolBodyDialect for Agy {
+    fn body(&self, line: &str, nth: usize) -> Option<String> {
+        let value = &serde_json::from_str::<Value>(line).ok()?;
+        let step = &value["step_update"];
+        let (_, body) = tool_end(step).filter(|_| step["step_type"] == "tool" && nth == 0)?;
+        Some(body.to_owned())
+    }
+}
+
 impl Agy {
     // Captured: agy 1.5.22, 2026-12-02. One user_input step starts a turn. The
     // result joins all its responses; only the last agent_response step is the verdict.
@@ -243,34 +256,24 @@ impl Agy {
                         Some(self.steps.step(StepKind::Text { text: whole }))
                     }
                     // Captured: agy 1.5.28, 2026-12-10. A tool step is ACTIVE once, with `tool_info.parameters`,
-                    // also when it runs for 20 s, then ends once: DONE with `tool_info.output`, or ERROR with
-                    // `tool_info.error.message` when the tool itself failed (a file that does not exist). Tools of
-                    // one response run one after another.
+                    // also when it runs for 20 s, then ends once. Tools of one response run one after another.
                     "tool" => {
-                        let info = &step["tool_info"];
                         let id = index.to_string();
-                        let (ok, body) = match step["state"].as_str()? {
-                            "ACTIVE" => {
+                        match tool_end(step) {
+                            Some((ok, body)) => Some(self.steps.result(&id, ok, body.len() as u64)),
+                            None if step["state"] == "ACTIVE" => {
                                 let tool = step["tool_name"].as_str()?.to_owned();
+                                let info = &step["tool_info"];
                                 let label = tool_label(&info["parameters"]);
                                 // An uncounted call is not kept, so its result names none.
-                                return Some(if self.uncounted {
+                                Some(if self.uncounted {
                                     self.steps.step(StepKind::ToolCall { tool, label })
                                 } else {
                                     self.steps.call(&id, tool, label)
-                                });
+                                })
                             }
-                            "DONE" => {
-                                let output = info["output"].as_str().unwrap_or_default();
-                                (command_succeeded(output), output)
-                            }
-                            "ERROR" => {
-                                let error = &info["error"];
-                                (false, error["message"].as_str().unwrap_or_default())
-                            }
-                            _ => return None,
-                        };
-                        Some(self.steps.result(&id, ok, body.len() as u64))
+                            None => None,
+                        }
                     }
                     _ => None,
                 }
@@ -309,6 +312,24 @@ fn tool_label(parameters: &Value) -> String {
     match parameters["CommandLine"].as_str() {
         Some(command) => command_label(command),
         None => parameters["Path"].as_str().map(label).unwrap_or_default(),
+    }
+}
+
+/// Whether a tool step that has ended succeeded, and the text it ended with; `None` while it runs.
+// Captured: agy 1.5.28, 2026-12-10. It ends DONE with `tool_info.output`, or ERROR with `tool_info.error.message`
+// when the tool itself failed (a file that does not exist).
+fn tool_end(step: &Value) -> Option<(bool, &str)> {
+    let info = &step["tool_info"];
+    match step["state"].as_str()? {
+        "DONE" => {
+            let output = info["output"].as_str().unwrap_or_default();
+            Some((command_succeeded(output), output))
+        }
+        "ERROR" => {
+            let error = &info["error"];
+            Some((false, error["message"].as_str().unwrap_or_default()))
+        }
+        _ => None,
     }
 }
 
@@ -486,6 +507,26 @@ mod tests {
                 text("The command finished with exit code `0` (in 20s) and produced the following output:\n\n```\ntick\ntick\ntick\ntick\n```\n"),
             ]
         );
+    }
+
+    #[test]
+    fn a_result_line_holds_its_body() {
+        let agy = Agy::default();
+        let bodies = |lines: &str| -> Vec<_> {
+            lines.lines().filter_map(|line| agy.body(line, 0)).collect()
+        };
+        assert_eq!(
+            bodies(TWO_TOOL_TURN),
+            [
+                "Command exited with code 0.\n\nCommand output:\nhello.txt\r\n",
+                "2 lines, 28 bytes"
+            ]
+        );
+        assert_eq!(bodies(MISSING_FILE_TURN), ["file does not exist"]);
+        // One result a line.
+        assert!(TWO_TOOL_TURN
+            .lines()
+            .all(|line| agy.body(line, 1).is_none()));
     }
 
     #[test]

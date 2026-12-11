@@ -12,10 +12,11 @@
 //! A keeper can be killed outright (out of memory, or a `kill -9` that matches its arguments). What it leaves
 //! then has no keeper above it. `atmd` kills those processes before it reaps the keeper, and until a pass over
 //! them finds nothing left, a caller in the session of a listed keeper that is not above it is refused. A pass
-//! that fails does not count as nothing left: the keeper stays listed. Three cases are not covered: a keeper
-//! killed while `atmd` itself is not running; a process that had both left the bridge's session and lost its
-//! parent before the keeper was killed; and a child that a process in a session of its own starts between a
-//! pass's scan and its own death. All three are taken for the owner.
+//! that fails does not count as nothing left: the keeper stays listed. Two cases are not covered: a keeper
+//! killed while `atmd` itself is not running, and a process in a session of its own whose parent was gone
+//! before a pass held that parent. The parent may be any process below the keeper, also an ordinary member of
+//! its session, and may have gone before the keeper was killed, while the next pass was awaited, or between
+//! a pass's scan and its hold. Both are taken for the owner.
 //!
 //! Whatever cannot be read is a refusal, never a person. So is a caller in a bwrap box with no launcher of the
 //! registry above it: another daemon's schedule check box has none, and may still reach this daemon's socket.

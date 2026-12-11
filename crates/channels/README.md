@@ -68,10 +68,10 @@ The scope stops mistakes and steered text, not hostile code.
   separately.
 - If the keeper above a connector is killed outright (the machine runs out of memory, or a `kill -9` hits
   it), `atmd` ends what the keeper left and starts the channel again, and refuses those processes meanwhile.
-  If it cannot tell whether they are gone, it goes on refusing them and says so in the channel's log. Three
+  If it cannot tell whether they are gone, it goes on refusing them and says so in the channel's log. Two
   cases are not covered and leave a process that ATM takes for you: the keeper is killed while `atmd` itself
-  is not running; the process had already left the connector's session and lost its parent; or a process in
-  a session of its own started it in the instant before `atmd` ended that process.
+  is not running, or a process has left the connector's session and its parent was gone before `atmd` got
+  hold of that parent (before the keeper was killed, or in the moments after).
 
 Use the `atm` command line to exchange messages, as described in the contract below.
 

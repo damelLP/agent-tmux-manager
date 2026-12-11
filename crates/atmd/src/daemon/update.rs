@@ -19,7 +19,9 @@
 //! died, and of one that ended while no daemon was there to ask.
 
 use super::{internal, invalid_params, refused, route, Caller, Daemon};
-use crate::update::{short, Commit, Job, Layout, Outcome, State, SERVICE, UNIT};
+use crate::update::{
+    ended_by, short, Commit, Job, Layout, Outcome, State, SERVICE, UNIT, UNIT_MAX_SECS,
+};
 use atm_core::address::Address;
 use atm_core::message::Draft;
 use atm_core::paths::Paths;
@@ -28,10 +30,13 @@ use serde::Deserialize;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
+
+const STARTED_HERE: &str =
+    "only the owner can update atm: this request comes from a command that atmd started itself";
 
 /// How long systemd has to answer a question. One that hangs would otherwise hold the request, and with it the
 /// claim that keeps a second update out.
@@ -55,9 +60,7 @@ pub(super) fn install(
         return Err(refused("only the owner can update atm"));
     };
     if started_here {
-        return Err(refused(
-            "only the owner can update atm: this request comes from a command that atmd started itself",
-        ));
+        return Err(refused(STARTED_HERE));
     }
     let commit: Commit = p.commit.parse().map_err(invalid_params)?;
     let notify = (p.notify.iter())
@@ -143,6 +146,7 @@ fn repo(paths: &Paths) -> Result<PathBuf, WireError> {
 fn require_service() -> Result<(), WireError> {
     let mut ask = Command::new("systemctl");
     ask.args(["--user", "show", "--property=MainPID", "--value", SERVICE]);
+    ask.stdout(Stdio::piped()).stderr(Stdio::null());
     let asked = answer(ask, ANSWER_WITHIN)
         .map_err(|error| refused(format!("cannot ask systemd about {SERVICE}: {error}")))?;
     let main = String::from_utf8_lossy(&asked.stdout).trim().parse::<u32>();
@@ -155,33 +159,24 @@ fn require_service() -> Result<(), WireError> {
     }
 }
 
-/// What `command` prints, if it ends within `within`; it is killed if it does not. For commands that print a
-/// line or two: more than a pipe holds would never be read.
+/// What `command` prints where the caller piped it, if it ends within `within`; it is killed if it does not.
+/// For commands that print a line or two: more than a pipe holds would never be read.
 fn answer(mut command: Command, within: Duration) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + within;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("no answer within {} s", within.as_secs()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
+    let mut child = command.stdin(Stdio::null()).process_group(0).spawn()?;
+    match ended_by(&mut child, Instant::now() + within)? {
+        Some(_) => child.wait_with_output(),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no answer within {} s", within.as_secs()),
+        )),
     }
-    child.wait_with_output()
 }
 
 /// The version of systemd, as `systemd-run --version` prints it first: `systemd 257 (257.5)`.
 fn systemd_version() -> Option<u32> {
     let mut ask = Command::new("systemd-run");
     ask.arg("--version");
+    ask.stdout(Stdio::piped()).stderr(Stdio::null());
     let asked = answer(ask, ANSWER_WITHIN).ok()?;
     if !asked.status.success() {
         return None;
@@ -216,6 +211,8 @@ fn start(job: &Job) -> Result<(), WireError> {
     command.args(["--user", "--collect", "--quiet"]);
     command.arg(format!("--unit={UNIT}"));
     command.arg(format!("--description=atm update to {}", job.commit));
+    // The updater limits its own steps; this ends one that hangs itself, so the lock is never held for good.
+    command.arg(format!("--property=RuntimeMaxSec={UNIT_MAX_SECS}"));
     // A unit gets the user manager's environment, not this daemon's. The updater finds git and cargo where the
     // daemon finds its own tools, and sets what each of its steps sees itself.
     if let Some(path) = std::env::var_os("PATH").and_then(|path| path.into_string().ok()) {
@@ -239,11 +236,11 @@ fn start(job: &Job) -> Result<(), WireError> {
         _ => (),
     }
     command.arg("--").args(run);
-    let ran = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|error| internal(format!("cannot run systemd-run: {error}")))?;
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let ran = answer(command, ANSWER_WITHIN).map_err(|error| {
+        // Not known to have started or not: the log of this commit, or a second try, says which.
+        internal(format!("cannot run systemd-run: {error}"))
+    })?;
     if ran.status.success() {
         return Ok(());
     }
@@ -263,10 +260,13 @@ fn start(job: &Job) -> Result<(), WireError> {
 }
 
 /// `update.report`: the updater has ended and asks the daemon to say so.
-pub(super) fn report(d: &Daemon, caller: &Caller) -> Result<(), WireError> {
+pub(super) fn report(d: &Daemon, caller: &Caller, started_here: bool) -> Result<(), WireError> {
     let Caller::Person(_) = caller else {
         return Err(refused("only the owner can update atm"));
     };
+    if started_here {
+        return Err(refused(STARTED_HERE));
+    }
     tell(d).map_err(internal)
 }
 
@@ -278,27 +278,22 @@ pub(super) fn tell(d: &Daemon) -> io::Result<()> {
         return Ok(());
     };
     let layout = Layout::new(&d.config().paths.root);
-    let Some(mut outcome) = Outcome::load(&layout)? else {
-        return Ok(());
-    };
-    if outcome.told {
-        return Ok(());
-    }
-    // Held while telling, so no updater starts and writes over what is being told.
-    let _lock = match (outcome.state, layout.try_lock()?) {
-        // The updater holds the lock: it is at work and will ask when it is done.
-        (State::Started, None) => return Ok(()),
-        (_, lock) => lock,
-    };
     let owner = crate::procid::own_login()
         .map(Address::Person)
         .ok_or_else(|| io::Error::other("the owner has no login name"))?;
-    let (line, details) = words(&outcome, &layout);
-    // In the name of the first agent told, as a stop notice is in its agent's: the line then stands in the
-    // conversation the owner said yes in. With no agent named, it is the owner's own note.
-    let speaker = (outcome.notify.iter())
-        .find(|to| matches!(to, Address::Agent(_)))
-        .unwrap_or(&owner);
+    tell_through(&layout, &owner, |draft| {
+        route::tell(d, draft)
+            .map(drop)
+            .map_err(|error| io::Error::other(error.message))
+    })
+}
+
+/// [`tell`], with `say` storing and handing on each notice.
+fn tell_through(
+    layout: &Layout,
+    owner: &Address,
+    mut say: impl FnMut(Draft) -> io::Result<()>,
+) -> io::Result<()> {
     let notice = |from: &Address, to: &Address, body: String| Draft {
         firing: None,
         from: from.clone(),
@@ -311,17 +306,52 @@ pub(super) fn tell(d: &Daemon) -> io::Result<()> {
         final_text: false,
         sent_at: None,
     };
-    let mut drafts = vec![notice(speaker, &owner, line)];
-    drafts.extend((outcome.notify.iter()).map(|to| notice(&owner, to, details.clone())));
-    for draft in drafts {
-        let to = draft.to.clone();
+    let mut outcome = match Outcome::load(layout) {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(()),
+        // A file that is no outcome says nothing of the last update, and must not stand in the way of the next
+        // one for good: the owner is told, and it is moved aside. An updater at work writes a new one.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            if let Some(_lock) = layout.try_lock()? {
+                let aside = Outcome::set_aside(layout)?;
+                say(notice(
+                    owner,
+                    owner,
+                    format!(
+                        "how the last atm update ended cannot be read ({error}); what it left is kept as {}",
+                        aside.display()
+                    ),
+                ))?;
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if outcome.told {
+        return Ok(());
+    }
+    // Held while telling, so no updater starts and writes over what is being told.
+    let _lock = match (outcome.state, layout.try_lock()?) {
+        // The updater holds the lock: it is at work and will ask when it is done.
+        (State::Started, None) => return Ok(()),
+        (_, lock) => lock,
+    };
+    let (line, details) = words(&outcome, layout);
+    // In the name of the first agent told, as a stop notice is in its agent's: the line then stands in the
+    // conversation the owner said yes in. With no agent named, it is the owner's own note.
+    let speaker = (outcome.notify.iter())
+        .find(|to| matches!(to, Address::Agent(_)))
+        .unwrap_or(owner);
+    // The owner's line first. If it cannot be posted, nothing is marked as told: the next ask tries again.
+    say(notice(speaker, owner, line))?;
+    for to in &outcome.notify {
         // One that cannot be told (an agent that is not running) does not keep the others from hearing.
-        if let Err(error) = route::tell(d, draft) {
-            eprintln!("atmd: cannot tell {to} of the update: {}", error.message);
+        if let Err(error) = say(notice(owner, to, details.clone())) {
+            eprintln!("atmd: cannot tell {to} of the update: {error}");
         }
     }
     outcome.told = true;
-    outcome.save(&layout)
+    outcome.save(layout)
 }
 
 /// The owner's one line, and what those named are sent.
@@ -376,6 +406,57 @@ mod tests {
     }
 
     #[test]
+    fn an_outcome_the_owner_could_not_be_told_is_told_at_the_next_ask() {
+        let state = tempfile::tempdir().unwrap();
+        let layout = Layout::new(state.path());
+        layout.create().unwrap();
+        let mut ended = outcome(State::Live);
+        ended.notify = vec![Address::Agent("lead".to_owned())];
+        ended.save(&layout).unwrap();
+        let owner = Address::Person("ada".to_owned());
+
+        // The store refuses the owner's line: nobody is told anything, and the outcome is not marked.
+        let mut tried = Vec::new();
+        let failed = tell_through(&layout, &owner, |draft| {
+            tried.push(draft.to);
+            Err(io::Error::other("the disk is full"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(tried, std::slice::from_ref(&owner));
+        assert!(!Outcome::load(&layout).unwrap().unwrap().told);
+
+        // Asked again, the line is stored. A copy that cannot be delivered does not undo that.
+        let mut said = Vec::new();
+        tell_through(&layout, &owner, |draft| {
+            let copy = draft.to != owner;
+            said.push((draft.from, draft.to, draft.body));
+            if copy {
+                Err(io::Error::other("lead is not running"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        let lead = Address::Agent("lead".to_owned());
+        assert_eq!(
+            said.first().unwrap(),
+            &(
+                lead.clone(),
+                owner.clone(),
+                "atm 1.2.3 (0123456789ab) live".to_owned()
+            )
+        );
+        assert_eq!(
+            said.get(1).map(|(from, to, _)| (from, to)),
+            Some((&owner, &lead))
+        );
+        assert!(Outcome::load(&layout).unwrap().unwrap().told);
+        // And nothing a third time.
+        tell_through(&layout, &owner, |_| panic!("told twice")).unwrap();
+    }
+
+    #[test]
     fn systemd_says_its_version_first() {
         assert_eq!(
             version_in("systemd 257 (257.5-1-arch)\n+PAM +AUDIT\n"),
@@ -403,7 +484,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         // One that ends has all the time it needs.
         let mut says = Command::new("echo");
-        says.arg("4242");
+        says.arg("4242").stdout(Stdio::piped());
         let said = answer(says, Duration::from_secs(3600)).unwrap();
         assert!(said.status.success());
         assert_eq!(said.stdout, b"4242\n");

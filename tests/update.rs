@@ -45,12 +45,18 @@ if [ -e "$ctl/start-fails" ]; then cat "$ctl/start-fails" >&2; exit 1; fi
 exit 0
 "#;
 
-/// Runs what it is asked to run, there and then, so the request returns when the updater has ended.
+/// Runs what it is asked to run, there and then, and returns when the updater has ended. As a unit is, the
+/// updater is no child of the daemon: it starts once the shell that started it is gone, and this script waits
+/// for the pipe it holds to close.
 const SYSTEMD_RUN_NOW: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "systemd 257 (257.1)"; exit 0; fi
 while [ "$1" != "--" ]; do shift; done
 shift
-"$@" > "$FAKE_LOG.updater" 2>&1
+(
+    mid=$(exec sh -c 'echo "$PPID"')
+    sh -c 'while [ "$(cut -d" " -f4 "/proc/$$/stat")" = "$0" ]; do :; done; exec "$@"' "$mid" "$@" \
+        3>&1 > "$FAKE_LOG.updater" 2>&1 &
+) | cat > /dev/null
 exit 0
 "#;
 
@@ -218,6 +224,8 @@ fn the_owner_starts_an_updater_for_exactly_the_commit_named() {
     assert!(asked[0].starts_with("[--user] [--collect] [--quiet] [--unit=atm-update] "));
     // systemd is told to pass the command on as it is.
     assert!(asked[0].contains(" [--expand-environment=no] [--] "));
+    // And to end an updater that hangs itself: three hours.
+    assert!(asked[0].contains(" [--property=RuntimeMaxSec=10800] "));
     assert_eq!(
         rig.sb.logged("systemctl"),
         ["--user show --property=MainPID --value atmd.service"]
@@ -302,10 +310,14 @@ fn a_command_the_daemon_started_itself_is_refused() {
     fs::create_dir_all(&work).unwrap();
     sb.call("seat.new", json!({"name": "checker", "dir": "~/work"}))
         .unwrap();
-    // The answer is moved into place once it is whole.
+    // The answer is moved into place once it is whole. `update.report` is no command of `atm`: it is asked raw.
+    let raw = sb.dir.path().join("raw.py");
+    fs::write(&raw, RAW_REQUEST).unwrap();
     let check = format!(
-        "{} update {ID} > answer.part 2>&1; mv answer.part answer",
-        env!("CARGO_BIN_EXE_atm")
+        "{} update {ID} > answer.part 2>&1; python3 {} update.report >> answer.part 2>&1; \
+         mv answer.part answer",
+        env!("CARGO_BIN_EXE_atm"),
+        raw.display()
     );
     let added = sb.atm(&[
         "schedule", "add", "--every", "1s", "--check", &check, "checker", "never",
@@ -318,9 +330,13 @@ fn a_command_the_daemon_started_itself_is_refused() {
         assert!(Instant::now() < end, "the check never ran");
         thread::sleep(Duration::from_millis(20));
     }
+    let refusal =
+        "only the owner can update atm: this request comes from a command that atmd started itself";
     assert_eq!(
         fs::read_to_string(&answer).unwrap(),
-        "atm: only the owner can update atm: this request comes from a command that atmd started itself\n"
+        format!(
+            "atm: {refusal}\n{{\"id\":\"1\",\"error\":{{\"code\":\"refused\",\"message\":\"{refusal}\"}}}}\n"
+        )
     );
     // Refused before anything else: systemd was not even asked who the service is.
     assert_eq!(sb.logged("systemctl"), [""; 0]);
@@ -537,6 +553,38 @@ fn the_daemon_says_once_how_an_update_ended() {
     // Asked again, or started again, it says nothing more.
     rig.sb.call("update.report", json!({})).unwrap();
     assert_eq!(rig.history().len(), 4);
+}
+
+/// An outcome file that cannot be read says nothing, and must not keep the owner from updating ever after.
+#[test]
+fn an_outcome_that_cannot_be_read_is_reported_and_set_aside() {
+    let rig = Rig::new();
+    let layout = Layout::new(&rig.sb.paths.root);
+    layout.create().unwrap();
+    let outcome = rig.sb.paths.root.join("update/outcome.json");
+    for unreadable in ["", "{\"commit\": 7", "not json at all\n"] {
+        fs::write(&outcome, unreadable).unwrap();
+        rig.install(json!({"commit": ID})).unwrap();
+        assert!(!outcome.exists());
+        let aside = rig.sb.paths.root.join("update/outcome.unreadable.json");
+        assert_eq!(fs::read_to_string(&aside).unwrap(), unreadable);
+        let told = rig.history();
+        let last = told.last().unwrap();
+        assert_eq!(
+            (&last.from, &last.to, last.notice),
+            (&owner(), &owner(), true)
+        );
+        assert!(
+            last.body
+                .starts_with("how the last atm update ended cannot be read (")
+                && last
+                    .body
+                    .ends_with(&format!("); what it left is kept as {}", aside.display())),
+            "{}",
+            last.body
+        );
+    }
+    assert_eq!(rig.history().len(), 3);
 }
 
 #[test]

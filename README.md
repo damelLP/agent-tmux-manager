@@ -78,7 +78,7 @@ atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 ```
 
 Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
-such as a schedule's `--check`. That holds for agents in a box. With `sandbox = "none"` an agent acts as you: it
+such as a schedule's `--check` or what a usage probe runs. That holds for agents in a box. With `sandbox = "none"` an agent acts as you: it
 can ask systemd to run a command outside `atmd`, and that command is you.
 
 The id must be all forty hex digits, and the commit must be `main` or an earlier commit of it; exactly that
@@ -95,11 +95,22 @@ kept binaries are put back and `atmd` is restarted again. You get one line, `atm
 `rolled back` or `not installed`; those you named with `--notify` get the reason and the path of the log, which
 is `update/logs/<commit>.log`.
 
+The steps before the new binaries take their place have two hours in all. A step still running then is killed
+with everything it started, and the result is `not installed` with `timed out` as the reason. Each restart has
+two minutes.
+
+If the updater itself is killed after the new binaries took their place (the machine goes down, or systemd ends
+it at its limit of three hours), the new binaries stay where they are, live or not. The next `atmd` that starts
+tells you `update interrupted`, and those you named are told that the binaries that were live before are under
+`update/kept/`, in its newest folder; copy them back over the installed ones and restart `atmd` to return to
+them. The five newest of these folders are kept.
+
 The checks and the build hold no key or token. One step uses the network: `cargo fetch --locked` downloads the
 crates the lock file names from the public registry, as a build by hand does. Everything after it, the tests
-included, runs with `cargo` offline. They run with an empty home folder of their own:
+included, runs with `cargo` offline. They run with a home folder of their own that is emptied before each update:
 of your home they are given only cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s
-session sets them, else `~/.cargo` and `~/.rustup`). `git`, `cargo` and `systemctl` are found on the `PATH` that
+session sets them, else `~/.cargo` and `~/.rustup`). tmux's socket folder and the runtime folder are their own
+as well, so a test that starts tmux without naming a socket cannot reach your tmux server. `git`, `cargo` and `systemctl` are found on the `PATH` that
 `atmd` runs with. Channel bridges such as `atm-wa` are separate installs and are not updated. A state folder
 under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`) cannot update: the build happens inside it, and the test
 suite's boxes refuse folders there.

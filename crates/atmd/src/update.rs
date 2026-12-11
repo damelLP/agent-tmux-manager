@@ -20,8 +20,10 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 use std::str::FromStr;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// The first argument of the updater: `atmd --update-run COMMIT STATE REPO [NOTIFY]...`.
 pub const RUN_ARG: &str = "--update-run";
@@ -115,6 +117,16 @@ impl Layout {
         self.dir.join("home")
     }
 
+    /// Where a tmux that the commit's code starts without naming a socket puts it: never the owner's server.
+    fn tmux(&self) -> PathBuf {
+        self.dir.join("tmux")
+    }
+
+    /// The runtime folder the commit's code is given: no session bus and no socket of the owner's is in it.
+    fn runtime(&self) -> PathBuf {
+        self.dir.join("runtime")
+    }
+
     /// Cargo's target folder, kept from one update to the next.
     fn target(&self) -> PathBuf {
         self.dir.join("target")
@@ -125,11 +137,17 @@ impl Layout {
         self.dir.join("stage")
     }
 
+    /// Every folder of kept binaries.
+    fn all_kept(&self) -> PathBuf {
+        self.dir.join("kept")
+    }
+
     /// Where the binaries that were live before `commit` are kept. One folder per run, so no later run
     /// overwrites what an earlier one kept.
     fn kept(&self, commit: &Commit) -> PathBuf {
         let now = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
-        (self.dir.join("kept")).join(format!("{now}-before-{}", short(commit.as_str())))
+        self.all_kept()
+            .join(format!("{now}-before-{}", short(commit.as_str())))
     }
 
     /// What the updater writes of its steps for `commit`. A second try of the same commit is added to it.
@@ -289,15 +307,53 @@ impl Outcome {
         fs_atomic::write_private(&layout.outcome(), &serde_json::to_vec_pretty(self)?)
     }
 
-    /// The last update's outcome. `None`: there has been no update.
+    /// The last update's outcome. `None`: there has been no update. A file that is no outcome is
+    /// [`io::ErrorKind::InvalidData`], whatever is wrong with it.
     pub fn load(layout: &Layout) -> io::Result<Option<Self>> {
         match fs::read(layout.outcome()) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
+
+    /// Moves an outcome file that cannot be read out of the way of the next update, and returns where it is.
+    pub fn set_aside(layout: &Layout) -> io::Result<PathBuf> {
+        let aside = layout.dir.join("outcome.unreadable.json");
+        fs::rename(layout.outcome(), &aside)?;
+        Ok(aside)
+    }
 }
+
+/// Waits until `deadline` for `child` to end. `None`: it had not, and it was killed together with its process
+/// group, so with whatever it had started. The caller starts `child` as the leader of a group of its own.
+pub(crate) fn ended_by(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: kill takes two integers. The child is not reaped yet, so its pid still names its group.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long the steps before the swap may take in all: the copy, the download, the checks and the build. A step
+/// that hangs would otherwise hold the lock, and so every later update, for good.
+const PREPARE_WITHIN: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How long systemd lets the updater's unit run: the time above, and far more than the swap, the restarts and
+/// the health checks can take, each of which has a limit of its own. It ends an updater that hangs itself.
+pub const UNIT_MAX_SECS: u64 = 3 * 60 * 60;
 
 /// Runs the updater: the process the daemon started for one update. `Ok` only when the commit is live.
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -370,6 +426,8 @@ fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (S
                 every: Duration::from_millis(500),
                 within: Duration::from_secs(120),
             },
+            prepare_within: PREPARE_WITHIN,
+            systemctl_within: Duration::from_secs(120),
             log,
         }),
         Err(reason) => Err((reason, log)),

@@ -10,7 +10,13 @@
 //! The steps that run the commit's code (its checks, its build, its `atm --version`) see a cleared environment:
 //! a path, a temporary folder, where cargo and rustup keep their files, and a home folder of the updater's own
 //! that holds nothing. So no variable of a live atm, no tmux or git variable and no session bus reaches the
-//! tests, and a test that forgot to name its state folder finds an empty one, never the owner's.
+//! tests, and a test that forgot to name its state folder finds an empty one, never the owner's. tmux's socket
+//! folder and the runtime folder are the updater's own too: a tmux started with no socket named is a new server
+//! there, not the owner's.
+//!
+//! No step can hold the lock for good: the steps before the swap have one time limit in all, and each call of
+//! systemd after it has its own. A command still running at its limit is killed with all it started, and the
+//! update ends as any failed one does.
 //!
 //! The updater holds no key or token, and none can reach a step: no agent socket or token variable survives
 //! the cleared environment, and the empty home has no ssh keys, no git credentials and no netrc. One step uses
@@ -18,13 +24,14 @@
 //! build by hand does, so a commit that adds a dependency still installs. Every step after it, the commit's
 //! tests among them, runs with cargo told to stay offline.
 
-use super::{Job, Layout, Outcome, State, SERVICE};
+use super::{ended_by, Job, Layout, Outcome, State, SERVICE};
 use atm_protocol::{Body, Request, Response, VersionResult};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -32,6 +39,9 @@ use std::time::{Duration, Instant};
 
 /// The binaries of one install, replaced together.
 pub(super) const BINARIES: [&str; 3] = ["atm", "atmd", "atm-launcher"];
+
+/// How many folders of kept binaries stay: the newest ones.
+const KEPT: usize = 5;
 
 /// How long one request to the daemon may take.
 const ASK_WAIT: Duration = Duration::from_secs(10);
@@ -84,6 +94,10 @@ pub(super) struct Updater {
     pub rustup_home: PathBuf,
     pub path: OsString,
     pub health: Health,
+    /// How long the steps before the swap may take in all.
+    pub prepare_within: Duration,
+    /// How long one call of systemd may take.
+    pub systemctl_within: Duration,
     pub log: Log,
 }
 
@@ -96,6 +110,7 @@ impl Updater {
             self.job.commit,
             self.job.repo.display()
         ));
+        self.log.until = Instant::now() + self.prepare_within;
         let (state, reason) = match self.prepare(&mut outcome) {
             Err(reason) => (State::NotInstalled, Some(reason)),
             Ok(kept) => match self.switch(&mut outcome) {
@@ -116,7 +131,15 @@ impl Updater {
     /// binaries kept. Returns the folder they are kept in.
     fn prepare(&mut self, outcome: &mut Outcome) -> Step<PathBuf> {
         self.step(outcome, "snapshot");
-        private_dir(&self.layout.home())?;
+        // Nothing an earlier run's code left behind is there for this one.
+        for own in [
+            self.layout.home(),
+            self.layout.tmux(),
+            self.layout.runtime(),
+        ] {
+            remove_dir(&own)?;
+            private_dir(&own)?;
+        }
         self.snapshot()?;
         let src = self.layout.src();
         outcome.version = Some(manifest_version(&src)?);
@@ -197,6 +220,7 @@ impl Updater {
         }
         self.log
             .say(&format!("kept the live binaries in {}", kept.display()));
+        self.prune_kept();
         Ok(kept)
     }
 
@@ -236,6 +260,24 @@ impl Updater {
                 kept.display(),
                 self.install.display()
             ),
+        }
+    }
+
+    /// Removes all but the newest folders of kept binaries. Their names begin with the time they were made.
+    fn prune_kept(&mut self) {
+        let Ok(found) = fs::read_dir(self.layout.all_kept()) else {
+            return;
+        };
+        let mut kept: Vec<PathBuf> = found.flatten().map(|entry| entry.path()).collect();
+        kept.sort();
+        for old in kept.iter().rev().skip(KEPT) {
+            match fs::remove_dir_all(old) {
+                Ok(()) => self.log.say(&format!("removed {}", old.display())),
+                // Not worth failing an update over: it is tried again at the next one.
+                Err(error) => self
+                    .log
+                    .say(&format!("cannot remove {}: {error}", old.display())),
+            }
         }
     }
 
@@ -327,6 +369,8 @@ impl Updater {
             .env("RUSTUP_HOME", &self.rustup_home)
             .env("PATH", &self.path)
             .env("TMPDIR", "/tmp")
+            .env("TMUX_TMPDIR", self.layout.tmux())
+            .env("XDG_RUNTIME_DIR", self.layout.runtime())
             .env("CARGO_TARGET_DIR", self.layout.target())
             .env("CARGO_NET_OFFLINE", "true");
         command
@@ -365,6 +409,7 @@ impl Updater {
         // systemd is reached through this process's own session, which the sealed steps never see.
         let mut restart = Command::new(&self.tools.systemctl);
         restart.args(["--user", "restart", SERVICE]);
+        self.log.until = Instant::now() + self.systemctl_within;
         self.log.run("systemctl restart", restart)
     }
 
@@ -402,8 +447,10 @@ impl Updater {
         let active = Command::new(&self.tools.systemctl)
             .args(["--user", "is-active", "--quiet", SERVICE])
             .stdin(Stdio::null())
-            .status();
-        if !active.is_ok_and(|status| status.success()) {
+            .process_group(0)
+            .spawn()
+            .and_then(|mut asked| ended_by(&mut asked, Instant::now() + self.systemctl_within));
+        if !matches!(active, Ok(Some(status)) if status.success()) {
             return Err(format!("{SERVICE} is not active"));
         }
         match ask(&self.layout.socket(), "version") {
@@ -518,6 +565,8 @@ fn ask(socket: &Path, method: &str) -> io::Result<Body> {
 /// The run's log: what the updater did and everything its commands printed.
 pub(super) struct Log {
     file: File,
+    /// When the commands it runs must have ended.
+    pub until: Instant,
 }
 
 impl Log {
@@ -529,7 +578,10 @@ impl Log {
             .read(true)
             .mode(0o600)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            until: Instant::now(),
+        })
     }
 
     pub fn say(&mut self, text: &str) {
@@ -542,6 +594,7 @@ impl Log {
     fn run(&mut self, name: &str, mut command: Command) -> Step {
         self.say(&format!("run: {command:?}"));
         let out = |file: &File| file.try_clone().map(Stdio::from);
+        let until = self.until;
         let status = out(&self.file)
             .and_then(|stdout| Ok((stdout, out(&self.file)?)))
             .and_then(|(stdout, stderr)| {
@@ -549,23 +602,42 @@ impl Log {
                     .stdin(Stdio::null())
                     .stdout(stdout)
                     .stderr(stderr)
-                    .status()
+                    .process_group(0)
+                    .spawn()
             })
+            .and_then(|mut child| ended_by(&mut child, until))
             .map_err(|e| format!("{name} could not run: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{name} failed ({status})"))
+        match status {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => Err(format!("{name} failed ({status})")),
+            None => Err(self.timed_out(name)),
         }
+    }
+
+    fn timed_out(&mut self, name: &str) -> String {
+        self.say(&format!(
+            "{name} was still running at its time limit and was killed"
+        ));
+        format!("{name} timed out")
     }
 
     /// Runs `command` and returns what it printed, which is logged too.
     fn output(&mut self, mut command: Command) -> Step<String> {
         self.say(&format!("run: {command:?}"));
-        let done = command
+        let mut child = command
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
             .map_err(|e| format!("{command:?} could not run: {e}"))?;
+        // What these commands print is a line or two: more than a pipe holds would end as a time-out.
+        let ended = ended_by(&mut child, self.until);
+        let done = match ended.and_then(|ended| Ok((ended, child.wait_with_output()?))) {
+            Ok((Some(_), done)) => done,
+            Ok((None, _)) => return Err(self.timed_out(&format!("{command:?}"))),
+            Err(e) => return Err(format!("{command:?} could not run: {e}")),
+        };
         let said = String::from_utf8_lossy(&done.stdout).into_owned();
         self.say(&format!(
             "{}: {}{}",
@@ -595,6 +667,7 @@ ctl=$(dirname "$0")
 echo "$*" >> "$ctl/cargo.log"
 env | sort > "$ctl/env.$1"
 if [ -e "$ctl/fail.$1" ]; then cat "$ctl/fail.$1"; exit 1; fi
+if [ -e "$ctl/hang.$1" ]; then sleep 86400 & echo $! > "$ctl/hung.pid"; wait; fi
 if [ "$1" = install ]; then
     for root; do :; done
     mkdir -p "$root/bin"
@@ -740,6 +813,11 @@ esac
 
         /// Runs the updater on `commit` to its end, as the updater process does.
         fn update(&self, commit: &str) -> Outcome {
+            // The limit is for a step that hangs. Only the test of that has one.
+            self.update_within(commit, Duration::from_secs(3600))
+        }
+
+        fn update_within(&self, commit: &str, prepare_within: Duration) -> Outcome {
             let job = Job {
                 commit: commit.parse().unwrap(),
                 state: self.at("state"),
@@ -770,6 +848,8 @@ esac
                     every: Duration::from_millis(10),
                     within: Duration::from_secs(60),
                 },
+                prepare_within,
+                systemctl_within: Duration::from_secs(3600),
                 log,
             };
             let outcome = updater.run(outcome);
@@ -823,6 +903,10 @@ esac
         let rig = Rig::new();
         // The older of main's two commits: it is installed as itself, not as main's head.
         let [commit, _, _] = &rig.commits;
+        // What the code of an earlier update left in the home it was given.
+        let home = rig.at("state/update/home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("left-behind"), "").unwrap();
         let outcome = rig.update(commit);
         assert_eq!(outcome.state, State::Live, "{}", rig.log(commit));
         assert_eq!(outcome.version.as_deref(), Some("9.9.9"));
@@ -861,6 +945,8 @@ esac
             "PATH",
             "RUSTUP_HOME",
             "TMPDIR",
+            "TMUX_TMPDIR",
+            "XDG_RUNTIME_DIR",
         ];
         assert_eq!(seen(rig.lines("env.test")), sealed);
         // Only the fetch may use the network: it alone is not told to stay offline.
@@ -871,11 +957,16 @@ esac
         let saw = |line: String| assert!(rig.lines("env.test").contains(&line), "{line}");
         saw("TMPDIR=/tmp".to_owned());
         saw(format!("CARGO_HOME={}", rig.at("cargo-home").display()));
-        // The home is the updater's own and holds nothing: a test that names no state folder of its own finds
-        // an empty one there, never the owner's.
-        let home = rig.at("state/update/home");
+        // The home is the updater's own and holds nothing, not even what an earlier run left: a test that names
+        // no state folder of its own finds an empty one there, never the owner's.
         saw(format!("HOME={}", home.display()));
         assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        // A tmux started with no socket named, or anything that looks in the runtime folder, finds the
+        // updater's own folders: the owner's tmux server and session bus are not there.
+        let tmux = rig.at("state/update/tmux");
+        let runtime = rig.at("state/update/runtime");
+        saw(format!("TMUX_TMPDIR={}", tmux.display()));
+        saw(format!("XDG_RUNTIME_DIR={}", runtime.display()));
         let mut stamped = vec!["ATM_BUILD_COMMIT"];
         stamped.extend(sealed);
         assert_eq!(seen(rig.lines("env.install")), stamped);
@@ -892,6 +983,69 @@ esac
         let mode = |path: &str| fs::metadata(rig.at(path)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("state/update"), 0o700);
         assert_eq!(mode("state/update/src"), 0o700);
+        assert_eq!(mode("state/update/tmux"), 0o700);
+        assert_eq!(mode("state/update/runtime"), 0o700);
+    }
+
+    #[test]
+    fn a_step_that_hangs_is_killed_at_the_time_limit_with_all_it_started() {
+        let rig = Rig::new();
+        rig.mark("hang.fetch", "");
+        let [commit, _, _] = &rig.commits;
+        // Whichever step the limit falls in, the update ends there: the fetch would never end by itself.
+        let outcome = rig.update_within(commit, Duration::from_secs(1));
+        assert_eq!(outcome.state, State::NotInstalled, "{}", rig.log(commit));
+        let reason = outcome.reason.unwrap();
+        assert!(reason.ends_with(" timed out"), "{reason}");
+        rig.untouched();
+        assert_eq!(rig.lines("systemctl.log"), [""; 0]);
+        // What the hung step had started is killed with it. Once it is, its pid names nothing, or what is left
+        // of it until its new parent has seen it go.
+        if let Some(hung) = rig.lines("hung.pid").first() {
+            let stat = format!("/proc/{hung}/stat");
+            let gone = || {
+                fs::read_to_string(&stat).map_or(true, |stat| {
+                    stat.rsplit(')')
+                        .next()
+                        .unwrap()
+                        .trim_start()
+                        .starts_with('Z')
+                })
+            };
+            let end = Instant::now() + Duration::from_secs(60);
+            while !gone() {
+                assert!(Instant::now() < end, "{hung} is still running");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_newest_kept_binaries_stay() {
+        let rig = Rig::new();
+        let kept = rig.at("state/update/kept");
+        let old: Vec<_> = (1..=7)
+            .map(|day| kept.join(format!("2001010{day}T000000Z-before-0123456789ab")))
+            .collect();
+        for folder in &old {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("atmd"), "older").unwrap();
+        }
+        let [commit, _, _] = &rig.commits;
+        assert_eq!(rig.update(commit).state, State::Live, "{}", rig.log(commit));
+        let mut left: Vec<_> = fs::read_dir(&kept)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        left.sort();
+        // The four newest of the old ones, and the one this update made.
+        assert_eq!(left.len(), KEPT);
+        assert_eq!(
+            left.iter().take(4).collect::<Vec<_>>(),
+            old.iter().skip(3).collect::<Vec<_>>()
+        );
+        let new = left.last().unwrap();
+        assert_eq!(fs::read_to_string(new.join("atmd")).unwrap(), "old atmd\n");
     }
 
     #[test]
@@ -1082,6 +1236,8 @@ esac
                 every: Duration::from_millis(1),
                 within: Duration::from_millis(20),
             },
+            prepare_within: Duration::from_secs(3600),
+            systemctl_within: Duration::from_secs(3600),
         };
         // systemd's stand-in has started nothing, so the service is never active.
         assert_eq!(

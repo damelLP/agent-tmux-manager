@@ -329,7 +329,7 @@ fn dispatch(
         "schedule.pause" => invoke(params, |p| daemon.schedules().pause(daemon, &caller, p)),
         "schedule.resume" => invoke(params, |p| daemon.schedules().resume(daemon, &caller, p)),
         "update.install" => invoke(params, |p| update::install(daemon, &caller, started, p)),
-        "update.report" => to_value(update::report(daemon, &caller)),
+        "update.report" => to_value(update::report(daemon, &caller, started)),
         "usage" => to_value(usage::list(daemon, &caller)),
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.
         "version" => to_value(Ok(VersionResult {

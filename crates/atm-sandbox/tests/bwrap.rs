@@ -187,6 +187,17 @@ fn prepare_does_not_widen_a_writable_workspace_to_its_package_parent() {
 }
 
 #[test]
+fn prepare_requires_a_regular_file_for_a_host_config_mount() {
+    let host = Host::new();
+    let config = host.home.join(".gitconfig");
+    fs::create_dir(&config).unwrap();
+    let spec = host.spec(&host.work("project"), "", SandboxConfig::default());
+    assert!(matches!(prepare(&spec),
+        Err(SandboxError::ForbiddenPath { path, why })
+            if path == config && why.contains("not a regular file")));
+}
+
+#[test]
 fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     let host = Host::new();
     let wrapper = host.work("bin").join("wrapper");

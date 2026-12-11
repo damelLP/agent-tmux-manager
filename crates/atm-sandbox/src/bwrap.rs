@@ -14,7 +14,7 @@
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{
-    boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness,
+    boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness, SHARED_PI_LOGIN,
 };
 use crate::paths::{
     check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, interpreter_dir,
@@ -296,14 +296,21 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         (boxed_login(agent.harness, dir, home) == *dir).then(|| dir.clone())
     });
     if let Some(agent) = agent {
-        // The login source is mutable even when the box sees it under a different name.
         files.writable.extend(
             writable
                 .iter()
                 .chain(&seat_rw)
-                .chain(&active_login)
+                .chain(&files.own_login)
                 .cloned(),
         );
+        // A relocated login is a mutable source but not a grant at its host path.
+        files.mutable_logins.extend(active_login.iter().cloned());
+        if agent.harness == HarnessKind::Pi {
+            // Treat the shared source as mutable even if the auth.json link that made it writable is now gone.
+            files
+                .mutable_logins
+                .extend(fs::canonicalize(home.join(SHARED_PI_LOGIN)).ok());
+        }
         // Check the individual defaults too: one may be redirected inside a different, selected login.
         files.known_logins.extend(
             default_login_roots(home).chain(
@@ -363,6 +370,8 @@ fn default_login_roots(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     ]
     .into_iter()
     .map(move |kind| default_auth_path(kind, home))
+    // Pi's shared login is protected as well as the normal harness defaults.
+    .chain([home.join(SHARED_PI_LOGIN)])
 }
 
 fn login_mask_root(path: PathBuf, home: &Path) -> Result<Option<PathBuf>, SandboxError> {
@@ -1159,6 +1168,7 @@ struct FileMounts<'a> {
     own_login: Option<PathBuf>,
     known_logins: Vec<PathBuf>,
     writable: Vec<PathBuf>,
+    mutable_logins: Vec<PathBuf>,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,
     files: Vec<Mount>,
@@ -1173,6 +1183,7 @@ impl<'a> FileMounts<'a> {
             own_login: None,
             known_logins: Vec::new(),
             writable: Vec::new(),
+            mutable_logins: Vec::new(),
             trees: tool_trees(home),
             links: Vec::new(),
             files: Vec::new(),
@@ -1190,7 +1201,7 @@ impl<'a> FileMounts<'a> {
         if binary {
             self.check_launch_state(path, &chain)?;
         }
-        let from_writable = binary && self.writable_chain(path, &chain);
+        let from_writable = self.writable_chain(path, &chain);
         let file = match venv_root(&chain.target).filter(|_| binary) {
             Some(venv) if self.add_interpreter(&venv, from_writable)? => venv,
             _ if binary => package_dir(&chain.target),
@@ -1201,9 +1212,14 @@ impl<'a> FileMounts<'a> {
         if self.missing(&file) {
             if binary {
                 self.check_package_dir(&file)?;
-                check_writable_package(from_writable, &file, &self.writable)?;
+            } else if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+                return Err(SandboxError::ForbiddenPath {
+                    path: file,
+                    why: "file mount source is not a regular file".into(),
+                });
             }
-            // A package below a writable grant could be redirected after link_chain checked it.
+            check_writable_source(from_writable, &file, &self.writable)?;
+            // A source below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
         }
         Ok(())
@@ -1241,7 +1257,7 @@ impl<'a> FileMounts<'a> {
     ) -> Result<PathBuf, SandboxError> {
         let dir = interpreter_dir(python);
         self.check_package_dir(&dir)?;
-        check_writable_package(from_writable, &dir, &self.writable)?;
+        check_writable_source(from_writable, &dir, &self.writable)?;
         check_interpreter_dir(python, &dir, self.home)?;
         Ok(dir)
     }
@@ -1267,8 +1283,12 @@ impl<'a> FileMounts<'a> {
     }
 
     fn writable_chain(&self, path: &Path, chain: &LinkChain) -> bool {
-        self.launch_paths(path, chain)
-            .any(|hop| self.writable.iter().any(|root| hop.starts_with(root)))
+        self.launch_paths(path, chain).any(|hop| {
+            self.writable
+                .iter()
+                .chain(&self.mutable_logins)
+                .any(|root| hop.starts_with(root))
+        })
     }
 
     fn add_links(
@@ -1300,17 +1320,17 @@ impl<'a> FileMounts<'a> {
     }
 }
 
-/// Mutable launch paths may only select extra directory mounts inside roots already granted writable.
+/// Mutable paths may only select extra mounts inside roots already granted writable.
 /// A system binary already visible through the root bind does not select an extra mount.
-fn check_writable_package(
+fn check_writable_source(
     from_writable: bool,
-    dir: &Path,
+    source: &Path,
     writable: &[PathBuf],
 ) -> Result<(), SandboxError> {
-    if from_writable && !writable.iter().any(|root| dir.starts_with(root)) {
+    if from_writable && !writable.iter().any(|root| source.starts_with(root)) {
         return Err(SandboxError::ForbiddenPath {
-            path: dir.to_path_buf(),
-            why: "a writable launch path cannot mount a package outside its writable grants".into(),
+            path: source.to_path_buf(),
+            why: "a writable path cannot mount outside its writable grants".into(),
         });
     }
     Ok(())
@@ -1499,6 +1519,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mutable_login_source_is_not_itself_a_grant_at_its_host_path() {
+        let home = Path::new("/fixture/home");
+        let paths = Paths::at("/fixture/state");
+        let mut files = FileMounts::new(home, &paths.root, &paths);
+        let shared = home.join(SHARED_PI_LOGIN);
+        files.mutable_logins = vec![shared.clone()];
+        let path = shared.join("tool");
+        let chain = LinkChain {
+            target: path.clone(),
+            folder_hops: vec![],
+            hops: vec![],
+        };
+        let mutable = files.writable_chain(&path, &chain);
+        assert!(mutable);
+        assert!(check_writable_source(mutable, &path, &files.writable).is_err());
+    }
+
+    #[test]
     fn writable_launch_sources_cannot_add_package_roots_outside_their_grants() {
         let writable = [
             PathBuf::from("/fixture/work"),
@@ -1511,7 +1549,7 @@ mod tests {
             (true, "/fixture", false),
             (false, "/fixture/unrelated", true),
         ] {
-            let checked = check_writable_package(from_writable, Path::new(dir), &writable);
+            let checked = check_writable_source(from_writable, Path::new(dir), &writable);
             assert_eq!(checked.is_ok(), ok, "{dir}: {checked:?}");
         }
     }

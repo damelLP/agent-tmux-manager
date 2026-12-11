@@ -20,7 +20,7 @@ const CLAUDE_WORDS: Words = Words {
 
 /// The only folder (under `host_home`) that pi's `agent/auth.json` may link into: the owner's one shared box login.
 /// Captured: `atm-sandbox-seat` v10–v11 and owner, 2026-12-01 ("one shared box login"); chief m689621, 2026-12-02.
-const SHARED_PI_LOGIN: &str = ".local/share/atm-sandbox/shared/pi-auth";
+pub(crate) const SHARED_PI_LOGIN: &str = ".local/share/atm-sandbox/shared/pi-auth";
 /// Freehand writes these in normal use (the sign-in at each token refresh and its lock, the model list, the lock it
 /// takes to save a setting, its sessions and their undo snapshots and traces, its MCP servers' sockets, its local
 /// server's and its workbench's state); they stay writable whatever names them. A command inside one of the folders

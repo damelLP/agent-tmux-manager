@@ -274,8 +274,9 @@ impl App {
             if !self.policy.is_owner(login) {
                 return Err(Fault(403, "only the owner can read message files".into()));
             }
-            let file = files::prepare(&self.daemon, &self.state, id, query, form);
-            if !self.pairing.valid(cookie.as_deref()) {
+            let paired = || self.pairing.valid(cookie.as_deref());
+            let file = files::prepare(&self.daemon, &self.state, id, query, form, paired);
+            if !paired() {
                 return Err(Fault(401, "device not paired".into()));
             }
             return file;

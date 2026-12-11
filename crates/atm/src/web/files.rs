@@ -66,6 +66,7 @@ pub(super) fn prepare(
     id: &str,
     query: &str,
     form: Form,
+    paired: impl FnOnce() -> bool,
 ) -> Result<Reply, Fault> {
     let id = id.parse().map_err(|_| Fault::bad("invalid message id"))?;
     let path = query
@@ -117,6 +118,10 @@ pub(super) fn prepare(
     }
     file.rewind().map_err(disk)?;
     if form == Form::Document {
+        // A device revoked during staging should not cause a full copy and render.
+        if !paired() {
+            return Err(Fault(401, "device not paired".into()));
+        }
         let mut source = Vec::new();
         file.read_to_end(&mut source).map_err(disk)?;
         let html = document::html(&String::from_utf8_lossy(&source));

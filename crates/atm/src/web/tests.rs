@@ -592,6 +592,8 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
     let owner = format!("{LOGIN}Cookie: {}\r\n", h.pair());
     let markdown = b"# Note\n\nA \xff value.\n\n<script>raw</script>";
     let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let (sent, staged) = mpsc::channel();
+    let (release, held) = mpsc::channel();
     let fake = thread::spawn(move || {
         let receive = |method| {
             let (stream, _) = daemon.accept().unwrap();
@@ -607,6 +609,7 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
             ("short.md", 10, b"short".as_slice()),
             ("other.txt", 0, b"".as_slice()),
             ("gone.md", 0, b"".as_slice()),
+            ("revoked.md", markdown.len(), markdown.as_slice()),
         ] {
             let (mut me, request) = receive("me");
             writeln!(
@@ -643,6 +646,10 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
                     json!({"id":request.id,"result":{"chunk":STANDARD.encode(part)}})
                 )
                 .unwrap();
+            }
+            if name == "revoked.md" {
+                sent.send(()).unwrap();
+                held.recv().unwrap(); // Hold EOF until after the device is unpaired.
             }
         }
     });
@@ -709,6 +716,19 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
         assert!(headers.contains("Content-Type: text/plain; charset=utf-8"));
         assert!(headers.contains("Content-Security-Policy: sandbox;"));
         assert_eq!(body, reason);
+    }
+    let path = "/api/docs/m1?path=%2Fdemo%2Frevoked.md";
+    let mut pending = h.send("GET", path, HOST, &owner, "");
+    staged.recv().unwrap();
+    h.app.pairing.clear().unwrap();
+    release.send(()).unwrap();
+    let mut answer = String::new();
+    pending.read_to_string(&mut answer).unwrap();
+    // A complete staged body like the one above would render. Revocation rejects it at the
+    // document branch's gate before the writer, and before staging on the next request.
+    for answer in [answer, h.raw("GET", path, HOST, &owner, "")] {
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\ndevice not paired"), "{answer}");
     }
     fake.join().unwrap();
 }

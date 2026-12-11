@@ -260,10 +260,10 @@ fn inline_text<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> String {
 }
 
 fn linkable(target: &str) -> bool {
-    target.split_once(':').is_some_and(|(scheme, _)| {
-        ["http", "https", "mailto"]
-            .iter()
-            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    target.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case("mailto")
+            || (rest.starts_with("//")
+                && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")))
     })
 }
 
@@ -474,12 +474,10 @@ mod tests {
                         })
                         .expect("exact link attributes");
                     assert!(!href.contains(['"', '\'', '<', '>']));
-                    assert!(matches!(
-                        href.to_ascii_lowercase()
-                            .split_once(':')
-                            .map(|(scheme, _)| scheme),
-                        Some("http" | "https" | "mailto")
-                    ));
+                    let href = href.to_ascii_lowercase();
+                    assert!(["http://", "https://", "mailto:"]
+                        .iter()
+                        .any(|prefix| href.starts_with(prefix)));
                 }
                 "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote"
                 | "pre" | "code" | "em" | "strong" | "del" | "hr" | "br" | "table" | "thead"
@@ -515,6 +513,14 @@ mod tests {
             ("[**x**](javascript:alert(1))", "<p>x</p>"),
             ("[x](JaVaScRiPt:alert(1))", "<p>x</p>"),
             ("[x](data:text/html,..)", "<p>x</p>"),
+            ("[x](http:/x)", "<p>x</p>"),
+            ("[x](https:x)", "<p>x</p>"),
+            ("[x](https:#frag)", "<p>x</p>"),
+            ("[x](HTTPS:/api/files/m1?path=x)", "<p>x</p>"),
+            (
+                "[x](HTTPS://example.test/)",
+                r#"<p><a href="HTTPS://example.test/" target="_blank" rel="noopener noreferrer">x</a></p>"#,
+            ),
             ("<javascript:alert(1)>", "<p>javascript:alert(1)</p>"),
             (
                 r#"[x](https://example.com "a\" onmouseover=\"x")"#,

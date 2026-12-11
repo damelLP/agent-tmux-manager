@@ -39,8 +39,9 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
-/// atmd fetches from the checkout and reads the head with git before it answers, and starts the updater's unit.
-const UPDATE: Duration = Duration::from_secs(60);
+/// atmd fetches from the checkout and reads the head with git before it answers, which has thirty seconds in
+/// all, and asks systemd three things with ten seconds each when it starts the updater's unit.
+const UPDATE: Duration = Duration::from_secs(90);
 const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
 pub const DEDICATED_HOST: &str = "Serve only atm web on its tailnet name. Cookies also go to other paths and ports on the same name.";
 static STOP: AtomicBool = AtomicBool::new(false);

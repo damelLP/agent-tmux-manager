@@ -1,7 +1,7 @@
 // The owner's OK for an update. Everything shown about a commit is what atmd read itself; the tap sends back
 // exactly the commit that was shown, and atmd installs it only if it is still the head of main.
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const EVERY = 3_000, UNSEEN = 30_000;
+const EVERY = 3_000;
 
 export const short = commit => String(commit ?? '').slice(0, 12);
 
@@ -12,14 +12,12 @@ export function distance(head, live) {
 }
 
 // Where the update that was started stands. `sent.before`: when the last outcome was written, as read just
-// before the tap. The outcome of this update is one written after that.
-export function progress(sent, status, now) {
+// before the tap. The outcome of this update is one written after that. atmd says itself when an updater it
+// started never came: that is an outcome too.
+export function progress(sent, status) {
   const { running, last } = status;
   if (running?.commit === sent.commit) return { state: 'running', text: `Installing ${short(sent.commit)}: ${running.step}` };
   if (!running && last?.commit === sent.commit && last.at !== sent.before) return { state: 'ended', text: last.line, reason: last.reason };
-  if (now - sent.at >= UNSEEN) {
-    return { state: 'unseen', text: `No updater has been seen at work on ${short(sent.commit)}. Its unit says why: journalctl --user -u atm-update` };
-  }
   return { state: 'started', text: `Update to ${short(sent.commit)} started` };
 }
 
@@ -29,7 +27,7 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
   let enabled = false, state = null, head = null, lookedAt = null, pending = null, doing = null;
   let failure = null, denied = false, asked = null, sent = null, refusal = null, timer = null;
 
-  const stage = () => sent && state ? progress(sent, state, Date.now()) : null;
+  const stage = () => sent && state ? progress(sent, state) : null;
   const atWork = now => Boolean(state?.running) || now?.state === 'started' || now?.state === 'running';
 
   function update() {
@@ -42,7 +40,7 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
     state = rest;
     if (seen !== undefined) { head = seen; lookedAt = Date.now(); }
     // An update somebody else started, or one from before this page was loaded.
-    if (state.running && state.running.commit !== sent?.commit) sent = { commit: state.running.commit, at: Date.now(), before: null };
+    if (state.running && state.running.commit !== sent?.commit) sent = { commit: state.running.commit, before: null };
   }
   function follow() {
     clearTimeout(timer); timer = null;
@@ -55,7 +53,7 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
     doing = what; update();
     let again = false;
     try {
-      const answer = await load(AbortSignal.any([request.signal, AbortSignal.timeout(70_000)]));
+      const answer = await load(AbortSignal.any([request.signal, AbortSignal.timeout(100_000)]));
       if (pending !== request) return;
       if (what === 'install') sent = answer; else take(answer);
       failure = null; denied = false;
@@ -92,7 +90,7 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
       signal.throwIfAborted();
       take(before);
       await install(commit);
-      return { commit, at: Date.now(), before: before.last?.at ?? null };
+      return { commit, before: before.last?.at ?? null };
     }, 'install');
   }
 

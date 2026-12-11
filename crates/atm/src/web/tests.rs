@@ -1257,24 +1257,19 @@ assert.equal(distance({ commit: HEAD, ahead: 14 }, LIVE), '14 commits after live
 assert.equal(distance({ commit: HEAD, ahead: null }, LIVE), 'cannot be compared with what is live');
 assert.equal(distance({ commit: HEAD, ahead: null }, null), 'cannot be compared with what is live');
 {
-  const sent = { commit: HEAD, at: 1000, before: 7 };
+  const sent = { commit: HEAD, before: 7 };
   const ended = at => ({ commit: HEAD, line: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed', log: '/l', at });
-  assert.equal(progress(sent, { running: null, last: null }, 1000).state, 'started');
-  assert.deepEqual(progress(sent, { running: { commit: HEAD, step: 'build' }, last: null }, 99_000),
+  assert.deepEqual(progress(sent, { running: null, last: null }), { state: 'started', text: 'Update to 0123456789ab started' });
+  assert.deepEqual(progress(sent, { running: { commit: HEAD, step: 'build' }, last: null }),
     { state: 'running', text: 'Installing 0123456789ab: build' });
   // The outcome the last try of this same commit left is not this try's.
-  assert.equal(progress(sent, { running: null, last: ended(7) }, 2000).state, 'started');
-  assert.deepEqual(progress(sent, { running: null, last: ended(8) }, 2000),
+  assert.equal(progress(sent, { running: null, last: ended(7) }).state, 'started');
+  assert.deepEqual(progress(sent, { running: null, last: ended(8) }),
     { state: 'ended', text: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed' });
   // Another commit's outcome is not this one's either.
-  assert.equal(progress(sent, { running: null, last: { ...ended(8), commit: LIVE } }, 2000).state, 'started');
-  // Nothing was seen of an updater: say so, and where to look.
-  assert.equal(progress(sent, { running: null, last: ended(7) }, 30_999).state, 'started');
-  const unseen = progress(sent, { running: null, last: ended(7) }, 31_000);
-  assert.equal(unseen.state, 'unseen');
-  assert.match(unseen.text, /No updater has been seen at work on 0123456789ab.*journalctl --user -u atm-update/);
+  assert.equal(progress(sent, { running: null, last: { ...ended(8), commit: LIVE } }).state, 'started');
   // An outcome that is written while the updater still holds on counts once it has let go.
-  assert.equal(progress(sent, { running: { commit: HEAD, step: 'health' }, last: ended(8) }, 2000).state, 'running');
+  assert.equal(progress(sent, { running: { commit: HEAD, step: 'health' }, last: ended(8) }).state, 'running');
 }
 
 function makeMark() {
@@ -1390,7 +1385,7 @@ for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): loo
   assert.ok(!has(panel, esc(words)));
 }
 
-// 3. No updater shows itself after the tap: the page says so and keeps looking.
+// 3. The updater that was started never comes: atmd says so in the end, and the commit can be tried again.
 {
   const { calls, panel } = rig();
   panel.start();
@@ -1404,17 +1399,17 @@ for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): loo
   await settle();
   calls.install[0].resolve({});
   await settle();
-  const real = Date.now;
-  Date.now = () => real() + 31_000;
-  try {
-    fire();
-    calls.status[2].resolve(status());
-    await settle();
-    assert.ok(has(panel, 'No updater has been seen at work on 0123456789ab'));
-    assert.ok(has(panel, 'data-do="updateask"'), 'it can be tried again');
-    assert.equal(timers.size, 1, 'and the page still looks for it');
-    timers.clear();
-  } finally { Date.now = real; }
+  fire();
+  calls.status[2].resolve(status({ running: { commit: HEAD, step: 'queued' } }));
+  await settle();
+  assert.ok(has(panel, 'Installing 0123456789ab: queued') && !has(panel, 'data-do="updateask"'));
+  fire();
+  const why = 'the updater did not start; its unit says why: journalctl --user -u atm-update';
+  calls.status[3].resolve(status({ last: { commit: HEAD, line: 'atm (0123456789ab) update interrupted', reason: why, log: '/l', at: 3 } }));
+  await settle();
+  assert.ok(has(panel, `<p class="update-now" role="status">atm (0123456789ab) update interrupted<br>${why}</p>`));
+  assert.ok(has(panel, 'data-do="updateask"'), 'it can be tried again');
+  assert.equal(timers.size, 0);
 }
 
 // 4. An update is at work when the sheet opens: its step, no button, and the page follows it to the end.

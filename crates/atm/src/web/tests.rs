@@ -607,9 +607,6 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
             ("short.md", 10, b"short".as_slice()),
             ("other.txt", 0, b"".as_slice()),
             ("gone.md", 0, b"".as_slice()),
-            // Above the render limit: the header is enough; no chunks are needed.
-            ("large.md", 8 * 1024 * 1024 + 1, b"".as_slice()),
-            ("large.md", 8 * 1024 * 1024 + 1, b"".as_slice()),
         ] {
             let (mut me, request) = receive("me");
             writeln!(
@@ -696,11 +693,6 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
             "only Markdown files can be rendered as documents",
         ),
         ("gone.md", 403, "the file is gone"),
-        (
-            "large.md",
-            413,
-            "This document is larger than 8 MiB; use Source to open it.",
-        ),
     ] {
         let reply = h.raw(
             "GET",
@@ -718,16 +710,6 @@ fn document_route_renders_only_markdown_after_staging_and_keeps_source_raw() {
         assert!(headers.contains("Content-Security-Policy: sandbox;"));
         assert_eq!(body, reason);
     }
-    // Raw Source looks for chunks at the same declared size instead of refusing by size.
-    let raw = h.raw(
-        "GET",
-        "/api/files/m1?path=%2Fdemo%2Flarge.md",
-        HOST,
-        &owner,
-        "",
-    );
-    assert!(raw.starts_with("HTTP/1.1 502"));
-    assert!(raw.ends_with("\r\n\r\natmd returned an incomplete or invalid file"));
     fake.join().unwrap();
 }
 

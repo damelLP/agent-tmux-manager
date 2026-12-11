@@ -18,7 +18,6 @@ const CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
 const WAIT: Duration = Duration::from_secs(3);
 const TEXT: &str = "text/plain; charset=utf-8";
-const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Form {
@@ -85,20 +84,11 @@ pub(super) fn prepare(
         return Err(bad());
     };
     let (mime, kind) = media(&name);
-    if form == Form::Document {
-        if kind != Kind::Document {
-            return Err(Fault(
-                415,
-                "only Markdown files can be rendered as documents".into(),
-            ));
-        }
-        // Only rendering needs the entire source in memory. Raw Source stays on disk.
-        if bytes > MAX_DOCUMENT {
-            return Err(Fault(
-                413,
-                "This document is larger than 8 MiB; use Source to open it.".into(),
-            ));
-        }
+    if form == Form::Document && kind != Kind::Document {
+        return Err(Fault(
+            415,
+            "only Markdown files can be rendered as documents".into(),
+        ));
     }
     let length = usize::try_from(bytes).map_err(|_| bad())?;
     let disk = |_| {

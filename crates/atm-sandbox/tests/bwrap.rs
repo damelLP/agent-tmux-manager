@@ -198,6 +198,75 @@ fn prepare_requires_a_regular_file_for_a_host_config_mount() {
 }
 
 #[test]
+fn prepare_requires_write_access_to_a_config_reached_through_a_writable_link() {
+    let host = Host::new();
+    let work = host.work("project");
+    let config_dir = host.work("config-fixture");
+    let config = config_dir.join("settings");
+    fs::write(&config, "# test config\n").unwrap();
+    let project_config = work.join("settings");
+    symlink(&config, &project_config).unwrap();
+    symlink(&project_config, host.home.join(".gitconfig")).unwrap();
+    // The fixture is already readable. What must be refused is the extra bind selected by a mutable path.
+    let mut spec = host.spec(
+        &work,
+        "",
+        SandboxConfig {
+            ro: vec![config_dir.clone()],
+            ..SandboxConfig::default()
+        },
+    );
+    assert!(matches!(prepare(&spec),
+        Err(SandboxError::ForbiddenPath { path, why })
+            if path == config && why.contains("outside its writable grants")));
+    assert!(!spec.scratch_dir.exists());
+
+    spec.config.ro.clear();
+    spec.config.rw.push(config_dir);
+    assert!(prepare(&spec).is_ok());
+}
+
+#[test]
+fn prepare_carries_writable_launch_provenance_into_the_interpreter_check() {
+    let host = Host::new();
+    let work = host.work("project");
+    let venv = host.work("tool-fixture");
+    let runtime = host.work("runtime-fixture");
+    let bin = venv.join("bin");
+    let python = runtime.join("bin/python3.12");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    fs::create_dir_all(runtime.join("lib/python3.12")).unwrap();
+    fs::copy(SH, &python).unwrap();
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        "include-system-site-packages = false\n",
+    )
+    .unwrap();
+    symlink(&python, bin.join("python")).unwrap();
+    let tool = bin.join("tool");
+    fs::write(&tool, format!("#!{}/python\n", bin.display())).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let entry = work.join("tool");
+    symlink(&tool, &entry).unwrap();
+    // Both installations are already readable. Only the outer launch link is writable, so
+    // the interpreter check must inherit that fact rather than rediscovering it in bin/python.
+    let mut spec = host.spec(
+        &work,
+        "",
+        SandboxConfig {
+            ro: vec![venv, runtime.clone()],
+            ..SandboxConfig::default()
+        },
+    );
+    spec.harness_bin = entry;
+    assert!(matches!(prepare(&spec),
+        Err(SandboxError::ForbiddenPath { path, why })
+            if path == runtime && why.contains("outside its writable grants")));
+    assert!(!spec.scratch_dir.exists());
+}
+
+#[test]
 fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     let host = Host::new();
     let wrapper = host.work("bin").join("wrapper");

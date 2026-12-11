@@ -2237,3 +2237,139 @@ fn pi_is_given_no_command_yet() {
     let refusal = w.ctx.store.after(id.number());
     assert_eq!(refusal[0].body, "/compact is not supported on pi yet");
 }
+
+/// A harness that opens a session before any message, names it in every message's line, and takes nothing while it
+/// runs a turn.
+#[derive(Default)]
+struct Sessioned {
+    session: Option<String>,
+}
+
+impl atm_core::harness::SessionDialect for Sessioned {
+    fn open(&self, dir: &Path) -> String {
+        format!("open {}\n", dir.display())
+    }
+    fn opened(&self) -> bool {
+        self.session.is_some()
+    }
+}
+
+impl Dialect for Sessioned {
+    fn ack_mode(&mut self) -> atm_core::harness::AckMode<'_> {
+        atm_core::harness::AckMode::Receipts
+    }
+    fn line(&self, marker: &str, _text: &str, _busy: bool) -> String {
+        format!("{} {marker}\n", self.session.as_deref().unwrap_or("NONE"))
+    }
+    fn read(&mut self, line: &str) -> Vec<Event> {
+        match line.trim_end().split_once(' ') {
+            Some(("session", id)) => {
+                self.session.get_or_insert_with(|| id.to_owned());
+                Vec::new()
+            }
+            Some(("taken", marker)) => vec![Event::Taken {
+                marker: marker.into(),
+            }],
+            Some(("answered", text)) => vec![Event::Answered {
+                text: text.into(),
+                error: None,
+            }],
+            _ => Vec::new(),
+        }
+    }
+    fn save(&self) -> serde_json::Value {
+        serde_json::json!(self.session)
+    }
+    fn restore(&mut self, saved: &serde_json::Value) {
+        self.session = saved.as_str().map(str::to_owned);
+    }
+    fn session(&self) -> Option<&dyn atm_core::harness::SessionDialect> {
+        Some(self)
+    }
+    fn mid_turn(&self) -> bool {
+        false
+    }
+}
+
+fn waiting(w: &mut Worker, body: &str, blocker: bool) -> MessageId {
+    let message = w
+        .ctx
+        .store
+        .append(Draft {
+            firing: None,
+            sent_at: None,
+            from: Address::Person("sender".into()),
+            to: w.me.clone(),
+            body: body.into(),
+            reply_to: None,
+            blocker,
+            fyi: false,
+            notice: false,
+            final_text: false,
+        })
+        .unwrap();
+    w.state.tracker.offer(&message);
+    message.id
+}
+
+/// One round of the worker's loop: what is due, then what the pipe takes.
+fn round(w: &mut Worker, fifo: &mut Fifo) -> String {
+    w.dispatch(now_ms()).unwrap();
+    w.write_pending().unwrap();
+    fifo.read_pipe()
+}
+
+#[test]
+fn a_session_is_opened_once_before_any_message_is_written() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+    waiting(&mut w, "first", false);
+    let opening = format!("open {}\n", fifo.record.dir.display());
+    assert_eq!(round(&mut w, &mut fifo), opening);
+    assert_eq!(round(&mut w, &mut fifo), "", "nothing until it is open");
+    assert!(w.state.tracker.untaken().len() == 1 && w.state.pipe.is_empty());
+    fifo.agy_output(&mut w, "session s1");
+    let line = round(&mut w, &mut fifo);
+    assert!(line.starts_with("s1 "), "{line}");
+    assert_eq!(line.lines().count(), 1, "the session is not opened twice");
+}
+
+#[test]
+fn an_opening_that_a_restart_may_have_lost_is_written_again() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+    let opening = format!("open {}\n", fifo.record.dir.display());
+    assert_eq!(round(&mut w, &mut fifo), opening);
+    w.checkpoint().unwrap();
+    drop(w);
+    // The harness never answered: the next atmd finds no session in what it reads, and opens one.
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    assert_eq!(round(&mut w, &mut fifo), opening);
+    fifo.agy_output(&mut w, "session s1");
+    w.checkpoint().unwrap();
+    drop(w);
+    // Answered and saved: a later atmd restores the session and opens nothing.
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), false);
+    waiting(&mut w, "first", false);
+    assert!(round(&mut w, &mut fifo).starts_with("s1 "));
+}
+
+#[test]
+fn nothing_is_written_into_the_open_turn_of_a_harness_that_takes_nothing_mid_turn() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker_with(Box::new(Sessioned::default()), true);
+    round(&mut w, &mut fifo);
+    fifo.agy_output(&mut w, "session s1");
+    waiting(&mut w, "first", false);
+    let first = round(&mut w, &mut fifo);
+    let marker = first.trim_end().strip_prefix("s1 ").unwrap().to_owned();
+    fifo.agy_output(&mut w, &format!("taken {marker}"));
+    assert!(w.state.tracker.open());
+    let blocker = waiting(&mut w, "urgent", true);
+    assert_eq!(round(&mut w, &mut fifo), "", "a blocker is not slipped in");
+    assert!(w.state.tracker.untaken().contains(&blocker));
+    fifo.agy_output(&mut w, "answered done");
+    assert!(!w.state.tracker.open());
+    let next = round(&mut w, &mut fifo);
+    assert!(next.starts_with("s1 ") && next != first, "{next}");
+}

@@ -138,6 +138,9 @@ struct Worker {
     asked: Vec<Asked>,
     /// Explicit restart is an in-memory request, not a subscription rollover.
     restart: Option<Restart>,
+    /// The dialect's opening lines were queued by this worker. Not saved: after a restart a session still not open
+    /// is opened again, since a control line that may not have gone out is dropped.
+    opening: bool,
 }
 
 enum Restart {
@@ -261,6 +264,7 @@ impl Worker {
             harness: record.harness.clone(),
             asked: Vec::new(),
             restart: None,
+            opening: false,
         };
         if resumed {
             worker.last_saved = serde_json::to_vec(&worker.state)?;
@@ -338,21 +342,49 @@ impl Worker {
     }
 
     fn dispatch(&mut self, now: u64) -> io::Result<()> {
-        let facts = Inbox {
-            ctx: &self.ctx,
-            me: &self.me,
-        };
-        let actions = self
-            .state
-            .tracker
-            .due(now, millis(self.ctx.timeout), &facts);
-        self.actions(actions)?;
+        if !self.session_open() {
+            return Ok(());
+        }
+        // Into an open turn only a slip is due: a harness that takes nothing mid-turn is offered none, and what
+        // waits starts the next turn.
+        if self.dialect.mid_turn() || !self.state.tracker.open() {
+            let facts = Inbox {
+                ctx: &self.ctx,
+                me: &self.me,
+            };
+            let actions = self
+                .state
+                .tracker
+                .due(now, millis(self.ctx.timeout), &facts);
+            self.actions(actions)?;
+        }
         // A line not yet sent whose message waits again (given back, or let go) is not to be sent.
         self.state.pipe.withdraw_unsent(&mut *self.dialect, |p| {
             !p.control && !self.state.tracker.is_written(&p.marker)
         });
         self.after_turn();
         Ok(())
+    }
+
+    /// Whether the dialect can make a message's line. A dialect that opens its session first has its opening lines
+    /// written once, ahead of everything, and no message is formatted until the harness has answered them.
+    fn session_open(&mut self) -> bool {
+        let Some(session) = self.dialect.session() else {
+            return true;
+        };
+        if session.opened() {
+            return true;
+        }
+        if !self.opening {
+            self.opening = true;
+            // With no session nothing but an opening is in the pipe: one saved unsent goes out as it is.
+            if self.state.pipe.is_empty() {
+                let line = session.open(&self.record.dir);
+                let marker = self.state.tracker.marker();
+                self.state.pipe.question(marker, line);
+            }
+        }
+        false
     }
 
     fn restart_ready(&self) -> bool {

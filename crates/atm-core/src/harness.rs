@@ -3,6 +3,7 @@
 
 use crate::step::StepKind;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// A harness atm can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +185,15 @@ pub trait TurnStatsDialect {
     fn after_turn(&self) -> String;
 }
 
+/// A harness whose session is opened by lines of its own before any message, and whose messages need what it answers
+/// (a session id, say).
+pub trait SessionDialect {
+    /// The lines that open a session working in `dir`.
+    fn open(&self, dir: &Path) -> String;
+    /// The harness has answered them: [`Dialect::line`] can make a message's line.
+    fn opened(&self) -> bool;
+}
+
 pub trait Dialect: Send {
     fn ack_mode(&mut self) -> AckMode<'_>;
     fn line(&self, marker: &str, text: &str, busy: bool) -> String;
@@ -208,6 +218,15 @@ pub trait Dialect: Send {
     }
     fn turn_stats(&self) -> Option<&dyn TurnStatsDialect> {
         None
+    }
+    /// `None`: the harness takes messages from its first line on.
+    fn session(&self) -> Option<&dyn SessionDialect> {
+        None
+    }
+    /// Whether the harness takes a message while it runs a turn. `false`: it refuses one, so nothing is written
+    /// into an open turn, and what would have been waits to start the next.
+    fn mid_turn(&self) -> bool {
+        true
     }
     /// The model the harness resolved for this run, if it reported one.
     fn current_model(&self) -> Option<&str> {

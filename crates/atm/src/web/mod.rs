@@ -3,6 +3,8 @@
 mod assets;
 mod config;
 mod daemon;
+#[cfg(test)]
+mod document;
 mod events;
 mod files;
 mod pairing;

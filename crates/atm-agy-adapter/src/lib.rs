@@ -262,7 +262,8 @@ impl Agy {
                         match tool_end(step) {
                             Some((ok, body)) => Some(self.steps.result(&id, ok, body.len() as u64)),
                             None if step["state"] == "ACTIVE" => {
-                                let tool = step["tool_name"].as_str()?.to_owned();
+                                let tool =
+                                    step["tool_name"].as_str().unwrap_or_default().to_owned();
                                 let info = &step["tool_info"];
                                 let label = tool_label(&info["parameters"]);
                                 // An uncounted call is not kept, so its result names none.
@@ -535,6 +536,17 @@ mod tests {
                 text("The command finished with exit code `0` (in 20s) and produced the following output:\n\n```\ntick\ntick\ntick\ntick\n```\n"),
             ]
         );
+    }
+
+    #[test]
+    fn a_tool_step_with_no_name_is_still_a_call_and_its_result() {
+        let mut agy = Agy::default();
+        let tool = |state: &str| {
+            json!({"event":"step_update","step_update":{"step_index":2,"state":state,"step_type":"tool"}})
+                .to_string()
+        };
+        assert_eq!(agy.read(&tool("ACTIVE")), [call("", "")]);
+        assert_eq!(agy.read(&tool("DONE")), [result(1, true, 0)]);
     }
 
     #[test]

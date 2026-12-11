@@ -1285,17 +1285,17 @@ fn uv_tool(host: &Host, python: &Path) -> (PathBuf, PathBuf) {
 fn real_bwrap_runs_a_uv_tool_with_its_venv_and_its_interpreter() {
     let host = Host::new();
     let dir = host.work("proj");
-    let python_root = host.home.join(".local/share/uv/python/cpython-3.12.16");
+    let python_root = host.home.join(".local/versions/python-3.12.16");
     let python = python_root.join("bin/python3.12");
-    fs::create_dir_all(python_root.join("lib")).unwrap();
+    let stdlib = python_root.join("lib/python3.12/stdlib.sh");
+    fs::create_dir_all(stdlib.parent().unwrap()).unwrap();
     fs::create_dir_all(python_root.join("bin")).unwrap();
     fs::copy(SH, &python).unwrap();
-    fs::write(python_root.join("lib/stdlib.sh"), "echo stdlib-ok\n").unwrap();
+    fs::write(&stdlib, "echo stdlib-ok\n").unwrap();
     let (bin, venv) = uv_tool(&host, &python);
 
     let mut spec = host.spec(&dir, "", SandboxConfig::default());
     spec.harness_bin = bin.clone();
-    let stdlib = python_root.join("lib/stdlib.sh");
     spec.harness_argv = vec![
         bin.to_str().unwrap().to_owned(),
         stdlib.to_str().unwrap().to_owned(),

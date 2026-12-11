@@ -17,8 +17,8 @@ use crate::harness::{
     boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness,
 };
 use crate::paths::{
-    check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
-    overlaps, package_dir, venv_root,
+    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, folder_links,
+    interpreter_dir, link_chain, overlaps, package_dir, venv_root,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -1203,8 +1203,9 @@ impl<'a> FileMounts<'a> {
     }
 
     /// What a script in the Python venv `venv` runs under: the interpreter its `bin/python` leads to. One the box
-    /// lacks (uv keeps its own under home) has its install folder mounted read-only, checked as a package folder,
-    /// and each link hop outside the venv recreated; the hops inside come with the venv itself.
+    /// lacks (uv keeps its own under home) has its install folder mounted read-only, checked as both a package
+    /// and an interpreter installation. Each link hop outside the venv is recreated; the hops inside come with
+    /// the venv itself.
     /// `false`: `bin/python` is missing or leads nowhere, so this is no venv to complete and the plain package rule
     /// applies.
     fn add_interpreter(&mut self, venv: &Path) -> Result<bool, SandboxError> {
@@ -1232,6 +1233,7 @@ impl<'a> FileMounts<'a> {
         if self.missing(&chain.target) && !chain.target.starts_with(venv) {
             let dir = interpreter_dir(&chain.target);
             self.check_package_dir(&dir)?;
+            check_interpreter_dir(&chain.target, &dir, self.home)?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
         Ok(true)

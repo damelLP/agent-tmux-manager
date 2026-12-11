@@ -3,7 +3,7 @@
 use crate::SandboxError;
 use atm_core::paths::{expand_tilde, Paths};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_SYMLINK_HOPS: usize = 16;
@@ -323,6 +323,45 @@ pub(crate) fn interpreter_dir(python: &Path) -> PathBuf {
     match bin.parent() {
         Some(root) if bin.file_name().is_some_and(|name| name == "bin") => root.to_path_buf(),
         _ => bin.to_path_buf(),
+    }
+}
+
+/// Only use a Python installation as the source of an extra interpreter bind. System interpreters
+/// already visible through the root bind do not need this check (or another mount).
+pub(crate) fn check_interpreter_dir(
+    python: &Path,
+    root: &Path,
+    host_home: &Path,
+) -> Result<(), SandboxError> {
+    let executable = fs::symlink_metadata(python)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    let managed_by_uv = root.parent() == Some(host_home.join(".local/share/uv/python").as_path());
+    let lib = root.join("lib");
+    let has_stdlib = || {
+        // A link to an unrelated library does not make its parent a Python installation.
+        fs::symlink_metadata(&lib).is_ok_and(|meta| meta.is_dir())
+            && fs::read_dir(&lib).is_ok_and(|mut entries| {
+                entries.any(|entry| {
+                    entry.is_ok_and(|entry| {
+                        let name = entry.file_name();
+                        name.to_str()
+                            .and_then(|name| name.strip_prefix("python3."))
+                            .map(|minor| minor.strip_suffix('t').unwrap_or(minor))
+                            .is_some_and(|minor| {
+                                !minor.is_empty() && minor.bytes().all(|c| c.is_ascii_digit())
+                            })
+                            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    })
+                })
+            })
+    };
+    if executable
+        && python.parent() == Some(root.join("bin").as_path())
+        && (managed_by_uv || has_stdlib())
+    {
+        Ok(())
+    } else {
+        Err(forbidden(root, "not a Python interpreter installation"))
     }
 }
 
@@ -727,6 +766,32 @@ mod tests {
         ] {
             assert_eq!(interpreter_dir(Path::new(python)), Path::new(dir));
         }
+    }
+
+    #[test]
+    fn interpreter_mount_policy_requires_a_python_installation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let root = home.join("runtime");
+        let bin = root.join("bin");
+        let python = bin.join("python3.12");
+        fs::create_dir_all(&bin).unwrap();
+        fs::copy("/bin/sh", &python).unwrap();
+        assert!(check_interpreter_dir(&python, &root, &home).is_err());
+
+        let stdlib = root.join("lib/python3.12");
+        fs::create_dir_all(&stdlib).unwrap();
+        assert!(check_interpreter_dir(&python, &root, &home).is_ok());
+
+        let other = root.join("lib/library");
+        fs::rename(&stdlib, &other).unwrap();
+        symlink(&other, &stdlib).unwrap();
+        assert!(check_interpreter_dir(&python, &root, &home).is_err());
+
+        let uv = home.join(".local/share/uv/python/cpython-3.12.16");
+        fs::create_dir_all(uv.parent().unwrap()).unwrap();
+        fs::rename(&root, &uv).unwrap();
+        assert!(check_interpreter_dir(&uv.join("bin/python3.12"), &uv, &home).is_ok());
     }
 
     #[test]

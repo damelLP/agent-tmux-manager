@@ -24,7 +24,7 @@ use atm_protocol::{
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
     ScheduleList, ScheduleListParams, ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status,
-    UsageRow, WhenText,
+    UsageRow, VersionResult, WhenText,
 };
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -124,6 +124,8 @@ enum Command {
     },
     /// Print who you are: your login, your agent id, or your seat
     Me,
+    /// Print what this `atm` and the running `atmd` were built from: the version and, when known, the commit
+    Version,
     /// The chat client: agents, profile, conversation and trace in tmux; or run one part alone
     #[command(
         after_help = "atm chat NAME [ARGS] runs the program atm-chat-NAME from PATH: a pane of your own."
@@ -973,6 +975,13 @@ fn run(
         Command::Me => {
             let me: MeResult = call(paths, "me", &serde_json::json!({}), FIRST_LINE_WAIT)?;
             say(out, me_lines(&me, tty))?;
+        }
+        Command::Version => {
+            say(out, format!("atm {}", version_line()))?;
+            // The two differ between an install and the restart that follows it.
+            let d: VersionResult = call(paths, "version", &serde_json::json!({}), FIRST_LINE_WAIT)?;
+            let running = atm_core::build::describe(&d.version, d.commit.as_deref());
+            say(out, format!("atmd {running}"))?;
         }
         Command::Seat(SeatCommand::New(s)) => {
             let file = load_agent_file(s.file.as_deref())?;

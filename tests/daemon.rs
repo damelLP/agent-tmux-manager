@@ -141,6 +141,30 @@ fn unknown_method() {
     assert_unknown_method(&sandbox);
 }
 
+#[test]
+fn version_names_what_the_daemon_and_the_client_were_built_from() {
+    let sandbox = Sandbox::new();
+    let _daemon = sandbox.atmd(&[]);
+    let reply = sandbox.call("version", json!({})).unwrap();
+    assert_eq!(reply["version"], env!("CARGO_PKG_VERSION"));
+    // Whether this build names a commit or not, the daemon and this test were built alike.
+    let commit = atm_core::build::commit();
+    assert_eq!(reply.get("commit").and_then(Value::as_str), commit);
+
+    let built = atm_core::build::describe(env!("CARGO_PKG_VERSION"), commit);
+    let printed = sandbox.atm(&["version"]);
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&printed.stdout),
+        format!("atm {built}\natmd {built}\n")
+    );
+    let flag = sandbox.atm(&["--version"]);
+    assert_eq!(
+        String::from_utf8_lossy(&flag.stdout),
+        format!("atm {built}\n")
+    );
+}
+
 fn raw_request(sandbox: &Sandbox, request: &[u8]) -> Value {
     let mut socket = UnixStream::connect(sandbox.paths.socket()).unwrap();
     let timeout = Some(Duration::from_secs(5));

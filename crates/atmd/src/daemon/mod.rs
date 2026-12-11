@@ -28,7 +28,7 @@ pub use crate::pulse::Pulse;
 use atm_core::harness::Harness;
 use atm_core::limits::MAX_LINE;
 use atm_core::paths::Paths;
-use atm_protocol::{code, Body, Request, Response, SendParams, WireError};
+use atm_protocol::{code, Body, Request, Response, SendParams, VersionResult, WireError};
 use atm_sandbox::{HarnessKind, SandboxError};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -323,6 +323,11 @@ fn dispatch(
         "schedule.pause" => invoke(params, |p| daemon.schedules().pause(daemon, &caller, p)),
         "schedule.resume" => invoke(params, |p| daemon.schedules().resume(daemon, &caller, p)),
         "usage" => to_value(usage::list(daemon, &caller)),
+        // What this daemon was built from. Nothing about the machine, so every local caller may ask.
+        "version" => to_value(Ok(VersionResult {
+            version: atm_core::build::VERSION.to_owned(),
+            commit: atm_core::build::commit().map(str::to_owned),
+        })),
         "trace.step" => invoke(params, |p| view::step_body(daemon, &caller, p)),
         "interrupt" => invoke(params, |p| view::interrupt(daemon, &caller, p)),
         "seen" => invoke(params, |p| view::seen(daemon, &caller.address(), p)),

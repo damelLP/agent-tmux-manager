@@ -127,6 +127,15 @@ pub struct RestartResult {
     pub id: String,
 }
 
+/// The result of `version`: what the running `atmd` was built from.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VersionResult {
+    pub version: String,
+    /// The full commit id the build named. Absent when the build named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
 /// A row returned by `usage`: one subscription window, or an explanation instead.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct UsageRow {

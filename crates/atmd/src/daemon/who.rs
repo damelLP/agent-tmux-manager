@@ -65,7 +65,8 @@ type Keepers = HashMap<(u32, u64), Keeper>;
 /// Who is calling: the owner or an agent, who share one table of requests, or a scoped channel, which has its own.
 #[derive(Debug)]
 pub(super) enum Who {
-    Local(Caller),
+    /// With whether this daemon started the caller itself: a schedule's check command, a usage probe.
+    Local(Caller, bool),
     Channel(Scoped),
 }
 
@@ -75,8 +76,10 @@ enum Above {
     Agent(Box<Record>),
     /// At the keeper of a scoped channel of this daemon.
     Channel(Scoped),
-    /// At the top, with no recorded launcher. Each bwrap passed on the way.
-    Top(Vec<ProcId>),
+    /// At the top, with no recorded launcher. Each bwrap passed on the way, and whether this daemon was: it
+    /// started the caller itself (a schedule's check command, a usage probe), and not as the bridge of a
+    /// channel with no `people` line. Such a caller runs as the owner's login, but the owner did not type it.
+    Top(Vec<ProcId>, bool),
 }
 
 /// The identity mode, probed once when the listener starts.
@@ -123,7 +126,7 @@ pub fn caller(
     accepted: &Accepted,
 ) -> Result<Caller, WireError> {
     match identify(registry, || Ok(Keepers::new()), stream, accepted)? {
-        Who::Local(caller) => Ok(caller),
+        Who::Local(caller, _) => Ok(caller),
         Who::Channel(_) => Err(unknown()),
     }
 }
@@ -166,17 +169,17 @@ fn identify(
     }
     // After the caller connected, so the keeper of a bridge that calls as it starts is already listed.
     let mut keepers = keepers().map_err(|_| unknown())?;
-    let agent = above(held.id(), &mut launchers, &mut keepers)?;
+    let agent = above(held.id(), std::process::id(), &mut launchers, &mut keepers)?;
     // The walk read `/proc` by pid. If the caller has exited, its pid may have been reused while we read.
     if !matches!(held.exited(Duration::ZERO), Ok(false)) {
         return Err(unknown());
     }
     match agent {
-        Above::Agent(record) => Ok(Who::Local(Caller::Agent(record))),
+        Above::Agent(record) => Ok(Who::Local(Caller::Agent(record), false)),
         Above::Channel(channel) => Ok(Who::Channel(channel)),
         // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
         // included) can start or stop agents, so say which file it is.
-        Above::Top(boxes) => match unreadable {
+        Above::Top(boxes, started) => match unreadable {
             Some((path, error)) => {
                 let fix = if path.ends_with("record.json") {
                     "; remove that file"
@@ -190,15 +193,17 @@ fn identify(
             }
             None => {
                 outside_boxes(&boxes, || daemon_above(std::process::id()))?;
-                person(procid::login(uid), uid).map(Who::Local)
+                person(procid::login(uid), uid).map(|owner| Who::Local(owner, started))
             }
         },
     }
 }
 
 /// Walks up from `caller` by parent pid, to the first recorded launcher or scoped channel keeper, or to the top.
+/// `daemon` is this daemon's pid: its own while it runs, so a process met under that pid is this daemon.
 fn above(
     caller: ProcId,
+    daemon: u32,
     launchers: &mut Launchers,
     keepers: &mut Keepers,
 ) -> Result<Above, WireError> {
@@ -206,6 +211,7 @@ fn above(
     let mut found = procid::stat(pid).ok_or_else(unknown)?;
     let mut boxes = Vec::new();
     let mut sessions = Vec::new();
+    let (mut owner_channel, mut started) = (false, false);
     for _ in 0..STEPS {
         sessions.push(found.sid);
         if let Some(record) = launchers.remove(&(pid, found.start)) {
@@ -217,9 +223,12 @@ fn above(
         match keepers.remove(&(pid, found.start)) {
             Some(Keeper::Scoped(channel)) => return Ok(Above::Channel(channel)),
             // A channel with no `people` line acts as the owner: the walk goes on as for any of his processes.
-            Some(Keeper::Owner) => (),
+            Some(Keeper::Owner) => owner_channel = true,
             None if unlisted_keeper(pid) => return Err(unknown()),
             None => (),
+        }
+        if pid == daemon && !owner_channel {
+            started = true;
         }
         if runs_bwrap(pid) {
             boxes.push(ProcId {
@@ -234,7 +243,7 @@ fn above(
             if keepers.keys().any(|(keeper, _)| sessions.contains(keeper)) {
                 return Err(unknown());
             }
-            return Ok(Above::Top(boxes));
+            return Ok(Above::Top(boxes, started));
         }
         let parent = procid::stat(found.ppid).ok_or_else(unknown)?;
         // A parent can exit between the two reads above, and its pid go to a process outside the agent. If the
@@ -391,8 +400,17 @@ mod tests {
     }
 
     fn walk(keepers: impl IntoIterator<Item = ((u32, u64), Keeper)>) -> Result<Above, WireError> {
+        walk_below(0, keepers)
+    }
+
+    /// The walk up from this test, in a daemon whose pid is `daemon`.
+    fn walk_below(
+        daemon: u32,
+        keepers: impl IntoIterator<Item = ((u32, u64), Keeper)>,
+    ) -> Result<Above, WireError> {
         above(
             this_process(),
+            daemon,
             &mut Launchers::new(),
             &mut keepers.into_iter().collect(),
         )
@@ -426,9 +444,26 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_the_daemon_started_itself_is_marked_unless_it_is_an_owner_channel() {
+        let me = this_process();
+        let parent = procid::stat(me.pid).unwrap().ppid;
+        // No daemon above: one of the owner's own processes.
+        assert!(matches!(walk([]), Ok(Above::Top(_, false))));
+        // The daemon is this test's parent, as it is of a schedule's check command.
+        assert!(matches!(walk_below(parent, []), Ok(Above::Top(_, true))));
+        // The same below the keeper of a channel with no `people` line: its bridge acts as the owner.
+        let bridge = walk_below(parent, [((me.pid, me.start), Keeper::Owner)]);
+        assert!(matches!(bridge, Ok(Above::Top(_, false))));
+        // A keeper above the daemon is not between the daemon and the caller.
+        let start = procid::stat(parent).unwrap().start;
+        let above_daemon = walk_below(me.pid, [((parent, start), Keeper::Owner)]);
+        assert!(matches!(above_daemon, Ok(Above::Top(_, true))));
+    }
+
+    #[test]
     fn a_caller_in_a_listed_keepers_session_with_no_keeper_above_is_refused() {
         // With no keepers this test's process is the owner's: the walk reaches the top.
-        assert!(matches!(walk([]), Ok(Above::Top(_))));
+        assert!(matches!(walk([]), Ok(Above::Top(..))));
         // The same walk when this session is that of a listed keeper which is not above us (it was killed).
         let session = procid::stat(std::process::id()).unwrap().sid;
         for keeper in [Keeper::Owner, Keeper::Scoped(scoped())] {
@@ -438,7 +473,7 @@ mod tests {
         // Another keeper's session is not ours.
         assert!(matches!(
             walk([((u32::MAX, 0), Keeper::Scoped(scoped()))]),
-            Ok(Above::Top(_))
+            Ok(Above::Top(..))
         ));
     }
 

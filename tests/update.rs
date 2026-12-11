@@ -19,6 +19,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 use support::{Atmd, Sandbox};
 
 const ID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -30,14 +32,22 @@ case "$*" in *MainPID*) cat "$(dirname "$0")/../main-pid" 2>/dev/null ;; esac
 exit 0
 "#;
 
-/// Says what it was asked to run, one argument after another, and runs nothing.
+/// Says what it was asked to run, one argument after another, and runs nothing. Its version, and a start that
+/// fails, are files the test writes.
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
+ctl=$(dirname "$0")/..
+if [ "$1" = --version ]; then
+    if [ -e "$ctl/systemd-version" ]; then cat "$ctl/systemd-version"; else echo "systemd 257 (257.1)"; fi
+    exit 0
+fi
+if [ -e "$ctl/start-fails" ]; then cat "$ctl/start-fails" >&2; exit 1; fi
 { printf 'systemd-run:'; for arg in "$@"; do printf ' [%s]' "$arg"; done; echo; } >> "$FAKE_LOG"
 exit 0
 "#;
 
 /// Runs what it is asked to run, there and then, so the request returns when the updater has ended.
 const SYSTEMD_RUN_NOW: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "systemd 257 (257.1)"; exit 0; fi
 while [ "$1" != "--" ]; do shift; done
 shift
 "$@" > "$FAKE_LOG.updater" 2>&1
@@ -90,6 +100,11 @@ impl Rig {
         };
         rig.main_pid(&rig._daemon.child.id().to_string());
         rig
+    }
+
+    /// A file beside the stand-ins that one of them reads.
+    fn mark(&self, name: &str, text: &str) {
+        fs::write(self.sb.dir.path().join(name), text).unwrap();
     }
 
     /// What systemd answers when asked for the service's main pid.
@@ -201,6 +216,8 @@ fn the_owner_starts_an_updater_for_exactly_the_commit_named() {
     );
     assert!(asked[0].ends_with(&tail), "{asked:?}");
     assert!(asked[0].starts_with("[--user] [--collect] [--quiet] [--unit=atm-update] "));
+    // systemd is told to pass the command on as it is.
+    assert!(asked[0].contains(" [--expand-environment=no] [--] "));
     assert_eq!(
         rig.sb.logged("systemctl"),
         ["--user show --property=MainPID --value atmd.service"]
@@ -266,6 +283,52 @@ fn an_agent_is_refused_whatever_it_may_manage() {
     assert_eq!(sb.logged("systemd-run"), [""; 0]);
 }
 
+/// A schedule's check command under `sandbox = none` is a plain child of the daemon with the owner's login: the
+/// owner everywhere else, and not here.
+#[test]
+fn a_command_the_daemon_started_itself_is_refused() {
+    let rig = Rig::started(Sandbox::new(), true, |sb| {
+        let config = sb.paths.root.join("config.toml");
+        let update = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{update}[sandbox]\nprovider = 'none'\n")).unwrap();
+        let absent = sb.dir.path().join("missing-bwrap");
+        sb.atmd(&[
+            ("ATM_CORE_BWRAP", absent.to_str().unwrap()),
+            ("ATM_CORE_REPEAT_FLOOR_MS", "1000"),
+        ])
+    });
+    let sb = &rig.sb;
+    let work = sb.user_home().join("work");
+    fs::create_dir_all(&work).unwrap();
+    sb.call("seat.new", json!({"name": "checker", "dir": "~/work"}))
+        .unwrap();
+    // The answer is moved into place once it is whole.
+    let check = format!(
+        "{} update {ID} > answer.part 2>&1; mv answer.part answer",
+        env!("CARGO_BIN_EXE_atm")
+    );
+    let added = sb.atm(&[
+        "schedule", "add", "--every", "1s", "--check", &check, "checker", "never",
+    ]);
+    assert!(added.status.success(), "{added:?}");
+
+    let answer = work.join("answer");
+    let end = Instant::now() + Duration::from_secs(60);
+    while !answer.is_file() {
+        assert!(Instant::now() < end, "the check never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(&answer).unwrap(),
+        "atm: only the owner can update atm: this request comes from a command that atmd started itself\n"
+    );
+    // Refused before anything else: systemd was not even asked who the service is.
+    assert_eq!(sb.logged("systemctl"), [""; 0]);
+    assert_eq!(sb.logged("systemd-run"), [""; 0]);
+    // The same request typed by the owner is taken.
+    rig.install(json!({"commit": ID})).unwrap();
+}
+
 #[test]
 fn only_a_full_commit_id_is_taken() {
     let rig = Rig::new();
@@ -320,6 +383,76 @@ fn a_daemon_that_is_not_the_service_cannot_update() {
             "not the systemd user service atmd.service",
         );
     }
+}
+
+/// systemd-run replaces `$NAME` in the command it is given. Since 254 it can be told not to; an older one, or
+/// one that does not say what it is, is given no path with a `$` in it.
+#[test]
+fn a_systemd_that_cannot_be_told_to_leave_the_command_alone_gets_no_dollar() {
+    let rig = Rig::new();
+    let dollar = rig.sb.dir.path().join("check$HOME");
+    fs::create_dir(&dollar).unwrap();
+    let plain = rig.repo.display().to_string();
+    for version in ["systemd 253 (253.5)\n", "", "something else\n"] {
+        rig.mark("systemd-version", version);
+        set_repo(&rig.sb, &dollar.display().to_string());
+        let started = rig.sb.logged("systemd-run").len();
+        let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+        assert_eq!(code, "refused", "{message}");
+        assert!(message.contains("would replace the '$'"), "{message}");
+        assert_eq!(rig.sb.logged("systemd-run").len(), started);
+        // With no `$` it is started, without the switch such a systemd does not have.
+        set_repo(&rig.sb, &plain);
+        rig.install(json!({"commit": ID})).unwrap();
+        let asked = rig.sb.logged("systemd-run");
+        let last = asked.last().unwrap();
+        assert!(!last.contains("expand-environment"), "{last}");
+        assert!(
+            last.ends_with(&format!(" [{}]", canonical(&rig.repo))),
+            "{last}"
+        );
+    }
+    // One that has the switch is given the path as it is.
+    rig.mark("systemd-version", "systemd 254 (254.1)\n");
+    set_repo(&rig.sb, &dollar.display().to_string());
+    rig.install(json!({"commit": ID})).unwrap();
+    let asked = rig.sb.logged("systemd-run");
+    let last = asked.last().unwrap();
+    assert!(
+        last.ends_with(&format!(
+            " [--expand-environment=no] [--] [{}] [--update-run] [{ID}] [{}] [{}]",
+            env!("CARGO_BIN_EXE_atmd"),
+            canonical(&rig.sb.paths.root),
+            canonical(&dollar)
+        )),
+        "{last}"
+    );
+}
+
+/// systemd refuses a second unit of the updater's name: that is an update still running. Any other failure to
+/// start one is not.
+#[test]
+fn a_start_that_systemd_refuses_is_a_conflict_only_when_the_unit_exists() {
+    let rig = Rig::new();
+    rig.mark(
+        "start-fails",
+        "Failed to start transient service unit: Unit atm-update.service was already loaded or has a \
+         fragment file.\n",
+    );
+    let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+    assert_eq!(code, "conflict", "{message}");
+    assert!(
+        message.starts_with("cannot start the updater: Failed to start transient"),
+        "{message}"
+    );
+
+    rig.mark("start-fails", "Failed to connect to bus: No medium found\n");
+    let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+    assert_eq!(code, "internal", "{message}");
+    assert_eq!(
+        message,
+        "cannot start the updater: Failed to connect to bus: No medium found"
+    );
 }
 
 #[test]

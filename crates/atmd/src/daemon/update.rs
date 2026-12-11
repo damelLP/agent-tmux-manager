@@ -1,9 +1,14 @@
 //! `update.install`: the owner has this daemon install one commit of main.
 //!
-//! Only the owner may ask. An agent is refused before anything of its request is read, whatever it may manage:
-//! what `atmd` runs decides what every box is, so no grant reaches it. A scoped channel never arrives here: its
-//! table of requests in `channel.rs` does not name this one. A channel with no `people` line is the owner, here
-//! as everywhere.
+//! Only the owner may ask. An agent is refused before anything of its request is checked or acted on, whatever
+//! it may manage: what `atmd` runs decides what every box is, so no grant reaches it. A scoped channel never
+//! arrives here: its table of requests in `channel.rs` does not name this one. A channel with no `people` line
+//! is the owner, here as everywhere.
+//!
+//! What this daemon starts itself (a schedule's check command under `sandbox = none`, a usage probe and
+//! whatever that runs) has the owner's login and no launcher above it, so everywhere else it is the owner. Here
+//! it is refused: the owner did not type it. This holds for what stays below the daemon. A process that leaves
+//! it, or an agent with no box that asks systemd itself to run something, is the owner's like any other.
 //!
 //! The request names one commit by its full id and nothing else about the build: the checkout is the one in the
 //! owner's settings, never one the caller picks. The work is done by the updater (`crate::update`), started in a
@@ -22,8 +27,15 @@ use atm_protocol::{code, UpdateInstallParams, UpdateStarted, WireError};
 use serde::Deserialize;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long systemd has to answer a question. One that hangs would otherwise hold the request, and with it the
+/// claim that keeps a second update out.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 /// The `[update]` table of the owner's settings.
 #[derive(Deserialize)]
@@ -36,11 +48,17 @@ struct Settings {
 pub(super) fn install(
     d: &Daemon,
     caller: &Caller,
+    started_here: bool,
     p: UpdateInstallParams,
 ) -> Result<UpdateStarted, WireError> {
     let Caller::Person(_) = caller else {
         return Err(refused("only the owner can update atm"));
     };
+    if started_here {
+        return Err(refused(
+            "only the owner can update atm: this request comes from a command that atmd started itself",
+        ));
+    }
     let commit: Commit = p.commit.parse().map_err(invalid_params)?;
     let notify = (p.notify.iter())
         .map(|name| told(name))
@@ -123,11 +141,9 @@ fn repo(paths: &Paths) -> Result<PathBuf, WireError> {
 /// This daemon is the main process of the daemon's systemd user unit. A daemon run by hand or by a test is not,
 /// and an update started from it would restart the owner's real daemon with whatever it had built.
 fn require_service() -> Result<(), WireError> {
-    let asked = Command::new("systemctl")
-        .args(["--user", "show", "--property=MainPID", "--value", SERVICE])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    let mut ask = Command::new("systemctl");
+    ask.args(["--user", "show", "--property=MainPID", "--value", SERVICE]);
+    let asked = answer(ask, ANSWER_WITHIN)
         .map_err(|error| refused(format!("cannot ask systemd about {SERVICE}: {error}")))?;
     let main = String::from_utf8_lossy(&asked.stdout).trim().parse::<u32>();
     if asked.status.success() && main == Ok(std::process::id()) {
@@ -138,6 +154,52 @@ fn require_service() -> Result<(), WireError> {
         )))
     }
 }
+
+/// What `command` prints, if it ends within `within`; it is killed if it does not. For commands that print a
+/// line or two: more than a pipe holds would never be read.
+fn answer(mut command: Command, within: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + within;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer within {} s", within.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output()
+}
+
+/// The version of systemd, as `systemd-run --version` prints it first: `systemd 257 (257.5)`.
+fn systemd_version() -> Option<u32> {
+    let mut ask = Command::new("systemd-run");
+    ask.arg("--version");
+    let asked = answer(ask, ANSWER_WITHIN).ok()?;
+    if !asked.status.success() {
+        return None;
+    }
+    version_in(&String::from_utf8_lossy(&asked.stdout))
+}
+
+fn version_in(printed: &str) -> Option<u32> {
+    let number = printed.lines().next()?.strip_prefix("systemd ")?;
+    let digits = number
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(number.len());
+    number.get(..digits)?.parse().ok()
+}
+
+/// The first systemd whose `systemd-run` replaces `$NAME` in the command only if not told otherwise. Older ones
+/// always replace it.
+const EXPANSION_SWITCH_SINCE: u32 = 254;
 
 /// Starts the updater in its own systemd user unit. The unit is no child of this daemon and is in no control
 /// group of its service, so it lives through the restart it asks for.
@@ -159,7 +221,24 @@ fn start(job: &Job) -> Result<(), WireError> {
     if let Some(path) = std::env::var_os("PATH").and_then(|path| path.into_string().ok()) {
         command.arg(format!("--setenv=PATH={path}"));
     }
-    command.arg("--").arg(exe).args(job.to_args());
+    let run: Vec<_> = std::iter::once(exe.into_os_string())
+        .chain(job.to_args())
+        .collect();
+    // systemd-run replaces `$NAME` in the command it is given, and the paths in it are not ours to choose.
+    match systemd_version() {
+        Some(EXPANSION_SWITCH_SINCE..) => {
+            command.arg("--expand-environment=no");
+        }
+        // No such switch before that version, and a systemd that does not say which it is may be either.
+        _ if run.iter().any(|arg| arg.as_bytes().contains(&b'$')) => {
+            return Err(refused(format!(
+                "this systemd is older than {EXPANSION_SWITCH_SINCE} or does not say its version, and it \
+                 would replace the '$' in a path of this update (atmd, the state folder or the checkout)"
+            )));
+        }
+        _ => (),
+    }
+    command.arg("--").args(run);
     let ran = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -168,11 +247,17 @@ fn start(job: &Job) -> Result<(), WireError> {
     if ran.status.success() {
         return Ok(());
     }
-    // systemd names the unit when it already exists: an updater is still running.
     let why = String::from_utf8_lossy(&ran.stderr);
     let why = why.lines().next().unwrap_or("systemd-run failed");
+    // systemd names the unit when it already exists: an updater is still running. Anything else is its own
+    // failure, and no reason to wait for an update to end.
+    let kind = if why.contains(&format!("{UNIT}.service")) {
+        code::CONFLICT
+    } else {
+        code::INTERNAL
+    };
     Err(WireError::new(
-        code::CONFLICT,
+        kind,
         format!("cannot start the updater: {why}"),
     ))
 }
@@ -288,6 +373,40 @@ mod tests {
             notify: Vec::new(),
             told: false,
         }
+    }
+
+    #[test]
+    fn systemd_says_its_version_first() {
+        assert_eq!(
+            version_in("systemd 257 (257.5-1-arch)\n+PAM +AUDIT\n"),
+            Some(257)
+        );
+        assert_eq!(version_in("systemd 253\n"), Some(253));
+        assert_eq!(version_in("systemd 256~rc3 (256~rc3)\n"), Some(256));
+        for other in [
+            "",
+            "systemd\n",
+            "systemd  257\n",
+            "systemd v257\n",
+            "run 257\n",
+        ] {
+            assert_eq!(version_in(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_does_not_answer_is_killed() {
+        // It would run for an hour: the answer is that it did not end, long before that.
+        let mut hangs = Command::new("sleep");
+        hangs.arg("3600");
+        let error = answer(hangs, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // One that ends has all the time it needs.
+        let mut says = Command::new("echo");
+        says.arg("4242");
+        let said = answer(says, Duration::from_secs(3600)).unwrap();
+        assert!(said.status.success());
+        assert_eq!(said.stdout, b"4242\n");
     }
 
     #[test]

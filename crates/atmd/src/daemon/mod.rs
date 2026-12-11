@@ -296,8 +296,9 @@ fn dispatch(
     let mut out = Reply { stream, id };
     let caller = who::who(daemon.registry(), daemon.channels(), stream, &accepted);
     drop(accepted); // Do not retain the early pidfd for a streaming reply.
-    let caller = match caller {
-        Ok(who::Who::Local(caller)) => caller,
+                    // `started`: the caller is something this daemon started itself, such as a schedule's check command.
+    let (caller, started) = match caller {
+        Ok(who::Who::Local(caller, started)) => (caller, started),
         // A scoped channel never reaches the table below: it has its own.
         Ok(who::Who::Channel(channel)) => {
             return channel::dispatch(daemon, &channel, &method, params, &mut out);
@@ -327,7 +328,7 @@ fn dispatch(
         "schedule.rm" => invoke(params, |p| daemon.schedules().rm(daemon, &caller, p)),
         "schedule.pause" => invoke(params, |p| daemon.schedules().pause(daemon, &caller, p)),
         "schedule.resume" => invoke(params, |p| daemon.schedules().resume(daemon, &caller, p)),
-        "update.install" => invoke(params, |p| update::install(daemon, &caller, p)),
+        "update.install" => invoke(params, |p| update::install(daemon, &caller, started, p)),
         "update.report" => to_value(update::report(daemon, &caller)),
         "usage" => to_value(usage::list(daemon, &caller)),
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.

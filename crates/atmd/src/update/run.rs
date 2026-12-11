@@ -256,14 +256,21 @@ impl Updater {
         fetch
             .arg(git_dir())
             .args(["fetch", "--quiet", "--no-tags", "--force"])
-            .arg(&self.job.repo)
+            .arg(file_url(&self.job.repo))
             .arg("+refs/heads/main:refs/update/main");
         self.log.run("git fetch of main", fetch)?;
 
         let commit = self.job.commit.to_string();
         let not_on_main = || format!("{commit} is not a commit on main");
-        // Only main's history was fetched, so the id of a tag, of a commit on another branch or of anything
-        // else in the checkout names nothing here; a commit main no longer holds is known and is no ancestor.
+        // A commit itself, not a tag that names one: agents can write the checkout, and a main that names a
+        // tag is fetched like any other.
+        let mut kind = self.git();
+        kind.arg(git_dir()).args(["cat-file", "-t", &commit]);
+        if self.log.output(kind).map_err(|_| not_on_main())?.trim() != "commit" {
+            return Err(not_on_main());
+        }
+        // Only main's history was fetched, so the id of a commit on another branch or of anything else in the
+        // checkout names nothing here; a commit main no longer holds is known and is no ancestor.
         let mut on_main = self.git();
         on_main
             .arg(git_dir())
@@ -437,6 +444,23 @@ pub(super) fn finish(layout: &Layout, log: &mut Log, outcome: &Outcome) {
     }
 }
 
+/// `path` as a `file://` address, which git treats as a remote like any other: the objects come through its
+/// transfer and are named by what they hold on arrival, whatever the checkout's own store borrows or points
+/// to. git reads `%41` in such an address as `A`, so every byte that is not plainly part of a path is written
+/// that way.
+fn file_url(path: &Path) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url.into()
+}
+
 /// The version of the commit: its workspace's, as its manifest says.
 fn manifest_version(src: &Path) -> Step<String> {
     let manifest = src.join("Cargo.toml");
@@ -600,6 +624,10 @@ case "$*" in
 esac
 "#;
 
+    /// The checkout's folder. git reads `%41` in an address as `A`: the updater must name this folder, not
+    /// `check outA`.
+    const CHECKOUT: &str = "check out%41";
+
     struct Rig {
         dir: tempfile::TempDir,
         /// Two commits on main, oldest first, then one on a branch that main does not hold.
@@ -613,7 +641,7 @@ esac
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let at = |name: &str| dir.path().join(name);
-            for folder in ["state/run", "install", "tools", "checkout"] {
+            for folder in ["state/run", "install", "tools", CHECKOUT] {
                 fs::create_dir_all(at(folder)).unwrap();
             }
             for (name, script) in [("cargo", CARGO), ("systemctl", SYSTEMCTL)] {
@@ -625,7 +653,7 @@ esac
                 fs::write(at("install").join(name), format!("old {name}\n")).unwrap();
             }
 
-            let checkout = at("checkout");
+            let checkout = at(CHECKOUT);
             let git = |args: &[&str]| {
                 let done = Command::new("git")
                     .current_dir(&checkout)
@@ -715,7 +743,7 @@ esac
             let job = Job {
                 commit: commit.parse().unwrap(),
                 state: self.at("state"),
-                repo: self.at("checkout"),
+                repo: self.at(CHECKOUT),
                 notify: vec!["lead".parse().unwrap()],
             };
             let layout = Layout::new(&job.state);
@@ -895,6 +923,14 @@ esac
     }
 
     #[test]
+    fn a_checkout_is_named_as_an_address_git_reads_back_as_the_same_path() {
+        assert_eq!(
+            file_url(Path::new("/home/ada/check out%41/a-b_c.d~")),
+            "file:///home/ada/check%20out%2541/a-b_c.d~"
+        );
+    }
+
+    #[test]
     fn only_a_commit_on_main_is_built() {
         let rig = Rig::new();
         let [first, second, side] = &rig.commits;
@@ -915,12 +951,19 @@ esac
         }
         // Main is moved back: its old head has been fetched and is known, but main no longer holds it.
         let rewound = Command::new("git")
-            .current_dir(rig.at("checkout"))
+            .current_dir(rig.at(CHECKOUT))
             .args(["reset", "--quiet", "--hard", first])
             .status()
             .unwrap();
         assert!(rewound.success());
         refused(second);
+        // Main is made to name a tag of a commit: the tag is fetched and holds its commit, but is not one.
+        fs::write(
+            rig.at(CHECKOUT).join(".git/refs/heads/main"),
+            format!("{tag}\n"),
+        )
+        .unwrap();
+        refused(tag);
         // Nothing of any of them was written out, checked or built.
         assert_eq!(rig.lines("cargo.log"), [""; 0]);
         assert!(!rig.at("state/update/src").exists());
@@ -1021,7 +1064,7 @@ esac
             job: Job {
                 commit: commit.clone(),
                 state: rig.at("state"),
-                repo: rig.at("checkout"),
+                repo: rig.at(CHECKOUT),
                 notify: Vec::new(),
             },
             log: Log::open(&layout.log(&commit)).unwrap(),

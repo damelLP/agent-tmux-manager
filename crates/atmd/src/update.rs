@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -138,10 +138,16 @@ impl Layout {
     }
 
     pub fn create(&self) -> io::Result<()> {
+        let logs = self.dir.join("logs");
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(self.dir.join("logs"))
+            .create(&logs)?;
+        // A folder that was already there keeps the mode it had: make it the owner's alone again.
+        for folder in [&self.dir, &logs] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
     }
 
     /// Takes the one lock of all updates, held until the returned file is dropped. `Ok(None)`: an updater holds
@@ -396,6 +402,20 @@ mod tests {
         ] {
             assert!(not.parse::<Commit>().is_err(), "{not:?}");
         }
+    }
+
+    #[test]
+    fn an_update_folder_that_others_could_read_is_made_private_again() {
+        let state = tempfile::tempdir().unwrap();
+        let layout = Layout::new(state.path());
+        let mode = |folder: &Path| fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+        fs::create_dir_all(layout.dir().join("logs")).unwrap();
+        for folder in [layout.dir().to_path_buf(), layout.dir().join("logs")] {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        layout.create().unwrap();
+        assert_eq!(mode(layout.dir()), 0o700);
+        assert_eq!(mode(&layout.dir().join("logs")), 0o700);
     }
 
     #[test]

@@ -77,9 +77,12 @@ Then give the full id of the commit, and optionally who else should hear how it 
 atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 ```
 
-Only you can do this: agents and scoped channels are refused. The id must be all forty hex digits, and the
-commit must be `main` or an earlier commit of it; exactly that commit is built, never whatever `main` has moved
-on to. `atmd` copies it out of the checkout into `update/` in its state folder and works only on that copy:
+Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
+such as a schedule's `--check`. That holds for agents in a box. With `sandbox = "none"` an agent acts as you: it
+can ask systemd to run a command outside `atmd`, and that command is you.
+
+The id must be all forty hex digits, and the commit must be `main` or an earlier commit of it; exactly that
+commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in its state folder and works only on that copy:
 
 1. `cargo fetch --locked`, the only step that uses the network;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;

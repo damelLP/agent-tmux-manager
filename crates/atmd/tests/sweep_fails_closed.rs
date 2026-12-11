@@ -30,6 +30,9 @@ fn open_files(limit: Option<libc::rlim_t>) -> libc::rlim_t {
 
 #[test]
 fn a_pass_that_cannot_look_is_an_error_and_never_nothing_left() {
+    // What the dead leader leaves comes to this process, as it comes to `atmd`, so that it can be reaped here.
+    // SAFETY: a prctl that takes integers only.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
     // A session leader with one member, killed and not reaped: what a killed channel keeper looks like.
     let mut leader = Command::new("setsid")
         .args(["sh", "-c", "sleep 60 & echo $!; wait"])
@@ -41,9 +44,8 @@ fn a_pass_that_cannot_look_is_an_error_and_never_nothing_left() {
     BufReader::new(leader.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let member = Held::open_pid(line.trim().parse().unwrap())
-        .unwrap()
-        .unwrap();
+    let member_pid: libc::pid_t = line.trim().parse().unwrap();
+    let member = Held::open_pid(member_pid as u32).unwrap().unwrap();
     let dead = Held::open_pid(leader.id()).unwrap().unwrap();
     dead.signal(libc::SIGKILL).unwrap();
     assert!(dead.exited(LONG).unwrap());
@@ -61,4 +63,7 @@ fn a_pass_that_cannot_look_is_an_error_and_never_nothing_left() {
     assert!(member.exited(LONG).unwrap());
     assert_eq!(kill_left_by_unreaped(leader.id()).unwrap(), 0);
     leader.wait().unwrap();
+    // SAFETY: waits for one process that is now this one's child; the status is not wanted.
+    let reaped = unsafe { libc::waitpid(member_pid, std::ptr::null_mut(), 0) };
+    assert_eq!(reaped, member_pid);
 }

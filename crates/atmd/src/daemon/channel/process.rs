@@ -578,6 +578,7 @@ mod tests {
         }
         assert_eq!(process.pause, MAX_PAUSE);
         assert_eq!(process.next_pass, Some(now));
+        process.child.wait().unwrap();
     }
 
     #[test]

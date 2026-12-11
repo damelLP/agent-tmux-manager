@@ -68,7 +68,15 @@ pub(super) struct Process {
     held: Option<Held>,
     /// Whether a failed pass over what a killed keeper left has been reported, so it is said once.
     reported: bool,
+    /// When the next such pass may run, and how long the one after it then waits.
+    next_pass: Option<Instant>,
+    pause: Duration,
 }
+
+/// A pass reads all of `/proc` under the channels' lock, so it is not repeated at every poll: each pass that
+/// leaves the keeper listed doubles the wait for the next, between these two.
+const FIRST_PAUSE: Duration = Duration::from_millis(100);
+const MAX_PAUSE: Duration = Duration::from_secs(5);
 
 impl Process {
     /// The keeper, by pid and start time. `None` only for a keeper that had already exited when it was started.
@@ -87,40 +95,53 @@ impl Process {
     /// A pass that fails says nothing about what is left, so the keeper stays listed then too, and `report`
     /// is given the first such error. Only a daemon that is `closing` reaps the keeper regardless: it is
     /// about to forget every keeper anyway, and must not wait on a pass that may never succeed.
+    ///
+    /// A process that SIGKILL does not end (one stuck inside the kernel) is found by every pass. The keeper
+    /// then stays listed, and a stop of the channel or of the daemon waits for it, as both wait for a live
+    /// keeper whose tree does not end.
     pub(super) fn try_wait(
         &mut self,
         closing: bool,
         report: impl FnOnce(io::Error),
     ) -> io::Result<Option<ExitStatus>> {
-        self.try_wait_swept(procid::kill_left_by_unreaped, closing, report)
+        let now = Instant::now();
+        self.try_wait_swept(procid::kill_left_by_unreaped, now, closing, report)
     }
 
     fn try_wait_swept(
         &mut self,
         sweep: impl FnOnce(u32) -> io::Result<usize>,
+        now: Instant,
         closing: bool,
         report: impl FnOnce(io::Error),
     ) -> io::Result<Option<ExitStatus>> {
-        if let Some(held) = &self.held {
-            let gone = held
-                .exited(Duration::ZERO)
-                .and_then(|exited| Ok(exited && sweep(held.id().pid)? == 0));
-            match gone {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(_) if closing => {}
-                Err(error) => {
-                    if !std::mem::replace(&mut self.reported, true) {
-                        report(io::Error::other(format!(
-                            "cannot tell whether its keeper's processes are gone ({error}); \
-                             they are refused until that can be told"
-                        )));
-                    }
-                    return Ok(None);
+        let Some(held) = &self.held else {
+            return self.child.try_wait();
+        };
+        let waiting = !closing && self.next_pass.is_some_and(|at| now < at);
+        let left = match held.exited(Duration::ZERO) {
+            Ok(false) => return Ok(None),
+            Ok(true) if waiting => return Ok(None),
+            Ok(true) => sweep(held.id().pid),
+            Err(error) => Err(error),
+        };
+        match left {
+            Ok(0) => return self.child.try_wait(),
+            Err(_) if closing => return self.child.try_wait(),
+            Ok(_) => {}
+            Err(error) => {
+                if !std::mem::replace(&mut self.reported, true) {
+                    report(io::Error::other(format!(
+                        "cannot tell whether its keeper's processes are gone ({error}); \
+                         they are refused until that can be told"
+                    )));
                 }
             }
         }
-        self.child.try_wait()
+        // Something may be left: the keeper stays listed, and the next pass waits longer than this one did.
+        self.next_pass = Some(now + self.pause);
+        self.pause = (self.pause * 2).min(MAX_PAUSE);
+        Ok(None)
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
@@ -373,6 +394,8 @@ impl Files {
             child: command.spawn()?,
             held: None,
             reported: false,
+            next_pass: None,
+            pause: FIRST_PAUSE,
         };
         drop(command);
         // If atmd dies between spawn and committing this record, recovery cannot find the keeper.
@@ -487,42 +510,57 @@ mod tests {
         Files::new(paths, dir.path().into()).read_config(&config)
     }
 
-    #[test]
-    fn a_dead_keeper_stays_listed_until_a_pass_finds_nothing_left() {
-        // A stand-in keeper that has exited and is not reaped; the pass over what it left is given.
+    /// A stand-in keeper that has exited and is not reaped.
+    fn dead_keeper() -> Process {
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap();
         let held = Held::open_pid(child.id()).unwrap();
         child.kill().unwrap();
-        assert!(held
-            .as_ref()
-            .unwrap()
-            .exited(Duration::from_secs(60))
-            .unwrap());
-        let mut process = Process {
+        let exited = held.as_ref().unwrap().exited(Duration::from_secs(60));
+        assert!(exited.unwrap());
+        Process {
             child,
             held,
             reported: false,
-        };
+            next_pass: None,
+            pause: FIRST_PAUSE,
+        }
+    }
+
+    fn failed() -> io::Result<usize> {
+        Err(io::Error::from_raw_os_error(libc::EMFILE))
+    }
+
+    #[test]
+    fn a_dead_keeper_stays_listed_until_a_pass_finds_nothing_left() {
+        // The pass over what the keeper left is handed in, and so is the time.
+        let mut process = dead_keeper();
+        let start = Instant::now();
         let mut said = Vec::new();
-        let mut poll = |swept: io::Result<usize>, closing: bool| {
-            let listed = process
-                .try_wait_swept(|_| swept, closing, |error| said.push(error.to_string()))
-                .unwrap()
-                .is_none();
-            (listed, said.len())
+        let mut passes = 0;
+        let mut poll = |swept: io::Result<usize>, ms: u64, closing: bool| {
+            let sweep = |_| {
+                passes += 1;
+                swept
+            };
+            let now = start + Duration::from_millis(ms);
+            let report = |error: io::Error| said.push(error.to_string());
+            let reaped = process.try_wait_swept(sweep, now, closing, report);
+            (reaped.unwrap().is_none(), passes, said.len())
         };
-        let failed = || Err(io::Error::from_raw_os_error(libc::EMFILE));
 
         // Something is left: listed. A pass that fails cannot tell: listed too, and said once.
-        assert_eq!(poll(Ok(2), false), (true, 0));
-        assert_eq!(poll(failed(), false), (true, 1));
-        assert_eq!(poll(failed(), false), (true, 1));
-        assert_eq!(poll(Ok(1), true), (true, 1));
+        assert_eq!(poll(Ok(2), 0, false), (true, 1, 0));
+        // The next pass waits 100 ms, the one after that 200 ms, and so on: polls in between run none.
+        assert_eq!(poll(Ok(0), 99, false), (true, 1, 0));
+        assert_eq!(poll(failed(), 100, false), (true, 2, 1));
+        assert_eq!(poll(Ok(0), 299, false), (true, 2, 1));
+        assert_eq!(poll(failed(), 300, false), (true, 3, 1));
+        assert_eq!(poll(Ok(0), 699, false), (true, 3, 1));
         // Nothing is left: reaped, and no longer listed.
-        assert_eq!(poll(Ok(0), false), (false, 1));
+        assert_eq!(poll(Ok(0), 700, false), (false, 4, 1));
         assert!(
             said[0].contains("refused until that can be told"),
             "{said:?}"
@@ -530,26 +568,27 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_daemon_reaps_a_dead_keeper_whose_pass_fails() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
-        let held = Held::open_pid(child.id()).unwrap();
-        child.kill().unwrap();
-        assert!(held
-            .as_ref()
-            .unwrap()
-            .exited(Duration::from_secs(60))
-            .unwrap());
-        let mut process = Process {
-            child,
-            held,
-            reported: false,
-        };
-        let failed = |_| Err(io::Error::from_raw_os_error(libc::EMFILE));
-        let reaped = process.try_wait_swept(failed, true, |_| {}).unwrap();
-        assert!(reaped.is_some());
+    fn the_wait_between_passes_stops_growing_at_five_seconds() {
+        let mut process = dead_keeper();
+        let mut now = Instant::now();
+        for _ in 0..12 {
+            let listed = process.try_wait_swept(|_| Ok(1), now, false, |_| {});
+            assert!(listed.unwrap().is_none());
+            now = process.next_pass.unwrap();
+        }
+        assert_eq!(process.pause, MAX_PAUSE);
+        assert_eq!(process.next_pass, Some(now));
+    }
+
+    #[test]
+    fn a_closing_daemon_does_not_wait_for_a_pass_and_reaps_when_it_fails() {
+        let mut process = dead_keeper();
+        let now = Instant::now();
+        let listed = process.try_wait_swept(|_| Ok(1), now, false, |_| {});
+        assert!(listed.unwrap().is_none());
+        // Still inside the wait: a closing daemon runs the pass all the same, and reaps though it failed.
+        let reaped = process.try_wait_swept(|_| failed(), now, true, |_| {});
+        assert!(reaped.unwrap().is_some());
     }
 
     #[test]

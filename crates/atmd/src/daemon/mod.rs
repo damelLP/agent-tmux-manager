@@ -296,7 +296,8 @@ fn dispatch(
     let mut out = Reply { stream, id };
     let caller = who::who(daemon.registry(), daemon.channels(), stream, &accepted);
     drop(accepted); // Do not retain the early pidfd for a streaming reply.
-                    // `started`: the caller is something this daemon started itself, such as a schedule's check command.
+
+    // `started`: the caller is something this daemon started itself, such as a schedule's check command.
     let (caller, started) = match caller {
         Ok(who::Who::Local(caller, started)) => (caller, started),
         // A scoped channel never reaches the table below: it has its own.

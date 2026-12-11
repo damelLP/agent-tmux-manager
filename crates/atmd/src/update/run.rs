@@ -34,8 +34,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The binaries of one install, replaced together.
 pub(super) const BINARIES: [&str; 3] = ["atm", "atmd", "atm-launcher"];
@@ -44,7 +45,7 @@ pub(super) const BINARIES: [&str; 3] = ["atm", "atmd", "atm-launcher"];
 const KEPT: usize = 5;
 
 /// How long one request to the daemon may take.
-const ASK_WAIT: Duration = Duration::from_secs(10);
+pub(super) const ASK_WAIT: Duration = Duration::from_secs(10);
 
 /// A step's failure, in words for the outcome.
 type Step<T = ()> = Result<T, String>;
@@ -81,6 +82,8 @@ impl Tools {
 pub(super) struct Health {
     pub every: Duration,
     pub within: Duration,
+    /// How long one request to the daemon may take.
+    pub answer: Duration,
 }
 
 pub(super) struct Updater {
@@ -220,7 +223,7 @@ impl Updater {
         }
         self.log
             .say(&format!("kept the live binaries in {}", kept.display()));
-        self.prune_kept();
+        self.prune_kept(&kept);
         Ok(kept)
     }
 
@@ -263,14 +266,21 @@ impl Updater {
         }
     }
 
-    /// Removes all but the newest folders of kept binaries. Their names begin with the time they were made.
-    fn prune_kept(&mut self) {
+    /// Removes the oldest folders of kept binaries, so that [`KEPT`] stay. Never `current`, the one this run
+    /// made and may yet put back: it is counted and not compared, because the clock that dates the others may
+    /// have been set back since. Only folders: nothing else there is the updater's.
+    fn prune_kept(&mut self, current: &Path) {
         let Ok(found) = fs::read_dir(self.layout.all_kept()) else {
             return;
         };
-        let mut kept: Vec<PathBuf> = found.flatten().map(|entry| entry.path()).collect();
-        kept.sort();
-        for old in kept.iter().rev().skip(KEPT) {
+        let mut others: Vec<(SystemTime, PathBuf)> = found
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| entry.path() != current)
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .collect();
+        others.sort();
+        for (_, old) in others.iter().rev().skip(KEPT.saturating_sub(1)) {
             match fs::remove_dir_all(old) {
                 Ok(()) => self.log.say(&format!("removed {}", old.display())),
                 // Not worth failing an update over: it is tried again at the next one.
@@ -453,7 +463,7 @@ impl Updater {
         if !matches!(active, Ok(Some(status)) if status.success()) {
             return Err(format!("{SERVICE} is not active"));
         }
-        match ask(&self.layout.socket(), "version") {
+        match ask(&self.layout.socket(), "version", self.health.answer) {
             Ok(Body::Result(value)) => serde_json::from_value(value).map_err(|e| e.to_string()),
             Ok(Body::Error(error)) => Err(error.message),
             Err(error) => Err(format!("atmd does not answer: {error}")),
@@ -484,7 +494,7 @@ pub(super) fn finish(layout: &Layout, log: &mut Log, outcome: &Outcome) {
     if let Err(error) = outcome.save(layout) {
         log.say(&format!("cannot write the outcome: {error}"));
     }
-    match ask(&layout.socket(), "update.report") {
+    match ask(&layout.socket(), "update.report", ASK_WAIT) {
         Ok(Body::Result(_)) => (),
         Ok(Body::Error(error)) => log.say(&format!("not reported: {}", error.message)),
         Err(error) => log.say(&format!("not reported: {error}")),
@@ -543,11 +553,27 @@ fn remove_dir(dir: &Path) -> Step {
     }
 }
 
-/// One request to the daemon at `socket`, and its one reply line.
-fn ask(socket: &Path, method: &str) -> io::Result<Body> {
+/// One request to the daemon at `socket`, and its one reply line, within `within` in all. A daemon that is
+/// bound but takes no callers holds a connect for as long as it likes, so the request is made on a thread of
+/// its own. One that does not come back is left behind: it ends with the updater.
+fn ask(socket: &Path, method: &str, within: Duration) -> io::Result<Body> {
+    let (answer, answered) = mpsc::channel();
+    let (socket, method) = (socket.to_path_buf(), method.to_owned());
+    thread::Builder::new().spawn(move || {
+        let _ = answer.send(ask_at(&socket, &method, within));
+    })?;
+    answered.recv_timeout(within).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no answer within {within:?}"),
+        ))
+    })
+}
+
+fn ask_at(socket: &Path, method: &str, within: Duration) -> io::Result<Body> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(ASK_WAIT))?;
-    stream.set_write_timeout(Some(ASK_WAIT))?;
+    stream.set_read_timeout(Some(within))?;
+    stream.set_write_timeout(Some(within))?;
     let request = Request {
         id: "update".to_owned(),
         method: method.to_owned(),
@@ -847,6 +873,7 @@ esac
                 health: Health {
                     every: Duration::from_millis(10),
                     within: Duration::from_secs(60),
+                    answer: Duration::from_secs(60),
                 },
                 prepare_within,
                 systemctl_within: Duration::from_secs(3600),
@@ -1021,31 +1048,63 @@ esac
     }
 
     #[test]
-    fn only_the_newest_kept_binaries_stay() {
+    fn only_the_newest_kept_binaries_stay_and_always_this_runs_own() {
         let rig = Rig::new();
         let kept = rig.at("state/update/kept");
+        // Seven older folders that look newer than anything made now, by name and by date: the clock was set
+        // back since. The later the day, the newer.
+        let ahead = |day: u64| SystemTime::now() + Duration::from_secs(day * 86400);
         let old: Vec<_> = (1..=7)
-            .map(|day| kept.join(format!("2001010{day}T000000Z-before-0123456789ab")))
+            .map(|day| kept.join(format!("2999010{day}T000000Z-before-0123456789ab")))
             .collect();
-        for folder in &old {
+        for (folder, day) in old.iter().zip(1..) {
             fs::create_dir_all(folder).unwrap();
             fs::write(folder.join("atmd"), "older").unwrap();
+            File::open(folder)
+                .unwrap()
+                .set_modified(ahead(day))
+                .unwrap();
         }
+        // Not a folder of kept binaries: not the updater's to remove.
+        fs::write(kept.join("note"), "mine").unwrap();
         let [commit, _, _] = &rig.commits;
         assert_eq!(rig.update(commit).state, State::Live, "{}", rig.log(commit));
         let mut left: Vec<_> = fs::read_dir(&kept)
             .unwrap()
             .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
             .collect();
         left.sort();
-        // The four newest of the old ones, and the one this update made.
+        // The one this update made, which sorts first, and the four newest of the others.
         assert_eq!(left.len(), KEPT);
+        let own = left.first().unwrap();
+        assert_eq!(fs::read_to_string(own.join("atmd")).unwrap(), "old atmd\n");
         assert_eq!(
-            left.iter().take(4).collect::<Vec<_>>(),
+            left.iter().skip(1).collect::<Vec<_>>(),
             old.iter().skip(3).collect::<Vec<_>>()
         );
-        let new = left.last().unwrap();
-        assert_eq!(fs::read_to_string(new.join("atmd")).unwrap(), "old atmd\n");
+        assert_eq!(fs::read_to_string(kept.join("note")).unwrap(), "mine");
+    }
+
+    /// A socket that is bound and takes no callers: the one connection its queue holds is taken, so the next
+    /// connect waits for as long as nothing is accepted.
+    fn stuck_daemon(socket: &Path) -> (UnixListener, UnixStream) {
+        use std::os::fd::AsRawFd;
+        let listener = UnixListener::bind(socket).unwrap();
+        // SAFETY: listen takes a descriptor this test owns and a number.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let waiting = UnixStream::connect(socket).unwrap();
+        (listener, waiting)
+    }
+
+    #[test]
+    fn a_daemon_that_is_bound_but_takes_no_callers_does_not_hold_the_updater() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("atmd.sock");
+        let _stuck = stuck_daemon(&socket);
+        let error = ask(&socket, "version", Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "no answer within 200ms");
     }
 
     #[test]
@@ -1207,17 +1266,16 @@ esac
         assert!(outcome.swapped);
     }
 
-    #[test]
-    fn a_daemon_that_never_comes_up_is_given_up_on_at_the_deadline() {
-        let rig = Rig::new();
-        let layout = Layout::new(&rig.at("state"));
+    /// An updater for the health checks alone, on the daemon whose state folder is `state`.
+    fn at_health(rig: &Rig, state: &str) -> Updater {
+        let layout = Layout::new(&rig.at(state));
         layout.create().unwrap();
         let [commit, _, _] = &rig.commits;
         let commit: Commit = commit.parse().unwrap();
-        let mut updater = Updater {
+        Updater {
             job: Job {
                 commit: commit.clone(),
-                state: rig.at("state"),
+                state: rig.at(state),
                 repo: rig.at(CHECKOUT),
                 notify: Vec::new(),
             },
@@ -1235,14 +1293,33 @@ esac
             health: Health {
                 every: Duration::from_millis(1),
                 within: Duration::from_millis(20),
+                answer: Duration::from_millis(20),
             },
             prepare_within: Duration::from_secs(3600),
             systemctl_within: Duration::from_secs(3600),
-        };
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_never_comes_up_is_given_up_on_at_the_deadline() {
+        let rig = Rig::new();
         // systemd's stand-in has started nothing, so the service is never active.
         assert_eq!(
-            updater.healthy(|_| true),
+            at_health(&rig, "state").healthy(|_| true),
             Err("atmd.service is not active".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_is_up_but_takes_no_callers_is_given_up_on_at_the_deadline() {
+        let rig = Rig::new();
+        // systemd says the service is active, and its socket is bound: but nothing is accepted on it.
+        rig.mark("running", "");
+        fs::create_dir_all(rig.at("stuck/run")).unwrap();
+        let _stuck = stuck_daemon(&rig.at("stuck/run/atmd.sock"));
+        assert_eq!(
+            at_health(&rig, "stuck").healthy(|_| true),
+            Err("atmd does not answer: no answer within 20ms".to_owned())
         );
     }
 }

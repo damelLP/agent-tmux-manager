@@ -319,11 +319,14 @@ impl Outcome {
         }
     }
 
-    /// Moves an outcome file that cannot be read out of the way of the next update, and returns where it is.
-    pub fn set_aside(layout: &Layout) -> io::Result<PathBuf> {
-        let aside = layout.dir.join("outcome.unreadable.json");
-        fs::rename(layout.outcome(), &aside)?;
-        Ok(aside)
+    /// Where an outcome file that cannot be read is moved to.
+    pub fn aside(layout: &Layout) -> PathBuf {
+        layout.dir.join("outcome.unreadable.json")
+    }
+
+    /// Moves an outcome file that cannot be read out of the way of the next update.
+    pub fn set_aside(layout: &Layout) -> io::Result<()> {
+        fs::rename(layout.outcome(), Self::aside(layout))
     }
 }
 
@@ -425,6 +428,7 @@ fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (S
             health: run::Health {
                 every: Duration::from_millis(500),
                 within: Duration::from_secs(120),
+                answer: run::ASK_WAIT,
             },
             prepare_within: PREPARE_WITHIN,
             systemctl_within: Duration::from_secs(120),

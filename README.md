@@ -78,8 +78,10 @@ atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 ```
 
 Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
-such as a schedule's `--check` or what a usage probe runs. That holds for agents in a box. With `sandbox =
-"none"` an agent acts as you: it can ask systemd to run a command outside `atmd`, and that command is you.
+such as a schedule's `--check` or what a usage probe runs. That last refusal stops only a command that stays
+below `atmd`: one that outlives the process that started it (`nohup`, a double fork) or that asks systemd to run
+something is no longer below `atmd`, and is taken for you. The box is the boundary: an agent in a box can do
+neither, and with `sandbox = "none"` an agent acts as you in this as in everything.
 
 The id must be all forty hex digits, and the commit must be `main` or an earlier commit of it; exactly that
 commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in

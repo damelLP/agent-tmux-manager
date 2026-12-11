@@ -313,7 +313,8 @@ fn tell_through(
         // one for good: the owner is told, and it is moved aside. An updater at work writes a new one.
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             if let Some(_lock) = layout.try_lock()? {
-                let aside = Outcome::set_aside(layout)?;
+                // Told first: if the line cannot be stored the file stays, and the next ask tells again.
+                let aside = Outcome::aside(layout);
                 say(notice(
                     owner,
                     owner,
@@ -322,6 +323,7 @@ fn tell_through(
                         aside.display()
                     ),
                 ))?;
+                Outcome::set_aside(layout)?;
             }
             return Ok(());
         }
@@ -454,6 +456,36 @@ mod tests {
         assert!(Outcome::load(&layout).unwrap().unwrap().told);
         // And nothing a third time.
         tell_through(&layout, &owner, |_| panic!("told twice")).unwrap();
+    }
+
+    #[test]
+    fn an_outcome_that_cannot_be_read_stays_until_the_owner_was_told() {
+        let state = tempfile::tempdir().unwrap();
+        let layout = Layout::new(state.path());
+        layout.create().unwrap();
+        let file = layout.dir().join("outcome.json");
+        fs::write(&file, "not an outcome").unwrap();
+        let owner = Address::Person("ada".to_owned());
+
+        let failed = tell_through(&layout, &owner, |_| {
+            Err(io::Error::other("the disk is full"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "not an outcome");
+        assert!(!Outcome::aside(&layout).exists());
+
+        let mut said = Vec::new();
+        tell_through(&layout, &owner, |draft| {
+            said.push(draft.body);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!file.exists());
+        assert_eq!(
+            fs::read_to_string(Outcome::aside(&layout)).unwrap(),
+            "not an outcome"
+        );
     }
 
     #[test]

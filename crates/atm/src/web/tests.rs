@@ -913,6 +913,107 @@ for (const status of [403, 401]) {
 }
 
 #[test]
+fn usage_sheet_keeps_keyboard_focus_until_it_closes() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+// Only model the parts of the DOM involved in this interaction. Load the real app so its
+// delegated click handler, global key handler, and usage rerenders all take part.
+function element(action) {
+  return {
+    dataset: { do: action }, listeners: {}, classList: { toggle() {}, contains() { return false; } },
+    content: { querySelector: () => null, querySelectorAll: () => [] }, querySelectorAll: () => [],
+    addEventListener(kind, fn) { this.listeners[kind] = fn; },
+    setAttribute() {}, replaceChildren() {}, remove() {}, blur() {},
+    focus() { document.activeElement = this; },
+    closest(selector) { return selector === '[data-do]' && action ? this : null; },
+  };
+}
+const nodes = new Map([['#usage-meter', element('usage')]]);
+let dialog;
+function find(selector) {
+  if (selector === '.usage-sheet') return dialog;
+  if (!nodes.has(selector)) nodes.set(selector, element());
+  return nodes.get(selector);
+}
+Object.defineProperty(find('#sheet'), 'innerHTML', { set(html) {
+  if (dialog?.contains(document.activeElement)) document.activeElement = document.body;
+  if (!html.includes('usage-sheet')) { dialog = null; return; }
+  const buttons = ['close', 'refreshusage'].map(action => {
+    assert.ok(html.includes(`data-do="${action}"`));
+    return element(action);
+  });
+  dialog = {
+    scrollTop: 0,
+    contains: node => buttons.includes(node),
+    querySelectorAll: selector => selector === 'button' ? buttons : [],
+  };
+} });
+const events = {};
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+Object.assign(globalThis, {
+  document: { body: element(), querySelector: find, createElement: element, addEventListener() {}, hidden: false },
+  window: {}, innerWidth: 900, innerHeight: 800,
+  addEventListener: (kind, fn) => { events[kind] = fn; },
+  matchMedia: () => ({ matches: false }), requestAnimationFrame: () => 1,
+  setTimeout: () => 0, setInterval: () => 0,
+  history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
+});
+const usage = { at: Date.now(), rows: [{ harness: 'fixture', login: 'default', used_percent: 42 }] };
+globalThis.fetch = path => path === '/api/status' ? new Promise(() => {}) : Promise.resolve({
+  ok: true, json: async () => path === '/api/usage' ? usage : true,
+});
+await import(pathToFileURL(process.argv[1]).href);
+const settle = () => new Promise(setImmediate);
+await settle();
+const meter = find('#usage-meter');
+assert.equal(meter.hidden, false, `paired app shows the usage meter: ${find('#pair-status').textContent ?? ''}`);
+const click = target => find('#app').listeners.click({ target });
+const active = () => document.activeElement.dataset.do;
+function key(key, shiftKey = false) {
+  let prevented = false;
+  events.keydown({ key, shiftKey, target: document.activeElement, preventDefault() { prevented = true; } });
+  return prevented;
+}
+
+meter.focus();
+click(meter);
+assert.equal(active(), 'close', 'open moves focus from the meter into the sheet');
+assert.equal(key('Tab', true), true);
+assert.equal(active(), 'refreshusage', 'Shift+Tab wraps from the first control to the last');
+assert.equal(key('Tab'), true);
+assert.equal(active(), 'close', 'Tab wraps from the last control to the first');
+key('Tab');
+assert.equal(active(), 'refreshusage', 'Tab advances within the sheet');
+const refresh = document.activeElement;
+dialog.scrollTop = 12;
+click(refresh);
+await settle();
+assert.notEqual(document.activeElement, refresh, 'refresh replaces the button');
+assert.equal(active(), 'refreshusage', 'refresh keeps focus on the corresponding button');
+assert.equal(dialog.scrollTop, 12);
+key('Escape');
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Escape restores focus to the meter');
+
+click(meter);
+assert.equal(active(), 'close');
+click(document.activeElement);
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Close restores focus to the meter');
+"#,
+        &[&assets_dir.join("app.js")],
+    );
+}
+
+#[test]
 fn pairing_public_url_needs_a_dedicated_name_even_on_another_port() {
     for (name, expected) in [
         ("127.0.0.1", Some("loopback IP")),

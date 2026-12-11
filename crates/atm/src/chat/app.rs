@@ -545,11 +545,11 @@ impl App {
                     }
                 }));
             }
-            Update::Picture(agent, Ok(picture)) => {
-                if let Part::Talk(t) = &mut self.part {
-                    t.attach(&mut self.common, &agent, picture);
+            Update::Picture(agent, Ok(picture)) => self.track_emoji(|app| {
+                if let Part::Talk(t) = &mut app.part {
+                    t.attach(&mut app.common, &agent, picture);
                 }
-            }
+            }),
             Update::Picture(_, Err(why)) => self.common.said = Some(Err(why)),
             Update::Transcribing(id) => {
                 if let Mode::Dictate {
@@ -1057,14 +1057,34 @@ impl App {
         Vec::new()
     }
 
-    /// Sends the draft, unless plain Enter follows a backslash (which continues the draft on a new line).
+    /// Plain Enter takes an offered emoji or continues the line after a backslash; otherwise send.
     pub fn send(&mut self, plain_enter: bool) -> Vec<Effect> {
         if let (true, Part::Talk(t)) = (plain_enter, &mut self.part) {
-            if t.continue_line(&mut self.common) {
+            if t.take_emoji(&mut self.common) || t.continue_line(&mut self.common) {
                 return Vec::new();
             }
         }
         self.send_draft(false)
+    }
+
+    pub(super) fn step_emoji(&mut self, back: bool) -> bool {
+        match &mut self.part {
+            Part::Talk(t) => t.step_emoji(&self.common, back),
+            _ => false,
+        }
+    }
+
+    /// Compare either side of an input action only when the pick could need resetting.
+    pub(super) fn track_emoji<T>(&mut self, act: impl FnOnce(&mut Self) -> T) -> T {
+        let before = match &self.part {
+            Part::Talk(t) => t.picked_offer(&self.common),
+            _ => None,
+        };
+        let result = act(self);
+        if let (Some(before), Part::Talk(t)) = (before, &mut self.part) {
+            t.after_emoji(&self.common, &before);
+        }
+        result
     }
 
     /// Sends the draft as a plain message, held until the agent's turn ends.
@@ -1681,9 +1701,11 @@ impl App {
         if text.is_empty() {
             return self.picture();
         }
-        if let Part::Talk(t) = &mut self.part {
-            t.paste(&mut self.common, text);
-        }
+        self.track_emoji(|app| {
+            if let Part::Talk(t) = &mut app.part {
+                t.paste(&mut app.common, text);
+            }
+        });
         Vec::new()
     }
 }
@@ -1913,13 +1935,14 @@ impl App {
                 ("OUTPUT".to_owned(), keys.to_owned(), DIM)
             }
             Mode::Insert => {
-                let (picked, editing, sending) = match &self.part {
+                let (picked, editing, sending, emoji) = match &self.part {
                     Part::Talk(t) => (
                         t.picked(),
                         t.editing(c),
                         c.agent().is_some_and(|agent| t.send_pending(agent)),
+                        t.offers_emoji(c),
                     ),
-                    _ => (None, None, false),
+                    _ => (None, None, false, false),
                 };
                 let open = c.status().and_then(|s| s.blocked.first());
                 let enter = match (editing, picked, open) {
@@ -1953,6 +1976,7 @@ impl App {
                 match &c.said {
                     // A fault is shown while writing too: a send refused, or no picture to paste.
                     Some(Err(text)) => (tag.to_owned(), text.clone(), RED),
+                    _ if emoji => (tag.to_owned(), "Enter emoji · Tab pick".to_owned(), DIM),
                     _ if sending => (tag.to_owned(), "sending draft…".to_owned(), DIM),
                     _ => (tag.to_owned(), format!("{enter} · {keys}"), DIM),
                 }

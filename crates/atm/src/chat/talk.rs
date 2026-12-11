@@ -4,6 +4,7 @@
 use super::agents::working;
 use super::app::{bottom, margin, Common, Effect, Mode, BLUE, BOLD, DIM, GREEN, RED, YELLOW};
 use super::copy::{Cut, Join};
+use super::emoji::{self, Item, Offer, Pick};
 use super::feed::{Stream, Update};
 use super::links::Link;
 use super::markdown;
@@ -220,6 +221,7 @@ pub struct Talk {
     /// Keep the answered message in view as the box grows, until the user scrolls the conversation.
     follow_reply: bool,
     editor: Box<Editor>,
+    emoji_pick: Pick,
     /// First wrapped draft row visible at the last draw.
     box_top: Cell<usize>,
 }
@@ -237,6 +239,7 @@ impl Talk {
         self.drawn.clear();
         self.let_go();
         self.editor.forget_draft();
+        self.emoji_pick = Pick::default();
         self.box_top.set(0);
     }
 
@@ -568,6 +571,7 @@ impl Talk {
                 self.report_editor(c);
             }
             c.mode = Mode::Normal;
+            self.emoji_pick = Pick::default();
             self.follow_reply = false;
         }
         // An edit stays tied to its message, just as it does on Esc then k.
@@ -758,6 +762,7 @@ impl Talk {
         }
         if c.agent() == Some(agent) {
             self.editor.forget_draft();
+            self.emoji_pick = Pick::default();
             self.box_top.set(0);
             self.scroll = 0;
             if self.picked == pending.picked {
@@ -803,6 +808,77 @@ impl Talk {
             .collect()
     }
 
+    /// The draft and byte cursor the box is actually writing at, not a Vim selection or an old copy.
+    fn emoji_cursor(&self, c: &Common, draft: &str) -> Option<usize> {
+        if c.mode != Mode::Insert {
+            return None;
+        }
+        if !self.editor.on {
+            return Some(draft.len());
+        }
+        if !self.editor.holds(draft) || !self.editor.writing() || self.editor.waiting {
+            return None;
+        }
+        let (row, col) = self.editor.at;
+        let before_row: usize = draft.split_inclusive('\n').take(row).map(str::len).sum();
+        Some(before_row + col)
+    }
+
+    fn emoji_offer(&self, c: &Common) -> Option<Offer> {
+        let draft = self.drafts.get(c.agent()?)?;
+        emoji::offer(draft, self.emoji_cursor(c, draft)?, true)
+    }
+
+    pub(super) fn offers_emoji(&self, c: &Common) -> bool {
+        self.emoji_offer(c).is_some()
+    }
+
+    pub(super) fn picked_offer(&self, c: &Common) -> Option<Offer> {
+        (self.emoji_pick.index() != 0)
+            .then(|| self.emoji_offer(c))
+            .flatten()
+    }
+
+    pub(super) fn after_emoji(&mut self, c: &Common, before: &Offer) {
+        let after = self.emoji_offer(c);
+        self.emoji_pick.after(before, after.as_ref());
+    }
+
+    pub(super) fn step_emoji(&mut self, c: &Common, back: bool) -> bool {
+        let Some(offer) = self.emoji_offer(c) else {
+            return false;
+        };
+        self.emoji_pick.step(&offer, back);
+        true
+    }
+
+    pub(super) fn take_emoji(&mut self, c: &mut Common) -> bool {
+        let Some(offer) = self.emoji_offer(c) else {
+            return false;
+        };
+        let Some(item) = offer.items.get(self.emoji_pick.index()) else {
+            return false;
+        };
+        self.put_emoji(c, offer.erase, item.glyph);
+        true
+    }
+
+    fn put_emoji(&mut self, c: &mut Common, erase: usize, glyph: &str) {
+        let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) else {
+            return;
+        };
+        if self.editor.on {
+            self.editor.complete(draft, erase, glyph);
+        } else {
+            for _ in 0..erase {
+                draft.pop();
+            }
+            draft.push_str(glyph);
+        }
+        self.emoji_pick = Pick::default();
+        self.report_editor(c);
+    }
+
     /// A key typed into the draft for the agent shown.
     pub fn type_key(&mut self, c: &mut Common, key: KeyEvent) {
         let Some(agent) = c.agent() else {
@@ -810,6 +886,16 @@ impl Talk {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char(':') && !ctrl && !key.modifiers.contains(KeyModifiers::ALT) {
+            let exact = self
+                .drafts
+                .get(agent)
+                .and_then(|draft| emoji::exact(draft, self.emoji_cursor(c, draft)?, true));
+            if let Some((erase, glyph)) = exact {
+                self.put_emoji(c, erase, glyph);
+                return;
+            }
+        }
         let draft = self.drafts.entry(agent.to_owned()).or_default();
         if self.editor.on {
             // Keep Ctrl-G out of the embedded editor (external editing is a separate feature), and do not add
@@ -971,7 +1057,7 @@ impl Talk {
     ) -> (Vec<Vec<Line<'static>>>, Option<Position>) {
         let (off, col) = column(width_);
         let replying = c.mode == Mode::Insert && self.picked.is_some();
-        let status = indicator(c, col, now, replying)
+        let mut status: Vec<_> = indicator(c, col, now, replying)
             .into_iter()
             .map(|mut row| {
                 row.spans.insert(0, Span::raw(" ".repeat(off)));
@@ -980,7 +1066,57 @@ impl Talk {
             .collect();
         let max = (height / 3).clamp(1, INPUT_ROWS);
         let (input, cursor) = self.input(c, width_, max);
-        (vec![vec![Line::raw("")], status, input], cursor)
+        let mut gap = vec![Line::raw("")];
+        if let Some(row) = self.emoji_row(c, off, col) {
+            // Spend the conversation's last row, or its gap if there is no conversation room left.
+            // Keep the input (including its wrapped rows and cursor) in exactly the same rectangle.
+            if height <= 3 + status.len() + input.len() {
+                gap.clear();
+            }
+            status.push(row);
+        }
+        (vec![gap, status, input], cursor)
+    }
+
+    fn emoji_row(&self, c: &Common, off: usize, cols: usize) -> Option<Line<'static>> {
+        let offer = self.emoji_offer(c)?;
+        let at = self.emoji_pick.index();
+        let cells = |item: &Item| width(item.glyph) + 1 + width(item.name);
+        let selected = offer.items.get(at)?;
+        let picked = Style::new().add_modifier(Modifier::REVERSED);
+        let mut spans = vec![Span::raw(" ".repeat(off))];
+        let Some(mut room) = cols.checked_sub(cells(selected)) else {
+            // In a sliver of a pane show the selected glyph, not a cut-off name or an invisible pick.
+            spans.push(Span::styled(selected.glyph, picked));
+            return (cols >= width(selected.glyph)).then(|| Line::from(spans));
+        };
+        let mut start = at;
+        // Scroll the row just enough to keep the selected whole item in view.
+        for item in offer.items.iter().take(at).rev() {
+            let Some(left) = room.checked_sub(cells(item) + 2) else {
+                break;
+            };
+            room = left;
+            start -= 1;
+        }
+        let mut room = cols;
+        for (i, item) in offer.items.iter().enumerate().skip(start) {
+            let gap = if i == start { 0 } else { 2 };
+            let Some(left) = room.checked_sub(cells(item) + gap) else {
+                break;
+            };
+            room = left;
+            if gap > 0 {
+                spans.push(Span::raw("  "));
+            }
+            let label = format!("{} {}", item.glyph, item.name);
+            spans.push(if i == at {
+                Span::styled(label, picked)
+            } else {
+                Span::raw(label)
+            });
+        }
+        Some(Line::from(spans))
     }
 
     fn outlined(&self, width: usize) -> Option<MessageId> {
@@ -1625,6 +1761,115 @@ mod tests {
     }
 
     #[test]
+    fn plain_box_offers_on_paste_then_enter_takes_before_sending() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        a.paste("hello :musc");
+        assert_eq!(draft(&a, "chief"), "hello :musc");
+        let row = talk(&a).emoji_row(&a.common, 2, 56).unwrap();
+        assert_eq!(text(&row), "  💪 muscle");
+        assert!(row.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(footer(&a).contains("Enter emoji"));
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(draft(&a, "chief"), "hello 💪");
+        assert!(!talk(&a).offers_emoji(&a.common));
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, params)] = sent.as_slice() else {
+            panic!("expected a send");
+        };
+        assert_eq!(params.body, "hello 💪");
+    }
+
+    #[test]
+    fn emoji_keys_wrap_reset_and_keep_whole_items_visible() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        type_text(&mut a, ":ta");
+        let all = talk(&a).emoji_offer(&a.common).unwrap().items;
+        assert!(all.len() > 2);
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        let picked = |a: &App| talk(a).emoji_pick.index();
+        a.key(key(KeyCode::BackTab));
+        assert_eq!(picked(&a), all.len() - 1);
+        let row = talk(&a).emoji_row(&a.common, 2, 56).unwrap();
+        assert!(width(&text(&row)) <= 58);
+        let picked_span = row
+            .spans
+            .iter()
+            .find(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .unwrap();
+        let Item { glyph, name } = all.last().unwrap();
+        assert_eq!(picked_span.content.as_ref(), format!("{glyph} {name}"));
+        assert_eq!(text(&talk(&a).emoji_row(&a.common, 0, 3).unwrap()), *glyph);
+        a.key(ctrl('n'));
+        assert_eq!(picked(&a), 0);
+        a.key(key(KeyCode::Tab));
+        assert_eq!(picked(&a), 1);
+        a.key(ctrl('p'));
+        assert_eq!(picked(&a), 0);
+        a.key(key(KeyCode::Tab));
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(draft(&a, "chief"), all[1].glyph);
+        type_text(&mut a, " :ta");
+        a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::Char('d')));
+        assert_eq!(picked(&a), 0);
+        type_text(&mut a, "a:");
+        assert_eq!(draft(&a, "chief"), format!("{} 🎉", all[1].glyph));
+    }
+
+    #[test]
+    fn emoji_does_not_steal_alt_enter_or_line_continuation() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        a.paste(":musc\\");
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(draft(&a, "chief"), ":musc\n");
+        a.paste(":ta");
+        assert!(talk(&a).offers_emoji(&a.common));
+        let sent = a.key(alt(KeyCode::Enter));
+        let [Effect::Send(_, params)] = sent.as_slice() else {
+            panic!("expected Alt-Enter to send");
+        };
+        assert_eq!(params.body, ":musc\n:ta");
+        assert!(!params.blocker);
+    }
+
+    #[test]
+    fn an_offer_borrows_conversation_space_or_its_gap_without_moving_the_draft() {
+        use ratatui::backend::Backend;
+        for (height, prefix) in [
+            (5, ""),
+            (7, "first draft row\n"),
+            (8, "first draft row\n"),
+            (18, "first draft row\n"),
+        ] {
+            let mut a = app(Kind::Talk);
+            a.key(key(KeyCode::Char('i')));
+            a.paste(&format!("{prefix}last :musc?"));
+            let mut before = drawn(&mut a, height);
+            let y = find(&before, "last :musc").1;
+            assert_eq!(before.backend_mut().get_cursor_position().unwrap().y, y);
+            a.key(key(KeyCode::Backspace));
+            let mut after = drawn(&mut a, height);
+            assert_eq!(find(&after, "last :musc").1, y);
+            assert_eq!(after.backend_mut().get_cursor_position().unwrap().y, y);
+            let first_y = if prefix.is_empty() {
+                y
+            } else {
+                let first = find(&after, "first draft row");
+                assert_eq!(find(&before, "first draft row"), first);
+                first.1
+            };
+            assert_eq!(
+                find(&after, "muscle").1 + 2,
+                first_y,
+                "directly above the box"
+            );
+        }
+    }
+
+    #[test]
     fn enter_sends_urgent_without_waiting_and_alt_enter_holds() {
         let mut a = app(Kind::Talk);
         a.common.focus = Some("reviewer".into());
@@ -1776,6 +2021,62 @@ mod tests {
             panic!("expected one message")
         };
         assert_eq!(p.body, "hello 0d pasted");
+    }
+
+    #[test]
+    fn vim_emoji_uses_the_live_byte_cursor_and_undo_restores_the_name() {
+        let Some(mut a) = vim_app() else { return };
+        a.key(key(KeyCode::Char('i')));
+        a.paste("é\nhello :musc tail");
+        assert!(!talk(&a).offers_emoji(&a.common));
+        for _ in " tail".chars() {
+            a.key(key(KeyCode::Left));
+        }
+        assert!(talk(&a).offers_emoji(&a.common));
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(draft(&a, "chief"), "é\nhello 💪 tail");
+        assert_eq!(talk(&a).editor.at, (1, "hello 💪".len()));
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char('u')));
+        assert_eq!(draft(&a, "chief"), "é\nhello :musc tail");
+        assert!(!talk(&a).offers_emoji(&a.common));
+    }
+
+    #[test]
+    fn taking_an_emoji_in_vim_replace_mode_preserves_the_suffix() {
+        let Some(mut a) = vim_app() else { return };
+        a.key(key(KeyCode::Char('i')));
+        a.paste(":musc suffix");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "0lllllR");
+        assert!(talk(&a).offers_emoji(&a.common));
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(draft(&a, "chief"), "💪 suffix");
+        assert_eq!(talk(&a).vim_mode(), Some("R"));
+        assert_eq!(talk(&a).editor.at, (0, "💪".len()));
+    }
+
+    #[test]
+    fn vim_normal_and_chat_normal_still_take_colon_commands() {
+        for vim in [false, true] {
+            let mut a = if vim {
+                let Some(a) = vim_app() else { continue };
+                a
+            } else {
+                app(Kind::Talk)
+            };
+            a.key(key(KeyCode::Char('i')));
+            type_text(&mut a, ":musc");
+            assert!(talk(&a).offers_emoji(&a.common));
+            a.key(key(KeyCode::Esc));
+            assert!(!talk(&a).offers_emoji(&a.common));
+            for (command, effect) in [("q", Effect::Quit), ("qa", Effect::QuitChat)] {
+                type_text(&mut a, &format!(":{command}"));
+                assert_eq!(a.common.mode, Mode::Command(command.into()));
+                assert!(!talk(&a).offers_emoji(&a.common));
+                assert_eq!(a.key(key(KeyCode::Enter)), [effect]);
+            }
+        }
     }
 
     #[test]
@@ -3119,6 +3420,30 @@ mod tests {
 
     fn footer(a: &App) -> String {
         text(&a.footer(100).0).trim_end().to_owned()
+    }
+
+    #[test]
+    fn completing_an_emoji_keeps_the_reply_or_edit_target() {
+        for (command, id) in [('r', "m3"), ('e', "m2")] {
+            let mut a = with_untaken();
+            pick_message(&mut a, id);
+            a.key(key(KeyCode::Char(command)));
+            assert!(!talk(&a).offers_emoji(&a.common));
+            a.paste(" :musc");
+            assert!(talk(&a).offers_emoji(&a.common));
+            assert!(a.key(key(KeyCode::Enter)).is_empty());
+            assert!(!talk(&a).offers_emoji(&a.common));
+            assert_eq!(talk(&a).picked(), id.parse().ok());
+            let sent = a.key(key(KeyCode::Enter));
+            let [Effect::Send(_, params)] = sent.as_slice() else {
+                panic!("expected reply or edit");
+            };
+            assert!(params.body.ends_with('💪'));
+            assert_eq!(
+                params.reply_to.as_deref().or(params.edits.as_deref()),
+                Some(id)
+            );
+        }
     }
 
     #[test]

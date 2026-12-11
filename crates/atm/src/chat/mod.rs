@@ -5,7 +5,6 @@ pub(crate) mod agents;
 mod app;
 mod command;
 mod copy;
-#[cfg(test)] // The composer will use this in the next change.
 mod emoji;
 mod feed;
 mod keys;

@@ -574,6 +574,26 @@ impl Editor {
         self.act(text, |vim| vim.input(keys))
     }
 
+    /// Replace the ASCII shortcode before the current cursor as one ordinary undoable edit.
+    pub(super) fn complete(&mut self, text: &mut String, erase: usize, glyph: &str) {
+        let replacing = self.mode.starts_with('R');
+        let mut keys = "<C-g>u".to_owned();
+        if replacing {
+            // Insert the glyph without consuming the first character after the shortcode.
+            keys.push_str("<Insert>");
+        }
+        keys.push_str(&"<BS>".repeat(erase));
+        keys.push_str(&glyph.replace('<', "<lt>"));
+        if replacing {
+            keys.push_str("<Insert>");
+        }
+        // A restarted Vim puts the cursor at the end. Never retry position-dependent backspaces there.
+        if self.attempt(text, &|vim| vim.input(&keys)).is_err() {
+            self.vim = None;
+            self.forget_draft();
+        }
+    }
+
     /// Text pasted in one go goes in as text, whatever it holds. False where there is no nvim.
     pub fn paste(&mut self, text: &mut String, pasted: &str) -> bool {
         let params = || vec![Val::text(pasted), Val::Bool(false), Val::Int(-1)];

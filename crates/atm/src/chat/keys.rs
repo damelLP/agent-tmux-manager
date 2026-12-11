@@ -15,6 +15,10 @@ impl App {
     }
 
     pub(super) fn key_at(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
+        self.track_emoji(|app| app.key_effects(key, now))
+    }
+
+    fn key_effects(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let space = key.code == KeyCode::Char(' ') && !ctrl && !alt;
@@ -146,6 +150,17 @@ impl App {
             Mode::Insert => match key.code {
                 KeyCode::Enter if alt => self.send_held(),
                 KeyCode::Enter => self.send(key.modifiers.is_empty()),
+                KeyCode::Tab
+                    if !ctrl
+                        && !alt
+                        && self.step_emoji(key.modifiers.contains(KeyModifiers::SHIFT)) =>
+                {
+                    Vec::new()
+                }
+                KeyCode::BackTab if !ctrl && !alt && self.step_emoji(true) => Vec::new(),
+                KeyCode::Char(c @ ('n' | 'p')) if ctrl && !alt && self.step_emoji(c == 'p') => {
+                    Vec::new()
+                }
                 KeyCode::PageUp if self.vim_mode().is_some() => self.half_up(),
                 KeyCode::PageDown if self.vim_mode().is_some() => self.half_down(),
                 KeyCode::Char(':') if !ctrl && !alt && self.vim_idle() => self.command_line(None),

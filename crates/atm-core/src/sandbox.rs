@@ -54,7 +54,7 @@ pub struct EffectiveGrants {
     pub harness: Option<HarnessKind>,
     /// `Some(canonical)` only when the caller explicitly overrode the default `auth_dir`.
     pub custom_auth_dir: Option<PathBuf>,
-    /// Canonical login actually mounted by this generation, including a harness default.
+    /// Canonical login selected at resolve and verified before mounting, including a harness default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_login: Option<PathBuf>,
     /// Login roots masked in the box, including exclusions inherited from its starter.

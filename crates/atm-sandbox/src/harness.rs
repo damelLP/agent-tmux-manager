@@ -60,8 +60,6 @@ struct Words<'a> {
 
 #[derive(Debug)]
 pub(crate) struct HarnessMounts {
-    /// `Some(canonical)` iff `auth_override` was `Some`.
-    pub custom_auth_dir: Option<PathBuf>,
     pub active_login: PathBuf,
     /// `(host_src, sandbox_dst)`: login folders first, then each folder between one of them and a nested lock bound
     /// onto itself so it cannot be renamed away (see `pin_lock_parents`).
@@ -83,37 +81,39 @@ pub(crate) struct HarnessMounts {
     pub envs: Vec<(String, String)>,
 }
 
-/// Sets up the harness login mount, with executable config and hooks re-mounted read-only.
+/// Resolves the login source without creating placeholders.
+pub(crate) fn mount_login(
+    kind: HarnessKind,
+    host_home: &Path,
+    auth_override: Option<&Path>,
+    paths: &Paths,
+) -> Result<PathBuf, SandboxError> {
+    if let Some(raw) = auth_override {
+        return check_login_dir(raw, host_home, paths);
+    }
+    // Defaults bypass check_login_dir. Verify before creating login placeholders or mounting.
+    let dir = default_auth_dir(kind, host_home)?;
+    if overlaps(&dir, &paths.root)
+        || fs::canonicalize(&paths.root).is_ok_and(|state| overlaps(&dir, &state))
+    {
+        return Err(SandboxError::AgentState("overlaps a harness mount"));
+    }
+    check_config_dir(&dir, paths)?;
+    Ok(dir)
+}
+
+/// Sets up the checked, canonical login mount, with executable config and hooks re-mounted read-only.
 /// Missing placeholders are created on the host first, so a boxed agent cannot create them after start.
 /// `mask_personal` (a seat's box) hides the owner's own skills, plugins, extensions and instructions (see [`personal`]).
 pub(crate) fn prepare_harness(
     kind: HarnessKind,
     host_home: &Path,
-    auth_override: Option<&Path>,
-    paths: &Paths,
+    auth_dir: &Path,
     dir: &Path,
     mask_personal: bool,
 ) -> Result<HarnessMounts, SandboxError> {
-    let custom_auth_dir = auth_override
-        .map(|raw| check_login_dir(raw, host_home, paths))
-        .transpose()?;
-    let auth_dir = match &custom_auth_dir {
-        Some(dir) => dir.clone(),
-        None => {
-            // Defaults bypass check_login_dir. Verify before creating login placeholders or mounting.
-            let dir = default_auth_dir(kind, host_home)?;
-            if overlaps(&dir, &paths.root)
-                || fs::canonicalize(&paths.root).is_ok_and(|state| overlaps(&dir, &state))
-            {
-                return Err(SandboxError::AgentState("overlaps a harness mount"));
-            }
-            check_config_dir(&dir, paths)?;
-            dir
-        }
-    };
     let mut m = HarnessMounts {
-        active_login: auth_dir.clone(),
-        custom_auth_dir,
+        active_login: auth_dir.to_path_buf(),
         rw_binds: Vec::new(),
         ro_binds: Vec::new(),
         tmpfs_dirs: Vec::new(),
@@ -124,13 +124,14 @@ pub(crate) fn prepare_harness(
         envs: Vec::new(),
     };
     match kind {
-        HarnessKind::Claude => claude(&mut m, &auth_dir, host_home, dir)?,
-        HarnessKind::Pi => pi(&mut m, &auth_dir, host_home)?,
-        HarnessKind::Codex => codex(&mut m, &auth_dir)?,
+        HarnessKind::Claude => claude(&mut m, auth_dir, host_home, dir)?,
+        HarnessKind::Pi => pi(&mut m, auth_dir, host_home)?,
+        HarnessKind::Codex => codex(&mut m, auth_dir)?,
         HarnessKind::Agy => {
             // Captured: agy 1.5.22 defaults, sandbox design 2026-12-02. `brain/` and OAuth tokens stay writable.
             // UNVERIFIED against a real ~/.gemini (the owner's rule: never list or read it); Task s9 checks.
-            m.rw_binds.push((auth_dir.clone(), auth_dir.clone()));
+            m.rw_binds
+                .push((auth_dir.to_path_buf(), auth_dir.to_path_buf()));
             let config = host_home.join(".gemini/config");
             // Mounted from where it resolves: each lock is pinned by descriptor at its canonical path.
             if let Ok(found) = fs::canonicalize(&config) {
@@ -138,18 +139,18 @@ pub(crate) fn prepare_harness(
             }
             lock(
                 &mut m,
-                &auth_dir,
-                &auth_dir,
+                auth_dir,
+                auth_dir,
                 &["skills", "rules", "plugins"],
                 &[("settings.json", "{}")],
                 &["builtin"],
             )?;
         }
-        HarnessKind::Freehand => freehand(&mut m, &auth_dir, host_home)?,
+        HarnessKind::Freehand => freehand(&mut m, auth_dir, host_home)?,
     }
     if mask_personal {
-        let boxed = boxed_login(kind, &auth_dir, host_home);
-        hide_personal(&mut m, &auth_dir, &boxed, &personal(kind))?;
+        let boxed = boxed_login(kind, auth_dir, host_home);
+        hide_personal(&mut m, auth_dir, &boxed, &personal(kind))?;
         if kind == HarnessKind::Agy {
             hide_agy_personal(&mut m, host_home)?;
         }
@@ -1015,14 +1016,8 @@ mod tests {
         dir: &Path,
         mask_personal: bool,
     ) -> Result<HarnessMounts, SandboxError> {
-        super::prepare_harness(
-            kind,
-            home,
-            auth_override,
-            &Paths::at(state),
-            dir,
-            mask_personal,
-        )
+        let login = mount_login(kind, home, auth_override, &Paths::at(state))?;
+        super::prepare_harness(kind, home, &login, dir, mask_personal)
     }
 
     #[test]
@@ -1031,8 +1026,7 @@ mod tests {
         let login = e.home.join(".claude");
         fs::create_dir(&login).unwrap();
         let paths = Paths::resolve(None, Some(e.home.clone().into()), Some(login.into()));
-        let err = super::prepare_harness(HarnessKind::Claude, &e.home, None, &paths, &e.work, true)
-            .unwrap_err();
+        let err = mount_login(HarnessKind::Claude, &e.home, None, &paths).unwrap_err();
         assert!(err.to_string().contains("atm config folder"), "{err}");
     }
 
@@ -1179,7 +1173,7 @@ mod tests {
         assert!(m.tmpfs_dirs.iter().all(|d| d.is_dir()));
         assert_eq!(env_var(&m, "CLAUDE_CONFIG_DIR"), cdir.to_str());
         assert_eq!(env_var(&m, "DISABLE_AUTOUPDATER"), Some("1"));
-        assert_eq!(m.custom_auth_dir, None);
+        assert_eq!(m.active_login, cdir);
 
         // An existing `.claude.json` is never replaced.
         write(&cdir.join(".claude.json"), r#"{"mine":1}"#);
@@ -1227,7 +1221,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(m.custom_auth_dir, Some(b.clone()));
+        assert_eq!(m.active_login, b);
         assert_eq!(m.rw_binds[0], (b.clone(), b.clone()));
         assert_eq!(env_var(&m, "CLAUDE_CONFIG_DIR"), b.to_str());
         assert!(ro_dsts(&m).contains(&b.join("settings.json")));
@@ -1246,7 +1240,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(m.custom_auth_dir, Some(b));
+        assert_eq!(m.active_login, b);
 
         for missing in ["~/.claude-c", "~/.claude-b/settings.json"] {
             let err = prepare_harness(
@@ -1333,7 +1327,7 @@ mod tests {
         write(&b.join("agent/auth.json"), "{}");
         let m =
             prepare_harness(HarnessKind::Pi, &e.home, Some(&b), &e.state, &e.work, false).unwrap();
-        assert_eq!(m.custom_auth_dir, Some(b.clone()));
+        assert_eq!(m.active_login, b);
         let pinned = (b.join("agent"), agent.clone());
         assert_eq!(
             m.rw_binds,
@@ -1523,7 +1517,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env_var(&m, "FREEHAND_HOME"), login.to_str());
-        assert_eq!(m.custom_auth_dir, None);
+        assert_eq!(m.active_login, login);
         let ro = ro_dsts(&m);
         for name in ["config.json", "AGENTS.md", "skills", "commands", "hooks"] {
             assert!(login.join(name).exists(), "{name} placeholder");

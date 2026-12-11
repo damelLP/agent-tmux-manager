@@ -10,8 +10,8 @@
 
 use atm_core::{id::SeatName, paths::Paths};
 use atm_sandbox::{
-    prepare, prepare_check, CheckSpec, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
-    SandboxSpec, SeatMounts,
+    prepare, prepare_check, resolve, CheckSpec, HarnessKind, PreparedSandbox, SandboxConfig,
+    SandboxError, SandboxSpec, SeatMounts,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind};
@@ -86,6 +86,40 @@ impl Host {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+}
+
+#[test]
+fn resolved_default_login_is_the_one_mounted() {
+    let host = Host::new();
+    let spec = host.spec(
+        &host.work("repo"),
+        "test \"$CLAUDE_CONFIG_DIR\" = \"$HOME/.claude\" && test -f \"$CLAUDE_CONFIG_DIR/settings.json\"",
+        SandboxConfig::default(),
+    );
+    let resolved = resolve(&spec).unwrap();
+    assert_eq!(resolved.grants().custom_auth_dir, None);
+    let login = host.home.join(".claude");
+    assert_eq!(resolved.grants().active_login.as_ref(), Some(&login));
+    let prepared = resolved.prepare().unwrap();
+    assert_eq!(prepared.grants.active_login, Some(login));
+    assert_ok(&run_boxed(&prepared));
+}
+
+#[test]
+fn default_login_missing_at_resolve_cannot_be_added_during_prepare() {
+    let host = Host::new();
+    let login = host.home.join(".claude");
+    fs::remove_dir(&login).unwrap();
+    let spec = host.spec(&host.work("repo"), "", SandboxConfig::default());
+    let resolved = resolve(&spec).unwrap();
+    fs::create_dir(&login).unwrap();
+    assert!(matches!(
+        resolved.prepare(),
+        Err(SandboxError::ForbiddenPath { path, why })
+            if path == login && why == "auth_dir changed while the start was being checked"
+    ));
+    assert_eq!(fs::read_dir(login).unwrap().count(), 0);
+    assert!(!spec.scratch_dir.exists());
 }
 
 #[test]

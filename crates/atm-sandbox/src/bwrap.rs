@@ -13,7 +13,9 @@
 
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
-use crate::harness::{boxed_login, default_auth_dir, default_auth_path, prepare_harness};
+use crate::harness::{
+    boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness,
+};
 use crate::paths::{
     check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
     overlaps, package_dir, venv_root,
@@ -237,15 +239,17 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         }
     };
     let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
-    // The login folder this box will be given, canonical as package folders are, and the same value the start checks
-    // again once the login is mounted. Only when the box sees that folder where it is on the host: mounted
-    // elsewhere, what is locked and hidden there would be open at the package folder's own path.
+    // A grant preview may not have a default login on disk yet. Preparing a real box must find the same login.
+    let active_login = agent.and_then(|agent| {
+        custom_auth_dir
+            .clone()
+            .or_else(|| default_auth_dir(agent.harness, home).ok())
+    });
+    // Exempt the checked login only when the box sees it where it is on the host: mounted elsewhere, what is locked
+    // and hidden there would be open at the package folder's own path.
     files.own_login = agent.and_then(|agent| {
-        let dir = match &custom_auth_dir {
-            Some(dir) => dir.clone(),
-            None => default_auth_dir(agent.harness, home).ok()?,
-        };
-        (boxed_login(agent.harness, &dir, home) == dir).then_some(dir)
+        let dir = active_login.as_ref()?;
+        (boxed_login(agent.harness, dir, home) == *dir).then(|| dir.clone())
     });
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
@@ -327,7 +331,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         harness: agent.map(|spec| spec.harness),
         custom_auth_dir,
         hidden_logins,
-        active_login: None,
+        active_login,
         logins: agent.and(logins),
         offline: spec.config.offline,
         manage: agent.is_some_and(|spec| spec.manage),
@@ -613,7 +617,7 @@ pub(crate) fn prepare(
     // 3. Harness login mount.
     let harness = agent
         .map(|agent| {
-            prepare_harness(
+            let login = mount_login(
                 agent.harness,
                 home,
                 spec.config
@@ -621,6 +625,14 @@ pub(crate) fn prepare(
                     .as_deref()
                     .or_else(|| spec.config.logins.as_ref()?.first().map(PathBuf::as_path)),
                 spec.paths,
+            )?;
+            if Some(login.as_path()) != grants.active_login.as_deref() {
+                return Err(changed(&login, "auth_dir"));
+            }
+            prepare_harness(
+                agent.harness,
+                home,
+                &login,
                 &dir,
                 agent
                     .seat
@@ -645,11 +657,6 @@ pub(crate) fn prepare(
             return Err(SandboxError::AgentState("overlaps a harness mount"));
         }
     }
-    let auth = harness.as_ref().and_then(|h| h.custom_auth_dir.as_deref());
-    if auth != grants.custom_auth_dir.as_deref() {
-        return Err(changed(auth.unwrap_or(home), "auth_dir"));
-    }
-
     // 4. Agents have a clean host scratch folder. A check's scratch exists only inside the box.
     if let Some(agent) = agent {
         prepare_scratch(&agent.scratch_dir)?;
@@ -747,7 +754,6 @@ pub(crate) fn prepare(
         {
             return Err(SandboxError::BadLogins("active and hidden logins overlap"));
         }
-        grants.active_login = Some(h.active_login.clone());
     }
     let mut all_masks = harness.as_ref().map_or_else(Vec::new, |h| h.masks.clone());
     for p in &grants.hidden_logins {

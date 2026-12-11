@@ -65,9 +65,9 @@ impl<W: Clone> LoginCache<W> {
         // Hold only this login's lock over the read, so simultaneous requests share the same probe.
         let mut entry = entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, result)) = &*entry {
-            // A recently cached error still prevents repeated failing probes. A successful
-            // pre-refusal snapshot may miss the very usage that just exhausted a window.
-            if at.elapsed() < CACHE_FOR && (result.is_err() || observed.is_none_or(|t| *at >= t)) {
+            // A pre-refusal result cannot tell us which window just filled. This also
+            // excludes earlier probe errors, which might no longer be reproducible.
+            if at.elapsed() < CACHE_FOR && observed.is_none_or(|t| *at >= t) {
                 return result.clone();
             }
         }
@@ -331,9 +331,7 @@ mod tests {
             .read("claude", a, None, || panic!("should use cached success"))
             .is_ok());
         assert!(cache
-            .read("claude", b, Some(Instant::now()), || panic!(
-                "should use cached error"
-            ))
+            .read("claude", b, None, || panic!("should use cached error"))
             .is_err());
         let entry = cache.0.lock().unwrap()[&("claude", a.to_owned())].clone();
         entry.lock().unwrap().as_mut().unwrap().0 -= CACHE_FOR;

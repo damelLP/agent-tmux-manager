@@ -429,44 +429,44 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
         window["percent_precise"] = json!(percent);
         window["resets_at"] = json!(reset.to_string());
     }
-    let (daemon, b, a, refusal_reset, _dir) = weekly_overage_refusal(|d, login| {
-        let mut before_refusal = usage["response"].clone();
-        before_refusal["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
-        d.usage.seed_claude(login, &before_refusal);
-        fake_claude(d, "read -r request && exec /bin/cat usage.json");
-        // The wire response must be newline-terminated.
-        fs::write(
-            d.config().paths.run().join("usage.json"),
-            format!("{usage}\n"),
-        )
-        .unwrap();
-    });
-    let now = now_ms();
+    let mut prior_success = usage["response"].clone();
+    prior_success["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
     let fable_reset = u64::try_from(fable_reset.as_millisecond()).unwrap();
-    assert!(refusal_reset > fable_reset);
-    assert_eq!(
-        daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
-        Err(Some(fable_reset))
-    );
-    assert_eq!(
-        daemon
-            .logins
-            .choose([&b], Some("claude-fable-5-2"), fable_reset),
-        Ok(&b)
-    );
-    assert_eq!(
-        daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
-        Ok(&b)
-    );
+    for prior in [prior_success, json!({"subtype":"error"})] {
+        let (daemon, b, a, refusal_reset, _dir) = weekly_overage_refusal(|d, login| {
+            d.usage.seed_claude(login, &prior);
+            fake_claude(d, "read -r request && exec /bin/cat usage.json");
+            // The wire response must be newline-terminated.
+            fs::write(
+                d.config().paths.run().join("usage.json"),
+                format!("{usage}\n"),
+            )
+            .unwrap();
+        });
+        let now = now_ms();
+        assert!(refusal_reset > fable_reset);
+        assert_eq!(
+            daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+            Ok(&b),
+            "cached {} before the refusal",
+            prior["subtype"],
+        );
+        assert_eq!(
+            daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+            Err(Some(fable_reset))
+        );
+        assert_eq!(
+            daemon
+                .logins
+                .choose([&b], Some("claude-fable-5-2"), fable_reset),
+            Ok(&b)
+        );
+    }
 }
 
 #[test]
 fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
-    let (daemon, b, a, reset, _dir) = weekly_overage_refusal(|d, login| {
-        fake_claude(d, "exit 1");
-        d.usage
-            .seed_claude(login, &serde_json::json!({"subtype":"error"}));
-    });
+    let (daemon, b, a, reset, _dir) = weekly_overage_refusal(|d, _| fake_claude(d, "exit 1"));
     let now = now_ms();
     assert_eq!(
         daemon.logins.choose([&b], Some("claude-fable-5-2"), now),

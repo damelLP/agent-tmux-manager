@@ -8,14 +8,20 @@
 //!
 //! Everything an update writes is under [`Layout`], in the state folder, which no box can write.
 
+mod run;
+
+use crate::fs_atomic;
 use atm_core::address::Address;
+use atm_core::paths::Paths;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 /// The first argument of the updater: `atmd --update-run COMMIT STATE REPO [NOTIFY]...`.
 pub const RUN_ARG: &str = "--update-run";
@@ -36,6 +42,11 @@ impl Commit {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The first twelve digits of a commit id, for a line a person reads.
+pub fn short(commit: &str) -> String {
+    commit.chars().take(12).collect()
 }
 
 impl FromStr for Commit {
@@ -63,18 +74,57 @@ impl fmt::Display for Commit {
 /// Where updates keep their files: `<state>/update`, readable and writable by the owner alone.
 #[derive(Clone, Debug)]
 pub struct Layout {
+    state: PathBuf,
     dir: PathBuf,
 }
 
 impl Layout {
     pub fn new(state: &Path) -> Self {
         Self {
+            state: state.to_path_buf(),
             dir: state.join("update"),
         }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The socket of the daemon whose state folder this is.
+    fn socket(&self) -> PathBuf {
+        Paths::at(&self.state).socket()
+    }
+
+    /// Where the last update is, or how it ended.
+    fn outcome(&self) -> PathBuf {
+        self.dir.join("outcome.json")
+    }
+
+    /// The updater's own bare repository: main as fetched from the checkout.
+    fn repo(&self) -> PathBuf {
+        self.dir.join("repo.git")
+    }
+
+    /// The commit written out: what is checked and built.
+    fn src(&self) -> PathBuf {
+        self.dir.join("src")
+    }
+
+    /// Cargo's target folder, kept from one update to the next.
+    fn target(&self) -> PathBuf {
+        self.dir.join("target")
+    }
+
+    /// Where the build is installed before any live binary is touched.
+    fn stage(&self) -> PathBuf {
+        self.dir.join("stage")
+    }
+
+    /// Where the binaries that were live before `commit` are kept. One folder per run, so no later run
+    /// overwrites what an earlier one kept.
+    fn kept(&self, commit: &Commit) -> PathBuf {
+        let now = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
+        (self.dir.join("kept")).join(format!("{now}-before-{}", short(commit.as_str())))
     }
 
     /// What the updater writes of its steps for `commit`. A second try of the same commit is added to it.
@@ -162,13 +212,146 @@ impl Job {
     }
 }
 
-/// Runs the updater: the process the daemon started for one update.
+/// How an update stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// The updater is at work, or died at the step the outcome names.
+    Started,
+    /// The commit is installed and the restarted daemon said it is that commit.
+    Live,
+    /// The new binaries were put in and did not come up; the kept ones were put back.
+    RolledBack,
+    /// The update stopped before any live binary was touched.
+    NotInstalled,
+}
+
+impl State {
+    pub fn words(self) -> &'static str {
+        match self {
+            State::Started => "started",
+            State::Live => "live",
+            State::RolledBack => "rolled back",
+            State::NotInstalled => "not installed",
+        }
+    }
+}
+
+/// Where the last update is or how it ended: `<state>/update/outcome.json`, written by the updater at every step
+/// and read by the daemon, which tells the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub commit: String,
+    pub state: State,
+    /// The step the updater reached last.
+    pub step: String,
+    /// The version of the commit, once it is written out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Why the commit is not live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The live binaries were being or have been replaced, and the old ones are not known to be back.
+    pub swapped: bool,
+    pub log: PathBuf,
+    pub notify: Vec<Address>,
+    /// The daemon has told the owner and those named.
+    pub told: bool,
+}
+
+impl Outcome {
+    fn started(job: &Job, log: PathBuf) -> Self {
+        Self {
+            commit: job.commit.to_string(),
+            state: State::Started,
+            step: "start".to_owned(),
+            version: None,
+            reason: None,
+            swapped: false,
+            log,
+            notify: job.notify.clone(),
+            told: false,
+        }
+    }
+
+    pub fn save(&self, layout: &Layout) -> io::Result<()> {
+        fs_atomic::write_private(&layout.outcome(), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// The last update's outcome. `None`: there has been no update.
+    pub fn load(layout: &Layout) -> io::Result<Option<Self>> {
+        match fs::read(layout.outcome()) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Runs the updater: the process the daemon started for one update. `Ok` only when the commit is live.
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let job = Job::from_args(args)?;
-    Err(format!(
-        "cannot install {}: this build starts an update but does not carry the updater yet",
-        job.commit
-    ))
+    let layout = Layout::new(&job.state);
+    layout.create().map_err(|e| e.to_string())?;
+    // Held to the end of the run. Nothing is written before it is held: the files are the holder's.
+    let Some(_lock) = layout.try_lock().map_err(|e| e.to_string())? else {
+        return Err("another update is running".to_owned());
+    };
+    let mut log = run::Log::open(&layout.log(&job.commit)).map_err(|e| e.to_string())?;
+    let mut outcome = Outcome::started(&job, layout.log(&job.commit));
+    match updater(&job, &layout, log) {
+        Ok(mut updater) => {
+            outcome = updater.run(outcome);
+            log = updater.log;
+        }
+        Err((reason, unused)) => {
+            outcome.state = State::NotInstalled;
+            outcome.reason = Some(reason);
+            log = unused;
+        }
+    }
+    run::finish(&layout, &mut log, &outcome);
+    match outcome.state {
+        State::Live => Ok(()),
+        state => Err(format!(
+            "{} {}: {}",
+            outcome.commit,
+            state.words(),
+            outcome.reason.as_deref().unwrap_or("no reason recorded")
+        )),
+    }
+}
+
+/// The updater for `job`, as this process finds itself: the binaries beside its own are the live ones. `Err`
+/// gives the log back with the reason.
+fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (String, run::Log)> {
+    let found = || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let install = exe
+            .parent()
+            .ok_or("the updater's binary has no folder")?
+            .to_path_buf();
+        let home = std::env::var_os("HOME").ok_or("the updater has no HOME")?;
+        let path = std::env::var_os("PATH").ok_or("the updater has no PATH")?;
+        let tools = run::Tools::find(&path)?;
+        Ok::<_, String>((install, home, path, tools))
+    };
+    match found() {
+        Ok((install, home, path, tools)) => Ok(run::Updater {
+            job: job.clone(),
+            layout: layout.clone(),
+            install,
+            tools,
+            home,
+            path,
+            health: run::Health {
+                every: Duration::from_millis(500),
+                within: Duration::from_secs(120),
+            },
+            log,
+        }),
+        Err(reason) => Err((reason, log)),
+    }
 }
 
 #[cfg(test)]

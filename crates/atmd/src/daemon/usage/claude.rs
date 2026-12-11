@@ -10,8 +10,10 @@ use std::{path::Path, process::Command};
 
 const REQUEST_ID: &str = "u1";
 
-pub(super) fn read(login: &Path, cwd: &Path) -> Snapshot<Window> {
-    let mut command = Command::new("claude");
+pub(super) const PROGRAM: &str = "claude";
+
+pub(super) fn read(program: &Path, login: &Path, cwd: &Path) -> Snapshot<Window> {
+    let mut command = Command::new(program);
     command
         .current_dir(cwd)
         .env("CLAUDE_CONFIG_DIR", login)

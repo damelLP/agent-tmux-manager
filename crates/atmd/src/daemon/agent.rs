@@ -811,11 +811,12 @@ impl Worker {
                     .dialect
                     .current_model()
                     .or(self.record.model.as_deref());
+                let observed_at = Instant::now();
                 let observed = now_ms();
                 let model_key = match scope {
                     UsageScope::Login => Some(None),
                     UsageScope::LoginUnlessModelFull => Some(run_model.filter(|model| {
-                        super::usage::confirms_full_model(&d, &login, model, observed)
+                        super::usage::confirms_full_model(&d, &login, model, observed_at, observed)
                     })),
                     UsageScope::Model(reported) => run_model.or(reported.as_deref()).map(Some),
                 };

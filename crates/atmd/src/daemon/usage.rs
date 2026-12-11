@@ -35,6 +35,8 @@ type Entry<W> = Arc<Mutex<Option<(Instant, Snapshot<W>)>>>;
 pub(super) struct Cache {
     claude: LoginCache<subscription::Window>,
     other: LoginCache<Window>,
+    #[cfg(test)]
+    pub(super) claude_program: Option<PathBuf>,
 }
 
 struct LoginCache<W>(Mutex<HashMap<(&'static str, PathBuf), Entry<W>>>);
@@ -50,6 +52,7 @@ impl<W: Clone> LoginCache<W> {
         &self,
         provider: &'static str,
         login: &Path,
+        observed: Option<Instant>,
         probe: impl FnOnce() -> Snapshot<W>,
     ) -> Snapshot<W> {
         let entry = self
@@ -62,7 +65,9 @@ impl<W: Clone> LoginCache<W> {
         // Hold only this login's lock over the read, so simultaneous requests share the same probe.
         let mut entry = entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, result)) = &*entry {
-            if at.elapsed() < CACHE_FOR {
+            // A recently cached error still prevents repeated failing probes. A successful
+            // pre-refusal snapshot may miss the very usage that just exhausted a window.
+            if at.elapsed() < CACHE_FOR && (result.is_err() || observed.is_none_or(|t| *at >= t)) {
                 return result.clone();
             }
         }
@@ -77,28 +82,45 @@ impl Cache {
     pub(super) fn seed_claude(&self, login: &Path, response: &serde_json::Value) {
         let _ = self
             .claude
-            .read("claude", login, || subscription::decode(response));
+            .read("claude", login, None, || subscription::decode(response));
     }
 
-    fn claude(&self, login: &Path, cwd: &Path) -> Snapshot<subscription::Window> {
-        self.claude
-            .read("claude", login, || claude::read(login, cwd))
+    fn claude(
+        &self,
+        login: &Path,
+        cwd: &Path,
+        observed: Option<Instant>,
+    ) -> Snapshot<subscription::Window> {
+        let program = Path::new(claude::PROGRAM);
+        #[cfg(test)]
+        let program = self.claude_program.as_deref().unwrap_or(program);
+        self.claude.read("claude", login, observed, || {
+            claude::read(program, login, cwd)
+        })
     }
 }
 
-pub(super) fn confirms_full_model(d: &Arc<Daemon>, login: &Path, model: &str, now: u64) -> bool {
-    let started = Instant::now();
+pub(super) fn confirms_full_model(
+    d: &Arc<Daemon>,
+    login: &Path,
+    model: &str,
+    observed_at: Instant,
+    now: u64,
+) -> bool {
     let d = Arc::clone(d);
     let login = login.to_owned();
     let (tx, rx) = mpsc::channel();
     // Cap this worker's wait even if an earlier usage request holds the login's cache
     // lock. Only refusals asking for evidence wait; unrelated workers use no such lock.
     let probe = thread::Builder::new().spawn(move || {
-        let _ = tx.send(d.usage.claude(&login, &d.config().paths.run()));
+        let _ = tx.send(
+            d.usage
+                .claude(&login, &d.config().paths.run(), Some(observed_at)),
+        );
     });
     probe.is_ok()
         && rx
-            .recv_timeout(probe::TIMEOUT.saturating_sub(started.elapsed()))
+            .recv_timeout(probe::TIMEOUT.saturating_sub(observed_at.elapsed()))
             .is_ok_and(|snapshot| {
                 snapshot.is_ok_and(|w| subscription::confirms_full_model(&w, model, now))
             })
@@ -140,7 +162,7 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                 let job = thread::Builder::new().spawn_scoped(scope, move || {
                     let cache = &daemon.usage;
                     match harness {
-                        Harness::Claude => cache.claude(&login, cwd).map(|windows| {
+                        Harness::Claude => cache.claude(&login, cwd, None).map(|windows| {
                             windows
                                 .into_iter()
                                 .map(|w| Window {
@@ -153,10 +175,10 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                         }),
                         Harness::Codex => cache
                             .other
-                            .read(provider, &login, || codex::read(&login, cwd)),
+                            .read(provider, &login, None, || codex::read(&login, cwd)),
                         Harness::Agy => cache
                             .other
-                            .read(provider, &login, || agy::read(&login, cwd)),
+                            .read(provider, &login, None, || agy::read(&login, cwd)),
                         Harness::Pi => Ok(Vec::new()),
                     }
                 });
@@ -243,16 +265,20 @@ mod tests {
         let cache = LoginCache::<Window>::default();
         let a = Path::new("/a");
         let b = Path::new("/b");
-        assert!(cache.read("claude", a, || Ok(vec![])).is_ok());
-        assert!(cache.read("claude", b, || Err("no".into())).is_err());
+        assert!(cache.read("claude", a, None, || Ok(vec![])).is_ok());
+        assert!(cache.read("claude", b, None, || Err("no".into())).is_err());
         assert!(cache
-            .read("claude", a, || panic!("should use cached success"))
+            .read("claude", a, None, || panic!("should use cached success"))
             .is_ok());
         assert!(cache
-            .read("claude", b, || panic!("should use cached error"))
+            .read("claude", b, Some(Instant::now()), || panic!(
+                "should use cached error"
+            ))
             .is_err());
         let entry = cache.0.lock().unwrap()[&("claude", a.to_owned())].clone();
         entry.lock().unwrap().as_mut().unwrap().0 -= CACHE_FOR;
-        assert!(cache.read("claude", a, || Err("expired".into())).is_err());
+        assert!(cache
+            .read("claude", a, None, || Err("expired".into()))
+            .is_err());
     }
 }

@@ -351,7 +351,20 @@ fn parking_checkpoints_the_result_line_and_its_usage_together() {
     assert_eq!(row["cost"], 0.25);
 }
 
-fn weekly_overage_refusal(usage: serde_json::Value) -> (Arc<Daemon>, PathBuf, PathBuf, u64) {
+fn fake_claude(d: &mut Daemon, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let run = d.config().paths.run();
+    fs::create_dir_all(&run).unwrap();
+    let program = run.join("fake-claude");
+    fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    d.usage.claude_program = Some(program);
+}
+
+fn weekly_overage_refusal(
+    setup: impl FnOnce(&mut Daemon, &Path),
+) -> (Arc<Daemon>, PathBuf, PathBuf, u64) {
     use crate::daemon::schedule::Scheduler;
     use serde_json::json;
 
@@ -365,12 +378,13 @@ fn weekly_overage_refusal(usage: serde_json::Value) -> (Arc<Daemon>, PathBuf, Pa
         minute,
     )
     .unwrap();
-    let daemon = Arc::new(Daemon::for_test(&fifo.paths.root, schedules));
+    let mut daemon = Daemon::for_test(&fifo.paths.root, schedules);
     let [b, a] = [
         fifo.paths.root.join("login-b"),
         fifo.paths.root.join("login-a"),
     ];
-    daemon.usage.seed_claude(&b, &usage);
+    setup(&mut daemon, &b);
+    let daemon = Arc::new(daemon);
     let mut w = fifo.worker(true);
     w.ctx.daemon = Arc::downgrade(&daemon);
     w.login = Some(b.clone());
@@ -413,7 +427,18 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
         window["percent_precise"] = json!(percent);
         window["resets_at"] = json!(reset.to_string());
     }
-    let (daemon, b, a, reset) = weekly_overage_refusal(usage["response"].take());
+    let (daemon, b, a, reset) = weekly_overage_refusal(|d, login| {
+        let mut before_refusal = usage["response"].clone();
+        before_refusal["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
+        d.usage.seed_claude(login, &before_refusal);
+        fake_claude(d, "read -r request && exec /bin/cat usage.json");
+        // The wire response must be newline-terminated.
+        fs::write(
+            d.config().paths.run().join("usage.json"),
+            format!("{usage}\n"),
+        )
+        .unwrap();
+    });
     let now = now_ms();
     assert_eq!(
         daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
@@ -427,7 +452,11 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
 
 #[test]
 fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
-    let (daemon, b, a, reset) = weekly_overage_refusal(serde_json::json!({"subtype":"error"}));
+    let (daemon, b, a, reset) = weekly_overage_refusal(|d, login| {
+        fake_claude(d, "exit 1");
+        d.usage
+            .seed_claude(login, &serde_json::json!({"subtype":"error"}));
+    });
     let now = now_ms();
     assert_eq!(
         daemon.logins.choose([&b], Some("claude-fable-5-2"), now),

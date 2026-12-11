@@ -81,12 +81,14 @@ impl Scoped {
             && d.people().is_listed(name)
     }
 
-    /// Whether it may read `message`: one of its people is a side of the conversation. Being the one who set a
-    /// schedule is not being a side of what the schedule fires.
+    /// Whether it may read `message`: one of its people sent or received it. What a schedule fires is neither,
+    /// whoever set it and whoever it is for: it carries the setter's instructions and what the check printed.
+    /// The answer the seat then sends the person is an ordinary message to them.
     pub(super) fn can_read(&self, d: &Daemon, message: &Message) -> bool {
-        [message.answer_to(), &message.to]
-            .into_iter()
-            .any(|side| self.speaks_for(d, side))
+        message.firing.is_none()
+            && [&message.from, &message.to]
+                .into_iter()
+                .any(|side| self.speaks_for(d, side))
     }
 }
 

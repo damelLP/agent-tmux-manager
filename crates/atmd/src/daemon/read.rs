@@ -75,7 +75,7 @@ pub(super) fn channel_history(
         channel.can_read(d, m)
             && match with.as_slice() {
                 [] => true,
-                [one] => m.answer_to() == one || &m.to == one,
+                [one] => &m.from == one || &m.to == one,
                 [a, b, ..] => m.between(a, b),
             }
     };

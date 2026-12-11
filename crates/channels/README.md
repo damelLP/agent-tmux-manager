@@ -33,8 +33,10 @@ channel can do three things, and `atmd` itself enforces each of them:
   `--as`, another name, the owner's name, `--blocker`, `--wait`, `--fyi`, `--edits` and pictures are refused.
   With `--reply-to`, she must be the sender or the recipient of that message.
 - **Read its people's conversations**: `atm history` shows a scoped channel only messages that one of its
-  people sent or received, whatever addresses it asks for, also while following. A person the owner removes
-  from the list is no longer shown from that moment.
+  people sent or received, whatever addresses it asks for, also while following. What a schedule fires is
+  not such a message and is never shown, whoever set the schedule and whoever it is for; the answer an agent
+  then sends the person is shown, and its `reply_to` names a message the channel cannot read. A person the
+  owner removes from the list is no longer shown from that moment.
 - **Ask who it is**: `atm me` prints `channel relay, speaking as @ada, @grace`.
 
 Everything else is refused, including `atm list`, `atm person`, `atm start` and `atm stop`. A new command is
@@ -122,7 +124,7 @@ Fields of a line:
 | `fyi` | `true` | only when set | It does not start a turn and asks for no answer. |
 | `notice` | boolean | always | Written by ATM itself about the agent in `from`, not by that agent. |
 | `final_text` | boolean | always | What the agent in `from` said at the end of a turn, as opposed to a message it sent with `atm send`. |
-| `firing` | object | only when set | A schedule came due: `schedule` (id such as `s3`), `for` (address that gets the answer), `due` (epoch milliseconds), `try` (1 to 3) and sometimes `check`. |
+| `firing` | object | only when set | A schedule came due: `schedule` (id such as `s3`), `for` (address that gets the answer), `due` (epoch milliseconds), `try` (1 to 3) and sometimes `check`. A scoped channel is never shown such a line. |
 | `images` | array of objects | only when not empty | A picture per entry: `number` (the N of its `[Image #N]` label in the body), `media_type`, `bytes`. |
 | `at` | number | always | When ATM stored it, in milliseconds since the Unix epoch. |
 | `sent_at` | number | only when set | When the person says it was sent, in milliseconds since the Unix epoch, never later than `at`. Agents are shown this time instead of `at`; it does not change the order. |

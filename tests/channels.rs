@@ -9,8 +9,10 @@
 
 mod support;
 
-use atm_core::{address::Address, message::Message, paths::Paths, procid::ProcId};
+use atm_core::message::{CheckExit, CheckResult, Draft, Firing, FiringCheck, Message};
+use atm_core::{address::Address, paths::Paths, procid::ProcId};
 use atmd::procid::{stat, Held, ProcIdExt};
+use atmd::store::Store;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
@@ -576,6 +578,41 @@ fn stored(d: &Desk) -> Vec<String> {
 #[test]
 fn a_scoped_channel_sends_as_its_people_and_reads_only_their_conversations() {
     let d = Desk::new();
+    // What a schedule fired, stored before the daemon starts: one the seat set for ada, with what its check
+    // printed, and one ada set for another agent. Neither is a message she sent or received.
+    let fired = |from: &str, for_: &str, body: &str| {
+        let check = FiringCheck {
+            command: "check-the-books".into(),
+            result: CheckResult {
+                exit: CheckExit::Exited { code: 1 },
+                stdout: "a private finding".into(),
+                stderr: String::new(),
+                cut: false,
+            },
+        };
+        let draft = Draft {
+            firing: Some(Firing {
+                schedule: "s1".parse().unwrap(),
+                for_: for_.parse().unwrap(),
+                due: 7,
+                attempt: 1,
+                check: Some(check),
+            }),
+            sent_at: None,
+            from: from.parse().unwrap(),
+            to: "reader".parse().unwrap(),
+            body: body.into(),
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+        };
+        let store = Store::open(&d.0.paths.root).unwrap();
+        store.append(draft).unwrap().id.to_string()
+    };
+    let fired_for_ada = fired("reader", "@ada", "the setter's instructions");
+    let fired_by_ada = fired("@ada", "other", "set by ada for another");
     let mut daemon = d.0.atmd(&[]);
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     for agent in ["reader", "other"] {
@@ -633,6 +670,8 @@ fn a_scoped_channel_sends_as_its_people_and_reads_only_their_conversations() {
         ("reply bob", reply(&of_bob)),
         ("reply owner", reply(&of_owner)),
         ("reply missing", reply("m999")),
+        ("reply fired for", reply(&fired_for_ada)),
+        ("reply fired by", reply(&fired_by_ada)),
         (
             "send ada",
             as_ada(&["--sent-at", "5", "reader", "say from-bridge"]),
@@ -690,6 +729,8 @@ fn a_scoped_channel_sends_as_its_people_and_reads_only_their_conversations() {
         ("reply bob", of_bob.as_str()),
         ("reply owner", of_owner.as_str()),
         ("reply missing", "m999"),
+        ("reply fired for", fired_for_ada.as_str()),
+        ("reply fired by", fired_by_ada.as_str()),
     ] {
         assert_eq!(
             ended(label),

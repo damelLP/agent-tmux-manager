@@ -329,7 +329,7 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
     // otherwise naming someone else's message would pick the recipient.
     if let Some(id) = &params.reply_to {
         let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
-        if !earlier.is_some_and(|m| m.answer_to() == &from || m.to == from) {
+        if !earlier.is_some_and(|m| channel.can_read(d, &m) && (m.from == from || m.to == from)) {
             return Err(refused(format!("{id} is not a message to or from {from}")));
         }
     }

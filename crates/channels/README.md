@@ -192,7 +192,38 @@ message her. A send outside it is refused.
 
 Handle `SIGTERM` and shut down cleanly within 10 seconds; after that, `atmd` kills remaining processes. Unless you stop the channel, `atmd` restarts it after any exit, with backoff. Write logs to stdout or stderr. `atm channel show relay` shows recent output, and `atm channel list` shows the last log line when the channel is not running.
 
-See [atm-wa](atm-wa/README.md) for a worked example.
+## A small example
+
+[`echo/echo.py`](echo/echo.py) is a complete connector in about 80 lines of Python with no dependencies. It
+stands for one person and sends back, as that person, whatever an agent sends them. It shows the whole shape
+of a connector built on contract 1: follow `atm history --json`, pick the lines meant for your person, bring
+text in with `atm send --as`, and keep your place with `--after` so a restart loses and repeats nothing. To
+try it with an agent called `helper`:
+
+```sh
+atm person add ada --reach helper
+```
+
+```toml
+[[channel]]
+name = "echo"
+command = "/usr/bin/python3"
+args = ["/absolute/path/to/echo.py", "ada", "/absolute/path/to/echo.cursor"]
+people = ["ada"]
+```
+
+```sh
+atm channel start echo
+atm send helper 'Send the word ping to @ada with atm send, then tell me what came back.'
+atm channel show echo        # its log says which message it echoed
+```
+
+To build your own, replace the line that sends the echo with a call to your service, and bring that service's
+incoming messages in with the same `atm send --as`. Keep the `people` line: it is what holds the connector to
+its people if it has a bug or is fed text that steers it.
+
+See [atm-wa](atm-wa/README.md) for a full bridge to a real service. It runs without a `people` line, as the
+owner, because it also adds people and relays the owner's own messages.
 
 ## Settings a channel may read
 

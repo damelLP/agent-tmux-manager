@@ -202,6 +202,11 @@ impl Desk {
             mode.to_owned(),
             json!(commands).to_string(),
         ];
+        self.python(name, people, &args);
+    }
+
+    /// A channel running python3 on `args`, with a `people` line unless `people` is `None`.
+    fn python(&self, name: &str, people: Option<&[&str]>, args: &[String]) {
         let people = people.map_or(String::new(), |people| {
             format!("people = {}\n", json!(people))
         });
@@ -767,6 +772,76 @@ fn a_scoped_channel_follows_only_its_people_and_only_while_they_are_listed() {
             "@dora>reader:say to-dora",
             "reader>@dora:to-dora"
         ]
+    );
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+/// The example connector of the channel guide, run as the guide says: a scoped channel for one person.
+#[test]
+fn the_example_echo_connector_answers_as_its_person_and_picks_up_where_it_stopped() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    d.0.call("start", json!({"id": "helper", "dir": d.0.dir.path()}))
+        .unwrap();
+    d.atm(&["person", "add", "ada", "--reach", "helper"]);
+    // Its place is set before it first runs, as after an earlier run: it then reads on from there.
+    let cursor = d.0.dir.path().join("echo.cursor");
+    let start = sent(&d.atm(&["send", "--wait", "helper", "say start"]));
+    fs::write(&cursor, start).unwrap();
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/channels/echo/echo.py");
+    let atm = atm_exe();
+    let args = [
+        example,
+        "ada",
+        cursor.to_str().unwrap(),
+        atm.to_str().unwrap(),
+    ];
+    d.python("echo", Some(&["ada"]), &args.map(str::to_owned));
+    d.atm(&["channel", "start", "echo"]);
+    let count = |line: &str| stored(&d).iter().filter(|stored| *stored == line).count();
+
+    // The agent writes to her. The connector sends it back as her, and the agent answers that.
+    d.atm(&[
+        "send",
+        "--wait",
+        "helper",
+        r#"run "$ATM" send @ada ping ; say done"#,
+    ]);
+    until("the answer to the echo", Duration::from_secs(30), || {
+        count("helper>@ada:echo: echo: ping") == 1
+    });
+    assert_eq!(count("helper>@ada:ping"), 1);
+    assert_eq!(count("@ada>helper:echo: ping"), 1);
+    // The echo follows up the agent's message, and the agent's answer is not echoed again.
+    let messages: Vec<Message> = fs::read_to_string(d.0.paths.log())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ping = messages.iter().find(|m| m.body == "ping").unwrap();
+    let echo = messages.iter().find(|m| m.body == "echo: ping").unwrap();
+    assert_eq!(echo.reply_to, Some(ping.id));
+    assert_eq!(echo.from, Address::Person("ada".into()));
+
+    // While it is stopped the agent writes again. Started again, it echoes that and nothing a second time.
+    d.atm(&["channel", "stop", "echo"]);
+    d.atm(&[
+        "send",
+        "--wait",
+        "helper",
+        r#"run "$ATM" send @ada pong ; say done"#,
+    ]);
+    assert_eq!(count("@ada>helper:echo: pong"), 0);
+    d.atm(&["channel", "start", "echo"]);
+    until("the second answer", Duration::from_secs(30), || {
+        count("helper>@ada:echo: echo: pong") == 1
+    });
+    assert_eq!(count("@ada>helper:echo: pong"), 1);
+    assert_eq!(count("@ada>helper:echo: ping"), 1);
+    assert!(
+        !d.log("echo").contains("could not echo"),
+        "{}",
+        d.log("echo")
     );
     shutdown(&mut daemon, Duration::from_secs(30));
 }

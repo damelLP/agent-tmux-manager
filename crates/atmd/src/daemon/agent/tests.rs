@@ -364,7 +364,7 @@ fn fake_claude(d: &mut Daemon, script: &str) {
 
 fn weekly_overage_refusal(
     setup: impl FnOnce(&mut Daemon, &Path),
-) -> (Arc<Daemon>, PathBuf, PathBuf, u64) {
+) -> (Arc<Daemon>, PathBuf, PathBuf, u64, tempfile::TempDir) {
     use crate::daemon::schedule::Scheduler;
     use serde_json::json;
 
@@ -407,7 +407,7 @@ fn weekly_overage_refusal(
     w.read_output(false).unwrap();
     assert!(load(&w.path).unwrap().unwrap().parked.is_some());
     assert!(w.parked_tick().unwrap());
-    (daemon, b, a, reset * 1000)
+    (daemon, b, a, reset * 1000, fifo._dir)
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
         window["percent_precise"] = json!(percent);
         window["resets_at"] = json!(reset.to_string());
     }
-    let (daemon, b, a, refusal_reset) = weekly_overage_refusal(|d, login| {
+    let (daemon, b, a, refusal_reset, _dir) = weekly_overage_refusal(|d, login| {
         let mut before_refusal = usage["response"].clone();
         before_refusal["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
         d.usage.seed_claude(login, &before_refusal);
@@ -462,7 +462,7 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
 
 #[test]
 fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
-    let (daemon, b, a, reset) = weekly_overage_refusal(|d, login| {
+    let (daemon, b, a, reset, _dir) = weekly_overage_refusal(|d, login| {
         fake_claude(d, "exit 1");
         d.usage
             .seed_claude(login, &serde_json::json!({"subtype":"error"}));
@@ -476,6 +476,50 @@ fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
         daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
         Ok(&a)
     );
+}
+
+#[test]
+fn weekly_overage_refusal_falls_back_when_the_uncached_probe_hangs() {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let (daemon, b, a, reset, _dir) = weekly_overage_refusal(move |d, _| {
+            fake_claude(
+                d,
+                "read -r request && printf '{' && : > started && read -r unused < hang",
+            );
+            let fifo = d.config().paths.run().join("hang");
+            assert!(Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            ready_tx.send(fifo).unwrap();
+        });
+        assert!(daemon.config().paths.run().join("started").exists());
+        let now = now_ms();
+        assert_eq!(
+            daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+            Err(Some(reset))
+        );
+        assert_eq!(
+            daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+            Ok(&a)
+        );
+        done_tx.send(()).unwrap();
+    });
+    let fifo = ready_rx.recv().unwrap();
+    // Allow scheduling slack around the real ten-second budget, but not a second probe budget.
+    let done = done_rx.recv_timeout(Duration::from_secs(15));
+    if done == Err(mpsc::RecvTimeoutError::Timeout) {
+        // Release the fake in case broken timeout code left it waiting on the FIFO.
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+    }
+    assert_ne!(done, Err(mpsc::RecvTimeoutError::Timeout));
+    worker.join().unwrap();
 }
 
 #[test]

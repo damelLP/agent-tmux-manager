@@ -323,7 +323,8 @@ fn tool_end(step: &Value) -> Option<(bool, &str)> {
     match step["state"].as_str()? {
         "DONE" => {
             let output = info["output"].as_str().unwrap_or_default();
-            Some((command_succeeded(output), output))
+            let ok = step["tool_name"] != "run_command" || command_succeeded(output);
+            Some((ok, output))
         }
         "ERROR" => {
             let error = &info["error"];
@@ -333,11 +334,13 @@ fn tool_end(step: &Value) -> Option<(bool, &str)> {
     }
 }
 
-/// Captured: agy 1.5.28, 2026-12-10. A command that ran and failed is still DONE. Its output says
-/// "Command exited with code 1." (after a "Duration: 20s" line when it ran long) before what the command printed.
+/// Captured: agy 1.5.28, 2026-12-10. A `run_command` that ran and failed is still DONE. Its output says
+/// "Command exited with code 1." (after a "Duration: 20s" line when it ran long), then "Command output:" and what
+/// the command printed.
 fn command_succeeded(output: &str) -> bool {
     output
         .lines()
+        .take_while(|line| *line != "Command output:")
         .find_map(|line| line.strip_prefix("Command exited with code "))
         .is_none_or(|code| code == "0.")
 }
@@ -474,13 +477,38 @@ mod tests {
                 text("The command `cat /no/such/file` failed with exit code 1 because `/no/such/file` does not exist.\n"),
             ]
         );
-        // After a duration line too, and by the first such line: the rest is what the command printed.
+        // After a duration line too.
         assert!(!command_succeeded(
             "Duration: 20s\nCommand exited with code 1.\n\nCommand output:\n"
         ));
+    }
+
+    #[test]
+    fn text_that_reads_like_an_exit_code_fails_no_result() {
+        // What a command printed is not agy's word on how it ended.
         assert!(command_succeeded(
             "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n"
         ));
+        assert!(command_succeeded(
+            "Command output:\nCommand exited with code 1.\n"
+        ));
+        // Nor is the output of a tool that is not a command.
+        let mut agy = Agy::default();
+        let tool = |state: &str, info: Value| {
+            json!({"event":"step_update","step_update":{
+                "step_index":2,"state":state,"step_type":"tool","tool_name":"read_file","tool_info":info
+            }})
+            .to_string()
+        };
+        let output = "Command exited with code 1.";
+        agy.read(&tool(
+            "ACTIVE",
+            json!({"parameters":{"Path":"/tmp/agy-demo/log.txt"}}),
+        ));
+        assert_eq!(
+            agy.read(&tool("DONE", json!({"output":output}))),
+            [result(1, true, output.len())]
+        );
     }
 
     #[test]

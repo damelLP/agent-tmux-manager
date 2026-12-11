@@ -290,6 +290,7 @@ pub(super) fn history(agent: &AgentId, last: usize) -> Value {
     json!(HistoryParams {
         with: vec![agent.to_string()],
         last: Some(last),
+        after: None,
         follow: true
     })
 }

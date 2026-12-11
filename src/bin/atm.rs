@@ -537,6 +537,9 @@ struct HistoryArgs {
     /// How many of the latest messages to print [default: 50]
     #[arg(long, value_name = "N")]
     last: Option<usize>,
+    /// Print every message stored after this one instead: where a program that reads history picks up again
+    #[arg(long, value_name = "ID", conflicts_with = "last")]
+    after: Option<atm_core::id::MessageId>,
     /// Keep printing new messages as they arrive, until interrupted
     #[arg(long)]
     follow: bool,
@@ -754,6 +757,7 @@ fn run(
             let params = HistoryParams {
                 with: h.with,
                 last: h.last,
+                after: h.after,
                 follow: h.follow,
             };
             let mut lines = open(paths, "history", &params, FIRST_LINE_WAIT)?;

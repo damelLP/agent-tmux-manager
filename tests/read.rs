@@ -395,6 +395,60 @@ fn follow_gets_new_messages() {
     assert_eq!(message.body, "think 5000");
 }
 
+#[test]
+fn after_reads_everything_since_an_id_and_follows_on() {
+    let sb = Sandbox::scripted();
+    let me = person();
+    // More than a follower's batch and more than one scan of the store, with another conversation in between.
+    let mut messages = vec![(me.as_str(), "a", "first")];
+    for _ in 0..1100 {
+        messages.push(("a", me.as_str(), "more"));
+        messages.push(("a", "b", "other conversation"));
+    }
+    seed(&sb, &messages);
+    let _daemon = sb.atmd(&[]);
+    start(&sb, "a", "claude");
+
+    let all = read_ids(&sb, json!({"with": ["a"], "after": "m1"}));
+    assert_eq!(all.len(), 1100);
+    assert_eq!(all.first().map(String::as_str), Some("m2"));
+    assert_eq!(all.last().map(String::as_str), Some("m2200"));
+    assert_eq!(
+        read_ids(&sb, json!({"with": ["a"], "after": "m2198"})),
+        ["m2200"]
+    );
+    assert!(read_ids(&sb, json!({"with": ["a"], "after": "m2201"})).is_empty());
+
+    let mut lines = history(
+        &sb,
+        json!({"with": ["a"], "after": "m2198", "follow": true}),
+    );
+    assert_eq!(next_message(&mut lines).id, "m2200".parse().unwrap());
+    let sent = sb
+        .call("send", json!({"to": "a", "body": "think 5000"}))
+        .unwrap();
+    assert_eq!(
+        next_message(&mut lines).id.to_string(),
+        sent["id"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn after_an_id_the_store_does_not_hold_is_refused() {
+    let sb = Sandbox::new();
+    seed(&sb, &[("a", "b", "only")]);
+    let _daemon = sb.atmd(&[]);
+    for follow in [false, true] {
+        let mut lines = history(&sb, json!({"after": "m2", "follow": follow}));
+        assert!(matches!(
+            lines.next(Some(SECOND)),
+            Err(CallError::Daemon(error))
+                if error.code == code::NOT_FOUND && error.message == "no message 'm2'"
+        ));
+        assert_eq!(lines.next(Some(SECOND)).unwrap(), None);
+    }
+}
+
 fn wait_for_threads(pid: u32, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

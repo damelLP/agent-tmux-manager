@@ -149,6 +149,7 @@ fn once(
             json(&HistoryParams {
                 with: vec![id.clone()],
                 last: Some(*last),
+                after: None,
                 follow: true,
             }),
         ),

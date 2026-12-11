@@ -1568,6 +1568,32 @@ fn history_json_line_format() {
     }
 }
 
+#[test]
+fn history_after_asks_for_what_follows_an_id() {
+    let e = env();
+    let server = serve(&e.root, vec![result(json!({"end": true}))], true);
+    let out = atm(
+        &e,
+        &[
+            "history", "--json", "--after", "m17", "--", "@ada", "helper",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        server.join().unwrap()["params"],
+        json!({"with": ["@ada", "helper"], "last": null, "after": "m17", "follow": false})
+    );
+
+    // The two ask for different things, and an id must be one.
+    for args in [
+        &["history", "--after", "m17", "--last", "5"][..],
+        &["history", "--after", "17"][..],
+    ] {
+        let out = atm(&e, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
 /// One `status` reply line with one agent working in `dir`.
 fn status_reply(dir: &str) -> Value {
     result(json!({"agents": [{

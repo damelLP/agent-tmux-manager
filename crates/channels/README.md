@@ -32,7 +32,7 @@ The examples use a person `@ada` and an agent `helper`.
 - An agent is written by its bare id (`helper`), a person with `@` in front (`@ada`). A name starting with `#`
   is reserved for groups, which are not built.
 - A message id is `m` and a number (`m17`). Numbers only rise, in the order messages were stored, so the id is
-  also the order. A connector that restarts should remember the last id it handled.
+  also the order.
 
 ### Out of ATM: `atm history`
 
@@ -40,13 +40,18 @@ The examples use a person `@ada` and an agent `helper`.
 atm history --follow --json -- @ada helper     # one conversation, both directions
 atm history --follow --json                    # every conversation the caller may read
 atm history --json --last 20 -- @ada helper    # the latest 20, then exit
+atm history --follow --json --after m17        # everything stored after m17, then new messages
 ```
 
 - With two addresses it prints their conversation with each other, with one the caller's own conversation with
   it, with none everything the caller may read.
 - It first prints the latest `--last N` matching messages (default 50, `0` for none), oldest first. With
-  `--follow` it then prints each new message as it is stored and never ends by itself. If it exits, start it
-  again and skip the ids you have already handled.
+  `--follow` it then prints each new message as it is stored and never ends by itself.
+- `--after ID` replaces `--last`: it prints every matching message stored after that id, however many, so
+  nothing is missed and nothing comes twice. To pick up again after a stop, save the id of each line once you
+  have handled it and pass the last one as `--after`. An id that ATM does not hold is refused (the state folder
+  was replaced, for example); start again without `--after` then.
+- If `atm history --follow` exits, start it again.
 - Standard output is one JSON object per line, UTF-8, each ending in a newline. A line is at most about 1 MiB.
 
 Fields of a line:

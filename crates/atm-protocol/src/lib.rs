@@ -532,6 +532,9 @@ pub struct HistoryParams {
     #[serde(default)]
     pub with: Vec<String>,
     pub last: Option<usize>,
+    /// Every matching message stored after this one, instead of the latest `last`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<MessageId>,
     #[serde(default)]
     pub follow: bool,
 }

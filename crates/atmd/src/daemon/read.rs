@@ -3,7 +3,7 @@
 use super::{invalid_params, Daemon, Reply};
 use crate::{images, seats::SeatStore};
 use atm_core::address::Address;
-use atm_core::id::SeatName;
+use atm_core::id::{MessageId, SeatName};
 use atm_core::limits::MAX_LINE;
 use atm_core::message::Message;
 use atm_core::registry::Record;
@@ -56,16 +56,53 @@ pub fn history(
         // Bounded like every follower: one that stops reading is dropped, and nothing waits on it.
         out.follow(d.config().limits.follow_write)?;
     }
-    // A follower reads on from the newest message at the snapshot, even when --last 0 shows none of it.
-    let (backlog, cursor) = d.store().select(&keep, params.last.unwrap_or(DEFAULT_LAST));
-    for message in backlog {
-        out.result(&HistoryLine::Message(message))?;
-    }
+    let cursor = if let Some(after) = params.after {
+        match since(d, after, &keep, out)? {
+            Some(cursor) => cursor,
+            None => return Ok(()),
+        }
+    } else {
+        // A follower reads on from the newest message at the snapshot, even when --last 0 shows none of it.
+        let (backlog, cursor) = d.store().select(&keep, params.last.unwrap_or(DEFAULT_LAST));
+        for message in backlog {
+            out.result(&HistoryLine::Message(message))?;
+        }
+        cursor
+    };
     if params.follow {
         follow(d, cursor, keep, out)
     } else {
         out.result(&HistoryLine::End(true))
     }
+}
+
+/// Sends every message after `after` that `keep` picks, up to the newest at this moment, and returns that newest
+/// one's number for a follower to read on from. `None`: refused, and the refusal is sent. An id the store does
+/// not hold is refused, since a reader resuming from it (after the state was wiped, say) would otherwise wait in
+/// silence for numbers that are already taken.
+fn since(
+    d: &Daemon,
+    after: MessageId,
+    keep: &dyn Fn(&Message) -> bool,
+    out: &mut Reply,
+) -> io::Result<Option<u64>> {
+    if d.store().get(&after).is_none() {
+        out.error(super::not_found(format!("no message '{after}'")))?;
+        return Ok(None);
+    }
+    let newest = d.store().last_number();
+    let mut cursor = after.number();
+    while cursor < newest {
+        let (messages, next) = d.store().read_after(cursor, keep, BATCH);
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+        for message in messages {
+            out.result(&HistoryLine::Message(message))?;
+        }
+    }
+    Ok(Some(cursor))
 }
 
 fn can_read(from: &Address, message: &Message) -> bool {

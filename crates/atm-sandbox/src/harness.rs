@@ -580,17 +580,27 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 }
 
 /// From freehand 0.1.5's docs (`config.md`, `usage.md`, `security.md`) and source, 2026-12-11; UNVERIFIED against a
-/// real login. Everything Freehand has lives in one folder, found through `FREEHAND_HOME`: the sign-in (`auth.json`,
-/// replaced by rename at each token refresh, so the folder itself must be writable), `config.json` (whose `hooks`
-/// and `mcp_servers` are commands it runs), `web.json` (the address and token of a running `freehand web`), `mcp/`
-/// (sockets of running MCP servers) and `sessions/`.
-/// A box therefore never gets the owner's own folder, only [`SHARED_FREEHAND_LOGIN`], which the owner logs in to
-/// once. Locks cannot make the owner's folder safe to share. Captured: bubblewrap 0.13.1 on Linux 7.3, 2026-12-11:
-/// when a process outside the box renames a file over a locked one, as Freehand's `save_setting` does to
-/// `config.json`, the box's lock is gone and the box can write the new file.
-/// Inside the shared folder `config.json`, `AGENTS.md`, `skills/` and `commands/` are still locked, so one box cannot
-/// plant commands or instructions for another, and only boxes write there.
-/// Known gap: every Freehand box reads and writes all of `sessions/`, other seats' included.
+/// real login. Everything Freehand has lives in one folder, found through `FREEHAND_HOME`, and whoever can write
+/// there can make the Freehand that uses it run commands:
+/// - `config.json`: `hooks` and `mcp_servers` are commands it runs;
+/// - `sessions/<id>/config.json`: its `shell_environment_policy.set` (`PATH`, `LD_PRELOAD`) is applied when that
+///   session is started again, and `freehand -c` picks the newest session of a folder;
+/// - `snapshots/<folder>-<hash>`: a git repository per work folder, committed to before every turn, so a filter
+///   set in its config runs then;
+/// - `mcp/*.sock`: the sockets of its running MCP servers, to call or to take the place of;
+/// - `web.json`: the address and token of a running `freehand web`.
+///
+/// The folder cannot be shared in part either: the sign-in (`auth.json`) is replaced by rename at each token
+/// refresh, so a box needs the folder itself writable. And locks cannot protect the owner's files in it. Captured:
+/// bubblewrap 0.13.1 on Linux 7.3, 2026-12-11 — when a process outside the box renames a file over a locked one, as
+/// Freehand's `save_setting` does to `config.json`, the box's lock is gone and the box can write the new file.
+///
+/// So a box never gets the owner's own folder, only [`SHARED_FREEHAND_LOGIN`], which the owner logs in to once and
+/// which only boxes use. In it `config.json`, `AGENTS.md`, `skills/` and `commands/` are locked, so one box cannot
+/// plant commands or instructions for another that way.
+/// Known gap: the boxes still share the rest of that folder with each other. Each reads and writes all of
+/// `sessions/` and `snapshots/`, so a box can read another seat's sessions, and could make another box run a command
+/// through that box's snapshot repository.
 fn freehand(m: &mut HarnessMounts, auth_dir: &Path, host_home: &Path) -> Result<(), SandboxError> {
     let own = host_home.join(OWN_FREEHAND_LOGIN);
     if fs::canonicalize(&own).is_ok_and(|own| overlaps(auth_dir, &own)) {

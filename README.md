@@ -256,8 +256,10 @@ This is a first step, with limits:
 - A seat's skills are not passed on, and a seat with MCPs does not start.
 - The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
 - A seat's soul opens its first message, since Freehand has no option for it.
-- All boxed Freehand agents share the one login folder, so one can read another's sessions. `config.json`,
-  `AGENTS.md`, `skills` and `commands` in it are read-only in a box, and atm creates them empty if they are missing.
+- All boxed Freehand agents share the one login folder. `config.json`, `AGENTS.md`, `skills` and `commands` in it
+  are read-only in a box, and atm creates them empty if they are missing. The rest is not kept apart yet: one
+  agent can read another's sessions, and could make another run a command through the undo snapshots Freehand
+  keeps there. Until that is closed, give Freehand seats the same access.
 
 ## Subscription usage
 

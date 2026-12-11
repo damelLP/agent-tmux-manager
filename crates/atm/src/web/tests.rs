@@ -416,6 +416,162 @@ fn only_the_paired_owner_reads_usage_and_other_requests_keep_running() {
     status.read_to_string(&mut String::new()).unwrap();
 }
 
+/// The update routes: the web server's own refusals first, with no daemon there to ask, then what it asks of
+/// the daemon and what it hands back.
+#[test]
+fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+    let h = Http::new();
+    let cookie = h.pair();
+    let owner = format!("{LOGIN}Cookie: {cookie}\r\n");
+    let other = format!("Tailscale-User-Login: other@example.test\r\nCookie: {cookie}\r\n");
+    let json_type = "Content-Type: application/json\r\n";
+    let tap = format!("{POST}Cookie: {cookie}\r\n{json_type}");
+    let commit = json!({"commit": ID}).to_string();
+    let install = "/api/update/install";
+    // The daemon's socket is not there: a request that got as far as the daemon would be a 503.
+    for (method, path, headers, body, code) in [
+        ("GET", "/api/update", LOGIN.to_owned(), "", 401),
+        ("GET", "/api/update", other.clone(), "", 403),
+        ("GET", "/api/update/status", LOGIN.to_owned(), "", 401),
+        ("GET", "/api/update/status", other.clone(), "", 403),
+        ("POST", "/api/update", tap.clone(), commit.as_str(), 405),
+        ("GET", install, owner.clone(), "", 405),
+        // Another site's page, or a request with no origin at all.
+        ("POST", install, format!("{owner}{json_type}"), &commit, 403),
+        (
+            "POST",
+            install,
+            format!("{owner}Origin: https://other.example.test\r\n{json_type}"),
+            &commit,
+            403,
+        ),
+        // A browser that is not paired, and one that is but under another login.
+        ("POST", install, format!("{POST}{json_type}"), &commit, 401),
+        (
+            "POST",
+            install,
+            format!("{other}Origin: https://desk.example.test\r\n{json_type}"),
+            &commit,
+            403,
+        ),
+        // What a plain form can send.
+        (
+            "POST",
+            install,
+            format!("{POST}Cookie: {cookie}\r\nContent-Type: text/plain\r\n"),
+            &commit,
+            415,
+        ),
+        // The page names the commit and nothing else: not who is told, and not that any commit will do.
+        (
+            "POST",
+            install,
+            tap.clone(),
+            r#"{"commit":"0123456789abcdef0123456789abcdef01234567","head":false}"#,
+            400,
+        ),
+        (
+            "POST",
+            install,
+            tap.clone(),
+            r#"{"commit":"0123456789abcdef0123456789abcdef01234567","notify":["someone"]}"#,
+            400,
+        ),
+        ("POST", install, tap.clone(), "{}", 400),
+    ] {
+        let got = h.raw(method, path, HOST, &headers, body);
+        assert!(
+            got.starts_with(&format!("HTTP/1.1 {code}")),
+            "{method} {path} {body}: {got}"
+        );
+    }
+
+    let candidate = json!({
+        "version": "1.2.3", "commit": "89abcdef0123456789abcdef0123456789abcdef", "running": null, "last": null,
+        "head": {"commit": ID, "subject": "fix(atmd): one thing", "ahead": 2},
+    });
+    let status = json!({"version": "1.2.3", "commit": null, "running": {"commit": ID, "step": "build"}, "last": null});
+    let started = json!({"commit": ID, "unit": "atm-update", "log": "/state/update/logs/x.log"});
+    let moved = "main has moved to 89abcdef0123 (another thing): look again";
+    let unmarked = "only the owner can update atm: channel 'web' is not marked for it (update = true in its [[channel]] table)";
+    let no_bus = "cannot start the updater: Failed to connect to user scope bus";
+    let replies = [
+        json!({"result": candidate}),
+        json!({"result": status}),
+        json!({"result": started}),
+        json!({"error": {"code": "conflict", "message": moved}}),
+        json!({"error": {"code": "refused", "message": unmarked}}),
+        json!({"error": {"code": "internal", "message": no_bus}}),
+    ];
+    let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let fake = thread::spawn(move || {
+        let receive = || {
+            let (stream, _) = daemon.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: atm_protocol::Request = serde_json::from_str(&line).unwrap();
+            (stream, request)
+        };
+        let mut asked = Vec::new();
+        for mut reply in replies {
+            let (mut me, request) = receive();
+            assert_eq!(request.method, "me");
+            let person = json!({"kind":"person", "address":"@fixture"});
+            writeln!(me, "{}", json!({"id": request.id, "result": person})).unwrap();
+            let (mut stream, request) = receive();
+            reply["id"] = json!(request.id);
+            writeln!(stream, "{reply}").unwrap();
+            asked.push((request.method, request.params));
+        }
+        asked
+    });
+    let answer = |method, path, headers: &str, body| {
+        let response = h.raw(method, path, HOST, headers, body);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let code = head.split(' ').nth(1).unwrap().to_owned();
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        (
+            code,
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        )
+    };
+    assert_eq!(
+        answer("GET", "/api/update", &owner, ""),
+        ("200".to_owned(), candidate)
+    );
+    assert_eq!(
+        answer("GET", "/api/update/status", &owner, ""),
+        ("200".to_owned(), status)
+    );
+    assert_eq!(
+        answer("POST", install, &tap, &commit),
+        ("200".to_owned(), started)
+    );
+    // What the daemon refuses reaches the page in the daemon's words.
+    for (code, words) in [("409", moved), ("403", unmarked), ("502", no_bus)] {
+        assert_eq!(
+            answer("POST", install, &tap, &commit),
+            (code.to_owned(), json!({"error": words}))
+        );
+    }
+    let tapped = (
+        "update.install".to_owned(),
+        json!({"commit": ID, "head": true}),
+    );
+    assert_eq!(
+        fake.join().unwrap(),
+        [
+            ("update.candidate".to_owned(), json!({})),
+            ("update.status".to_owned(), json!({})),
+            tapped.clone(),
+            tapped.clone(),
+            tapped.clone(),
+            tapped,
+        ]
+    );
+}
+
 #[test]
 fn file_answers_have_their_own_policy_and_require_the_paired_owner() {
     let h = Http::new();
@@ -1065,7 +1221,260 @@ for (const status of [403, 401]) {
 }
 
 #[test]
-fn usage_sheet_keeps_keyboard_focus_until_it_closes() {
+fn update_sheet_shows_what_atmd_read_and_sends_back_exactly_that_commit() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+// The panel asks again with a timer. Keep the timers here and fire them by hand: nothing in this test waits.
+const timers = new Map();
+let timerIds = 0;
+globalThis.setTimeout = (fn, ms) => { timers.set(++timerIds, { fn, ms }); return timerIds; };
+globalThis.clearTimeout = id => { timers.delete(id); };
+function fire() {
+  assert.equal(timers.size, 1, 'one timer is waiting');
+  const [[id, { fn, ms }]] = timers;
+  timers.delete(id);
+  assert.equal(ms, 3000);
+  fn();
+}
+
+const { updatePanel, progress, distance, short } = await import(pathToFileURL(process.argv[1]).href);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const settle = () => new Promise(setImmediate);
+const LIVE = '89abcdef0123456789abcdef0123456789abcdef', HEAD = '0123456789abcdef0123456789abcdef01234567';
+
+// The pure parts.
+assert.equal(short(HEAD), '0123456789ab');
+assert.equal(distance({ commit: LIVE, ahead: 0 }, LIVE), 'same as live');
+assert.equal(distance({ commit: HEAD, ahead: 1 }, LIVE), '1 commit after live');
+assert.equal(distance({ commit: HEAD, ahead: 14 }, LIVE), '14 commits after live');
+assert.equal(distance({ commit: HEAD, ahead: null }, LIVE), 'cannot be compared with what is live');
+assert.equal(distance({ commit: HEAD, ahead: null }, null), 'cannot be compared with what is live');
+{
+  const sent = { commit: HEAD, at: 1000, before: 7 };
+  const ended = at => ({ commit: HEAD, line: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed', log: '/l', at });
+  assert.equal(progress(sent, { running: null, last: null }, 1000).state, 'started');
+  assert.deepEqual(progress(sent, { running: { commit: HEAD, step: 'build' }, last: null }, 99_000),
+    { state: 'running', text: 'Installing 0123456789ab: build' });
+  // The outcome the last try of this same commit left is not this try's.
+  assert.equal(progress(sent, { running: null, last: ended(7) }, 2000).state, 'started');
+  assert.deepEqual(progress(sent, { running: null, last: ended(8) }, 2000),
+    { state: 'ended', text: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed' });
+  // Another commit's outcome is not this one's either.
+  assert.equal(progress(sent, { running: null, last: { ...ended(8), commit: LIVE } }, 2000).state, 'started');
+  // Nothing was seen of an updater: say so, and where to look.
+  assert.equal(progress(sent, { running: null, last: ended(7) }, 30_999).state, 'started');
+  const unseen = progress(sent, { running: null, last: ended(7) }, 31_000);
+  assert.equal(unseen.state, 'unseen');
+  assert.match(unseen.text, /No updater has been seen at work on 0123456789ab.*journalctl --user -u atm-update/);
+  // An outcome that is written while the updater still holds on counts once it has let go.
+  assert.equal(progress(sent, { running: { commit: HEAD, step: 'health' }, last: ended(8) }, 2000).state, 'running');
+}
+
+function makeMark() {
+  const attrs = new Map();
+  return { hidden: true, textContent: '', attrs, setAttribute(k, v) { attrs.set(k, v); } };
+}
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+function rig({ open = true } = {}) {
+  const calls = { look: [], status: [], install: [] }, mark = makeMark();
+  const ask = kind => (...args) => { const d = deferred(); d.args = args; calls[kind].push(d); return d.promise; };
+  const view = { open };
+  const panel = updatePanel(mark, {
+    look: ask('look'), status: ask('status'), install: ask('install'),
+    changed() {}, shown: () => view.open, closeIcon: 'x', esc,
+  });
+  return { calls, mark, panel, view };
+}
+const status = (more = {}) => ({ version: '1.2.3', commit: LIVE, running: null, last: null, ...more });
+const candidate = (more = {}) => ({ ...status(), head: { commit: HEAD, subject: '<b>fix</b> & "more"', ahead: 3 }, ...more });
+const has = (panel, text) => panel.markup().includes(text);
+
+// 1. The whole tap: what is shown, the second tap, the steps, the restart, the outcome line.
+{
+  const { calls, mark, panel } = rig();
+  panel.start();
+  assert.equal(mark.hidden, true, 'hidden until atmd says what is live');
+  calls.status[0].resolve(status());
+  await settle();
+  assert.equal(mark.hidden, false);
+  assert.equal(mark.textContent, '1.2.3');
+  assert.equal(timers.size, 0, 'nothing is asked again while no update is at work');
+
+  panel.open();
+  assert.equal(calls.look.length, 1);
+  assert.ok(has(panel, 'Looking at main…'));
+  assert.ok(!has(panel, 'data-do="updateask"'), 'nothing to install before main was read');
+  calls.look[0].resolve(candidate());
+  await settle();
+  assert.ok(has(panel, 'atm 1.2.3 (89abcdef0123)'));
+  assert.ok(has(panel, `<code>${HEAD}</code>`), 'the full id is shown');
+  assert.ok(has(panel, '&lt;b&gt;fix&lt;/b&gt; &amp; &quot;more&quot;'), 'the subject is text, never markup');
+  assert.ok(!has(panel, '<b>fix'));
+  assert.ok(has(panel, '3 commits after live'));
+  assert.ok(has(panel, 'data-do="updateask"') && has(panel, 'Install 0123456789ab'));
+  assert.ok(!has(panel, 'data-do="updateinstall"'), 'one tap does not install');
+
+  panel.confirm();
+  assert.equal(calls.install.length, 0, 'a confirmation nobody was asked for does nothing');
+  panel.ask();
+  assert.ok(has(panel, 'data-do="updateinstall"') && has(panel, 'data-do="updatecancel"') && !has(panel, 'data-do="updateask"'));
+  panel.cancel();
+  assert.ok(has(panel, 'data-do="updateask"') && !has(panel, 'data-do="updateinstall"'));
+  panel.ask();
+  panel.confirm();
+  assert.equal(calls.install.length, 0, 'what the last update left is read first');
+  assert.ok(has(panel, 'Starting the update…'));
+  calls.status[1].resolve(status());
+  await settle();
+  assert.deepEqual(calls.install.map(c => c.args), [[HEAD]], 'the commit that was shown, and only it');
+  calls.install[0].resolve({ commit: HEAD, unit: 'atm-update', log: '/l' });
+  await settle();
+  assert.ok(has(panel, 'Update to 0123456789ab started'));
+  assert.ok(!has(panel, 'data-do="updateask"'), 'no second update while one is at work');
+
+  fire();
+  calls.status[2].resolve(status({ running: { commit: HEAD, step: 'build' } }));
+  await settle();
+  assert.ok(has(panel, 'Installing 0123456789ab: build'));
+  // atmd and atm web restart: the page keeps asking.
+  fire();
+  calls.status[3].reject(new TypeError('Failed to fetch'));
+  await settle();
+  assert.ok(has(panel, 'atm is not answering (it restarts during an update). Asking again…'));
+  assert.ok(!has(panel, 'Failed to fetch'));
+  fire();
+  calls.status[4].resolve({ version: '1.2.4', commit: HEAD, running: null,
+    last: { commit: HEAD, line: 'atm 1.2.4 (0123456789ab) live', reason: null, log: '/state/update/logs/x.log', at: 5 } });
+  await settle();
+  assert.ok(has(panel, '<p class="update-now" role="status">atm 1.2.4 (0123456789ab) live</p>'));
+  assert.ok(!has(panel, 'not answering'));
+  assert.equal(mark.textContent, '1.2.4');
+  assert.ok(has(panel, 'same as live') && !has(panel, 'data-do="updateask"'), 'what is live is not offered');
+  assert.equal(timers.size, 0, 'the outcome ends the asking');
+}
+
+// 2. A page that has gone stale, or a unit that cannot start: the daemon's words, and main is read again.
+for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): look again', 'cannot start the updater: Failed to connect to bus']) {
+  const { calls, panel } = rig();
+  panel.start();
+  calls.status[0].resolve(status());
+  await settle();
+  panel.open();
+  calls.look[0].resolve(candidate());
+  await settle();
+  panel.ask(); panel.confirm();
+  calls.status[1].resolve(status());
+  await settle();
+  calls.install[0].reject(Error(words));
+  await settle();
+  assert.ok(has(panel, `<p class="update-refused" role="alert">${esc(words)}</p>`));
+  assert.ok(!has(panel, 'started'), 'nothing is said to have started');
+  assert.equal(calls.look.length, 2, 'main is read again');
+  calls.look[1].resolve(candidate({ head: { commit: LIVE, subject: 'another thing', ahead: 0 } }));
+  await settle();
+  assert.ok(has(panel, esc(words)), 'the refusal stays until the owner looks again');
+  assert.ok(has(panel, 'same as live') && !has(panel, 'data-do="updateask"'));
+  assert.equal(timers.size, 0);
+  panel.look();
+  assert.ok(!has(panel, esc(words)));
+}
+
+// 3. No updater shows itself after the tap: the page says so and keeps looking.
+{
+  const { calls, panel } = rig();
+  panel.start();
+  calls.status[0].resolve(status());
+  await settle();
+  panel.open();
+  calls.look[0].resolve(candidate());
+  await settle();
+  panel.ask(); panel.confirm();
+  calls.status[1].resolve(status());
+  await settle();
+  calls.install[0].resolve({});
+  await settle();
+  const real = Date.now;
+  Date.now = () => real() + 31_000;
+  try {
+    fire();
+    calls.status[2].resolve(status());
+    await settle();
+    assert.ok(has(panel, 'No updater has been seen at work on 0123456789ab'));
+    assert.ok(has(panel, 'data-do="updateask"'), 'it can be tried again');
+    assert.equal(timers.size, 1, 'and the page still looks for it');
+    timers.clear();
+  } finally { Date.now = real; }
+}
+
+// 4. An update is at work when the sheet opens: its step, no button, and the page follows it to the end.
+{
+  const { calls, panel } = rig();
+  panel.start();
+  calls.status[0].resolve(status({ running: { commit: HEAD, step: 'checks' } }));
+  await settle();
+  assert.equal(timers.size, 1);
+  panel.open();
+  calls.look[0].resolve({ ...status({ running: { commit: HEAD, step: 'checks' } }), head: null });
+  await settle();
+  assert.ok(has(panel, 'Installing 0123456789ab: checks') && !has(panel, 'data-do="updateask"'));
+  fire();
+  calls.status[1].resolve(status({ last: { commit: HEAD, line: 'atm 1.2.4 (0123456789ab) rolled back', reason: 'it did not come up', log: '/l', at: 9 } }));
+  await settle();
+  assert.ok(has(panel, 'atm 1.2.4 (0123456789ab) rolled back<br>it did not come up'));
+  assert.equal(timers.size, 0);
+}
+
+// 5. A closed sheet asks nothing; a login or a channel that may not update sees no button at all.
+{
+  const { calls, panel, view } = rig({ open: false });
+  panel.start();
+  calls.status[0].resolve(status({ running: { commit: HEAD, step: 'build' } }));
+  await settle();
+  assert.equal(timers.size, 0, 'closed: not followed');
+  view.open = true;
+  panel.open();
+  calls.look[0].resolve({ ...status({ running: { commit: HEAD, step: 'build' } }), head: null });
+  await settle();
+  view.open = false;
+  fire();
+  assert.equal(calls.status.length, 1, 'closed before the timer came: nothing asked');
+}
+for (const code of [401, 403]) {
+  const { calls, mark, panel } = rig();
+  panel.start();
+  calls.status[0].reject(Object.assign(Error('only the owner can update atm'), { status: code }));
+  await settle();
+  assert.equal(mark.hidden, true);
+  assert.equal(mark.textContent, '');
+}
+{
+  const { calls, mark, panel } = rig();
+  panel.start();
+  calls.status[0].reject(new TypeError('Failed to fetch'));
+  await settle();
+  assert.equal(mark.hidden, false, 'a failed read can be tried again');
+  assert.equal(mark.textContent, '!');
+  panel.clear();
+  assert.equal(mark.hidden, true);
+}
+"#,
+        &[&assets_dir.join("update.js")],
+    );
+}
+
+#[test]
+fn sheets_keep_keyboard_focus_until_they_close() {
     if !node_available() {
         return;
     }
@@ -1088,7 +1497,7 @@ function element(action) {
     closest(selector) { return selector === '[data-do]' && action ? this : null; },
   };
 }
-const nodes = new Map([['#usage-meter', element('usage')]]);
+const nodes = new Map([['#usage-meter', element('usage')], ['#update-mark', element('update')]]);
 let dialog;
 function find(selector) {
   if (selector === '.usage-sheet') return dialog;
@@ -1098,11 +1507,9 @@ function find(selector) {
 Object.defineProperty(find('#sheet'), 'innerHTML', { set(html) {
   if (dialog?.contains(document.activeElement)) document.activeElement = document.body;
   if (!html.includes('usage-sheet')) { dialog = null; return; }
-  const buttons = ['close', 'refreshusage'].map(action => {
-    assert.ok(html.includes(`data-do="${action}"`));
-    return element(action);
-  });
+  const buttons = [...html.matchAll(/<button[^>]*data-do="(\w+)"/g)].map(([, action]) => element(action));
   dialog = {
+    actions: buttons.map(button => button.dataset.do),
     scrollTop: 0,
     contains: node => buttons.includes(node),
     querySelectorAll: selector => selector === 'button' ? buttons : [],
@@ -1119,9 +1526,14 @@ Object.assign(globalThis, {
   history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
 });
 const usage = { at: Date.now(), rows: [{ harness: 'fixture', login: 'default', used_percent: 42 }] };
-globalThis.fetch = path => path === '/api/status' ? new Promise(() => {}) : Promise.resolve({
-  ok: true, json: async () => path === '/api/usage' ? usage : true,
-});
+const HEAD = '0123456789abcdef0123456789abcdef01234567';
+const live = { version: '1.2.3', commit: '89abcdef0123456789abcdef0123456789abcdef', running: null, last: null };
+const answers = { '/api/usage': usage, '/api/update/status': live, '/api/update': { ...live, head: { commit: HEAD, subject: 'one thing', ahead: 1 } } };
+const posts = [];
+globalThis.fetch = (path, options) => {
+  if (options?.method === 'POST') posts.push([path, options.body]);
+  return path === '/api/status' ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => answers[path] ?? true });
+};
 await import(pathToFileURL(process.argv[1]).href);
 const settle = () => new Promise(setImmediate);
 await settle();
@@ -1137,6 +1549,7 @@ function key(key, shiftKey = false) {
 
 meter.focus();
 click(meter);
+assert.deepEqual(dialog.actions, ['close', 'refreshusage']);
 assert.equal(active(), 'close', 'open moves focus from the meter into the sheet');
 assert.equal(key('Tab', true), true);
 assert.equal(active(), 'refreshusage', 'Shift+Tab wraps from the first control to the last');
@@ -1160,6 +1573,39 @@ assert.equal(active(), 'close');
 click(document.activeElement);
 assert.equal(dialog, null);
 assert.equal(document.activeElement, meter, 'Close restores focus to the meter');
+
+// The update sheet is held the same way, and its two taps send the commit that was shown.
+const mark = find('#update-mark');
+assert.equal(mark.hidden, false);
+assert.equal(mark.textContent, '1.2.3');
+mark.focus();
+click(mark);
+assert.equal(active(), 'close', 'open moves focus from the mark into the sheet');
+await settle();
+assert.deepEqual(dialog.actions, ['close', 'updateask', 'updatelook']);
+assert.equal(active(), 'close');
+key('Tab');
+assert.equal(active(), 'updateask');
+click(document.activeElement);
+assert.deepEqual(dialog.actions, ['close', 'updatecancel', 'updateinstall', 'updatelook']);
+assert.equal(active(), 'close', 'the pressed button is gone: the focus stays in the sheet');
+assert.deepEqual(posts, [], 'one tap sends nothing');
+key('Tab');
+key('Tab');
+assert.equal(active(), 'updateinstall');
+assert.equal(key('Tab'), true);
+assert.equal(key('Tab'), true);
+assert.equal(active(), 'close', 'Tab wraps within the sheet');
+key('Tab', true);
+key('Tab', true);
+assert.equal(active(), 'updateinstall');
+click(document.activeElement);
+await settle();
+assert.deepEqual(posts, [['/api/update/install', JSON.stringify({ commit: HEAD })]]);
+assert.deepEqual(dialog.actions, ['close', 'updatelook'], 'no second update while one is started');
+key('Escape');
+assert.equal(dialog, null);
+assert.equal(document.activeElement, mark, 'Escape restores focus to the mark, not to the usage meter');
 "#,
         &[&assets_dir.join("app.js")],
     );

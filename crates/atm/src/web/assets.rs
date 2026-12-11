@@ -27,6 +27,10 @@ pub(super) fn get(path: &str) -> Option<(&'static str, &'static [u8])> {
             "text/javascript; charset=utf-8",
             include_bytes!("assets/usage.js"),
         ),
+        "/update.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("assets/update.js"),
+        ),
         "/math.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("assets/math.js"),

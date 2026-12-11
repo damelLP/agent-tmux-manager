@@ -1,6 +1,7 @@
 import { pictureViewer } from './viewer.js';
 import { tracePanel } from './trace.js';
 import { usagePanel } from './usage.js';
+import { updatePanel } from './update.js';
 import { keepMath, typesetMath } from './math.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
@@ -558,6 +559,18 @@ const usage = usagePanel(usageMeter, {
   changed: () => { if (S.sheet?.kind === 'usage') drawSheet(); },
   closeIcon: icon('x'), esc,
 });
+const updateMark = $('#update-mark');
+const updater = updatePanel(updateMark, {
+  look: async signal => (await get('/api/update', signal)).json(),
+  status: async signal => (await get('/api/update/status', signal)).json(),
+  install: commit => request('/api/update/install', { commit }),
+  changed: () => { if (S.sheet?.kind === 'update') drawSheet(); },
+  shown: () => S.sheet?.kind === 'update',
+  closeIcon: icon('x'), esc,
+});
+// The sheets that are drawn again while they are open, each with the button that opens it.
+const panels = { usage: [usage, usageMeter], update: [updater, updateMark] };
+let sheetOpener = usageMeter;
 function watchDetails() {
   const items = allArtifacts(), visible = threePanes.matches ? S.details : S.screen === 'details';
   $('#artifacts-tab').hidden = !items.length;
@@ -592,13 +605,15 @@ const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: tu
 
 const usageButtons = () => [...$('.usage-sheet').querySelectorAll('button')];
 function drawSheet() {
-  const previous = $('.usage-sheet');
-  if (S.sheet?.kind === 'usage') {
+  const previous = $('.usage-sheet'), [panel, opener] = panels[S.sheet?.kind] ?? [];
+  if (panel) {
     const top = previous?.scrollTop;
     const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.do : 'close';
-    $('#sheet').innerHTML = usage.markup();
+    $('#sheet').innerHTML = panel.markup(); sheetOpener = opener;
     if (top != null) $('.usage-sheet').scrollTop = top;
-    usageButtons().find(el => el.dataset.do === focus)?.focus({ preventScroll: true });
+    // A button that is gone (Install, once it was pressed) hands the focus to the first one, Close.
+    const buttons = usageButtons();
+    (buttons.find(el => el.dataset.do === focus) ?? buttons.at(0))?.focus({ preventScroll: true });
     return;
   }
   const stop = S.sheet?.kind === 'stop' ? S.sheet.id : null;
@@ -611,7 +626,7 @@ function drawSheet() {
       <dt>1 3 4</dt><dd>open Trace, Pictures or Artifacts</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
       <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
-  if (previous) usageMeter.focus({ preventScroll: true });
+  if (previous) sheetOpener.focus({ preventScroll: true });
 }
 function pick(id) { S.focus = 'talk'; S.picked = id; S.menu = false; drawFocus(); drawTalkHead(); drawMessages(); reveal(); }
 function step(by) {
@@ -656,6 +671,11 @@ const actions = {
   help() { S.sheet = { kind: 'help' }; drawSheet(); checkEnd(); },
   usage() { S.sheet = { kind: 'usage' }; drawSheet(); checkEnd(); usage.open(); },
   refreshusage() { usage.refresh(); },
+  update() { S.sheet = { kind: 'update' }; drawSheet(); checkEnd(); updater.open(); },
+  updatelook() { updater.look(); },
+  updateask() { updater.ask(); },
+  updatecancel() { updater.cancel(); },
+  updateinstall() { updater.confirm(); },
   close() { S.sheet = null; drawSheet(); },
   menu() { S.menu = !S.menu; drawTalkHead(); },
   stop() {
@@ -732,7 +752,7 @@ addEventListener('keydown', e => {
     else if (inTalk() && (S.picked || convo()?.reply)) { pick(null); actions.noreply(); }
     return;
   }
-  if (k === 'Tab' && S.sheet?.kind === 'usage' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (k === 'Tab' && panels[S.sheet?.kind] && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const buttons = usageButtons(), at = buttons.indexOf(document.activeElement);
     const next = buttons[at + (e.shiftKey ? -1 : 1)] ?? buttons.at(e.shiftKey ? -1 : 0);
     e.preventDefault();
@@ -874,8 +894,8 @@ function showPairing(message = '') {
   clearTimeout(firstStatusTimer);
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
   unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchDetails();
-  if (S.sheet?.kind === 'usage') actions.close();
-  usage.clear();
+  if (panels[S.sheet?.kind]) actions.close();
+  usage.clear(); updater.clear();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
   S.viewer = null; viewer.show();
 }
@@ -884,7 +904,7 @@ async function session() {
   if (!response.ok) throw Error('This browser cannot access atm.');
   if (!await response.json()) { showPairing(); return false; }
   if (!S.paired) {
-    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus(); usage.start();
+    S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus(); usage.start(); updater.start();
   }
   return true;
 }

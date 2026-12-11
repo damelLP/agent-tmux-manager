@@ -16,7 +16,7 @@ use atm_core::{
     id::{AgentId, MessageId},
     paths::Paths,
 };
-use atm_protocol::{SeenParams, StepBodyParams, StopParams, TraceParams};
+use atm_protocol::{SeenParams, StepBodyParams, StopParams, TraceParams, UpdateInstallParams};
 use config::{Config, Policy};
 use daemon::{Daemon, Fault};
 use events::Feed;
@@ -39,6 +39,8 @@ use tiny_http::{Header, Method, Request, Response, StatusCode};
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
+/// atmd fetches from the checkout and reads the head with git before it answers, and starts the updater's unit.
+const UPDATE: Duration = Duration::from_secs(60);
 const BAD_CODE_DELAY: Duration = Duration::from_secs(3);
 pub const DEDICATED_HOST: &str = "Serve only atm web on its tailnet name. Cookies also go to other paths and ports on the same name.";
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -170,7 +172,9 @@ impl App {
         let wanted = match path {
             _ if asset.is_some() => Method::Get,
             "/api/session" | "/api/status" | "/api/usage" => Method::Get,
+            "/api/update" | "/api/update/status" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
+            "/api/update/install" => Method::Post,
             _ if files::route(path).is_some() => Method::Get,
             _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
                 .into_iter()
@@ -246,6 +250,38 @@ impl App {
                 return Err(Fault(401, "device not paired".into()));
             }
             return Ok(Reply::Body(json_response(200, report?)));
+        }
+        if let "/api/update" | "/api/update/status" | "/api/update/install" = path {
+            // As for traces: the site and the pairing admit a browser, the exact owner login allows this.
+            // atmd then asks the same of this channel: its settings must mark it (`update = true`).
+            if !self.policy.is_owner(login) {
+                return Err(Fault(403, "only the owner can update atm".into()));
+            }
+            let answer = match path {
+                // atmd fetches main of the owner's checkout before it answers.
+                "/api/update" => self.daemon.action("update.candidate", json!({}), UPDATE),
+                "/api/update/status" => self.daemon.action("update.status", json!({}), CALL),
+                _ => {
+                    // The page names one commit and nothing else. That it must be the head of main, and
+                    // not what is live, is said here, where a page cannot leave it out.
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Install {
+                        commit: String,
+                    }
+                    let Install { commit } = json_body(request, SMALL)?;
+                    let params = UpdateInstallParams {
+                        commit,
+                        notify: Vec::new(),
+                        head: true,
+                    };
+                    self.daemon.action("update.install", json!(params), UPDATE)
+                }
+            };
+            if !self.pairing.valid(cookie.as_deref()) {
+                return Err(Fault(401, "device not paired".into()));
+            }
+            return Ok(Reply::Body(json_response(200, answer?)));
         }
         if let Some(agent) = path.strip_prefix("/api/history/") {
             let last = match query {

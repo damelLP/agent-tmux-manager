@@ -196,6 +196,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .document .body h2 { font-size: 1.3em; }
 .document .body :is(h3, h4, h5, h6) { font-size: 1.1em; }
 .document .body li { margin: .18em 0; }
+.document .body li.task { list-style: none; }
 .document .body > :first-child { margin-top: 0; }
 .document .empty { padding: 0; }
 @media (hover: hover) { button.art:hover, .msg-file:hover { border-color: var(--dim); } }
@@ -279,7 +280,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 :is(.msg, .document) .body .centre { text-align: center; }
 :is(.msg, .document) .body .right { text-align: right; }
 :is(.msg, .document) .body blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--line); color: var(--dim); }
-.msg .body hr { border: 0; border-top: 1px solid var(--line); }
+:is(.msg, .document) .body hr { border: 0; border-top: 1px solid var(--line); }
 .msg .withdrawn { color: var(--dim); font-style: italic; }
 .msg .pic img { object-fit: cover; }
 #viewer .pic img { object-fit: contain; }

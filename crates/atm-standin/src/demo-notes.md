@@ -9,6 +9,8 @@ The sample builds passed. This paragraph was wrapped by hand so the notes
 are easy to read in a terminal editor. In a document reader, it should flow
 all the way across the available space rather than break here.
 
+---
+
 ## What we checked
 
 - Build the sample packages.

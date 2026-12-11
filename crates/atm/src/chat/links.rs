@@ -53,14 +53,8 @@ pub fn find(chars: &[char]) -> HashMap<usize, Found> {
     while let Some(&ch) = chars.get(at) {
         let link = if ch == '[' {
             markdown(chars, at)
-        } else if !at
-            .checked_sub(1)
-            .and_then(|before| chars.get(before))
-            .is_some_and(|before| before.is_alphanumeric())
-        {
-            address(chars, at)
         } else {
-            None
+            address(chars, at)
         };
         match link {
             Some(link) => {
@@ -80,12 +74,18 @@ fn starts_with(chars: &[char], text: &str) -> bool {
 
 /// An address written out from `at`: up to a space, without the sentence's punctuation after it or a bracket
 /// that closes one opened before it.
-fn address(chars: &[char], at: usize) -> Option<Found> {
+pub(crate) fn address(chars: &[char], at: usize) -> Option<Found> {
     let rest = chars.get(at..)?;
-    if !starts_with(rest, "http://") && !starts_with(rest, "https://") {
+    if (!starts_with(rest, "http://") && !starts_with(rest, "https://"))
+        || at
+            .checked_sub(1)
+            .and_then(|i| chars.get(i))
+            .is_some_and(|c| c.is_alphanumeric())
+    {
         return None;
     }
     let mut end = at;
+    let (mut parens, mut brackets) = (0isize, 0isize);
     while let Some(&c) = chars.get(end) {
         // `](` ends a markdown link's text.
         if c.is_whitespace()
@@ -94,21 +94,33 @@ fn address(chars: &[char], at: usize) -> Option<Found> {
         {
             break;
         }
+        // Once an untrimmable character exceeds the limit, no suffix can make this a link.
+        if !c.is_ascii_graphic()
+            || (end - at >= MAX_TARGET && !trailing_punctuation(c) && !matches!(c, ')' | ']'))
+        {
+            return None;
+        }
+        match c {
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            _ => (),
+        }
         end += 1;
     }
+    // Keep the balances as the suffix shrinks, rather than rescanning it for every closer.
     while let Some(&last) = chars.get(at..end)?.last() {
-        let count = |c: char| rest.iter().take(end - at).filter(|n| **n == c).count();
-        let closes = |open, close| last == close && count(close) > count(open);
-        if matches!(
-            last,
-            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '\''
-        ) || closes('(', ')')
-            || closes('[', ']')
-        {
-            end -= 1;
-        } else {
-            break;
+        match last {
+            ')' if parens < 0 => parens += 1,
+            ']' if brackets < 0 => brackets += 1,
+            c if trailing_punctuation(c) => (),
+            _ => break,
         }
+        end -= 1;
+    }
+    if end - at > MAX_TARGET {
+        return None;
     }
     let target: String = chars.get(at..end)?.iter().collect();
     web(&target).then_some(Found {
@@ -117,6 +129,13 @@ fn address(chars: &[char], at: usize) -> Option<Found> {
         target,
         literal: true,
     })
+}
+
+fn trailing_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '\''
+    )
 }
 
 /// `[text](address)` from the `[` at `at`. Not when the text is itself another address: that link would hide
@@ -256,6 +275,13 @@ mod tests {
         ] {
             assert_eq!(found(line), [pair(address, address)], "{line}");
         }
+    }
+
+    #[test]
+    fn punctuation_does_not_count_towards_the_address_limit() {
+        let url = "https://example.test/wiki/A_(B)[C]";
+        let tail = ")].".repeat(MAX_TARGET);
+        assert_eq!(found(&format!("{url}{tail}")), [pair(url, url)]);
     }
 
     #[test]

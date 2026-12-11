@@ -1,6 +1,9 @@
 //! HTML for Markdown files. The CommonMark parser supplies events, not HTML.
 
-use pulldown_cmark::{Alignment, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use crate::chat::bare_address;
+use pulldown_cmark::{
+    Alignment, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
 use std::fmt::Write as _;
 
 pub(super) fn html(source: &str) -> String {
@@ -9,9 +12,9 @@ pub(super) fn html(source: &str) -> String {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut events = Parser::new_ext(source, options);
+    let mut events = TextMergeStream::new(Parser::new_ext(source, options)).peekable();
     let mut writer = Writer::default();
-    let mut linked = false;
+    let (mut linked, mut literal) = (false, false);
     while let Some(event) = events.next() {
         if !matches!(event, Event::End(_) | Event::DisplayMath(_)) {
             writer.open_paragraph();
@@ -50,13 +53,38 @@ pub(super) fn html(source: &str) -> String {
                     escape(&mut writer.out, &inline_text(&mut events));
                 }
             }
-            Event::Start(tag) => writer.start(tag),
+            Event::Start(Tag::Item) => {
+                // A loose list wraps the marker in its first paragraph; a tight list doesn't.
+                let paragraph = events.next_if(|e| matches!(e, Event::Start(Tag::Paragraph)));
+                let task = matches!(events.peek(), Some(Event::TaskListMarker(_)));
+                writer
+                    .out
+                    .push_str(if task { "<li class=\"task\">" } else { "<li>" });
+                writer.ends.push(End::Tags("</li>"));
+                if paragraph.is_some() {
+                    writer.start(Tag::Paragraph);
+                }
+            }
+            Event::Start(tag) => {
+                if matches!(
+                    tag,
+                    Tag::CodeBlock(_) | Tag::MetadataBlock(_) | Tag::HtmlBlock
+                ) {
+                    literal = true;
+                }
+                writer.start(tag);
+            }
             Event::End(tag) => {
-                if tag == TagEnd::Link {
-                    linked = false;
+                match tag {
+                    TagEnd::Link => linked = false,
+                    TagEnd::CodeBlock | TagEnd::MetadataBlock(_) | TagEnd::HtmlBlock => {
+                        literal = false
+                    }
+                    _ => (),
                 }
                 writer.end(tag);
             }
+            Event::Text(text) if !linked && !literal => link_text(&mut writer.out, &text),
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 escape(&mut writer.out, &text)
             }
@@ -144,7 +172,6 @@ impl Writer {
                 let _ = write!(self.out, "<ol start=\"{start}\">");
                 ("", "</ol>")
             }
-            Tag::Item => ("<li>", "</li>"),
             Tag::BlockQuote(_) => ("<blockquote>", "</blockquote>"),
             Tag::CodeBlock(_) => ("<pre><code>", "</code></pre>"),
             Tag::MetadataBlock(_) | Tag::HtmlBlock => ("<pre>", "</pre>"),
@@ -246,20 +273,44 @@ fn start_link(out: &mut String, target: &str) {
     out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
 }
 
+fn link_text(out: &mut String, text: &str) {
+    if !text.contains("http") {
+        escape(out, text);
+        return;
+    }
+    let chars: Vec<_> = text.chars().collect();
+    let mut at = 0;
+    while let Some(&ch) = chars.get(at) {
+        if let Some(link) = (ch == 'h').then(|| bare_address(&chars, at)).flatten() {
+            start_link(out, &link.target);
+            escape(out, &link.target);
+            out.push_str("</a>");
+            at = link.next;
+        } else {
+            escape_char(out, ch);
+            at += 1;
+        }
+    }
+}
+
 fn escape(out: &mut String, text: &str) {
     for ch in text.chars() {
-        out.push_str(match ch {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&#39;",
-            _ => {
-                out.push(ch);
-                continue;
-            }
-        });
+        escape_char(out, ch);
     }
+}
+
+fn escape_char(out: &mut String, ch: char) {
+    out.push_str(match ch {
+        '&' => "&amp;",
+        '<' => "&lt;",
+        '>' => "&gt;",
+        '"' => "&quot;",
+        '\'' => "&#39;",
+        _ => {
+            out.push(ch);
+            return;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -278,9 +329,27 @@ mod tests {
     fn lists_keep_their_continuation_nesting_start_and_tasks() {
         assert_eq!(
             html("- First line\n  continued\n  - Nested\n- Last\n\n3. Third\n4. Fourth\n\n- [ ] Open\n- [x] Done"),
-            "<ul><li>First line continued<ul><li>Nested</li></ul></li><li>Last</li></ul><ol start=\"3\"><li>Third</li><li>Fourth</li></ol><ul><li>☐ Open</li><li>☑ Done</li></ul>"
+            "<ul><li>First line continued<ul><li>Nested</li></ul></li><li>Last</li></ul><ol start=\"3\"><li>Third</li><li>Fourth</li></ol><ul><li class=\"task\">☐ Open</li><li class=\"task\">☑ Done</li></ul>"
         );
         assert_eq!(html("1. First"), "<ol><li>First</li></ol>");
+    }
+
+    #[test]
+    fn only_task_items_are_marked_in_tight_and_loose_lists() {
+        for (source, expected) in [
+            (
+                "- [x] Done\n- Not a task\n- [ ] Open",
+                "<ul><li class=\"task\">☑ Done</li><li>Not a task</li><li class=\"task\">☐ Open</li></ul>",
+            ),
+            (
+                "- [x] Done\n\n  Another paragraph.\n\n- Not a task\n\n- [ ] Open",
+                "<ul><li class=\"task\"><p>☑ Done</p><p>Another paragraph.</p></li><li><p>Not a task</p></li><li class=\"task\"><p>☐ Open</p></li></ul>",
+            ),
+        ] {
+            let rendered = html(source);
+            fixed_markup(&rendered);
+            assert_eq!(rendered, expected);
+        }
     }
 
     #[test]
@@ -323,6 +392,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bare_addresses_join_text_events_and_keep_their_sentence_boundaries() {
+        let a =
+            |url| format!(r#"<a href="{url}" target="_blank" rel="noopener noreferrer">{url}</a>"#);
+        for (source, expected) in [
+            (
+                "See https://example.test/the_path?a=1&b=~name for more.",
+                format!("<p>See {} for more.</p>", a("https://example.test/the_path?a=1&amp;b=~name")),
+            ),
+            (
+                "It ends at http://example.test/path.",
+                format!("<p>It ends at {}.</p>", a("http://example.test/path")),
+            ),
+            (
+                "[https://example.test/path] and (http://example.test/wiki/A_(B))",
+                format!("<p>[{}] and ({})</p>", a("https://example.test/path"), a("http://example.test/wiki/A_(B)")),
+            ),
+            (
+                "Name | Address\n-- | --:\nFixture | https://example.test/the_path",
+                format!("<table><thead><tr><th>Name</th><th class=\"right\">Address</th></tr></thead><tbody><tr><td>Fixture</td><td class=\"right\">{}</td></tr></tbody></table>", a("https://example.test/the_path")),
+            ),
+        ] {
+            let rendered = html(source);
+            fixed_markup(&rendered);
+            assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
+    fn bare_addresses_link_only_normal_unlinked_text() {
+        for source in [
+            "`https://example.test/inline`",
+            "```\nhttps://example.test/code\n```",
+            "$https://example.test/inline_math$\n\n$$https://example.test/display_math$$",
+            "---\nsource: https://example.test/metadata\n---",
+            "<div>\nhttps://example.test/raw\n</div>",
+            "Raw <span title=\"https://example.test/tag\">text</span>",
+            "[https://example.test/label](#local)",
+            "Not an address: wordhttps://example.test/no",
+        ] {
+            let rendered = html(source);
+            fixed_markup(&rendered);
+            assert!(!rendered.contains("<a "), "{rendered}");
+        }
+        assert_eq!(
+            html("[https://example.test/label](https://example.test/target)"),
+            "<p><a href=\"https://example.test/target\" target=\"_blank\" rel=\"noopener noreferrer\">https://example.test/label</a></p>"
+        );
+    }
+
     /// This writer never emits unquoted attributes, comments or other special tokens. Check its
     /// entire vocabulary, attribute shape and balance, not just the absence of a few known tags.
     fn fixed_markup(mut html: &str) -> usize {
@@ -344,6 +463,7 @@ mod tests {
                 "th" | "td" => {
                     assert!(matches!(attrs, "" | "class=\"centre\"" | "class=\"right\""))
                 }
+                "li" => assert!(matches!(attrs, "" | "class=\"task\"")),
                 "span" => assert_eq!(attrs, "class=\"math\""),
                 "div" => assert_eq!(attrs, "class=\"math display\""),
                 "a" => {
@@ -361,9 +481,9 @@ mod tests {
                         Some("http" | "https" | "mailto")
                     ));
                 }
-                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li"
-                | "blockquote" | "pre" | "code" | "em" | "strong" | "del" | "hr" | "br"
-                | "table" | "thead" | "tbody" | "tr" => {
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote"
+                | "pre" | "code" | "em" | "strong" | "del" | "hr" | "br" | "table" | "thead"
+                | "tbody" | "tr" => {
                     assert_eq!(attrs, "", "attributes on {tag}")
                 }
                 _ => panic!("unexpected markup: {tag}"),

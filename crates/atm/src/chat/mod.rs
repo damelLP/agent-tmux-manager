@@ -30,6 +30,7 @@ mod wav;
 mod fixtures;
 
 pub use app::Kind;
+pub(crate) use links::address as bare_address;
 pub use name_popup::run as name_seat;
 pub use panes::{focus, run_named, BUILT_IN};
 pub use run::{layout, part, person_only};

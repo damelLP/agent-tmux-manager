@@ -99,7 +99,7 @@ impl Layout {
     }
 
     /// Where the last update is, or how it ended.
-    fn outcome(&self) -> PathBuf {
+    pub(crate) fn outcome(&self) -> PathBuf {
         self.dir.join("outcome.json")
     }
 

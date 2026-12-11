@@ -180,6 +180,9 @@ pub struct UpdateEnded {
     /// Why it did not go live.
     pub reason: Option<String>,
     pub log: String,
+    /// When this was written, in milliseconds since 1970: it tells a second try of the same commit from the
+    /// first. Zero if the time cannot be read.
+    pub at: u64,
 }
 
 /// Reply to `update.candidate`: the head of main in the owner's checkout, as `atmd` itself has just fetched it.

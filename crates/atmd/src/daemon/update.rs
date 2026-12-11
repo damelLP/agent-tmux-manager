@@ -47,7 +47,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const STARTED_HERE: &str =
     "only the owner can update atm: this request comes from a command that atmd started itself";
@@ -249,11 +249,17 @@ fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
                 State::Started => Some(format!("it stopped at step '{}'", outcome.step)),
                 _ => outcome.reason,
             };
+            let written = fs::metadata(layout.outcome()).and_then(|file| file.modified());
+            let at = written
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_millis() as u64);
             let ended = UpdateEnded {
                 commit: outcome.commit,
                 line,
                 reason,
                 log: outcome.log.display().to_string(),
+                at,
             };
             (None, Some(ended))
         }
@@ -912,6 +918,9 @@ mod tests {
         let mut failed = outcome(State::RolledBack);
         failed.reason = Some("it did not come up".to_owned());
         failed.save(&layout).unwrap();
+        let written = fs::metadata(layout.outcome()).unwrap().modified().unwrap();
+        let at = written.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(at > 0);
         for at_work in [false, true] {
             let ended = state_of(&layout, at_work);
             assert_eq!(ended.running, None);
@@ -922,6 +931,7 @@ mod tests {
                     line: "atm 1.2.3 (0123456789ab) rolled back".to_owned(),
                     reason: Some("it did not come up".to_owned()),
                     log: "/state/update/logs/x.log".to_owned(),
+                    at,
                 })
             );
         }

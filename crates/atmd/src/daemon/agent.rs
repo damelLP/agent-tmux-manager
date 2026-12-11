@@ -804,33 +804,35 @@ impl Worker {
 
     fn track(&mut self, event: Event, report: Option<TurnUsage>) -> io::Result<()> {
         if let Event::UsageLimit { scope, reset_at_ms } = &event {
-            // A refusing message can name an alias instead of the ID from system/init.
-            // Prefer the resolved run model, then the configured model before the first init.
-            let model_key = match scope {
-                UsageScope::Login => Some(None),
-                UsageScope::Model(reported) => self
+            if let (Some(d), Some(login)) = (self.ctx.daemon.upgrade(), self.login.clone()) {
+                // A refusing message can name an alias instead of the ID from system/init.
+                // Prefer the resolved run model, then the configured model before the first init.
+                let run_model = self
                     .dialect
                     .current_model()
-                    .or(self.record.model.as_deref())
-                    .or(reported.as_deref())
-                    .map(Some),
-            };
-            // If we don't know the model of a scoped refusal, report the turn error but don't mark the login.
-            if let (Some(d), Some(login), Some(model)) =
-                (self.ctx.daemon.upgrade(), self.login.clone(), model_key)
-            {
+                    .or(self.record.model.as_deref());
                 let observed = now_ms();
-                if self.seat.is_some() {
-                    self.stage_park(
-                        login,
-                        model.map(str::to_owned),
-                        observed,
-                        *reset_at_ms,
-                        report,
-                    )?;
-                    return Ok(());
+                let model_key = match scope {
+                    UsageScope::Login => Some(None),
+                    UsageScope::LoginUnlessModelFull => Some(run_model.filter(|model| {
+                        super::usage::confirms_full_model(&d, &login, model, observed)
+                    })),
+                    UsageScope::Model(reported) => run_model.or(reported.as_deref()).map(Some),
+                };
+                // Without the name for a scoped refusal, report the turn error but don't mark the login.
+                if let Some(model) = model_key {
+                    if self.seat.is_some() {
+                        self.stage_park(
+                            login,
+                            model.map(str::to_owned),
+                            observed,
+                            *reset_at_ms,
+                            report,
+                        )?;
+                        return Ok(());
+                    }
+                    d.logins.mark(&login, model, observed, *reset_at_ms)?;
                 }
-                d.logins.mark(&login, model, observed, *reset_at_ms)?;
             }
         }
         if let Event::Setting(setting) = event {

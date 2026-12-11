@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub mod subscription;
 mod usage;
 use usage::Usage;
 
@@ -187,7 +188,7 @@ impl PlanLimit {
         }
         let scope = match window {
             "five_hour" | "seven_day" => UsageScope::Login,
-            "seven_day_overage_included" if overage_unused => UsageScope::Login,
+            "seven_day_overage_included" if overage_unused => UsageScope::LoginUnlessModelFull,
             window
                 if ["five_hour_", "seven_day_"].iter().any(|prefix| {
                     window.strip_prefix(prefix).is_some_and(|suffix| {
@@ -984,28 +985,31 @@ mod tests {
     }
 
     #[test]
-    fn terminal_login_windows_when_overage_is_unavailable() {
+    fn terminal_plan_windows_when_overage_is_unavailable() {
         // Sanitized rate_limit_info from Claude 2.1.319–2.1.337 assistant transcripts'
         // apiErrorParams, wrapped in the SDK stream-json envelope. Not stream captures.
         let read = |info| read_all(&[LIMIT_INIT, &limit_assistant(info).to_string(), LIMIT_RESULT]);
         let ordinary = Claude::default().read(LIMIT_RESULT);
-        for (fixture, reset) in [
+        for (fixture, reset, scope) in [
             (
                 include_str!("../tests/fixtures/claude-weekly-overage-exhausted.json"),
                 1_795_986_000_000,
+                UsageScope::LoginUnlessModelFull,
             ),
             (
                 include_str!("../tests/fixtures/claude-five-hour-overage-disabled.json"),
                 1_795_867_800_000,
+                UsageScope::Login,
             ),
             (
                 include_str!("../tests/fixtures/claude-weekly-out-of-credits.json"),
                 1_794_171_600_000,
+                UsageScope::Login,
             ),
         ] {
             let info: Value = serde_json::from_str(fixture).unwrap();
             let exhausted = [Event::UsageLimit {
-                scope: UsageScope::Login,
+                scope,
                 reset_at_ms: Some(reset),
             }];
             assert_eq!(read(info.clone()), exhausted, "{info}");

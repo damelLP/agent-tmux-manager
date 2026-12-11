@@ -57,6 +57,8 @@ pub enum UsageScope {
     /// A model-specific window. If the harness did not name a model, the caller can use the
     /// seat's configured model. Lack of a name never makes this a login-wide limit.
     Model(Option<String>),
+    /// Mark the whole login unless subscription usage confirms a full window for the run's model.
+    LoginUnlessModelFull,
 }
 
 /// Counters for one ATM turn, not cumulative session statistics. Absent counters were not reported.

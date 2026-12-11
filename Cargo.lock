@@ -95,6 +95,7 @@ name = "atm-claude-adapter"
 version = "0.8.2"
 dependencies = [
  "atm-core",
+ "jiff",
  "serde",
  "serde_json",
 ]

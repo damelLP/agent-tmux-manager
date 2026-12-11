@@ -1,8 +1,8 @@
 use super::pipe_writer::Pending;
 use super::*;
-use crate::launcher;
 use crate::store::Store;
 use crate::turns::Trace;
+use crate::{daemon::Daemon, launcher};
 use atm_core::id::MessageId;
 use atm_core::{message::Draft, paths::Paths, render::FiringNow};
 use libc::PIPE_BUF;
@@ -349,6 +349,94 @@ fn parking_checkpoints_the_result_line_and_its_usage_together() {
         serde_json::from_slice(&fs::read(fifo.paths.root.join("turns.jsonl")).unwrap()).unwrap();
     assert_eq!(row["how"], "error");
     assert_eq!(row["cost"], 0.25);
+}
+
+fn weekly_overage_refusal(usage: serde_json::Value) -> (Arc<Daemon>, PathBuf, PathBuf, u64) {
+    use crate::daemon::schedule::Scheduler;
+    use serde_json::json;
+
+    let mut fifo = Fifo::new();
+    fifo.record.seat = Some("x".parse().unwrap());
+    let minute = Duration::from_secs(60);
+    let schedules = Scheduler::open(
+        fifo.paths.root.join("schedules.json"),
+        minute,
+        minute,
+        minute,
+    )
+    .unwrap();
+    let daemon = Arc::new(Daemon::for_test(&fifo.paths.root, schedules));
+    let [b, a] = [
+        fifo.paths.root.join("login-b"),
+        fifo.paths.root.join("login-a"),
+    ];
+    daemon.usage.seed_claude(&b, &usage);
+    let mut w = fifo.worker(true);
+    w.ctx.daemon = Arc::downgrade(&daemon);
+    w.login = Some(b.clone());
+
+    let mut refusal: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../atm-claude-adapter/tests/fixtures/claude-weekly-overage-exhausted.json"
+    ))
+    .unwrap();
+    let reset = now_ms() / 1000 + 86_400;
+    refusal["resetsAt"] = json!(reset);
+    let assistant = json!({"type":"assistant", "session_id":"s1", "is_api_error_message":true,
+        "api_error":"usage_limit_reached", "api_error_params":{"rate_limit_info":refusal}});
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(&fifo.record.output)
+        .unwrap();
+    let init = r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-fable-5-2"}"#;
+    let result = r#"{"type":"result","session_id":"s1","subtype":"success","is_error":true,"api_error":"usage_limit_reached"}"#;
+    writeln!(out, "{init}\n{assistant}\n{result}").unwrap();
+    w.read_output(false).unwrap();
+    assert!(load(&w.path).unwrap().unwrap().parked.is_some());
+    assert!(w.parked_tick().unwrap());
+    (daemon, b, a, reset * 1000)
+}
+
+#[test]
+fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() {
+    use serde_json::{json, Value};
+    let mut usage: Value = serde_json::from_str(include_str!(
+        "../../../../atm-claude-adapter/tests/fixtures/claude-usage.json"
+    ))
+    .unwrap();
+    let limits = usage["response"]["response"]["rate_limits"]["limits"]
+        .as_array_mut()
+        .unwrap();
+    let reset =
+        jiff::Timestamp::from_second(i64::try_from(now_ms() / 1000).unwrap() + 86_400).unwrap();
+    for (window, percent) in limits.iter_mut().zip([60, 100]) {
+        window["percent"] = json!(percent);
+        window["percent_precise"] = json!(percent);
+        window["resets_at"] = json!(reset.to_string());
+    }
+    let (daemon, b, a, reset) = weekly_overage_refusal(usage["response"].take());
+    let now = now_ms();
+    assert_eq!(
+        daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+        Err(Some(reset))
+    );
+    assert_eq!(
+        daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+        Ok(&b)
+    );
+}
+
+#[test]
+fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
+    let (daemon, b, a, reset) = weekly_overage_refusal(serde_json::json!({"subtype":"error"}));
+    let now = now_ms();
+    assert_eq!(
+        daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
+        Err(Some(reset))
+    );
+    assert_eq!(
+        daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
+        Ok(&a)
+    );
 }
 
 #[test]

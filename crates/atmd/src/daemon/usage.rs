@@ -7,12 +7,13 @@ mod probe;
 
 use super::{harness_kind, seat, Caller, Daemon};
 use crate::seats::SeatStore;
+use atm_claude_adapter::subscription;
 use atm_core::{harness::Harness, paths::Paths, seat::SeatConfig};
 use atm_protocol::{UsageRow, WireError};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{mpsc, Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -27,19 +28,30 @@ struct Window {
     binding: bool,
 }
 
-type Snapshot = Result<Vec<Window>, String>;
-type Entry = Arc<Mutex<Option<(Instant, Snapshot)>>>;
+type Snapshot<W = Window> = Result<Vec<W>, String>;
+type Entry<W> = Arc<Mutex<Option<(Instant, Snapshot<W>)>>>;
 
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<(&'static str, PathBuf), Entry>>);
+pub(super) struct Cache {
+    claude: LoginCache<subscription::Window>,
+    other: LoginCache<Window>,
+}
 
-impl Cache {
+struct LoginCache<W>(Mutex<HashMap<(&'static str, PathBuf), Entry<W>>>);
+
+impl<W> Default for LoginCache<W> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<W: Clone> LoginCache<W> {
     fn read(
         &self,
         provider: &'static str,
         login: &Path,
-        probe: impl FnOnce() -> Snapshot,
-    ) -> Snapshot {
+        probe: impl FnOnce() -> Snapshot<W>,
+    ) -> Snapshot<W> {
         let entry = self
             .0
             .lock()
@@ -60,6 +72,38 @@ impl Cache {
     }
 }
 
+impl Cache {
+    #[cfg(test)]
+    pub(super) fn seed_claude(&self, login: &Path, response: &serde_json::Value) {
+        let _ = self
+            .claude
+            .read("claude", login, || subscription::decode(response));
+    }
+
+    fn claude(&self, login: &Path, cwd: &Path) -> Snapshot<subscription::Window> {
+        self.claude
+            .read("claude", login, || claude::read(login, cwd))
+    }
+}
+
+pub(super) fn confirms_full_model(d: &Arc<Daemon>, login: &Path, model: &str, now: u64) -> bool {
+    let started = Instant::now();
+    let d = Arc::clone(d);
+    let login = login.to_owned();
+    let (tx, rx) = mpsc::channel();
+    // Cap this worker's wait even if an earlier usage request holds the login's cache
+    // lock. Only refusals asking for evidence wait; unrelated workers use no such lock.
+    let probe = thread::Builder::new().spawn(move || {
+        let _ = tx.send(d.usage.claude(&login, &d.config().paths.run()));
+    });
+    probe.is_ok()
+        && rx
+            .recv_timeout(probe::TIMEOUT.saturating_sub(started.elapsed()))
+            .is_ok_and(|snapshot| {
+                snapshot.is_ok_and(|w| subscription::confirms_full_model(&w, model, now))
+            })
+}
+
 pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, WireError> {
     caller.manager("subscription usage")?;
     let config = daemon.config();
@@ -71,22 +115,21 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
         .iter()
         .filter_map(|name| seats.load_config(name).ok())
         .collect();
-    type Read = fn(&Path, &Path) -> Snapshot;
-    let providers: [(Harness, &str, Read); 3] = [
-        (Harness::Claude, "claude", claude::read),
-        (Harness::Codex, "openai", codex::read),
-        (Harness::Agy, "gemini", agy::read),
+    let providers = [
+        (Harness::Claude, "claude"),
+        (Harness::Codex, "openai"),
+        (Harness::Agy, "gemini"),
     ];
     let cwd = config.paths.run();
     let reports = thread::scope(|scope| {
         let jobs: Vec<_> = providers
             .into_iter()
-            .flat_map(|(harness, provider, read)| {
+            .flat_map(|(harness, provider)| {
                 logins(harness, &seats, home, &config.paths)
                     .into_iter()
-                    .map(move |login| (provider, read, login))
+                    .map(move |login| (harness, provider, login))
             })
-            .map(|(provider, read, login)| {
+            .map(|(harness, provider, login)| {
                 let display = login.strip_prefix(home).map(|rel| Path::new("~").join(rel));
                 let display = display
                     .as_deref()
@@ -95,7 +138,27 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                     .into_owned();
                 let cwd = &cwd;
                 let job = thread::Builder::new().spawn_scoped(scope, move || {
-                    daemon.usage.read(provider, &login, || read(&login, cwd))
+                    let cache = &daemon.usage;
+                    match harness {
+                        Harness::Claude => cache.claude(&login, cwd).map(|windows| {
+                            windows
+                                .into_iter()
+                                .map(|w| Window {
+                                    name: w.name,
+                                    used_percent: w.used_percent,
+                                    resets_at: w.resets_at,
+                                    binding: w.binding,
+                                })
+                                .collect()
+                        }),
+                        Harness::Codex => cache
+                            .other
+                            .read(provider, &login, || codex::read(&login, cwd)),
+                        Harness::Agy => cache
+                            .other
+                            .read(provider, &login, || agy::read(&login, cwd)),
+                        Harness::Pi => Ok(Vec::new()),
+                    }
                 });
                 (provider, display, job)
             })
@@ -177,7 +240,7 @@ mod tests {
 
     #[test]
     fn caches_successes_and_failures_per_login_until_stale() {
-        let cache = Cache::default();
+        let cache = LoginCache::<Window>::default();
         let a = Path::new("/a");
         let b = Path::new("/b");
         assert!(cache.read("claude", a, || Ok(vec![])).is_ok());

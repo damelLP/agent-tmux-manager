@@ -195,41 +195,6 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             why: "not an existing file".into(),
         });
     }
-    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
-    // The login folder this box will be given, as far as it can be told here: a package folder inside it shows the
-    // box nothing new. What is wrong with a login is reported where logins are checked, below.
-    files.own_login = agent.and_then(|agent| {
-        let configured = spec.config.auth_dir.as_ref();
-        match configured.or_else(|| spec.config.logins.as_ref()?.first()) {
-            Some(raw) => check_login_dir(raw, home, spec.paths).ok(),
-            None => default_auth_dir(agent.harness, home).ok(),
-        }
-    });
-    let wrapper_program = agent
-        .map(|agent| agent_files(agent, &mut files))
-        .transpose()?
-        .flatten();
-    // Single files only: `~/.config/git` also holds git-credential-store's `credentials`. rustup's proxies, never the
-    // rest of `~/.cargo/bin`, which holds whatever else the owner installed.
-    let configs = [
-        ".gitconfig",
-        ".gitconfig-public",
-        ".config/git/config",
-        ".config/git/ignore",
-        ".config/git/attributes",
-    ];
-    let proxies = ["cargo", "rustc", "rustfmt", "cargo-clippy"].map(|t| format!(".cargo/bin/{t}"));
-    for name in configs
-        .iter()
-        .copied()
-        .chain(proxies.iter().map(String::as_str))
-    {
-        let path = home.join(name);
-        if fs::symlink_metadata(&path).is_ok() {
-            files.add(&path, false)?;
-        }
-    }
-    let bin_mounts = files.into_mounts();
     let logins = crate::login_list(spec.config, home, spec.paths)?;
     let auth_override = spec
         .config
@@ -272,7 +237,38 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             None
         }
     };
-
+    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
+    // The login folder this box will be given: a package folder inside it shows the box nothing new. The same value
+    // the start checks again once the login is mounted.
+    files.own_login = agent.and_then(|agent| match &custom_auth_dir {
+        Some(dir) => Some(dir.clone()),
+        None => default_auth_dir(agent.harness, home).ok(),
+    });
+    let wrapper_program = agent
+        .map(|agent| agent_files(agent, &mut files))
+        .transpose()?
+        .flatten();
+    // Single files only: `~/.config/git` also holds git-credential-store's `credentials`. rustup's proxies, never the
+    // rest of `~/.cargo/bin`, which holds whatever else the owner installed.
+    let configs = [
+        ".gitconfig",
+        ".gitconfig-public",
+        ".config/git/config",
+        ".config/git/ignore",
+        ".config/git/attributes",
+    ];
+    let proxies = ["cargo", "rustc", "rustfmt", "cargo-clippy"].map(|t| format!(".cargo/bin/{t}"));
+    for name in configs
+        .iter()
+        .copied()
+        .chain(proxies.iter().map(String::as_str))
+    {
+        let path = home.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            files.add(&path, false)?;
+        }
+    }
+    let bin_mounts = files.into_mounts();
     if let Some(check) = &check {
         hidden_logins.sort_by_key(|path| path.components().count());
         let roots = std::mem::take(&mut hidden_logins);
@@ -1116,7 +1112,7 @@ struct FileMounts<'a> {
     home: &'a Path,
     state: &'a Path,
     paths: &'a Paths,
-    /// See [`check_package_dir`].
+    /// Canonical, as the package folders it is compared with are. See [`check_package_dir`].
     own_login: Option<PathBuf>,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,

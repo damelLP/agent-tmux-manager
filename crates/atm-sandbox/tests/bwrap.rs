@@ -1433,10 +1433,10 @@ fn real_bwrap_runs_a_harness_installed_inside_the_login_folder_its_box_has() {
     assert_ok(&out);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "own-ok\n");
 
-    let other = host.home.join("accounts/claude-b");
-    fs::create_dir_all(&other).unwrap();
+    // A login cannot be under /tmp, where the fake home is.
+    let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let on_another_login = spec_for(SandboxConfig {
-        auth_dir: Some(other),
+        auth_dir: Some(fs::canonicalize(other.path()).unwrap()),
         ..SandboxConfig::default()
     });
     let mut of_another_harness = spec_for(SandboxConfig::default());

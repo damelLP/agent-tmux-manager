@@ -168,6 +168,25 @@ fn agent_refuses_state_over_required_mounts_and_a_redirected_run() {
 }
 
 #[test]
+fn prepare_does_not_widen_a_writable_workspace_to_its_package_parent() {
+    let host = Host::new();
+    let work = host.work("install/node_modules/tool");
+    let tool = work.join("tool");
+    fs::write(&tool, format!("#!{SH}\n")).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = host.spec(&work, "", SandboxConfig::default());
+    spec.harness_bin = tool;
+    let package = host.home.join("install");
+    assert!(matches!(prepare(&spec),
+        Err(SandboxError::ForbiddenPath { path, why })
+            if path == package && why.contains("outside its writable grants")));
+    assert!(!spec.scratch_dir.exists());
+
+    spec.config.rw.push(package);
+    assert!(prepare(&spec).is_ok());
+}
+
+#[test]
 fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
     let host = Host::new();
     let wrapper = host.work("bin").join("wrapper");

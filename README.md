@@ -179,6 +179,10 @@ ATM refuses to mount known login folders as harness packages. A non-default logi
 shell is not visible to an already-running daemon. Use an absolute path (or `~/…`) in a seat login setting,
 or set the harness's home variable in the environment that starts `atmd`.
 
+When a launch path comes from a writable grant, ATM checks the writable grants for that run, not grants
+held by other seats. Don't grant a seat write access to a harness installation used by other seats or by
+the host: that access lets the seat replace code those other runs rely on.
+
 To run agents directly as your login on a trusted machine, put this in the daemon's `~/.config/atm-core/config.toml`
 (or `$ATM_CORE_HOME/config.toml` when using a custom state directory), then restart `atmd`:
 

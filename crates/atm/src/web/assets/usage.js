@@ -18,37 +18,44 @@ const bar = value => `<progress class="usage-bar ${usageLevel(value)}" max="100"
 
 // One read at a time. Keep the old answer during a refresh, but never keep it through unpairing.
 export function usagePanel(meter, { load, changed, closeIcon, esc }) {
-  let enabled = false, answer, pending, readAt, hiddenAt, failure;
+  let enabled = false, answer, pending, readAt, hiddenAt, failure, denied = false;
 
   function update() {
     const rows = answer?.rows ?? [];
     let fullest = -Infinity;
     for (const row of rows) if (Number.isFinite(row.used_percent)) fullest = Math.max(fullest, row.used_percent);
-    const known = Number.isFinite(fullest), allFailed = rows.length && rows.every(row => row.error);
-    meter.hidden = !known && !allFailed;
+    const known = Number.isFinite(fullest), allFailed = rows.length > 0 && rows.every(row => row.error);
+    const failed = Boolean(failure) && !denied;
+    meter.hidden = !known && !allFailed && !failed;
     meter.dataset.level = known ? usageLevel(fullest) : 'plain';
-    meter.innerHTML = known ? `${bar(fullest)}<span>${percentText(fullest)}</span>` : allFailed ? '<span>!</span>' : '';
-    meter.setAttribute('aria-label', known ? `Usage: ${percentText(fullest)} in fullest window` : 'Usage: no login could be read');
+    meter.innerHTML = known ? `${bar(fullest)}<span>${percentText(fullest)}</span>` : allFailed || failed ? '<span>!</span>' : '';
+    meter.setAttribute('aria-label', known
+      ? `Usage: ${percentText(fullest)} in fullest window`
+      : allFailed
+        ? 'Usage: no login could be read'
+        : failed
+          ? 'Usage: could not be read; open to retry'
+          : 'Usage');
     changed();
   }
   async function refresh() {
     if (!enabled || pending) return;
     const request = pending = new AbortController();
-    failure = null;
     update();
     try {
       const result = await load(AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]));
       if (pending !== request) return;
-      answer = result; readAt = Date.now();
+      answer = result; readAt = Date.now(); failure = null; denied = false;
     } catch (error) {
       if (pending !== request) return;
-      if (error.status === 403) { answer = null; readAt = null; }
-      failure = error.message || 'Usage could not be read.';
+      denied = error?.status === 401 || error?.status === 403;
+      if (denied) { answer = null; readAt = null; }
+      failure = error?.message || 'Usage could not be read.';
     } finally {
       if (pending === request) { pending = null; update(); }
     }
   }
-  function open() { if (readAt == null || Date.now() - readAt > MINUTE) refresh(); }
+  function open() { if (readAt == null || failure || Date.now() - readAt > MINUTE) refresh(); }
   function willHide() { hiddenAt ??= Date.now(); }
   function resume() {
     if (document.hidden) return;
@@ -87,7 +94,7 @@ export function usagePanel(meter, { load, changed, closeIcon, esc }) {
     start() { enabled = true; refresh(); },
     clear() {
       enabled = false; pending?.abort(); pending = null;
-      answer = null; readAt = null; hiddenAt = null; failure = null;
+      answer = null; readAt = null; hiddenAt = null; failure = null; denied = false;
       update();
     },
     open, refresh, markup,

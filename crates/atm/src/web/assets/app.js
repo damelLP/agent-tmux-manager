@@ -552,7 +552,8 @@ function updatePictures() {
   viewer.show(pics[i], i, pics.length);
 }
 const trace = tracePanel($('#trace'), $('#trace-mark'), { follow, readEvents, get, esc, clock });
-const usage = usagePanel($('#usage-meter'), {
+const usageMeter = $('#usage-meter');
+const usage = usagePanel(usageMeter, {
   load: async signal => (await get('/api/usage', signal)).json(),
   changed: () => { if (S.sheet?.kind === 'usage') drawSheet(); },
   closeIcon: icon('x'), esc,
@@ -589,13 +590,15 @@ function turnPicture(by) {
 }
 const viewer = pictureViewer($('#viewer'), { icon, close: closePicture, turn: turnPicture });
 
+const usageButtons = () => [...$('.usage-sheet').querySelectorAll('button')];
 function drawSheet() {
+  const previous = $('.usage-sheet');
   if (S.sheet?.kind === 'usage') {
-    const previous = $('.usage-sheet'), top = previous?.scrollTop;
-    const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.do : null;
+    const top = previous?.scrollTop;
+    const focus = previous?.contains(document.activeElement) ? document.activeElement.dataset.do : 'close';
     $('#sheet').innerHTML = usage.markup();
     if (top != null) $('.usage-sheet').scrollTop = top;
-    if (focus) [...$('.usage-sheet').querySelectorAll('button')].find(el => el.dataset.do === focus)?.focus({ preventScroll: true });
+    usageButtons().find(el => el.dataset.do === focus)?.focus({ preventScroll: true });
     return;
   }
   const stop = S.sheet?.kind === 'stop' ? S.sheet.id : null;
@@ -608,6 +611,7 @@ function drawSheet() {
       <dt>1 3 4</dt><dd>open Trace, Pictures or Artifacts</dd><dt>t</dt><dd>show details (or hide them in a wide window)</dd><dt>w</dt><dd>give details more room, or less, in a wide window</dd>
       <dt>← → Esc</dt><dd>previous picture, next picture, close</dd><dt>?</dt><dd>this list</dd>
       </dl><div class="btns"><button type="button" data-do="close">Close</button></div></section></div>` : '';
+  if (previous) usageMeter.focus({ preventScroll: true });
 }
 function pick(id) { S.focus = 'talk'; S.picked = id; S.menu = false; drawFocus(); drawTalkHead(); drawMessages(); reveal(); }
 function step(by) {
@@ -723,9 +727,16 @@ addEventListener('keydown', e => {
     return;
   }
   if (k === 'Escape') {
-    if (S.sheet || S.menu) { S.sheet = null; S.menu = false; drawSheet(); drawTalkHead(); }
+    if (S.sheet || S.menu) { actions.close(); S.menu = false; drawTalkHead(); }
     else if (typing) box.blur();
     else if (inTalk() && (S.picked || convo()?.reply)) { pick(null); actions.noreply(); }
+    return;
+  }
+  if (k === 'Tab' && S.sheet?.kind === 'usage' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const buttons = usageButtons(), at = buttons.indexOf(document.activeElement);
+    const next = buttons[at + (e.shiftKey ? -1 : 1)] ?? buttons.at(e.shiftKey ? -1 : 0);
+    e.preventDefault();
+    next?.focus();
     return;
   }
   if (typing) { if (k === 'Enter' && !e.shiftKey && !touch.matches) { e.preventDefault(); send(); } return; }

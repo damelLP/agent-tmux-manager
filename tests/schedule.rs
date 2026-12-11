@@ -1282,6 +1282,71 @@ fn a_due_schedule_rechecks_a_listed_persons_reach_and_assistant() {
 }
 
 #[test]
+fn a_stored_firing_still_due_at_restart_recovers_after_revocation() {
+    let mut d = Desk::new();
+    d.seat("helper");
+    d.seat("other");
+    d.start("helper");
+    d.atm(&[
+        "person",
+        "add",
+        "ada",
+        "--reach",
+        "helper",
+        "--reach",
+        "other",
+        "--assistant",
+        "helper",
+    ]);
+    d.atm(&["send", "helper", &format!("{} ; say first", hold("busy"))]);
+    d.entered("busy");
+    d.atm(&[
+        "schedule",
+        "add",
+        "helper",
+        "--for",
+        "@ada",
+        "--in",
+        "1s",
+        "say recovered after revoke",
+    ]);
+    until("the firing stored", || !d.firings("s1").is_empty());
+    until("its id noted", || status(&d, 0) == "waiting");
+    d.atm(&["person", "assistant", "ada", "other"]);
+    d.atm(&["person", "add", "ada", "--reach", "other"]);
+    d.daemon = None;
+    // Crash window: the firing is already stored, but the diary still shows it Due.
+    d.rewrite(|diary| {
+        schedule(diary, "s1")["occurrence"]["status"] = json!({"kind": "due", "number": 1});
+    });
+    d.restart();
+    d.release("busy");
+
+    let owner = person();
+    until("the recovered answer or a skip", || {
+        d.firings("s1")
+            .first()
+            .is_some_and(|f| !d.answers(&f.id).is_empty())
+            || !d.told("helper", &owner).is_empty()
+    });
+    assert!(
+        d.told("helper", &owner).is_empty(),
+        "already-stored firing was skipped: {:?}",
+        d.told("helper", &owner)
+    );
+    assert_eq!(
+        d.firings("s1").len(),
+        1,
+        "the stored firing was recovered, not duplicated"
+    );
+    let firing = d.firings("s1").remove(0);
+    let answers = d.answers(&firing.id);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].to.to_string(), "@ada");
+    assert_eq!(answers[0].body, "recovered after revoke");
+}
+
+#[test]
 fn schedule_zone_defaults_to_the_listed_persons_zone_then_the_machine() {
     let d = Desk::with(&[("TZ", "UTC")]);
     d.seat("helper");

@@ -107,6 +107,31 @@ pub enum Mode {
     },
 }
 
+impl Mode {
+    /// True while this mode covers the part's body with an overlay or a tmux popup.
+    pub(super) fn covers_body(&self) -> bool {
+        match self {
+            Self::Help
+            | Self::Usage
+            | Self::Pick(..)
+            | Self::ConfirmSeat(..)
+            | Self::Output
+            | Self::NamingSeat(..)
+            | Self::CreatingSeat => true,
+            Self::Normal
+            | Self::Insert
+            | Self::Jump(_)
+            | Self::RenameSection { .. }
+            | Self::NameSeat { .. }
+            | Self::LoadSeat(_)
+            | Self::FinishingSeat(_)
+            | Self::Command(_)
+            | Self::ConfirmStop(_)
+            | Self::Dictate { .. } => false,
+        }
+    }
+}
+
 /// A command from the `:` line and what it printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ran {

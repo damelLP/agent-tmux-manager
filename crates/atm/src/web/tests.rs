@@ -827,6 +827,344 @@ fn a_wrong_attempt_is_checked_now_and_delays_only_one_reply_at_a_time() {
         .starts_with("HTTP/1.1 200"));
 }
 
+fn node_available() -> bool {
+    match std::process::Command::new("node")
+        .args([
+            "-e",
+            "process.exit(typeof AbortSignal?.any === 'function' ? 0 : 1)",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        _ => {
+            eprintln!("skipped: node with AbortSignal.any is not installed");
+            false
+        }
+    }
+}
+
+fn run_node_module(script: &str, args: &[&std::path::Path]) {
+    let mut cmd = std::process::Command::new("node");
+    cmd.args(["--input-type=module", "-e", script, "--"]);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn katex_typesets_both_visual_html_and_hidden_mathml() {
+    let css = std::str::from_utf8(assets::get("/katex-0.19.1/katex.min.css").unwrap().1).unwrap();
+    assert!(css.contains(".katex .katex-mathml{"));
+    assert!(css.contains("clip-path:inset(50%)"));
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const [mathPath, katexPath] = process.argv.slice(1);
+const require = createRequire(import.meta.url);
+const katex = require(katexPath);
+
+globalThis.setTimeout = () => 0;
+const calls = [];
+globalThis.window = {
+  katex: {
+    render(tex, target, options) {
+      calls.push({ tex, options });
+      target.html = katex.renderToString(tex, options);
+    },
+  },
+};
+
+const { typesetMath } = await import(pathToFileURL(mathPath).href);
+function makeEl(text, classes) {
+  let replacedWith = null;
+  return {
+    textContent: text,
+    html: '',
+    classList: {
+      set: new Set(classes),
+      contains(name) { return this.set.has(name); },
+      add(name) { this.set.add(name); },
+    },
+    cloneNode() { return makeEl('', [...this.classList.set]); },
+    replaceWith(next) { replacedWith = next; },
+    get replacedWith() { return replacedWith; },
+  };
+}
+const inline = makeEl('$x^2$', ['math']);
+const display = makeEl('$$\\frac{a}{b}$$', ['math', 'display']);
+typesetMath({ querySelectorAll: () => [inline, display] }, fn => fn());
+
+assert.equal(calls.length, 2);
+for (const [i, el] of [inline, display].entries()) {
+  assert.equal(calls[i].options.output, 'htmlAndMathml');
+  const rendered = el.replacedWith;
+  assert.ok(rendered && rendered.classList.contains('typeset'));
+  assert.ok(rendered.html.includes('<span class="katex-mathml"><math '));
+  assert.ok(rendered.html.includes('<span class="katex-html" aria-hidden="true">'));
+}
+"#,
+        &[
+            &assets_dir.join("math.js"),
+            &assets_dir.join("katex/katex.min.js"),
+        ],
+    );
+}
+
+#[test]
+fn usage_meter_keeps_retry_affordance_on_request_failure_but_hides_on_denial() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const [usagePath] = process.argv.slice(1);
+globalThis.document = { hidden: false, addEventListener() {} };
+globalThis.addEventListener = () => {};
+
+const { usagePanel } = await import(pathToFileURL(usagePath).href);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function makeMeter() {
+  const attrs = new Map();
+  return {
+    hidden: true,
+    dataset: {},
+    innerHTML: '',
+    attrs,
+    setAttribute(k, v) { attrs.set(k, v); },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+// 1. First request fails (daemon restart, 503): keep retry affordance visible, retry on open, recover on success.
+{
+  const meter = makeMeter();
+  const calls = [];
+  const panel = usagePanel(meter, {
+    load: () => { const d = deferred(); calls.push(d); return d.promise; },
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  assert.equal(calls.length, 1);
+  assert.equal(meter.hidden, true, 'hidden while first request is in flight');
+
+  calls[0].reject(Object.assign(Error('Not connected to atmd'), { status: 503 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'meter stays visible after first request fails');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  assert.match(meter.attrs.get('aria-label') || '', /retry/i);
+  assert.ok(panel.markup().includes('Not connected to atmd'));
+  assert.ok(panel.markup().includes('data-do="refreshusage"'));
+
+  // Clicking the meter opens the sheet and immediately retries without flickering hidden.
+  panel.open();
+  assert.equal(calls.length, 2);
+  assert.equal(meter.hidden, false, 'meter stays visible while retrying');
+  assert.ok(panel.markup().includes('reading…'));
+
+  calls[1].resolve({
+    at: Date.now(),
+    rows: [{ harness: 'claude', login: '~/fixture', window: '5h', used_percent: 42, resets_at: null, binding: true, error: null }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false);
+  assert.ok(meter.innerHTML.includes('42%'));
+  assert.ok(!panel.markup().includes('Not connected to atmd'));
+
+  // Subsequent 403 hides the meter and clears the old answer.
+  panel.refresh();
+  assert.equal(calls.length, 3);
+  calls[2].reject(Object.assign(Error('only the owner can read usage'), { status: 403 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, '403 hides meter even after an earlier answer');
+  assert.equal(meter.innerHTML, '');
+  assert.ok(panel.markup().includes('only the owner can read usage'));
+  assert.ok(panel.markup().includes('Not read yet'));
+}
+
+// 2. First request denied with 403 or 401: keep meter hidden.
+for (const status of [403, 401]) {
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(Object.assign(Error('denied'), { status })),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true, `status ${status} must keep meter hidden`);
+  assert.equal(meter.innerHTML, '');
+}
+
+// 3. Network error without HTTP status keeps the retry affordance; clear() hides it again.
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.reject(new TypeError('Failed to fetch')),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, false, 'network error keeps retry affordance visible');
+  assert.equal(meter.innerHTML, '<span>!</span>');
+  panel.clear();
+  assert.equal(meter.hidden, true, 'clear hides meter');
+  assert.equal(meter.innerHTML, '');
+}
+
+// 4. Empty rows with 200 stays hidden (no logins configured).
+{
+  const meter = makeMeter();
+  const panel = usagePanel(meter, {
+    load: () => Promise.resolve({ at: Date.now(), rows: [] }),
+    changed() {},
+    closeIcon: 'x',
+    esc,
+  });
+  panel.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meter.hidden, true);
+}
+"#,
+        &[&assets_dir.join("usage.js")],
+    );
+}
+
+#[test]
+fn usage_sheet_keeps_keyboard_focus_until_it_closes() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+// Only model the parts of the DOM involved in this interaction. Load the real app so its
+// delegated click handler, global key handler, and usage rerenders all take part.
+function element(action) {
+  return {
+    dataset: { do: action }, listeners: {}, classList: { toggle() {}, contains() { return false; } },
+    content: { querySelector: () => null, querySelectorAll: () => [] }, querySelectorAll: () => [],
+    addEventListener(kind, fn) { this.listeners[kind] = fn; },
+    setAttribute() {}, replaceChildren() {}, remove() {}, blur() {},
+    focus() { document.activeElement = this; },
+    closest(selector) { return selector === '[data-do]' && action ? this : null; },
+  };
+}
+const nodes = new Map([['#usage-meter', element('usage')]]);
+let dialog;
+function find(selector) {
+  if (selector === '.usage-sheet') return dialog;
+  if (!nodes.has(selector)) nodes.set(selector, element());
+  return nodes.get(selector);
+}
+Object.defineProperty(find('#sheet'), 'innerHTML', { set(html) {
+  if (dialog?.contains(document.activeElement)) document.activeElement = document.body;
+  if (!html.includes('usage-sheet')) { dialog = null; return; }
+  const buttons = ['close', 'refreshusage'].map(action => {
+    assert.ok(html.includes(`data-do="${action}"`));
+    return element(action);
+  });
+  dialog = {
+    scrollTop: 0,
+    contains: node => buttons.includes(node),
+    querySelectorAll: selector => selector === 'button' ? buttons : [],
+  };
+} });
+const events = {};
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+Object.assign(globalThis, {
+  document: { body: element(), querySelector: find, createElement: element, addEventListener() {}, hidden: false },
+  window: {}, innerWidth: 900, innerHeight: 800,
+  addEventListener: (kind, fn) => { events[kind] = fn; },
+  matchMedia: () => ({ matches: false }), requestAnimationFrame: () => 1,
+  setTimeout: () => 0, setInterval: () => 0,
+  history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
+});
+const usage = { at: Date.now(), rows: [{ harness: 'fixture', login: 'default', used_percent: 42 }] };
+globalThis.fetch = path => path === '/api/status' ? new Promise(() => {}) : Promise.resolve({
+  ok: true, json: async () => path === '/api/usage' ? usage : true,
+});
+await import(pathToFileURL(process.argv[1]).href);
+const settle = () => new Promise(setImmediate);
+await settle();
+const meter = find('#usage-meter');
+assert.equal(meter.hidden, false, `paired app shows the usage meter: ${find('#pair-status').textContent ?? ''}`);
+const click = target => find('#app').listeners.click({ target });
+const active = () => document.activeElement.dataset.do;
+function key(key, shiftKey = false) {
+  let prevented = false;
+  events.keydown({ key, shiftKey, target: document.activeElement, preventDefault() { prevented = true; } });
+  return prevented;
+}
+
+meter.focus();
+click(meter);
+assert.equal(active(), 'close', 'open moves focus from the meter into the sheet');
+assert.equal(key('Tab', true), true);
+assert.equal(active(), 'refreshusage', 'Shift+Tab wraps from the first control to the last');
+assert.equal(key('Tab'), true);
+assert.equal(active(), 'close', 'Tab wraps from the last control to the first');
+key('Tab');
+assert.equal(active(), 'refreshusage', 'Tab advances within the sheet');
+const refresh = document.activeElement;
+dialog.scrollTop = 12;
+click(refresh);
+await settle();
+assert.notEqual(document.activeElement, refresh, 'refresh replaces the button');
+assert.equal(active(), 'refreshusage', 'refresh keeps focus on the corresponding button');
+assert.equal(dialog.scrollTop, 12);
+key('Escape');
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Escape restores focus to the meter');
+
+click(meter);
+assert.equal(active(), 'close');
+click(document.activeElement);
+assert.equal(dialog, null);
+assert.equal(document.activeElement, meter, 'Close restores focus to the meter');
+"#,
+        &[&assets_dir.join("app.js")],
+    );
+}
+
 #[test]
 fn pairing_public_url_needs_a_dedicated_name_even_on_another_port() {
     for (name, expected) in [

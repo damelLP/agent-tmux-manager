@@ -523,6 +523,75 @@ fn weekly_overage_refusal_falls_back_when_the_uncached_probe_hangs() {
 }
 
 #[test]
+fn a_large_stopped_queue_fits_in_history_lines() {
+    use atm_core::limits::MAX_LINE;
+    use atm_protocol::{Body, HistoryLine, Response};
+
+    let fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    const PENDING: u64 = 70_000;
+    let mut message = w
+        .ctx
+        .store
+        .append(Draft {
+            from: Address::Person("fixture".into()),
+            to: w.me.clone(),
+            body: "queued".into(),
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+            firing: None,
+            sent_at: None,
+        })
+        .unwrap();
+    // Seed the remaining private log through a buffer instead of syncing every simulated send.
+    let mut log = io::BufWriter::new(
+        OpenOptions::new()
+            .append(true)
+            .open(fifo.paths.log())
+            .unwrap(),
+    );
+    for n in 2..=PENDING {
+        message.id = MessageId::new(n).unwrap();
+        message.blocker = n == 2;
+        message.fyi = n > 2;
+        serde_json::to_writer(&mut log, &message).unwrap();
+        writeln!(log).unwrap();
+    }
+    log.into_inner().unwrap();
+    w.ctx.store = Arc::new(Store::open(&fifo.paths.root).unwrap());
+
+    gone(&w.ctx, &fifo.record.id, None, true);
+
+    let notices = w.ctx.store.after(PENDING);
+    let mut answered = Vec::new();
+    for notice in &notices {
+        let line = Response {
+            id: "1".into(),
+            body: Body::Result(serde_json::to_value(HistoryLine::Message(notice.clone())).unwrap()),
+        };
+        let len = serde_json::to_vec(&line).unwrap().len() + 1;
+        assert!(len <= MAX_LINE, "stop notice needs {len} bytes on the wire");
+        assert!(notice.notice);
+        assert_eq!(notice.to, message.from);
+        answered.extend(notice.answer_ids().map(|id| id.number()));
+    }
+    assert!(notices.len() > 1);
+    assert_eq!(
+        notices[0].reply_to,
+        MessageId::new(2),
+        "anchor on the blocker"
+    );
+    answered.sort_unstable();
+    assert!(
+        answered.into_iter().eq(1..=PENDING),
+        "settle every pending ID once"
+    );
+}
+
+#[test]
 fn an_open_turn_is_recorded_as_stopped_only_if_the_run_is_gone() {
     for end_turn in [false, true] {
         let fifo = Fifo::new();

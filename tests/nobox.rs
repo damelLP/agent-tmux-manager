@@ -148,17 +148,19 @@ fn all_adapters_start_with_none() {
 }
 
 /// Nothing atmd runs under `none` needs bwrap, a scheduled check included: it runs as a plain
-/// command in the seat's folder.
+/// command in the seat's folder, with `~` read as the daemon's home as for a start.
 #[test]
 fn none_runs_a_scheduled_check_without_bwrap() {
     let sb = Sandbox::new();
     config(&sb, "[sandbox]\nprovider = 'none'\n");
+    let work = sb.user_home().join("work");
+    fs::create_dir_all(&work).unwrap();
     let absent = sb.dir.path().join("missing-bwrap");
     let _daemon = sb.atmd(&[
         ("ATM_CORE_BWRAP", absent.to_str().unwrap()),
         ("ATM_CORE_REPEAT_FLOOR_MS", "1000"),
     ]);
-    sb.call("seat.new", json!({"name": "checker", "dir": sb.dir.path()}))
+    sb.call("seat.new", json!({"name": "checker", "dir": "~/work"}))
         .unwrap();
     let add = [
         "schedule",
@@ -187,7 +189,7 @@ fn none_runs_a_scheduled_check_without_bwrap() {
     };
     let log = fs::read_to_string(sb.paths.log()).unwrap_or_default();
     assert_eq!(status, "quiet", "{diary}\n{log}");
-    assert!(sb.dir.path().join("checked").is_file());
+    assert!(work.join("checked").is_file());
     assert!(!sb.paths.record(&agent_id("checker")).exists());
 }
 

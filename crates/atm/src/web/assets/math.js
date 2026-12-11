@@ -70,7 +70,7 @@ export function typesetMath(rows, preserveScroll) {
       window.katex.render(tex, rendered, {
         displayMode: el.classList.contains('display'),
         throwOnError: true,
-        output: 'html',
+        output: 'htmlAndMathml',
         trust: false,
         strict: 'ignore',
       });

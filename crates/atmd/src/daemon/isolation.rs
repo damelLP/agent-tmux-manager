@@ -136,10 +136,11 @@ impl Isolation {
             (Self::Bwrap, Job::Agent(agent)) => boxed_agent(d, agent).map(|p| self.ready(p)),
             (Self::None, Job::Agent(agent)) => direct_agent(d, agent).map(|p| self.ready(p)),
             (Self::Bwrap, Job::Check(check)) => boxed_check(d, check).map(|p| self.ready(p)),
-            // As the owner, like an agent under this setting: atmd's environment, no grants.
+            // As the owner, like an agent under this setting: atmd's environment, no grants, and
+            // `~` read as the daemon's home as a start and a boxed check read it.
             (Self::None, Job::Check(check)) => Ok(Ready {
                 argv: vec!["/bin/sh".into(), "-c".into(), check.command],
-                dir: check.dir,
+                dir: atm_core::paths::expand_tilde(&check.dir, &d.config().host_home),
                 grants: EffectiveGrants::default(),
                 fds: Vec::new(),
                 isolation: self,

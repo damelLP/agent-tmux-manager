@@ -6,6 +6,7 @@ use atm_core::address::Address;
 use atm_core::id::MessageId;
 use atm_core::message::{Draft, Message};
 use atm_core::paths::Paths;
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -191,10 +192,18 @@ impl Store {
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let include_explicit = !(draft.final_text && matches!(draft.to, Address::Person(_)));
-        if std::iter::once(id)
-            .chain(&also_answers)
-            .any(|id| answered_by(&state.messages, id, &draft.from, include_explicit))
-        {
+        let answered = if also_answers.is_empty() {
+            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+                asked == id
+            })
+        } else {
+            // For a grouped notice, scan history once, not once per pending ID.
+            let ids: HashSet<_> = std::iter::once(id).chain(&also_answers).collect();
+            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+                ids.contains(asked)
+            })
+        };
+        if answered {
             return Ok(None);
         }
         let message = self.append_locked(&mut state, draft, &[], None, also_answers)?;
@@ -305,9 +314,9 @@ impl Store {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .messages,
-            id,
             who,
             true,
+            |asked| asked == id,
         )
     }
 
@@ -394,15 +403,15 @@ fn index(id: MessageId) -> Option<usize> {
 
 fn answered_by(
     messages: &[Message],
-    id: &MessageId,
     who: &Address,
     include_explicit: bool,
+    matches: impl Fn(&MessageId) -> bool,
 ) -> bool {
     messages.iter().any(|m| {
         !m.withdrawn
             && &m.from == who
-            && m.answer_ids().any(|asked| asked == id)
             && (include_explicit || m.notice || m.final_text)
+            && m.answer_ids().any(&matches)
     })
 }
 

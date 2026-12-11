@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{
     DynamicImage, ExtendedColorType, ImageDecoder,
     codecs::jpeg::{JpegDecoder, JpegEncoder},
+    metadata::Orientation,
 };
 use rustix::{
     fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags},
@@ -294,19 +295,27 @@ fn decode(file: File, kind: Kind) -> Result<Action> {
 }
 
 fn normalize_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
-    let decoder = JpegDecoder::new(Cursor::new(bytes)).context("picture is not a readable JPEG")?;
+    let mut decoder =
+        JpegDecoder::new(Cursor::new(bytes)).context("picture is not a readable JPEG")?;
     let (width, height) = decoder.dimensions();
     ensure!(
         width <= MAX_PICTURE_SIDE && height <= MAX_PICTURE_SIDE,
         "picture exceeds {MAX_PICTURE_SIDE} × {MAX_PICTURE_SIDE} pixels"
     );
-    let pixels = DynamicImage::from_decoder(decoder)
-        .context("picture is not a readable JPEG")?
-        .into_rgb8();
-    // Rebuild a baseline JFIF from the decoder's sRGB pixels, without copying metadata.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image =
+        DynamicImage::from_decoder(decoder).context("picture is not a readable JPEG")?;
+    image.apply_orientation(orientation);
+    let pixels = image.into_rgb8();
+    // Rebuild a baseline JFIF from sRGB pixels, without copying metadata.
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 85)
-        .encode(&pixels, width, height, ExtendedColorType::Rgb8)
+        .encode(
+            &pixels,
+            pixels.width(),
+            pixels.height(),
+            ExtendedColorType::Rgb8,
+        )
         .context("could not encode profile picture as JPEG")?;
     Ok(jpeg)
 }
@@ -314,6 +323,7 @@ fn normalize_jpeg(bytes: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageEncoder, Rgb, RgbImage};
     use std::{cell::RefCell, fs, os::unix::fs::symlink};
     use whatsapp_rust::test_support::CallFixture;
 
@@ -347,6 +357,54 @@ mod tests {
             let length = usize::from(u16::from_be_bytes([jpeg[2], jpeg[3]]));
             assert!(length >= 2);
             jpeg = &jpeg[2 + length..];
+        }
+    }
+
+    #[test]
+    fn normalizes_exif_orientation_before_stripping_app1() {
+        let pixels = RgbImage::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                Rgb([255, 0, 0])
+            } else {
+                Rgb([0, 0, 255])
+            }
+        });
+        for (orientation, size, red_at, blue_at) in [
+            (6, (8, 16), (4, 3), (4, 12)), // Rotate 90° clockwise.
+            (2, (16, 8), (12, 4), (3, 4)), // Mirror horizontally.
+        ] {
+            // Little-endian TIFF with one IFD entry: Orientation (0x0112), SHORT.
+            let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+            let mut input = Vec::new();
+            let mut encoder = JpegEncoder::new(&mut input);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder
+                .encode(
+                    &pixels,
+                    pixels.width(),
+                    pixels.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            assert!(jpeg_headers(&input).contains(&0xe1));
+
+            let normalized = normalize_jpeg(&input).unwrap();
+            assert!(!jpeg_headers(&normalized).contains(&0xe1));
+            let output = image::load_from_memory_with_format(&normalized, image::ImageFormat::Jpeg)
+                .unwrap()
+                .into_rgb8();
+            assert_eq!(output.dimensions(), size, "orientation {orientation}");
+            let red = output.get_pixel(red_at.0, red_at.1);
+            let blue = output.get_pixel(blue_at.0, blue_at.1);
+            assert!(
+                red[0] > 200 && red[2] < 50,
+                "orientation {orientation}: {red:?}"
+            );
+            assert!(
+                blue[2] > 200 && blue[0] < 50,
+                "orientation {orientation}: {blue:?}"
+            );
         }
     }
 

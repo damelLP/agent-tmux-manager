@@ -1436,7 +1436,7 @@ mod tests {
             let state = d.schedules().lock();
             let status = &state.diary.schedules[0].occurrence.as_ref().unwrap().status;
             assert!(
-                matches!(status, Status::Failed { why, .. } if why.contains("assistant")),
+                matches!(status, Status::Failed { why, .. } if why.contains("is not @fixture-person's assistant")),
                 "{case}: {status:?}"
             );
             assert!(

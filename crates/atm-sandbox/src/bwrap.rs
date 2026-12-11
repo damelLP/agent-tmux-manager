@@ -1226,18 +1226,24 @@ impl<'a> FileMounts<'a> {
         };
         self.check_launch_state(&python, &chain)?;
         if self.missing(&chain.target) && !chain.target.starts_with(venv) {
-            let dir = interpreter_dir(&chain.target);
-            self.check_package_dir(&dir)?;
-            check_writable_package(
-                launch_from_writable || self.writable_chain(&python, &chain),
-                &dir,
-                &self.writable,
-            )?;
-            check_interpreter_dir(&chain.target, &dir, self.home)?;
+            let from_writable = launch_from_writable || self.writable_chain(&python, &chain);
+            let dir = self.interpreter_package(&chain.target, from_writable)?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
         self.add_links(chain.folder_hops.into_iter().chain(chain.hops), Some(venv));
         Ok(true)
+    }
+
+    fn interpreter_package(
+        &self,
+        python: &Path,
+        from_writable: bool,
+    ) -> Result<PathBuf, SandboxError> {
+        let dir = interpreter_dir(python);
+        self.check_package_dir(&dir)?;
+        check_writable_package(from_writable, &dir, &self.writable)?;
+        check_interpreter_dir(python, &dir, self.home)?;
+        Ok(dir)
     }
 
     fn launch_paths<'b>(
@@ -1508,6 +1514,27 @@ mod tests {
             let checked = check_writable_package(from_writable, Path::new(dir), &writable);
             assert_eq!(checked.is_ok(), ok, "{dir}: {checked:?}");
         }
+    }
+
+    #[test]
+    fn interpreter_layout_cannot_override_package_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let paths = Paths::at(home.join("state"));
+        let mut files = FileMounts::new(&home, &paths.root, &paths);
+        let work = home.join("work");
+        let runtime = home.join("runtime");
+        let python = runtime.join("bin/python3.12");
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::create_dir_all(runtime.join("lib/python3.12")).unwrap();
+        fs::copy("/usr/bin/sh", &python).unwrap();
+        files.writable = vec![work];
+        assert_eq!(files.interpreter_package(&python, false).unwrap(), runtime);
+        assert!(matches!(files.interpreter_package(&python, true),
+            Err(SandboxError::ForbiddenPath { why, .. }) if why.contains("outside its writable grants")));
+        files.known_logins = vec![runtime];
+        assert!(matches!(files.interpreter_package(&python, false),
+            Err(SandboxError::ForbiddenPath { why, .. }) if why.contains("known harness login folder")));
     }
 
     #[test]

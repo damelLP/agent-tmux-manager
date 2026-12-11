@@ -295,8 +295,15 @@ impl Updater {
         if let Some(init) = mirror.init() {
             self.log.run("git init", init)?;
         }
-        self.log
-            .run("git fetch of main", mirror.fetch(&self.job.repo))?;
+        // What a fetch that was killed left half-written goes: before this one, and after it if it fails.
+        mirror.sweep();
+        let fetched = self
+            .log
+            .run("git fetch of main", mirror.fetch(&self.job.repo));
+        if fetched.is_err() {
+            mirror.sweep();
+        }
+        fetched?;
 
         let commit = self.job.commit.to_string();
         let not_on_main = || format!("{commit} is not a commit on main");

@@ -297,10 +297,16 @@ fn look(layout: &Layout, checkout: &Path, live: Option<&str>) -> Result<UpdateHe
     if let Some(init) = mirror.init() {
         run("git init", init)?;
     }
-    run(
+    // What a fetch that was killed left half-written goes: before this one, and after it if it fails.
+    mirror.sweep();
+    let fetched = run(
         "the fetch of main from the checkout",
         mirror.fetch(checkout),
-    )?;
+    );
+    if fetched.is_err() {
+        mirror.sweep();
+    }
+    fetched?;
     let commit = read("git rev-parse", &["rev-parse", "--verify", mirror::MAIN])?;
     // A commit itself: a main that names a tag is fetched like any other, and is nothing to install.
     let no_commit = || "main of the checkout does not name a commit".to_owned();

@@ -169,8 +169,10 @@ impl Layout {
         Ok(())
     }
 
-    /// Takes the one lock of all updates, held until the returned file is dropped. `Ok(None)`: an updater holds
-    /// it.
+    /// Takes the one lock of all updates, held until the returned file is dropped. `Ok(None)`: it is held: by
+    /// an updater, by something that only looks, or for an instant by a process that was being started while
+    /// the lock was held here (it has a copy of the open file until it runs its own program). A caller that
+    /// needs to tell these apart waits ([`Self::lock_within`]).
     pub fn try_lock(&self) -> io::Result<Option<File>> {
         let lock = OpenOptions::new()
             .write(true)
@@ -511,7 +513,10 @@ mod tests {
             .unwrap()
             .is_none());
         drop(held);
-        assert!(layout.lock_within(Duration::ZERO).unwrap().is_some());
+        assert!(layout
+            .lock_within(Duration::from_secs(3600))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -548,6 +553,8 @@ mod tests {
         assert!(held.is_some());
         assert!(layout.try_lock().unwrap().is_none());
         drop(held);
-        assert!(layout.try_lock().unwrap().is_some());
+        // A process that another test is starting at this moment holds a copy of the lock for an instant.
+        let free = layout.lock_within(Duration::from_secs(60)).unwrap();
+        assert!(free.is_some());
     }
 }

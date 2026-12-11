@@ -62,6 +62,11 @@ const GIT_WITHIN: Duration = Duration::from_secs(30);
 /// How long the daemon waits for the lock when something of its own only looks at it.
 const LOCK_WITHIN: Duration = Duration::from_secs(2);
 
+/// How long it waits before it takes a held lock for an updater's. The lock can read as held for an instant
+/// after its holder let go: a process this daemon is starting at that moment holds a copy of every open file
+/// until it has become the program it was started as.
+const LOOK_WITHIN: Duration = Duration::from_millis(500);
+
 /// The `[update]` table of the owner's settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -504,7 +509,7 @@ fn tell_through(
         // A file that is no outcome says nothing of the last update, and must not stand in the way of the next
         // one for good: the owner is told, and it is moved aside. An updater at work writes a new one.
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            if let Some(_lock) = layout.try_lock()? {
+            if let Some(_lock) = layout.lock_within(LOOK_WITHIN)? {
                 // Told first: if the line cannot be stored the file stays, and the next ask tells again.
                 let aside = Outcome::aside(layout);
                 say(notice(
@@ -525,10 +530,15 @@ fn tell_through(
         return Ok(());
     }
     // Held while telling, so no updater starts and writes over what is being told.
-    let _lock = match (outcome.state, layout.try_lock()?) {
-        // The updater holds the lock: it is at work and will ask when it is done.
-        (State::Started, None) => return Ok(()),
-        (_, lock) => lock,
+    let _lock = match outcome.state {
+        // Still marked as started: an updater at work, which holds the lock for all of its run and will ask
+        // when it is done, or one that died. A holder that only looked is waited out.
+        State::Started => match layout.lock_within(LOOK_WITHIN)? {
+            None => return Ok(()),
+            lock => lock,
+        },
+        // The updater that asks at its end still holds it.
+        _ => layout.try_lock()?,
     };
     let (line, details) = words(&outcome, layout);
     // In the name of the first agent told, as a stop notice is in its agent's: the line then stands in the

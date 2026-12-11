@@ -434,7 +434,10 @@ fn the_head_of_main_is_shown_and_only_it_is_installed_on_a_tap() {
     running.commit = third.clone();
     running.step = "checks".to_owned();
     let layout = left_by_an_updater(&rig.sb, &running);
-    let held = layout.try_lock().unwrap().expect("the lock is free");
+    let held = layout
+        .lock_within(Duration::from_secs(60))
+        .unwrap()
+        .expect("the lock is free");
     commit(&rig.repo, "four");
     let seen = rig.sb.call("update.candidate", json!({})).unwrap();
     assert_eq!(seen["head"], Value::Null);
@@ -700,7 +703,10 @@ fn a_second_update_is_refused_while_an_updater_holds_the_lock() {
     let rig = Rig::new();
     let layout = Layout::new(&rig.sb.paths.root);
     layout.create().unwrap();
-    let held = layout.try_lock().unwrap().expect("the lock is free");
+    let held = layout
+        .lock_within(Duration::from_secs(60))
+        .unwrap()
+        .expect("the lock is free");
     rig.refused(
         json!({"commit": ID}),
         "conflict",

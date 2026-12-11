@@ -108,30 +108,37 @@ impl Cache {
     }
 }
 
-pub(super) fn confirms_full_model(
+/// A confirmed full model window, whose reset may itself be absent.
+pub(super) fn full_model_reset(
     d: &Arc<Daemon>,
     login: &Path,
     model: &str,
     observed_at: Instant,
     now: u64,
-) -> bool {
+) -> Option<Option<u64>> {
     let d = Arc::clone(d);
     let login = login.to_owned();
     let (tx, rx) = mpsc::channel();
     // Cap this worker's wait even if an earlier usage request holds the login's cache
     // lock. Only refusals asking for evidence wait; unrelated workers use no such lock.
-    let probe = thread::Builder::new().spawn(move || {
-        let _ = tx.send(
-            d.usage
-                .claude(&login, &d.config().paths.run(), Some(observed_at)),
-        );
-    });
-    probe.is_ok()
-        && rx
-            .recv_timeout(probe::TIMEOUT.saturating_sub(observed_at.elapsed()))
-            .is_ok_and(|snapshot| {
-                snapshot.is_ok_and(|w| subscription::confirms_full_model(&w, model, now))
-            })
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(
+                d.usage
+                    .claude(&login, &d.config().paths.run(), Some(observed_at)),
+            );
+        })
+        .ok()?;
+    let windows = rx
+        .recv_timeout(probe::TIMEOUT.saturating_sub(observed_at.elapsed()))
+        .ok()?
+        .ok()?;
+    let window = subscription::full_model_window(&windows, model, now)?;
+    Some(
+        window
+            .resets_at
+            .and_then(|s| u64::try_from(s).ok()?.checked_mul(1000)),
+    )
 }
 
 pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, WireError> {

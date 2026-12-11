@@ -420,14 +420,16 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
     let limits = usage["response"]["response"]["rate_limits"]["limits"]
         .as_array_mut()
         .unwrap();
-    let reset =
-        jiff::Timestamp::from_second(i64::try_from(now_ms() / 1000).unwrap() + 86_400).unwrap();
-    for (window, percent) in limits.iter_mut().zip([60, 100]) {
+    let day = 86_400;
+    let now = i64::try_from(now_ms() / 1000).unwrap();
+    let fable_reset = jiff::Timestamp::from_second(now + day / 4).unwrap();
+    let all_reset = jiff::Timestamp::from_second(now + day).unwrap();
+    for (window, (percent, reset)) in limits.iter_mut().zip([(60, all_reset), (100, fable_reset)]) {
         window["percent"] = json!(percent);
         window["percent_precise"] = json!(percent);
         window["resets_at"] = json!(reset.to_string());
     }
-    let (daemon, b, a, reset) = weekly_overage_refusal(|d, login| {
+    let (daemon, b, a, refusal_reset) = weekly_overage_refusal(|d, login| {
         let mut before_refusal = usage["response"].clone();
         before_refusal["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
         d.usage.seed_claude(login, &before_refusal);
@@ -440,9 +442,17 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
         .unwrap();
     });
     let now = now_ms();
+    let fable_reset = u64::try_from(fable_reset.as_millisecond()).unwrap();
+    assert!(refusal_reset > fable_reset);
     assert_eq!(
         daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
-        Err(Some(reset))
+        Err(Some(fable_reset))
+    );
+    assert_eq!(
+        daemon
+            .logins
+            .choose([&b], Some("claude-fable-5-2"), fable_reset),
+        Ok(&b)
     );
     assert_eq!(
         daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),

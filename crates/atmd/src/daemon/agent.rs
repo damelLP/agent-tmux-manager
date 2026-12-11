@@ -813,26 +813,34 @@ impl Worker {
                     .or(self.record.model.as_deref());
                 let observed_at = Instant::now();
                 let observed = now_ms();
-                let model_key = match scope {
-                    UsageScope::Login => Some(None),
-                    UsageScope::LoginUnlessModelFull => Some(run_model.filter(|model| {
-                        super::usage::confirms_full_model(&d, &login, model, observed_at, observed)
-                    })),
-                    UsageScope::Model(reported) => run_model.or(reported.as_deref()).map(Some),
+                let login_mark = (None, *reset_at_ms);
+                let mark = match scope {
+                    UsageScope::Login => Some(login_mark),
+                    UsageScope::LoginUnlessModelFull => Some(
+                        run_model
+                            .and_then(|model| {
+                                let reset = super::usage::full_model_reset(
+                                    &d,
+                                    &login,
+                                    model,
+                                    observed_at,
+                                    observed,
+                                )?;
+                                Some((Some(model), reset))
+                            })
+                            .unwrap_or(login_mark),
+                    ),
+                    UsageScope::Model(reported) => run_model
+                        .or(reported.as_deref())
+                        .map(|model| (Some(model), *reset_at_ms)),
                 };
                 // Without the name for a scoped refusal, report the turn error but don't mark the login.
-                if let Some(model) = model_key {
+                if let Some((model, reset)) = mark {
                     if self.seat.is_some() {
-                        self.stage_park(
-                            login,
-                            model.map(str::to_owned),
-                            observed,
-                            *reset_at_ms,
-                            report,
-                        )?;
+                        self.stage_park(login, model.map(str::to_owned), observed, reset, report)?;
                         return Ok(());
                     }
-                    d.logins.mark(&login, model, observed, *reset_at_ms)?;
+                    d.logins.mark(&login, model, observed, reset)?;
                 }
             }
         }

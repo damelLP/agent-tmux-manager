@@ -101,7 +101,7 @@ fn window(limit: Limit) -> Result<Window, String> {
 
 /// `seven_day_overage_included` is normally login-wide. Narrow it only when this
 /// snapshot identifies the refusing model's weekly window as the full one.
-pub fn confirms_full_model(windows: &[Window], model: &str, now: u64) -> bool {
+pub fn full_model_window<'a>(windows: &'a [Window], model: &str, now: u64) -> Option<&'a Window> {
     let current = |w: &Window| {
         w.resets_at
             .is_none_or(|s| u64::try_from(s).is_ok_and(|s| s > now / 1000))
@@ -110,12 +110,13 @@ pub fn confirms_full_model(windows: &[Window], model: &str, now: u64) -> bool {
     let mut scoped = windows
         .iter()
         .filter(|w| matches!(&w.kind, Kind::WeeklyModel(Some(name)) if matches_model(model, name)));
-    all.next()
-        .is_some_and(|w| current(w) && (0.0..100.0).contains(&w.used_percent))
+    let login = all.next()?;
+    let model = scoped.next()?;
+    (current(login)
+        && (0.0..100.0).contains(&login.used_percent)
         && all.next().is_none()
-        && scoped
-            .next()
-            .is_some_and(|w| current(w) && w.used_percent >= 100.0)
+        && current(model)
+        && model.used_percent >= 100.0
         && scoped.next().is_none()
         && !windows.iter().any(|w| {
             matches!(
@@ -123,7 +124,8 @@ pub fn confirms_full_model(windows: &[Window], model: &str, now: u64) -> bool {
                 Kind::Session | Kind::WeeklyModel(None) | Kind::Other
             ) && current(w)
                 && w.used_percent >= 100.0
-        })
+        }))
+    .then_some(model)
 }
 
 fn matches_model(model: &str, display: &str) -> bool {
@@ -174,7 +176,7 @@ mod tests {
             ("7d Fable", 63.1, true)
         );
         assert_eq!(windows[0].resets_at, Some(1797004799));
-        assert!(!confirms_full_model(&windows, "fable", 0));
+        assert!(full_model_window(&windows, "fable", 0).is_none());
     }
 
     #[test]
@@ -211,18 +213,18 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/claude-usage.json")).unwrap();
         let mut windows = decode(&reply["response"]).unwrap();
         windows[1].used_percent = 100.0;
-        assert!(confirms_full_model(&windows, "claude-fable-5-2", 0));
-        assert!(confirms_full_model(&windows, "fable", 0));
+        assert!(full_model_window(&windows, "claude-fable-5-2", 0).is_some());
+        assert!(full_model_window(&windows, "fable", 0).is_some());
         for model in [
             "claude-opus-4-8",
             "claude-fablefish-5-2",
             "fable-experiment",
             "",
         ] {
-            assert!(!confirms_full_model(&windows, model, 0), "{model}");
+            assert!(full_model_window(&windows, model, 0).is_none(), "{model}");
         }
-        assert!(!confirms_full_model(&windows, "fable", 1_797_004_799_000));
-        assert!(!confirms_full_model(&windows[1..], "fable", 0));
+        assert!(full_model_window(&windows, "fable", 1_797_004_799_000).is_none());
+        assert!(full_model_window(&windows[1..], "fable", 0).is_none());
         for kind in [
             Kind::WeeklyAll,
             Kind::WeeklyModel(Some("Fable".into())),
@@ -234,9 +236,9 @@ mod tests {
                 kind,
                 ..windows[1].clone()
             });
-            assert!(!confirms_full_model(&ambiguous, "fable", 0));
+            assert!(full_model_window(&ambiguous, "fable", 0).is_none());
         }
         windows[0].used_percent = 100.0;
-        assert!(!confirms_full_model(&windows, "fable", 0));
+        assert!(full_model_window(&windows, "fable", 0).is_none());
     }
 }

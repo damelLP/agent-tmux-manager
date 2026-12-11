@@ -61,6 +61,10 @@ pub const HELP_WRITING: &[(&str, &str)] = &[
         "Enter",
         "(writing) reply to selection, answer question, or send",
     ),
+    (
+        ":name Enter",
+        "(writing) take the picked emoji; Tab to pick (plain emoji only)",
+    ),
     ("Alt-Enter", "(writing) hold until its turn ends"),
     ("\\ Enter", "(writing) start a new line without sending"),
     ("Esc", "Vim keys with nvim 0.10 or newer; else stop writing"),

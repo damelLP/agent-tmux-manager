@@ -17,6 +17,7 @@ Name it in the small tmux popup (or in the footer if the popup can't open). Then
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
 `w` opens the list of custom panes.
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
+In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.

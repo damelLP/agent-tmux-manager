@@ -38,8 +38,12 @@ const CANCEL: &str = "cancel:";
 /// refuses the prompt before anything was recorded.
 const INTERNAL_ERROR: i64 = -32603;
 /// The one internal error that is no failed turn. From freehand 0.1.5's `Server.receive` (acp.py), not seen in a
-/// run: its answer when handling a request threw something unforeseen, which for a prompt is before its turn was
-/// started. Its text is all that tells it from a failed turn, so any other text is taken for one.
+/// run: its answer when handling a request threw something unforeseen, which for a prompt is nearly always before
+/// its turn was started. Its text is all that tells it from a failed turn, so any other text is taken for one.
+/// Not quite always: `Controller.send` marks the session busy and records the message before it starts the turn's
+/// thread, so if that last step throws (the record, or the thread's start), the message is in the session and the
+/// answer is still this one. Trying again then puts the message in twice. That is rare and costs a repeated
+/// message; taking every such answer for a failed turn would lose the message each time, so it is tried again.
 const NOT_STARTED: &str = "Freehand could not complete the request.";
 
 /// What Freehand's ACP lines mean to atmd. Saved whole.

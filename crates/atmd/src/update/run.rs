@@ -10,15 +10,18 @@
 //! The steps that run the commit's code (its checks, its build, its `atm --version`) see a cleared environment:
 //! a path, a temporary folder, where cargo and rustup keep their files, and a home folder of the updater's own
 //! that holds nothing. So no variable of a live atm, no tmux or git variable and no session bus reaches the
-//! tests, and a test that forgot to name its state folder finds an empty one, never the owner's. Cargo is told
-//! never to use the network: a dependency that is not in its cache stops the update with that reason, it is
-//! never downloaded.
+//! tests, and a test that forgot to name its state folder finds an empty one, never the owner's.
+//!
+//! The updater holds no key or token, and none can reach a step: no agent socket or token variable survives
+//! the cleared environment, and the empty home has no ssh keys, no git credentials and no netrc. Cargo runs
+//! `--locked` and may download a crate the lock file names from the public registry, as a build by hand does,
+//! so a commit that adds a dependency still installs.
 
 use super::{Job, Layout, Outcome, State, SERVICE};
 use atm_protocol::{Body, Request, Response, VersionResult};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -31,14 +34,6 @@ pub(super) const BINARIES: [&str; 3] = ["atm", "atmd", "atm-launcher"];
 
 /// How long one request to the daemon may take.
 const ASK_WAIT: Duration = Duration::from_secs(10);
-
-/// What cargo prints when `--offline` kept it from a crate it does not have: one line when the crate is not in
-/// its index, the other when the index knows it and the file is missing.
-/// Captured: cargo 1.99.1, 2026-12-11, `cargo clippy --locked --offline` with an empty `CARGO_HOME`.
-const UNCACHED: [&str; 2] = [
-    "offline mode (via `--offline`)",
-    "but --offline was specified",
-];
 
 /// A step's failure, in words for the outcome.
 type Step<T = ()> = Result<T, String>;
@@ -134,7 +129,6 @@ impl Updater {
                 "--workspace",
                 "--all-targets",
                 "--locked",
-                "--offline",
                 "--",
                 "-D",
                 "warnings",
@@ -143,13 +137,7 @@ impl Updater {
         )?;
         self.cargo_step(
             "cargo test",
-            &[
-                "test",
-                "--workspace",
-                "--locked",
-                "--offline",
-                "--no-fail-fast",
-            ],
+            &["test", "--workspace", "--locked", "--no-fail-fast"],
             None,
         )?;
 
@@ -160,15 +148,7 @@ impl Updater {
         let commit = self.job.commit.to_string();
         self.cargo_step(
             "cargo install",
-            &[
-                "install",
-                "--locked",
-                "--offline",
-                "--path",
-                ".",
-                "--root",
-                &root,
-            ],
+            &["install", "--locked", "--path", ".", "--root", &root],
             Some(&commit),
         )?;
         let staged = stage.join("bin");
@@ -298,18 +278,7 @@ impl Updater {
         if let Some(commit) = stamp {
             cargo.env("ATM_BUILD_COMMIT", commit);
         }
-        let from = self.log.len();
-        self.log.run(name, cargo).map_err(|failed| {
-            let printed = self.log.since(from);
-            if UNCACHED.iter().any(|said| printed.contains(said)) {
-                format!(
-                    "{failed}: a dependency of this commit is not in cargo's cache, and the updater never \
-                     downloads. Run `cargo fetch --locked` in the checkout, then update again"
-                )
-            } else {
-                failed
-            }
-        })
+        self.log.run(name, cargo)
     }
 
     /// A command that runs the commit's own code or its tools: nothing of this process's environment but what
@@ -324,8 +293,7 @@ impl Updater {
             .env("RUSTUP_HOME", &self.rustup_home)
             .env("PATH", &self.path)
             .env("TMPDIR", "/tmp")
-            .env("CARGO_TARGET_DIR", self.layout.target())
-            .env("CARGO_NET_OFFLINE", "true");
+            .env("CARGO_TARGET_DIR", self.layout.target());
         command
     }
 
@@ -516,23 +484,6 @@ impl Log {
         let now = jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%SZ");
         // A log that cannot be written must not stop the update: the outcome file still says what happened.
         let _ = writeln!(self.file, "[{now}] {text}");
-    }
-
-    fn len(&self) -> u64 {
-        self.file.metadata().map_or(0, |m| m.len())
-    }
-
-    /// What was written from byte `from` on.
-    fn since(&mut self, from: u64) -> String {
-        let mut text = Vec::new();
-        let read = self
-            .file
-            .seek(SeekFrom::Start(from))
-            .and_then(|_| self.file.read_to_end(&mut text));
-        match read {
-            Ok(_) => String::from_utf8_lossy(&text).into_owned(),
-            Err(_) => String::new(),
-        }
     }
 
     /// Runs `command` with all it prints going to the log. `Err`: that it failed, in words.
@@ -835,19 +786,15 @@ esac
             rig.lines("cargo.log"),
             [
                 "fmt --all --check".to_owned(),
-                "clippy --workspace --all-targets --locked --offline -- -D warnings".to_owned(),
-                "test --workspace --locked --offline --no-fail-fast".to_owned(),
-                format!(
-                    "install --locked --offline --path . --root {}",
-                    stage.display()
-                ),
+                "clippy --workspace --all-targets --locked -- -D warnings".to_owned(),
+                "test --workspace --locked --no-fail-fast".to_owned(),
+                format!("install --locked --path . --root {}", stage.display()),
             ]
         );
         // The commit's code sees a path, a temporary folder, cargo's and rustup's folders and a home, and nothing
         // else of the updater's environment: no live atm, tmux, git or session bus variable can reach it.
         let sealed = [
             "CARGO_HOME",
-            "CARGO_NET_OFFLINE",
             "CARGO_TARGET_DIR",
             "HOME",
             "PATH",
@@ -889,11 +836,8 @@ esac
             ("test", "cargo test"),
         ] {
             let rig = Rig::new();
-            // A check may speak of offline boxes: only cargo's own words mean a crate is missing.
-            rig.mark(
-                &format!("fail.{step}"),
-                "the check's own words: test offline_box ... FAILED\n",
-            );
+            // The reason is the step and how it ended; what the check printed is in the log.
+            rig.mark(&format!("fail.{step}"), "the check's own words\n");
             let [_, commit, _] = &rig.commits;
             let outcome = rig.update(commit);
             assert_eq!(outcome.state, State::NotInstalled);
@@ -909,23 +853,6 @@ esac
             assert!(rig.log(commit).contains("the check's own words"));
             assert_eq!(*rig.reports.lock().unwrap(), 1);
         }
-    }
-
-    #[test]
-    fn a_dependency_that_is_not_cached_stops_the_update_and_says_so() {
-        let rig = Rig::new();
-        rig.mark(
-            "fail.clippy",
-            "error: no matching package named `base64` found\nlocation searched: crates.io index\n\
-             note: offline mode (via `--offline`) can sometimes cause surprising resolution failures\n",
-        );
-        let [_, commit, _] = &rig.commits;
-        let outcome = rig.update(commit);
-        assert_eq!(outcome.state, State::NotInstalled);
-        let reason = outcome.reason.unwrap();
-        assert!(reason.contains("not in cargo's cache"), "{reason}");
-        assert!(reason.contains("the updater never downloads"), "{reason}");
-        rig.untouched();
     }
 
     #[test]

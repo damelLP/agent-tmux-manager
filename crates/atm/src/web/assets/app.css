@@ -106,21 +106,21 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .msg .mid { margin-left: auto; font-family: var(--mono); }
 .msg .unseen { color: var(--dim); font-size: 0.82em; font-style: italic; }
 .msg .quote { color: var(--dim); font-size: 0.88em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px; }
-.msg .body { max-width: 82ch; }
-.msg .body p { margin: 3px 0; overflow-wrap: anywhere; }
-.msg .body .math { color: inherit; }
-.msg .body .math.display { max-width: 100%; overflow-x: auto; }
-.msg .body .math.display:not(.typeset) { white-space: pre-wrap; }
-.msg .body .math.display > .katex-display { min-width: max-content; }
+:is(.msg, .document) .body { max-width: 82ch; }
+:is(.msg, .document) .body p { margin: 3px 0; overflow-wrap: anywhere; }
+:is(.msg, .document) .body .math { color: inherit; }
+:is(.msg, .document) .body .math.display { max-width: 100%; overflow-x: auto; }
+:is(.msg, .document) .body .math.display:not(.typeset) { white-space: pre-wrap; }
+:is(.msg, .document) .body .math.display > .katex-display { min-width: max-content; }
 /* KaTeX's negative margin makes its 2px spacer protrude from a right-aligned number. */
-.msg .body .math.display .katex-tag > .vlist-t2 { margin-right: 0; }
-.msg .body ol, .msg .body ul { margin: 3px 0; padding-left: 1.5em; }
-.msg .body pre { margin: 6px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow-x: auto; }
-.msg .body code { background: var(--panel); padding: 0 4px; border-radius: 4px; }
-.msg .body pre code { background: none; padding: 0; }
-.msg .body table { border-collapse: collapse; margin: 6px 0; display: block; overflow-x: auto; max-width: 100%; }
-.msg .body th, .msg .body td { text-align: left; padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
-.msg .body th { color: var(--dim); font-weight: 600; }
+:is(.msg, .document) .body .math.display .katex-tag > .vlist-t2 { margin-right: 0; }
+:is(.msg, .document) .body :is(ol, ul) { margin: 3px 0; padding-left: 1.5em; }
+:is(.msg, .document) .body pre { margin: 6px 0; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: calc(var(--radius) * 0.6); overflow-x: auto; }
+:is(.msg, .document) .body code { background: var(--panel); padding: 0 4px; border-radius: 4px; }
+:is(.msg, .document) .body pre code { background: none; padding: 0; }
+:is(.msg, .document) .body table { border-collapse: collapse; margin: 6px 0; display: block; overflow-x: auto; max-width: 100%; }
+:is(.msg, .document) .body :is(th, td) { text-align: left; padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+:is(.msg, .document) .body th { color: var(--dim); font-weight: 600; }
 .msg-file { display: block; max-width: 100%; margin: 4px 0; padding: 4px 10px; min-height: 32px; color: var(--blue);
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .msg .pics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
@@ -186,6 +186,18 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .art a, .arthead a { color: var(--blue); }
 #artifacts.preview:not([hidden]) { display: flex; flex-direction: column; gap: 8px; }
 #artifacts iframe { flex: 1; min-height: 110px; width: 100%; background: light-dark(white, #292929); border: 1px solid var(--line); border-radius: calc(var(--radius) * .6); }
+.document { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px;
+  line-height: 1.5; overflow-wrap: anywhere; counter-reset: katexEqnNo; }
+.document .body { margin-inline: auto; }
+.document .body p { margin: .65em 0; }
+.document .body :is(h1, h2, h3, h4, h5, h6) { margin: 1.05em 0 .4em; line-height: 1.2; }
+.document .body h1 { font-size: 1.6em; }
+.document .body h2 { font-size: 1.3em; }
+.document .body :is(h3, h4, h5, h6) { font-size: 1.1em; }
+.document .body li { margin: .18em 0; }
+.document .body > :first-child { margin-top: 0; }
+.document .empty { padding: 0; }
 @media (hover: hover) { button.art:hover, .msg-file:hover { border-color: var(--dim); } }
 @media (pointer: coarse) { .msg-file, .art a, .arthead a, .arthead button { min-height: 44px; } }
 #trace-mark { padding: 0 8px; color: var(--dim); font-size: 0.87em; white-space: nowrap; }
@@ -264,9 +276,9 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .talk .scroll { overflow-anchor: none; }
 .msg, .day { flex: none; }
 .msg .body { overflow-wrap: anywhere; }
-.msg .body .centre { text-align: center; }
-.msg .body .right { text-align: right; }
-.msg .body blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--line); color: var(--dim); }
+:is(.msg, .document) .body .centre { text-align: center; }
+:is(.msg, .document) .body .right { text-align: right; }
+:is(.msg, .document) .body blockquote { margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--line); color: var(--dim); }
 .msg .body hr { border: 0; border-top: 1px solid var(--line); }
 .msg .withdrawn { color: var(--dim); font-style: italic; }
 .msg .pic img { object-fit: cover; }

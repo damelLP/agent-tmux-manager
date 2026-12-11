@@ -29,10 +29,7 @@ const DEMO_FILES: [(&str, &[u8]); 4] = [
         "/demo/build/report.html",
         include_bytes!("demo-report.html"),
     ),
-    (
-        "/demo/build/notes.md",
-        b"# Build notes\n\nThe sample builds passed.\n",
-    ),
+    ("/demo/build/notes.md", include_bytes!("demo-notes.md")),
     // A valid empty ZIP archive: just the end-of-central-directory record.
     (
         "/demo/build/samples.zip",

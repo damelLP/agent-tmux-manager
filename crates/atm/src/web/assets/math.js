@@ -1,6 +1,6 @@
-// The server marks formulas using the same Markdown parser as the terminal.
-const sourceOf = new WeakMap();
-let requested = false, warm = false, afterLoad;
+// The server marks formulas in messages and documents with the same classes.
+const sourceOf = new WeakMap(), afterLoad = new Map();
+let requested = false, warm = false;
 
 function warmFonts() {
   for (const face of document.fonts) {
@@ -14,15 +14,13 @@ function loadKaTeX() {
   const script = document.createElement('script');
   script.src = '/katex-0.19.1/katex.min.js';
   script.addEventListener('load', () => {
-    const draw = afterLoad;
-    afterLoad = undefined;
-    draw?.();
+    for (const [rows, draw] of afterLoad) if (rows.isConnected) draw();
+    afterLoad.clear();
     if (warm) warmFonts();
   }, { once: true });
   script.addEventListener('error', () => {
     script.remove();
     requested = false;
-    afterLoad = undefined;
   }, { once: true });
   document.head.append(script);
 }
@@ -56,7 +54,8 @@ export function typesetMath(rows, preserveScroll) {
   const pending = [...rows.querySelectorAll('.math')].filter(el => !sourceOf.has(el));
   if (!pending.length) return;
   if (!window.katex) {
-    afterLoad = () => preserveScroll(() => typesetMath(rows, preserveScroll));
+    for (const waiting of afterLoad.keys()) if (!waiting.isConnected) afterLoad.delete(waiting);
+    afterLoad.set(rows, () => preserveScroll(() => typesetMath(rows, preserveScroll)));
     loadKaTeX();
     return;
   }

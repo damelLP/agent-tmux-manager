@@ -194,6 +194,7 @@ owner login can read Trace; the daemon applies the same rules as for the termina
 
 When an agent names a file on its own `[file] /absolute/path` line, tap its name in Talk. Named pictures
 join **Pictures**; other files appear under **Artifacts** (`4`), newest first among the loaded messages.
+Markdown files open as formatted documents in Details; use **Source** to open the original text.
 Preview HTML or plain text in Details or open it in a tab; other files have a Download link. Previews do
 not run scripts or load remote resources. As with Trace, reading a file requires a paired session with
 the configured owner login, and the daemon checks that the file is in the sending agent's folders.

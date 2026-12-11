@@ -285,8 +285,9 @@ function namedFiles(m) {
   return (m.files || []).map((file, number) => {
     const stamp = m.sent_at || m.at;
     const meta = `${m.from} · ${day(stamp)} · ${clock(stamp)}`;
+    const resource = `${encodeURIComponent(m.id)}?path=${encodeURIComponent(file.path)}`;
     return { ...file, key: `${m.id}/file/${number}`, meta, label: `${file.name} · ${meta}`,
-      url: `/api/files/${encodeURIComponent(m.id)}?path=${encodeURIComponent(file.path)}` };
+      url: `/api/files/${resource}`, documentUrl: `/api/docs/${resource}` };
   });
 }
 function thumbnail(p) {
@@ -477,19 +478,51 @@ function allArtifacts() {
 }
 const artifactLink = (file, label, extra = '') => `<a href="${esc(file.url)}" ${extra}>${label}</a>`;
 const artifactName = file => `<b title="${esc(file.path)}">${esc(file.name)}</b><span>${esc(file.meta)}</span>`;
-let artifactLayout;
+let artifactLayout, documentLoad;
+async function loadDocument(file, pane, signal) {
+  const body = $('.body', pane), notice = $('.empty', body);
+  let response, html;
+  try {
+    response = await fetch(file.documentUrl, { signal, cache: 'no-store' });
+    html = await response.text();
+  } catch {
+    if (!signal.aborted) notice.textContent = 'Could not read the document.';
+    return;
+  }
+  if (signal.aborted) return;
+  if (!response.ok) { notice.textContent = html || 'Could not read the document.'; return; }
+  if (response.headers.get('content-type') !== 'text/html; charset=utf-8') {
+    notice.textContent = 'The server did not return a document.';
+    return;
+  }
+  // The document endpoint writes only fixed tags and escapes all file-supplied text.
+  body.innerHTML = html;
+  typesetMath(body, render => {
+    const top = pane.scrollTop;
+    render(); pane.scrollTop = top;
+  });
+}
 function drawArtifacts(items, shown) {
   const picked = items.find(file => file.key === S.artifact);
-  const preview = picked?.kind === 'preview' ? picked : null;
-  const key = JSON.stringify([S.agent, shown ? picked?.key : null,
-    shown ? (preview ? [preview.key] : items.map(file => file.key)) : null]);
+  const isDoc = picked?.kind === 'document';
+  const preview = isDoc || picked?.kind === 'preview' ? picked : null;
+  const open = JSON.stringify([S.agent, picked?.key, preview ? null : items.map(file => file.key)]);
+  // Hiding Details is not a new pick. Keep the same node and its scroll position.
+  if (!shown && isDoc && S.paired && open === artifactLayout) return;
+  const key = shown ? open : null;
   if (key === artifactLayout) return;
   artifactLayout = key;
+  documentLoad?.abort(); documentLoad = null;
   artifacts.classList.toggle('preview', shown && !!preview);
   if (!shown) { artifacts.replaceChildren(); return; }
   if (preview) {
-    artifacts.innerHTML = `<div class="arthead"><button type="button" data-do="artifactlist">‹ All</button><div>${artifactName(preview)}</div>${artifactLink(preview, 'Open in a tab', 'target="_blank" rel="noopener noreferrer"')}</div>
-      <iframe sandbox="" title="${esc(preview.name)}" src="${esc(preview.url)}"></iframe>`;
+    const label = isDoc ? 'Source' : 'Open in a tab';
+    artifacts.innerHTML = `<div class="arthead"><button type="button" data-do="artifactlist">‹ All</button><div>${artifactName(preview)}</div>${artifactLink(preview, label, 'target="_blank" rel="noopener noreferrer"')}</div>
+      ${isDoc ? '<div class="document"><div class="body"><p class="empty">Loading document…</p></div></div>' : `<iframe sandbox="" title="${esc(preview.name)}" src="${esc(preview.url)}"></iframe>`}`;
+    if (isDoc) {
+      documentLoad = new AbortController();
+      loadDocument(preview, $('.document', artifacts), documentLoad.signal);
+    }
     return;
   }
   const top = artifacts.scrollTop;

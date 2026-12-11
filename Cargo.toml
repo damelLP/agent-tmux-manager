@@ -69,6 +69,7 @@ tempfile = "3"
 base64 = "0.22"
 tiny_http = "0.12"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+emojis = { version = "0.9.1", default-features = false }
 sha2 = "0.11"
 getrandom = "0.4"
 ratatui = "0.29"

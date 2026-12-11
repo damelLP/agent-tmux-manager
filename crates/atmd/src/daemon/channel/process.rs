@@ -132,8 +132,8 @@ impl Process {
             Err(error) => {
                 if !std::mem::replace(&mut self.reported, true) {
                     report(io::Error::other(format!(
-                        "cannot tell whether its keeper's processes are gone ({error}); \
-                         they are refused until that can be told"
+                        "cannot tell whether its keeper and what the keeper started are gone \
+                         ({error}); the keeper stays listed until that can be told"
                     )));
                 }
             }
@@ -562,7 +562,7 @@ mod tests {
         // Nothing is left: reaped, and no longer listed.
         assert_eq!(poll(Ok(0), 700, false), (false, 4, 1));
         assert!(
-            said[0].contains("refused until that can be told"),
+            said[0].contains("the keeper stays listed until that can be told"),
             "{said:?}"
         );
     }

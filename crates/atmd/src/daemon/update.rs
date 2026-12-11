@@ -31,7 +31,7 @@ use super::who::Via;
 use super::{internal, invalid_params, refused, route, Caller, Daemon};
 use crate::update::mirror::{self, Mirror};
 use crate::update::{
-    ended_by, short, Commit, Job, Layout, Outcome, State, SERVICE, UNIT, UNIT_MAX_SECS,
+    ended_by, short, Commit, Job, Layout, Outcome, State, QUEUED, SERVICE, UNIT, UNIT_MAX_SECS,
 };
 use atm_core::address::Address;
 use atm_core::message::Draft;
@@ -47,7 +47,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STARTED_HERE: &str =
     "only the owner can update atm: this request comes from a command that atmd started itself";
@@ -56,8 +56,14 @@ const STARTED_HERE: &str =
 /// claim that keeps a second update out.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
-/// How long one git command of the daemon's has: the fetch of main, and the few questions after it.
+/// How long a look at main has in all: the fetch from the checkout, and the few questions after it. The lock
+/// is held that long at most, which is less than a new updater waits for it.
 const GIT_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long an update counts as on its way after the daemon started its unit, while no updater holds the lock.
+/// The updater takes the lock first thing and gives up on it after [`crate::update::LOCK_WITHIN`]: one that
+/// has not taken it by then is not coming.
+const QUEUED_FOR: Duration = Duration::from_secs(90);
 
 /// How long the daemon waits for the lock when something of its own only looks at it.
 const LOCK_WITHIN: Duration = Duration::from_secs(2);
@@ -117,6 +123,8 @@ pub(super) fn install(
     let layout = Layout::new(&state);
     layout.create().map_err(internal)?;
     match layout.lock_within(LOCK_WITHIN).map_err(internal)? {
+        // An update whose updater is about to take the lock.
+        Some(_lock) if on_its_way(&layout) => return Err(running()),
         // Released at the end of this arm: the updater takes it for the whole run.
         Some(_lock) if p.head => {
             let head = look(&layout, &repo, atm_core::build::commit()).map_err(internal)?;
@@ -136,7 +144,21 @@ pub(super) fn install(
         repo,
         notify,
     };
-    start(&job)?;
+    // Written before the unit is started: from here on a look at main does not take the lock from the
+    // updater, and an updater that dies before it wrote anything has still left an update to tell of.
+    let last = Outcome::load(&layout).ok().flatten();
+    (Outcome::queued(&job, log.clone()).save(&layout)).map_err(internal)?;
+    if let Err(error) = start(&job) {
+        // Nothing is on its way: what the last update left stands again.
+        let put_back = match last {
+            Some(last) => last.save(&layout),
+            None => fs::remove_file(layout.outcome()),
+        };
+        if let Err(error) = put_back {
+            eprintln!("atmd: cannot put back the last update's outcome: {error}");
+        }
+        return Err(error);
+    }
     Ok(UpdateStarted {
         commit: job.commit.to_string(),
         unit: UNIT.to_owned(),
@@ -210,10 +232,13 @@ pub(super) fn candidate(
     let layout = Layout::new(&fs::canonicalize(&paths.root).map_err(internal)?);
     layout.create().map_err(internal)?;
     // An updater at work holds the lock, and fetches and reads the repository itself: nothing is fetched then.
+    // Nor while one is on its way: it must find the lock free.
     let lock = layout.lock_within(LOCK_WITHIN).map_err(internal)?;
     let head = match &lock {
-        Some(_) => Some(look(&layout, &repo, atm_core::build::commit()).map_err(internal)?),
-        None => None,
+        Some(_) if !on_its_way(&layout) => {
+            Some(look(&layout, &repo, atm_core::build::commit()).map_err(internal)?)
+        }
+        _ => None,
     };
     Ok(UpdateCandidate {
         status: state_of(&layout, lock.is_none()),
@@ -231,10 +256,35 @@ pub(super) fn status(d: &Daemon, caller: &Caller, via: &Via) -> Result<UpdateSta
     Ok(state_of(&layout, at_work))
 }
 
+/// Whether the daemon has started an updater that has not taken the lock yet: the last outcome is the mark
+/// the daemon wrote for it, that was not long ago, and nobody was told since that it never came.
+fn on_its_way(layout: &Layout) -> bool {
+    let queued = (Outcome::load(layout).ok().flatten()).is_some_and(|outcome| {
+        outcome.state == State::Started && outcome.step == QUEUED && !outcome.told
+    });
+    let written = fs::metadata(layout.outcome()).and_then(|file| file.modified());
+    // A time in the future is a clock that was set back: nothing to wait for.
+    queued
+        && written
+            .ok()
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .is_some_and(|age| age < QUEUED_FOR)
+}
+
+/// Where an update that is still marked as started stopped, with no updater at work on it.
+fn stopped_at(outcome: &Outcome) -> String {
+    if outcome.step == QUEUED {
+        format!("the updater did not start; its unit says why: journalctl --user -u {UNIT}")
+    } else {
+        format!("it stopped at step '{}'", outcome.step)
+    }
+}
+
 /// `at_work`: an updater holds the lock.
 fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
     // An outcome that cannot be read is told of when the next update is asked for: here it is no outcome.
     let outcome = Outcome::load(layout).ok().flatten();
+    let at_work = at_work || on_its_way(layout);
     let (running, last) = match outcome {
         Some(outcome) if at_work && outcome.state == State::Started => (
             Some(UpdateRunning {
@@ -246,7 +296,7 @@ fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
         Some(outcome) => {
             let (line, _) = words(&outcome, layout);
             let reason = match outcome.state {
-                State::Started => Some(format!("it stopped at step '{}'", outcome.step)),
+                State::Started => Some(stopped_at(&outcome)),
                 _ => outcome.reason,
             };
             let written = fs::metadata(layout.outcome()).and_then(|file| file.modified());
@@ -278,9 +328,19 @@ fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
 fn look(layout: &Layout, checkout: &Path, live: Option<&str>) -> Result<UpdateHead, String> {
     let path = std::env::var_os("PATH").ok_or("atmd has no PATH")?;
     let mirror = Mirror::find(&path, layout).ok_or("git is not on atmd's PATH")?;
+    let until = Instant::now() + GIT_WITHIN;
     let run = |what: &str, mut git: Command| -> Result<String, String> {
         git.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let done = answer(git, GIT_WITHIN).map_err(|error| format!("{what}: {error}"))?;
+        let left = until.saturating_duration_since(Instant::now());
+        let done = answer(git, left).map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => {
+                format!(
+                    "{what}: a look at main has {} s in all",
+                    GIT_WITHIN.as_secs()
+                )
+            }
+            _ => format!("{what}: {error}"),
+        })?;
         if done.status.success() {
             Ok(String::from_utf8_lossy(&done.stdout).trim_end().to_owned())
         } else {
@@ -543,8 +603,9 @@ fn tell_through(
     }
     // Held while telling, so no updater starts and writes over what is being told.
     let _lock = match outcome.state {
-        // Still marked as started: an updater at work, which holds the lock for all of its run and will ask
-        // when it is done, or one that died. A holder that only looked is waited out.
+        // Still marked as started: an updater on its way or at work, which holds the lock for all of its run
+        // and will ask when it is done, or one that died. A holder that only looked is waited out.
+        State::Started if on_its_way(layout) => return Ok(()),
         State::Started => match layout.lock_within(LOOK_WITHIN)? {
             None => return Ok(()),
             lock => lock,
@@ -583,7 +644,9 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         None => format!("atm ({id}) {state}"),
     };
     let mut details = format!("atm update to {}: {state}", outcome.commit);
-    if outcome.state == State::Started {
+    if outcome.state == State::Started && outcome.step == QUEUED {
+        details.push_str(&format!("\n{}", stopped_at(outcome)));
+    } else if outcome.state == State::Started {
         details.push_str(&format!(" at step '{}'", outcome.step));
     }
     if let Some(reason) = &outcome.reason {
@@ -848,6 +911,67 @@ mod tests {
         let long = "x".repeat(500);
         assert_eq!(clean(&long).chars().count(), 200);
         assert_eq!(clean("größer als ü"), "größer als ü");
+    }
+
+    /// Between the daemon starting the unit and the updater taking the lock, the update is at work all the
+    /// same; one whose updater never took it has died, and is told as such.
+    #[test]
+    fn an_update_on_its_way_is_at_work_until_its_updater_should_have_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        let mut queued = outcome(State::Started);
+        queued.step = QUEUED.to_owned();
+        queued.version = None;
+        queued.save(&layout).unwrap();
+        let owner = Address::Person("ada".to_owned());
+        let told = || {
+            let mut said = Vec::new();
+            tell_through(&layout, &owner, |draft| {
+                said.push(draft.body);
+                Ok(())
+            })
+            .unwrap();
+            said
+        };
+        let at = |time: SystemTime| {
+            let file = fs::File::options()
+                .write(true)
+                .open(layout.outcome())
+                .unwrap();
+            file.set_modified(time).unwrap();
+        };
+        // Nobody holds the lock, and it is at work: nothing is said of it.
+        assert!(on_its_way(&layout));
+        assert_eq!(
+            state_of(&layout, false).running,
+            Some(UpdateRunning {
+                commit: ID.to_owned(),
+                step: "queued".to_owned()
+            })
+        );
+        assert_eq!(told(), [""; 0]);
+        // A clock that was set back makes the mark one of the future: nothing to wait for.
+        at(SystemTime::now() + Duration::from_secs(3600));
+        assert!(!on_its_way(&layout));
+        // Longer ago than an updater waits for the lock: it is not coming.
+        assert!(QUEUED_FOR > crate::update::LOCK_WITHIN);
+        at(SystemTime::now() - QUEUED_FOR);
+        assert!(!on_its_way(&layout));
+        let died = state_of(&layout, false);
+        assert_eq!(died.running, None);
+        let last = died.last.unwrap();
+        assert_eq!(last.line, "atm (0123456789ab) update interrupted");
+        let why = "the updater did not start; its unit says why: journalctl --user -u atm-update";
+        assert_eq!(last.reason.as_deref(), Some(why));
+        assert!(words(&queued, &layout).1.contains(&format!("\n{why}\n")));
+        assert_eq!(told(), ["atm (0123456789ab) update interrupted"]);
+        // Telling wrote the file again: it is not on its way for that.
+        assert!(!on_its_way(&layout));
+        assert_eq!(state_of(&layout, false).running, None);
+
+        // An updater's own step with nobody at the lock is one that died, however new.
+        outcome(State::Started).save(&layout).unwrap();
+        assert!(!on_its_way(&layout));
     }
 
     #[test]

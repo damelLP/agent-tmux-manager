@@ -304,6 +304,15 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// What the daemon writes before it starts the updater's unit: the update is on its way, and whoever
+    /// finds the lock free in the moment before the updater holds it knows not to take it for long.
+    pub(crate) fn queued(job: &Job, log: PathBuf) -> Self {
+        Self {
+            step: QUEUED.to_owned(),
+            ..Self::started(job, log)
+        }
+    }
+
     fn started(job: &Job, log: PathBuf) -> Self {
         Self {
             commit: job.commit.to_string(),
@@ -365,9 +374,13 @@ pub(crate) fn ended_by(child: &mut Child, deadline: Instant) -> io::Result<Optio
     }
 }
 
-/// How long a new updater waits for the lock. The daemon holds it for a moment when it looks at how the last
-/// update ended; another updater is not the holder, since systemd runs one unit of the updater's name.
-const LOCK_WITHIN: Duration = Duration::from_secs(10);
+/// How long a new updater waits for the lock. The daemon holds it when it looks at how the last update ended,
+/// and for as long as a look at main takes, which has thirty seconds in all; another updater is not the
+/// holder, since systemd runs one unit of the updater's name.
+pub(crate) const LOCK_WITHIN: Duration = Duration::from_secs(60);
+
+/// The step of an update whose unit the daemon has started and whose updater has not taken the lock yet.
+pub(crate) const QUEUED: &str = "queued";
 
 /// How long the steps before the swap may take in all: the copy, the download, the checks and the build. A step
 /// that hangs would otherwise hold the lock, and so every later update, for good.

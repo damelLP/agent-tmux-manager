@@ -118,6 +118,15 @@ impl Rig {
         fs::write(self.sb.dir.path().join("main-pid"), answer).unwrap();
     }
 
+    /// The updater that was started has come and gone, and what it left is told and forgotten: the next
+    /// update finds none on its way. The stand-in for systemd-run starts none.
+    fn ended(&self) {
+        let mark = self.sb.paths.root.join("update/outcome.json");
+        let left: Outcome = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
+        assert_eq!((left.state, left.step.as_str()), (State::Started, "queued"));
+        fs::remove_file(mark).unwrap();
+    }
+
     fn install(&self, params: Value) -> Result<Value, (String, String)> {
         match self.sb.call("update.install", params) {
             Ok(value) => Ok(value),
@@ -265,6 +274,29 @@ fn the_owner_starts_an_updater_for_exactly_the_commit_named() {
         rig.sb.logged("systemctl"),
         ["--user show --property=MainPID --value atmd.service"]
     );
+
+    // From before the unit was started the update is on its way: its updater has not taken the lock yet, and
+    // nothing takes it in its place. A look at main fetches nothing, and a second update is refused.
+    let on_its_way = json!({"commit": ID, "step": "queued"});
+    let status = rig.sb.call("update.status", json!({})).unwrap();
+    assert_eq!(status["running"], on_its_way);
+    let seen = rig.sb.call("update.candidate", json!({})).unwrap();
+    assert_eq!(
+        (&seen["running"], &seen["head"]),
+        (&on_its_way, &Value::Null)
+    );
+    assert!(!rig.sb.paths.root.join("update/repo.git").exists());
+    let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+    assert_eq!(
+        (code.as_str(), message.as_str()),
+        ("conflict", "an update is already running")
+    );
+    assert_eq!(rig.sb.logged("systemd-run").len(), 1);
+    assert!(
+        rig.history().is_empty(),
+        "nobody is told of an update that is on its way"
+    );
+    rig.ended();
 
     let printed = rig.sb.atm(&["update", ID]);
     assert!(printed.status.success(), "{printed:?}");
@@ -427,6 +459,7 @@ fn the_head_of_main_is_shown_and_only_it_is_installed_on_a_tap() {
         "{asked:?}"
     );
     // A command still names any commit of main: only a tap is held to the head.
+    rig.ended();
     rig.install(json!({"commit": first})).unwrap();
 
     // While an updater is at work nothing is fetched: the answer says what it is working on.
@@ -553,6 +586,7 @@ fn those_named_in_the_settings_are_told_when_the_request_names_nobody() {
     let repo = fs::read_to_string(&config).unwrap();
     fs::write(&config, format!("{repo}notify = ['lead', '@ada']\n")).unwrap();
     rig.install(json!({"commit": ID})).unwrap();
+    rig.ended();
     rig.install(json!({"commit": ID, "notify": ["reviewer"]}))
         .unwrap();
     let asked = rig.sb.logged("systemd-run");
@@ -647,6 +681,7 @@ fn a_systemd_that_cannot_be_told_to_leave_the_command_alone_gets_no_dollar() {
         // With no `$` it is started, without the switch such a systemd does not have.
         set_repo(&rig.sb, &plain);
         rig.install(json!({"commit": ID})).unwrap();
+        rig.ended();
         let asked = rig.sb.logged("systemd-run");
         let last = asked.last().unwrap();
         assert!(!last.contains("expand-environment"), "{last}");
@@ -688,13 +723,26 @@ fn a_start_that_systemd_refuses_is_a_conflict_only_when_the_unit_exists() {
         message.starts_with("cannot start the updater: Failed to start transient"),
         "{message}"
     );
+    // No update is on its way: the mark that one is has gone again.
+    assert!(!rig.sb.paths.root.join("update/outcome.json").exists());
 
+    // And what the last update left stands as it stood.
+    let mut last = outcome(&rig.sb, State::RolledBack, &[]);
+    last.told = true;
+    let layout = left_by_an_updater(&rig.sb, &last);
     rig.mark("start-fails", "Failed to connect to bus: No medium found\n");
     let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
     assert_eq!(code, "internal", "{message}");
     assert_eq!(
         message,
         "cannot start the updater: Failed to connect to bus: No medium found"
+    );
+    assert_eq!(Outcome::load(&layout).unwrap(), Some(last));
+    let status = rig.sb.call("update.status", json!({})).unwrap();
+    assert_eq!(status["running"], Value::Null);
+    assert_eq!(
+        status["last"]["line"],
+        "atm 1.2.3 (0123456789ab) rolled back"
     );
 }
 
@@ -795,7 +843,8 @@ fn an_outcome_that_cannot_be_read_is_reported_and_set_aside() {
     for unreadable in ["", "{\"commit\": 7", "not json at all\n"] {
         fs::write(&outcome, unreadable).unwrap();
         rig.install(json!({"commit": ID})).unwrap();
-        assert!(!outcome.exists());
+        // In its place is the mark of the update that was started.
+        rig.ended();
         let aside = rig.sb.paths.root.join("update/outcome.unreadable.json");
         assert_eq!(fs::read_to_string(&aside).unwrap(), unreadable);
         let told = rig.history();

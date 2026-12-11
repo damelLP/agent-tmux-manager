@@ -248,20 +248,10 @@ impl Scheduler {
             open.collect()
         };
         for todo in todo {
-            // The firing is admitted when it is stored, not when its turn eventually starts. Reuse the
-            // add-time check here; storing each try or --say message, and saving that a check runs, check
-            // again under the routing gate, which people updates hold.
-            if matches!(
-                todo.occurrence.status,
-                Status::Checking | Status::Due { .. }
-            ) {
-                if let Err(error) = Self::eligible(d, &todo) {
-                    if let Err(save) = self.skip(&todo, &error.message) {
-                        eprintln!("atmd: cannot skip schedule {}: {save}", todo.id);
-                    }
-                    continue;
-                }
-            }
+            // The firing is admitted when it is stored, not when its turn eventually starts. Each
+            // admission path checks eligibility under the routing gate (which people updates hold),
+            // after `store_firing` checks for an already-stored message so crash recovery keeps an
+            // already-admitted firing even if access was revoked since.
             if todo.occurrence.status == Status::Checking {
                 self.start_check(d, todo);
                 continue;
@@ -1381,8 +1371,8 @@ mod tests {
         Caller::Person("ada".parse().unwrap())
     }
 
-    /// A firing, `--say` text or check command that passed the look's check is admitted only if the person
-    /// still allows it when it is stored or saved as running: here the assistant was revoked in between.
+    /// A firing, `--say` text or check command that the look read before a revocation is admitted only if
+    /// the person still allows it when it is stored or saved as running: here the assistant was revoked in between.
     #[test]
     fn a_revocation_after_the_look_check_stops_the_store() {
         for (say, checking) in [(false, false), (true, false), (false, true)] {
@@ -1443,6 +1433,162 @@ mod tests {
                 state.diary.owed.iter().all(|o| o.skip_notice),
                 "{case}: only the skip is owed"
             );
+        }
+    }
+
+    #[test]
+    fn a_stored_firing_still_due_is_recovered_after_revocation() {
+        for (case, people) in [
+            (
+                "assistant_revoked",
+                r#"{"fixture-person":{"reach":["assistant"]}}"#,
+            ),
+            (
+                "reach_revoked",
+                r#"{"fixture-person":{"reach":["other"],"assistant":"assistant"}}"#,
+            ),
+            ("person_removed", r#"{}"#),
+        ] {
+            let (home, scheduler, _) = scheduler(1);
+            std::fs::write(home.path().join("people.json"), people).unwrap();
+            {
+                let mut state = scheduler.lock();
+                let schedule = &mut state.diary.schedules[0];
+                schedule.for_ = Address::Person("fixture-person".into());
+                schedule.set_by = Address::Person("fixture-person".into());
+                schedule.occurrence.as_mut().unwrap().status = Status::Due { number: 1 };
+                // Avoid spawning a seat-start thread against a fixture without a seat.toml.
+                state.starting.insert("assistant".into());
+            }
+            let d = Arc::new(Daemon::for_test(home.path(), scheduler));
+            // Simulate a crash after Router::store_firing appended the message, before Waiting was saved.
+            let stored = d
+                .store()
+                .append(atm_core::message::Draft {
+                    from: Address::Person("fixture-person".into()),
+                    to: Address::Agent("assistant".into()),
+                    body: "check the oven".into(),
+                    reply_to: None,
+                    blocker: false,
+                    fyi: false,
+                    notice: false,
+                    final_text: false,
+                    firing: Some(Firing {
+                        schedule: "s1".parse().unwrap(),
+                        for_: Address::Person("fixture-person".into()),
+                        due: 1_000,
+                        attempt: 1,
+                        check: None,
+                    }),
+                    sent_at: None,
+                })
+                .unwrap();
+
+            d.schedules().look(&d);
+
+            assert_eq!(
+                d.store().last_number(),
+                stored.number(),
+                "{case}: recovered the stored firing without duplicating or skipping"
+            );
+            let want = Status::Waiting {
+                attempt: Try {
+                    number: 1,
+                    message: stored.id,
+                },
+            };
+            let state = d.schedules().lock();
+            assert_eq!(
+                state.diary.schedules[0].occurrence.as_ref().unwrap().status,
+                want,
+                "{case}"
+            );
+            assert!(state.diary.owed.is_empty(), "{case}: no skip notice owed");
+            let saved = Diary::load(&home.path().join("schedules.json")).unwrap();
+            assert_eq!(
+                saved.schedules[0].occurrence.as_ref().unwrap().status,
+                want,
+                "{case}: Waiting status persisted on disk"
+            );
+        }
+    }
+
+    #[test]
+    fn an_already_owed_say_is_paid_while_new_due_admissions_skip_after_revocation() {
+        for (case, people, why_fragment) in [
+            (
+                "assistant_revoked",
+                r#"{"fixture-person":{"reach":["assistant"]}}"#,
+                "is not @fixture-person's assistant",
+            ),
+            (
+                "reach_revoked",
+                r#"{"fixture-person":{"reach":["other"],"assistant":"assistant"}}"#,
+                "may not reach @fixture-person",
+            ),
+        ] {
+            // 1. An already-owed --say message (saved atomically with Done) is still paid.
+            {
+                let home = tempfile::tempdir().unwrap();
+                let path = home.path().join("schedules.json");
+                std::fs::write(home.path().join("people.json"), people).unwrap();
+                let s = Scheduler::open(path.clone(), GAP, GAP, GAP).unwrap();
+                {
+                    let mut state = s.lock();
+                    state.diary.owed.push(Owed {
+                        from: Address::Agent("assistant".into()),
+                        to: Address::Person("fixture-person".into()),
+                        reply_to: None,
+                        body: "already admitted say".into(),
+                        say: true,
+                        skip_notice: false,
+                    });
+                    state.diary.save(&path).unwrap();
+                }
+                let d = Arc::new(Daemon::for_test(home.path(), s));
+                d.schedules().look(&d);
+                let messages = d.store().after(0);
+                assert_eq!(messages.len(), 1, "{case}: owed --say message stored");
+                assert_eq!(messages[0].body, "already admitted say", "{case}");
+                assert!(messages[0].final_text && !messages[0].notice, "{case}");
+                assert!(Diary::load(&path).unwrap().owed.is_empty(), "{case}");
+            }
+
+            // 2. A new firing (nothing stored yet), --say (not yet owed), or --check still skips.
+            for (say, checking) in [(false, false), (true, false), (false, true)] {
+                let (home, scheduler, _) = scheduler(1);
+                std::fs::write(home.path().join("people.json"), people).unwrap();
+                {
+                    let mut state = scheduler.lock();
+                    let schedule = &mut state.diary.schedules[0];
+                    schedule.say = say;
+                    schedule.for_ = Address::Person("fixture-person".into());
+                    schedule.set_by = Address::Person("fixture-person".into());
+                    schedule.check = checking.then(|| "true".into());
+                    schedule.occurrence.as_mut().unwrap().status = if checking {
+                        Status::Checking
+                    } else {
+                        Status::Due { number: 1 }
+                    };
+                }
+                let label = format!("{case} say={say} checking={checking}");
+                let d = Arc::new(Daemon::for_test(home.path(), scheduler));
+                d.schedules().look(&d);
+                let messages = d.store().after(0);
+                assert!(
+                    messages
+                        .iter()
+                        .all(|m| m.notice && m.firing.is_none() && !m.final_text),
+                    "{label}: no firing or --say text admitted: {messages:?}"
+                );
+                let state = d.schedules().lock();
+                assert!(state.checking.is_empty(), "{label}: no check started");
+                let status = &state.diary.schedules[0].occurrence.as_ref().unwrap().status;
+                assert!(
+                    matches!(status, Status::Failed { why, .. } if why.contains(why_fragment)),
+                    "{label}: {status:?}"
+                );
+            }
         }
     }
 

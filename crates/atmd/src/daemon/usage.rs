@@ -71,7 +71,14 @@ impl<W: Clone> LoginCache<W> {
                 return result.clone();
             }
         }
+        // The waiter may already have fallen back while this thread was queued. Don't
+        // start a doomed second probe, and don't cache a failure we didn't observe.
+        if observed.is_some_and(|t| t.elapsed() >= probe::TIMEOUT) {
+            return Err("usage probe timed out".into());
+        }
         let result = probe();
+        // Timestamp completion so a refusal observed while this probe was in flight
+        // will reuse its result without starting another one.
         *entry = Some((Instant::now(), result.clone()));
         result
     }
@@ -95,7 +102,8 @@ impl Cache {
         #[cfg(test)]
         let program = self.claude_program.as_deref().unwrap_or(program);
         self.claude.read("claude", login, observed, || {
-            claude::read(program, login, cwd)
+            let deadline = observed.unwrap_or_else(Instant::now) + probe::TIMEOUT;
+            claude::read(program, login, cwd, deadline)
         })
     }
 }
@@ -259,6 +267,51 @@ fn rows(harness: &str, login: String, snapshot: Snapshot) -> Vec<UsageRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_shares_a_usage_probe_in_flight_when_observed() {
+        for outcome in [Ok(vec![100]), Err("unavailable".into())] {
+            let cache = LoginCache::<u8>::default();
+            let login = Path::new("/a");
+            let (started_tx, started_rx) = mpsc::channel();
+            let (finish_tx, finish_rx) = mpsc::channel();
+            let cache = &cache;
+            thread::scope(|scope| {
+                let result = outcome.clone();
+                let other = scope.spawn(move || {
+                    cache.read("claude", login, None, || {
+                        started_tx.send(()).unwrap();
+                        finish_rx.recv().unwrap();
+                        result
+                    })
+                });
+                started_rx.recv().unwrap();
+                // The probe started before the refusal, but its result was not yet known.
+                let observed = Instant::now();
+                let refusal = scope.spawn(move || {
+                    cache.read("claude", login, Some(observed), || panic!("probe again"))
+                });
+                finish_tx.send(()).unwrap();
+                assert_eq!(other.join().unwrap(), outcome);
+                assert_eq!(refusal.join().unwrap(), outcome);
+            });
+        }
+    }
+
+    #[test]
+    fn an_expired_refusal_lookup_does_not_start_a_probe() {
+        let cache = LoginCache::<u8>::default();
+        let observed = Instant::now() - probe::TIMEOUT;
+        let result = cache.read("claude", Path::new("/a"), Some(observed), || {
+            panic!("probe started after the worker stopped waiting")
+        });
+        assert!(result.is_err());
+        // Only actual probe results should be cached.
+        assert_eq!(
+            cache.read("claude", Path::new("/a"), None, || Ok(vec![100])),
+            Ok(vec![100])
+        );
+    }
 
     #[test]
     fn caches_successes_and_failures_per_login_until_stale() {

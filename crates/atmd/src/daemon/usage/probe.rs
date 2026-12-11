@@ -28,8 +28,11 @@ pub(super) enum StartError {
 }
 
 impl Probe {
-    pub(super) fn start(mut command: Command, timeout: Duration) -> Result<Self, StartError> {
-        let deadline = Instant::now() + timeout;
+    pub(super) fn start(command: Command, timeout: Duration) -> Result<Self, StartError> {
+        Self::before(command, Instant::now() + timeout)
+    }
+
+    pub(super) fn before(mut command: Command, deadline: Instant) -> Result<Self, StartError> {
         let (reader, writer) = UnixStream::pair().map_err(StartError::Stream)?;
         let child = command
             .stdin(Stdio::piped())

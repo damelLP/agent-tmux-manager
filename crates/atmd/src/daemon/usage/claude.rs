@@ -1,18 +1,20 @@
 //! Claude Code's headless `/usage` data, without a prompt or a model turn.
 
-use super::{
-    probe::{Probe, TIMEOUT},
-    Snapshot,
-};
+use super::{probe::Probe, Snapshot};
 use atm_claude_adapter::subscription::{self, Window};
 use serde_json::{json, Value};
-use std::{path::Path, process::Command};
+use std::{path::Path, process::Command, time::Instant};
 
 const REQUEST_ID: &str = "u1";
 
 pub(super) const PROGRAM: &str = "claude";
 
-pub(super) fn read(program: &Path, login: &Path, cwd: &Path) -> Snapshot<Window> {
+pub(super) fn read(
+    program: &Path,
+    login: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Snapshot<Window> {
     let mut command = Command::new(program);
     command
         .current_dir(cwd)
@@ -47,7 +49,7 @@ pub(super) fn read(program: &Path, login: &Path, cwd: &Path) -> Snapshot<Window>
     ] {
         command.env_remove(name);
     }
-    let mut probe = Probe::start(command, TIMEOUT).map_err(|e| e.to_string())?;
+    let mut probe = Probe::before(command, deadline).map_err(|e| e.to_string())?;
     probe.send(&json!({"type":"control_request", "request_id":REQUEST_ID,
         "request":{"subtype":"get_usage", "skip_behaviors":true}}))?;
     probe.close_input();

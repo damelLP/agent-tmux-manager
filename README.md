@@ -237,6 +237,22 @@ Channels such as `atm-wa` use it for spoken replies, falling back to `voice` in 
 Use `atm seat update NAME --no-voice` to clear it. Voice changes don't require a restart.
 `atm seat show NAME --json` prints one JSON object on one line, with a `voice` field only when set.
 
+## Freehand agents
+
+`--harness freehand` runs an agent on Microsoft's Freehand through `freehand acp`. Install Freehand with its own
+installer and log in once with `freehand login`; atm uses that login folder (`~/.freehand`) and sets no API key.
+This is a first step, with limits:
+
+- A message sent while the agent is working waits for the turn to end. `atm interrupt` still stops the turn.
+- A seat's skills are not passed on, and a seat with MCPs does not start.
+- The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
+- A seat's soul opens its first message, since Freehand has no option for it.
+
+In the box the login folder stays writable, because Freehand keeps its login and its sessions there, so one
+Freehand agent can read another's sessions. `config.json`, `AGENTS.md`, `skills` and `commands` in it are
+read-only, and atm creates them empty if they are missing. A seat's box hides your `AGENTS.md`, `skills` and
+`commands`.
+
 ## Subscription usage
 
 `atm usage` shows subscription windows for the default Claude and Codex logins and any others configured on a seat.

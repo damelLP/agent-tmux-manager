@@ -78,11 +78,12 @@ atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
 ```
 
 Only you can do this: agents and scoped channels are refused, and so is a command that `atmd` started itself,
-such as a schedule's `--check` or what a usage probe runs. That holds for agents in a box. With `sandbox = "none"` an agent acts as you: it
-can ask systemd to run a command outside `atmd`, and that command is you.
+such as a schedule's `--check` or what a usage probe runs. That holds for agents in a box. With `sandbox =
+"none"` an agent acts as you: it can ask systemd to run a command outside `atmd`, and that command is you.
 
 The id must be all forty hex digits, and the commit must be `main` or an earlier commit of it; exactly that
-commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in its state folder and works only on that copy:
+commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in
+its state folder and works only on that copy:
 
 1. `cargo fetch --locked`, the only step that uses the network;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
@@ -105,15 +106,19 @@ tells you `update interrupted`, and those you named are told that the binaries t
 `update/kept/`, in its newest folder; copy them back over the installed ones and restart `atmd` to return to
 them. The five newest of these folders are kept.
 
-The checks and the build hold no key or token. One step uses the network: `cargo fetch --locked` downloads the
-crates the lock file names from the public registry, as a build by hand does. Everything after it, the tests
-included, runs with `cargo` offline. They run with a home folder of their own that is emptied before each update:
-of your home they are given only cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s
-session sets them, else `~/.cargo` and `~/.rustup`). tmux's socket folder and the runtime folder are their own
-as well, so a test that starts tmux without naming a socket cannot reach your tmux server. `git`, `cargo` and `systemctl` are found on the `PATH` that
-`atmd` runs with. Channel bridges such as `atm-wa` are separate installs and are not updated. A state folder
-under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`) cannot update: the build happens inside it, and the test
-suite's boxes refuse folders there.
+The updater gives the checks and the build no key or token. One step uses the network: `cargo fetch --locked`
+downloads the crates the lock file names from the public registry, as a build by hand does. Everything after it,
+the tests included, runs with `cargo` offline.
+
+They run with a home folder of their own that is emptied before each update: of your home they are given only
+cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s session sets them, else `~/.cargo` and
+`~/.rustup`). That cargo folder is your real one, as in a build by hand: if it holds a `credentials.toml`, the
+commit's build scripts and tests can read it. tmux's socket folder and the runtime folder are their own as well,
+so a test that starts tmux without naming a socket cannot reach your tmux server.
+
+`git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. Channel bridges such as `atm-wa`
+are separate installs and are not updated. A state folder under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`)
+cannot update: the build happens inside it, and the test suite's boxes refuse folders there.
 
 `atm version` prints what `atm` and the running `atmd` were built from. A build that `atm update` made names its
 commit, `atm 0.9.0 (<commit>)`; to get the same from a build of your own, set `ATM_BUILD_COMMIT` to the full

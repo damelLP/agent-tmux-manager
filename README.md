@@ -179,7 +179,7 @@ A bridge to another service is a small program in any language. It needs two com
 --json` to read what agents say to a person, and `atm send --as @NAME` to bring that person's messages in.
 Their formats are a versioned contract that outside programs can rely on.
 [How to write a channel](crates/channels/README.md) holds the contract, the rules for the `people` line, and a
-complete example in about 80 lines of Python ([echo.py](crates/channels/echo/echo.py)) to start from.
+complete example in about 100 lines of Python ([echo.py](crates/channels/echo/echo.py)) to start from.
 
 - `atm channel list` shows the channels and their state. `atm list` still shows agents only.
 - `atm channel show relay` shows the command, whom it acts as (`acts as: the owner` or its people), the log

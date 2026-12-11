@@ -198,11 +198,14 @@ Handle `SIGTERM` and shut down cleanly within 10 seconds; after that, `atmd` kil
 
 ## A small example
 
-[`echo/echo.py`](echo/echo.py) is a complete connector in about 80 lines of Python with no dependencies. It
+[`echo/echo.py`](echo/echo.py) is a complete connector in about 100 lines of Python with no dependencies. It
 stands for one person and sends back, as that person, whatever an agent sends them. It shows the whole shape
 of a connector built on contract 1: follow `atm history --json`, pick the lines meant for your person, bring
-text in with `atm send --as`, and keep your place with `--after` so a restart loses and repeats nothing. To
-try it with an agent called `helper`:
+text in with `atm send --as`, and keep your place with `--after` so a restart reads on where it stopped. It
+saves its place before it handles a message, so nothing is ever sent twice; the price is that a message whose
+send fails, or that was in hand when the connector was killed, is skipped. A connector that must not lose a
+message has to save its place after the send instead and make sure the other side can tell a repeat. To try
+it with an agent called `helper`:
 
 ```sh
 atm person add ada --reach helper

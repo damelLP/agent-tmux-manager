@@ -887,6 +887,65 @@ fn the_example_echo_connector_answers_as_its_person_and_picks_up_where_it_stoppe
     shutdown(&mut daemon, Duration::from_secs(30));
 }
 
+/// Stands in for `atm` below the example: logs how it was called, gives one message for `history`, and for
+/// `send` is killed with the example (if a `.crash` file is beside it) or prints nothing.
+const STAND_IN_ATM: &str = r#"#!/bin/sh
+echo "$*" >> "$0.calls"
+case "$1" in
+history)
+    echo '{"v":1,"id":"m7","from":"helper","to":"@ada","body":"ping","notice":false,"final_text":false}'
+    ;;
+send)
+    if [ -e "$0.crash" ]; then kill -KILL "$PPID" $$; fi
+    ;;
+esac
+"#;
+
+#[test]
+fn the_example_saves_its_place_first_so_a_crash_or_a_failed_send_repeats_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    fs::write(at("atm"), STAND_IN_ATM).unwrap();
+    fs::set_permissions(at("atm"), fs::Permissions::from_mode(0o755)).unwrap();
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/channels/echo/echo.py");
+    let run = || {
+        std::process::Command::new("/usr/bin/python3")
+            .args([example, "ada"])
+            .args([at("cursor"), at("atm")])
+            .output()
+            .unwrap()
+    };
+    let calls = || fs::read_to_string(at("atm.calls")).unwrap();
+
+    // An empty place file is no place: it starts at the newest message. It is killed in the middle of the
+    // send, and has saved its place by then.
+    fs::write(at("cursor"), "").unwrap();
+    fs::write(at("atm.crash"), "").unwrap();
+    let killed = run();
+    assert_eq!(killed.status.signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        calls(),
+        "history --follow --json --last 0\nsend --as @ada --reply-to m7\n"
+    );
+    assert_eq!(fs::read_to_string(at("cursor")).unwrap(), "m7");
+    assert!(!at("cursor.new").exists());
+
+    // Started again it reads on after that message. A send that prints no id is reported, not a crash.
+    fs::remove_file(at("atm.crash")).unwrap();
+    fs::remove_file(at("atm.calls")).unwrap();
+    let ended = run();
+    assert!(calls().starts_with("history --follow --json --after m7\n"));
+    let said = String::from_utf8_lossy(&ended.stdout);
+    assert_eq!(said, "could not echo m7: atm send printed no id\n");
+    assert_eq!(ended.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&ended.stderr),
+        "echo: atm history ended\n"
+    );
+}
+
 #[test]
 fn what_a_killed_keeper_leaves_is_ended_and_is_never_the_owner() {
     let d = Desk::new();

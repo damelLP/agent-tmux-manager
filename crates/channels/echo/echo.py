@@ -23,6 +23,7 @@ Arguments: the person's name, a file to keep its place in, and optionally the
 """
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -35,27 +36,39 @@ def main():
     # atmd stops a channel with TERM.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    # Pick up after the last message handled, or at the newest one on the first run.
-    try:
-        with open(cursor, encoding="utf-8") as saved:
-            start = ["--after", saved.read().strip()]
-    except FileNotFoundError:
-        start = ["--last", "0"]
     history = subprocess.Popen(
-        [atm, "history", "--follow", "--json", *start],
+        [atm, "history", "--follow", "--json", *saved_place(cursor)],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
     )
     for line in history.stdout:
         message = json.loads(line)
         if message["v"] != 1:
             sys.exit(f"echo: unknown history format {message['v']}")
+        # The place is saved before the message is handled. If this stops half way, or the send fails, that
+        # message is skipped; it is never sent a second time, however often this is started again.
+        save_place(cursor, message["id"])
         if wanted(message, person):
             reply(atm, person, message)
-        with open(cursor, "w", encoding="utf-8") as saved:
-            saved.write(message["id"])
     # atmd starts the channel again; `--after` then picks up where this left off. If atm refuses the saved
     # id because its state folder was replaced, delete the cursor file.
     sys.exit("echo: atm history ended")
+
+
+def saved_place(cursor):
+    """Where to read on from: after the last message handled, or at the newest one when no place is saved."""
+    try:
+        with open(cursor, encoding="utf-8") as saved:
+            place = saved.read().strip()
+    except FileNotFoundError:
+        place = ""
+    return ["--after", place] if place else ["--last", "0"]
+
+
+def save_place(cursor, place):
+    # Written beside the file and moved over it: a crash leaves the old place or the new one, never half.
+    with open(cursor + ".new", "w", encoding="utf-8") as saved:
+        saved.write(place)
+    os.replace(cursor + ".new", cursor)
 
 
 def wanted(message, person):
@@ -75,10 +88,13 @@ def reply(atm, person, message):
         [atm, "send", "--as", person, "--reply-to", message["id"]],
         input="echo: " + message["body"], capture_output=True, text=True,
     )
-    if sent.returncode == 0:
-        print(f"echoed {message['id']} as {sent.stdout.split()[0]}", flush=True)
+    # On success the first word atm prints is the new message's id.
+    words = sent.stdout.split()
+    if sent.returncode == 0 and words:
+        print(f"echoed {message['id']} as {words[0]}", flush=True)
     else:
-        print(f"could not echo {message['id']}: {sent.stderr.strip()}", flush=True)
+        why = sent.stderr.strip() or "atm send printed no id"
+        print(f"could not echo {message['id']}: {why}", flush=True)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,46 @@ without it, `atmd` warns once and takes a weaker hold when it accepts the connec
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
 
+## Updating from a checkout
+
+If you run `atmd` as a systemd user service named `atmd.service` and build it from a checkout, `atmd` can
+install one commit of that checkout's `main` for you and go back to the binaries it had if the new ones do not
+come up. Name the checkout in [`config.toml`](#chat-channels); no restart is needed:
+
+```toml
+[update]
+repo = "/path/to/the/checkout"
+```
+
+Then give the full id of the commit, and optionally who else should hear how it went:
+
+```sh
+atm update 0123456789abcdef0123456789abcdef01234567 --notify reviewer
+```
+
+Only you can do this: agents and scoped channels are refused. The id must be all forty hex digits, and the
+commit must be `main` or an earlier commit of it; exactly that commit is built, never whatever `main` has moved
+on to. `atmd` copies it out of the checkout into `update/` in its state folder and works only on that copy:
+
+1. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
+2. `cargo install` into a staging folder;
+3. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
+4. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
+
+If a check or the build fails, nothing is replaced. If the restarted daemon does not come up as that commit, the
+kept binaries are put back and `atmd` is restarted again. You get one line, `atm 0.9.0 (0123456789ab) live`,
+`rolled back` or `not installed`; those you named with `--notify` get the reason and the path of the log, which
+is `update/logs/<commit>.log`.
+
+The checks and the build run with no network: `cargo` is given `--locked --offline`. If the commit needs a crate
+that is not in cargo's cache yet, the update stops and says so; run `cargo fetch --locked` in the checkout and
+update again. `git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. Channel bridges such
+as `atm-wa` are separate installs and are not updated.
+
+`atm version` prints what `atm` and the running `atmd` were built from. A build that `atm update` made names its
+commit, `atm 0.9.0 (<commit>)`; to get the same from a build of your own, set `ATM_BUILD_COMMIT` to the full
+commit id when you run `cargo install`.
+
 ## Running agents without a sandbox
 
 Agents use Bubblewrap by default. A missing or broken `bwrap` fails the start; it never disables isolation.

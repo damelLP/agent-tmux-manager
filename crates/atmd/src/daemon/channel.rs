@@ -171,8 +171,9 @@ impl Channels {
         loop {
             let mut wait: Option<Duration> = None;
             let mut stopped = false;
+            let closing = state.closing;
             for (name, entry) in &mut state.entries {
-                stopped |= entry.tick(&self.files, name);
+                stopped |= entry.tick(&self.files, name, closing);
                 let next = match entry.phase {
                     Phase::Stopped => continue,
                     Phase::Waiting(at) => at.saturating_duration_since(Instant::now()),
@@ -349,14 +350,17 @@ impl Entry {
     }
 
     /// Poll one entry; `true` when a waiting stop/start request can finish.
-    fn tick(&mut self, files: &Files, name: &ValidId) -> bool {
+    fn tick(&mut self, files: &Files, name: &ValidId, closing: bool) -> bool {
+        let report = |error| files.report(name, error);
         let polled = match &mut self.phase {
             Phase::Waiting(at) if Instant::now() >= *at => {
                 self.launch(files, name);
                 return false;
             }
-            Phase::Running { process, since } => (process.try_wait(), Some(since.elapsed())),
-            Phase::Stopping(process) => (process.try_wait(), None),
+            Phase::Running { process, since } => {
+                (process.try_wait(closing, report), Some(since.elapsed()))
+            }
+            Phase::Stopping(process) => (process.try_wait(closing, report), None),
             _ => return false,
         };
         match polled.0 {

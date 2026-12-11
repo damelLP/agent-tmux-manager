@@ -1,5 +1,6 @@
 //! Process identity: a pid with its start time, and signalling that cannot reach a process that reused the pid.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
 use std::io;
@@ -113,9 +114,26 @@ pub fn login(uid: u32) -> Option<String> {
 
 /// Reads `/proc/<pid>/stat`. `None` when no process has this pid.
 pub fn stat(pid: u32) -> Option<Stat> {
-    parse(&String::from_utf8_lossy(
-        &fs::read(format!("/proc/{pid}/stat")).ok()?,
-    ))
+    read_stat(pid).ok().flatten()
+}
+
+/// Reads `/proc/<pid>/stat`. `None` when no process has this pid; an error when that cannot be told.
+fn read_stat(pid: u32) -> io::Result<Option<Stat>> {
+    Ok(read_gone_ok(format!("/proc/{pid}/stat"))?.and_then(|line| parse(&line)))
+}
+
+/// Reads a file of `/proc`. `None` when its process or thread is gone.
+fn read_gone_ok(path: String) -> io::Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(err) if gone(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// What reading `/proc` says of a process or thread that went away before or during the read.
+fn gone(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Fields are counted after the last `)`: the name (field 2) can hold spaces and parentheses.
@@ -310,7 +328,7 @@ fn open_stat(pid: u32) -> io::Result<Option<(Held, Stat)>> {
     }
     // SAFETY: a successful pidfd_open returns a new descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    let live = stat(pid).filter(|found| !found.zombie);
+    let live = read_stat(pid)?.filter(|found| !found.zombie);
     Ok(live.map(|found| {
         (
             Held {
@@ -325,15 +343,16 @@ fn open_stat(pid: u32) -> io::Result<Option<(Held, Stat)>> {
     }))
 }
 
-/// One pass over `/proc`: every process with its stat.
+/// One pass over `/proc`: every process with its stat. A process that cannot be read is an error, not a gap.
 fn scan() -> io::Result<Vec<(u32, Stat)>> {
     let mut all = Vec::new();
     for entry in fs::read_dir("/proc")? {
-        let pid = entry?
+        let pid: Option<u32> = entry?
             .file_name()
             .to_str()
             .and_then(|name| name.parse().ok());
-        if let Some((pid, found)) = pid.and_then(|pid| Some((pid, stat(pid)?))) {
+        let Some(pid) = pid else { continue };
+        if let Some(found) = read_stat(pid)? {
             all.push((pid, found));
         }
     }
@@ -375,26 +394,110 @@ pub(crate) fn signal_tree(root: u32, signal: i32) -> usize {
         .count()
 }
 
-/// SIGKILLs, in one pass, what a session leader that died left behind: the live members of its session and
-/// everything below them, also what has since moved to a session of its own. Returns how many were signalled.
+/// How many scans of `/proc` one pass of [`kill_left_by_unreaped`] gives a tree to come to a stop.
+const STOP_SCANS: usize = 32;
+
+/// One pass at ending what a session leader that died left behind: the live members of its session, what is
+/// below them, and the sessions they lead. Returns how many live processes it found and killed. Only `Ok(0)`
+/// means nothing is left; an error means the pass could not tell, or could not signal what it found.
 ///
 /// The caller is the leader's parent and has not reaped it yet. Until it does, the leader's pid, which is the
-/// session's number, cannot go to another process, so every member found is the leader's own.
-pub fn kill_left_by_unreaped(leader: u32) -> usize {
-    let members = scan().unwrap_or_default().into_iter();
-    let members =
-        members.filter(|(pid, found)| found.sid == leader && !found.zombie && *pid != leader);
-    let mut killed = 0;
-    for (pid, _) in members {
-        // What is below it first: once the member is gone, nothing leads to them any more.
-        killed += signal_tree(pid, libc::SIGKILL);
-        if let Ok(Some((held, found))) = open_stat(pid) {
-            if found.sid == leader && held.signal(libc::SIGKILL).is_ok() {
-                killed += 1;
-            }
+/// session's number, cannot go to another process, so a live member of that session is the leader's own.
+///
+/// The tree is stopped before any of it is killed. A stopped process starts nothing, so once every process
+/// found has stopped and a scan made after that finds no more, the tree is whole. Killing as they are found
+/// would let a process in a session of its own start a child after the scan that nothing leads to once its
+/// parent is dead. Each process is held before it is signalled and then checked again: a member by its
+/// session, the others by a parent or a session leader of the tree that is still alive.
+///
+/// A process may never read as stopped: one waiting inside the kernel for a `vfork` child that is itself
+/// stopped, say. After [`STOP_SCANS`] scans the pass kills what it holds anyway, and the next pass looks again.
+/// An error leaves what was stopped so far stopped, for the next pass to find.
+pub fn kill_left_by_unreaped(leader: u32) -> io::Result<usize> {
+    let mut tree: HashMap<u32, Held> = HashMap::new();
+    let mut stopped = false;
+    for _ in 0..STOP_SCANS {
+        let more = stop_more(leader, &mut tree)?;
+        if stopped && !more {
+            break;
+        }
+        stopped = true;
+        for (&pid, held) in &tree {
+            stopped &= held.exited(Duration::ZERO)? || at_a_stop(pid)?;
         }
     }
-    killed
+    for held in tree.values() {
+        held.signal(libc::SIGKILL)?;
+    }
+    Ok(tree.len())
+}
+
+/// One scan: holds and stops every live process of the dead leader's tree that `tree` does not have yet.
+/// `true` if it found any.
+fn stop_more(leader: u32, tree: &mut HashMap<u32, Held>) -> io::Result<bool> {
+    let mut more = false;
+    for (pid, found) in scan()? {
+        let known = tree
+            .get(&pid)
+            .is_some_and(|held| held.id.start == found.start);
+        let linked = found.sid == leader
+            || [found.ppid, found.sid]
+                .iter()
+                .any(|up| tree.contains_key(up));
+        if found.zombie || pid == leader || known || !linked {
+            continue;
+        }
+        if let Some(held) = hold_left(leader, pid, tree)? {
+            held.signal(libc::SIGSTOP)?;
+            tree.insert(pid, held);
+            more = true;
+        }
+    }
+    Ok(more)
+}
+
+/// Holds `pid` if it is alive and is the dead leader's: a member of its session, or a child or session member
+/// of a process of `tree` that is still alive. Stat first, liveness second: a process still alive after its
+/// stat was read is the one the stat described, and so is the parent or session leader the stat names.
+fn hold_left(leader: u32, pid: u32, tree: &HashMap<u32, Held>) -> io::Result<Option<Held>> {
+    let Some((held, found)) = open_stat(pid)? else {
+        return Ok(None);
+    };
+    let mut ours = found.sid == leader;
+    for up in [found.ppid, found.sid] {
+        if let Some(above) = tree.get(&up) {
+            ours |= !above.exited(Duration::ZERO)?;
+        }
+    }
+    Ok((ours && !held.exited(Duration::ZERO)?).then_some(held))
+}
+
+/// Whether every thread of `pid` is stopped or gone, so that none of them can start a process.
+fn at_a_stop(pid: u32) -> io::Result<bool> {
+    let threads = match fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(threads) => threads,
+        Err(err) if gone(&err) => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    for thread in threads {
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(err) if gone(&err) => return Ok(true),
+            Err(err) => return Err(err),
+        };
+        let stat = format!("{}/stat", thread.path().display());
+        if read_gone_ok(stat)?.is_some_and(|line| !state_is_stopped(&line)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The state of one stat line (field 3): stopped by a signal or a tracer, or dead.
+fn state_is_stopped(line: &str) -> bool {
+    let after_name = line.rfind(')').and_then(|end| line.get(end + 1..));
+    let state = after_name.and_then(|rest| rest.split_ascii_whitespace().next());
+    matches!(state, Some("T" | "t" | "Z" | "X" | "x"))
 }
 
 /// What one `kill_session` pass did.
@@ -689,11 +792,60 @@ mod tests {
         until("the leader to die", || {
             stat(leader).is_some_and(|s| s.zombie)
         });
-        assert_eq!(kill_left_by_unreaped(leader), 2);
+        assert_eq!(kill_left_by_unreaped(leader).unwrap(), 2);
         until("both to end", || {
             ProcId::of(member).is_none() && ProcId::of(outside).is_none()
         });
-        assert_eq!(kill_left_by_unreaped(leader), 0);
+        assert_eq!(kill_left_by_unreaped(leader).unwrap(), 0);
+    }
+
+    #[test]
+    fn what_keeps_forking_in_a_session_of_its_own_leaves_nothing_behind() {
+        // The leader's one member has a child in a session of its own that starts children without pause.
+        // Killed as they are found, one started after the scan would outlive its parent in a session that
+        // nothing leads to; they live for a minute, far longer than this test waits.
+        let forking = "echo $$; i=0; while [ $i -lt 1500 ]; do sleep 60 & i=$((i+1)); done; wait";
+        // Each shell hands the loop on as its `$0`, so no quoting is nested.
+        let script = "sh -c 'setsid sh -c \"$0\" & exec sleep 60' \"$0\" & wait";
+        let mut kid = Kid::spawn("setsid", &["sh", "-c", script, forking]);
+        let leader = kid.pid();
+        let mut lines = BufReader::new(kid.child.stdout.take().unwrap()).lines();
+        let forker: u32 = lines.next().unwrap().unwrap().parse().unwrap();
+        kid.others = vec![forker];
+        let in_its_session = || -> Vec<u32> {
+            let all = scan().unwrap().into_iter();
+            all.filter(|(_, s)| s.sid == forker && !s.zombie)
+                .map(|(pid, _)| pid)
+                .collect()
+        };
+        until("its first children", || in_its_session().len() > 2);
+
+        // SAFETY: plain syscall on a process this test started. It is not reaped: `kid` still holds it.
+        unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) };
+        until("the leader to die", || {
+            stat(leader).is_some_and(|s| s.zombie)
+        });
+        let found = kill_left_by_unreaped(leader);
+        kid.others = in_its_session();
+        // The member, the forker and at least two of its children.
+        assert!(found.unwrap() >= 4);
+        until("all of it to end", || {
+            kid.others = in_its_session();
+            kid.others.is_empty()
+        });
+        assert_eq!(kill_left_by_unreaped(leader).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_stat_line_reads_as_stopped_only_when_stopped_or_dead() {
+        let line = |state: &str| format!("12 (a b) c)) {state} 1 12 7 0 -1");
+        for state in ["T", "t", "Z", "X"] {
+            assert!(state_is_stopped(&line(state)), "{state}");
+        }
+        for state in ["R", "S", "D", "I"] {
+            assert!(!state_is_stopped(&line(state)), "{state}");
+        }
+        assert!(!state_is_stopped("12 (x"));
     }
 
     #[test]

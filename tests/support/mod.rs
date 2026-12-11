@@ -58,22 +58,36 @@ impl Sandbox {
         let private = tempfile::tempdir().unwrap();
         let paths = Paths::at(private.path().join("home"));
         // Every harness's default login folder, so no start reads or writes the real ones.
-        for login in [".claude", ".pi/agent", ".codex", ".gemini/antigravity-cli"] {
+        for login in [
+            ".claude",
+            ".pi/agent",
+            ".codex",
+            ".gemini/antigravity-cli",
+            ".freehand",
+        ] {
             fs::create_dir_all(private.path().join("user-home").join(login)).unwrap();
         }
         let log = dir.path().join("log");
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let (fake, harnesses): (_, &[&str]) = if scripted {
-            ("fake-agent", &["claude", "pi"])
+        let fakes: &[(&str, &[&str])] = if scripted {
+            &[
+                ("fake-agent", &["claude", "pi"]),
+                ("fake-freehand", &["freehand"]),
+            ]
         } else {
-            ("fake-harness", &["claude", "pi", "codex", "agy"])
+            &[(
+                "fake-harness",
+                &["claude", "pi", "codex", "agy", "freehand"],
+            )]
         };
-        let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/bin")
-            .join(fake);
-        for harness in harnesses {
-            fs::copy(&fake, bin.join(harness)).unwrap();
+        for (fake, harnesses) in fakes {
+            let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/bin")
+                .join(fake);
+            for harness in *harnesses {
+                fs::copy(&fake, bin.join(harness)).unwrap();
+            }
         }
         Self {
             dir,

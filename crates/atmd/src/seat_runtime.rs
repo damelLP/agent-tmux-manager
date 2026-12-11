@@ -61,7 +61,7 @@ pub fn bare_args(
             &resolve_codex_home(host_home, auth_dir)?.join("config.toml"),
             &[],
         )?,
-        Harness::Claude | Harness::Pi | Harness::Agy => Vec::new(),
+        Harness::Claude | Harness::Pi | Harness::Agy | Harness::Freehand => Vec::new(),
     };
     harness::bare_args(harness, &disabled)
 }
@@ -183,6 +183,17 @@ fn build_runtime(
                 settings_allow = mcps.iter().map(|m| format!("mcp({}/*)", m.name)).collect();
             }
         }
+        Harness::Freehand => {
+            // Not yet: a seat's skills are not given to Freehand, and a seat with MCPs is refused rather than
+            // started without them. (freehand 0.1.5 reads skills from `$FREEHAND_HOME/skills/<skill>` and takes
+            // MCP servers in ACP's `session/new`.)
+            if let Some(mcp) = mcps.first() {
+                return Err(format!(
+                    "harness 'freehand' does not support seat MCPs yet (MCP '{}')",
+                    mcp.name
+                ));
+            }
+        }
     }
 
     let mut extra_args = harness::seat_args(harness, &launch)?;
@@ -239,9 +250,10 @@ fn mcp_servers_json(harness: Harness, mcps: &[ResolvedMcp]) -> Result<Value, Str
                         mcp.name
                     ));
                 }
-                Harness::Codex => {
+                Harness::Codex | Harness::Freehand => {
                     return Err(format!(
-                        "harness 'codex' does not support HTTP seat MCPs yet (MCP '{}')",
+                        "harness '{}' does not support HTTP seat MCPs yet (MCP '{}')",
+                        harness.id(),
                         mcp.name
                     ));
                 }
@@ -255,7 +267,7 @@ fn mcp_servers_json(harness: Harness, mcps: &[ResolvedMcp]) -> Result<Value, Str
                 Harness::Agy => {
                     map.insert("disabled".into(), Value::Bool(false));
                 }
-                Harness::Claude | Harness::Codex => {}
+                Harness::Claude | Harness::Codex | Harness::Freehand => {}
             }
         }
         servers.insert(mcp.name.to_string(), entry);
@@ -819,7 +831,28 @@ command = "/usr/bin/personal-gh"
     }
 
     #[test]
-    fn throwaway_argv_for_all_four_harnesses() {
+    fn a_freehand_seat_starts_without_its_skills_and_is_refused_with_mcps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let runtime_dir = home.join("seat-runtime");
+        let skills = [make_skill(&home.join("skills"), "s1", SkillSource::Shared)];
+        let plain =
+            prepare_runtime(&runtime_dir, &home, None, Harness::Freehand, &skills, &[]).unwrap();
+        assert!(plain.extra_args.is_empty() && plain.overlays.is_empty());
+        assert!(plain.settings_allow.is_empty());
+
+        let mcps = [http_mcp("docs", BTreeMap::new())];
+        let refused =
+            prepare_runtime(&runtime_dir, &home, None, Harness::Freehand, &[], &mcps).unwrap_err();
+        assert_eq!(
+            refused,
+            "harness 'freehand' does not support seat MCPs yet (MCP 'docs')"
+        );
+        assert!(!runtime_dir.exists());
+    }
+
+    #[test]
+    fn throwaway_argv_for_every_harness() {
         let extra = vec!["--flag".to_string(), "val".to_string()];
         assert_eq!(
             harness::argv(Harness::Claude, Some("opus"), None, &extra),
@@ -863,7 +896,18 @@ command = "/usr/bin/personal-gh"
                 "val",
             ]
         );
-        for h in [Harness::Claude, Harness::Pi, Harness::Codex, Harness::Agy] {
+        // Freehand's own options go before its `acp` command, the caller's among them.
+        assert_eq!(
+            harness::argv(Harness::Freehand, Some("m"), Some("high"), &extra),
+            ["freehand", "--model", "m", "--effort", "high", "--flag", "val", "acp"]
+        );
+        for h in [
+            Harness::Claude,
+            Harness::Pi,
+            Harness::Codex,
+            Harness::Agy,
+            Harness::Freehand,
+        ] {
             assert!(harness::seat_args(h, &SeatLaunch::default())
                 .unwrap()
                 .is_empty());
@@ -909,6 +953,9 @@ command = "/usr/bin/personal-gh"
             ]
         );
         assert!(bare_args(&home, None, Harness::Agy).unwrap().is_empty());
+        assert!(bare_args(&home, None, Harness::Freehand)
+            .unwrap()
+            .is_empty());
         assert_eq!(fs::read_dir(&home).unwrap().count(), 1, "wrote nothing");
     }
 

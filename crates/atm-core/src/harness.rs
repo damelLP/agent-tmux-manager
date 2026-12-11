@@ -12,6 +12,7 @@ pub enum Harness {
     Pi,
     Codex,
     Agy,
+    Freehand,
 }
 
 /// A harness name atm does not know.
@@ -20,15 +21,16 @@ pub enum Harness {
 pub struct HarnessError(pub String);
 
 impl Harness {
-    /// Parse a harness name: `claude`, `pi`, `codex` or `agy`. No aliases.
+    /// Parse a harness name: `claude`, `pi`, `codex`, `agy` or `freehand`. No aliases.
     pub fn parse(name: &str) -> Result<Harness, HarnessError> {
         match name {
             "claude" => Ok(Harness::Claude),
             "pi" => Ok(Harness::Pi),
             "codex" => Ok(Harness::Codex),
             "agy" => Ok(Harness::Agy),
+            "freehand" => Ok(Harness::Freehand),
             _ => Err(HarnessError(format!(
-                "unknown harness '{name}' (known: claude, pi, codex, agy)"
+                "unknown harness '{name}' (known: claude, pi, codex, agy, freehand)"
             ))),
         }
     }
@@ -40,6 +42,7 @@ impl Harness {
             Harness::Pi => "pi",
             Harness::Codex => "codex",
             Harness::Agy => "agy",
+            Harness::Freehand => "freehand",
         }
     }
 }
@@ -334,11 +337,18 @@ mod tests {
         assert_eq!(Harness::parse("pi"), Ok(Harness::Pi));
         assert_eq!(Harness::parse("codex"), Ok(Harness::Codex));
         assert_eq!(Harness::parse("agy"), Ok(Harness::Agy));
+        assert_eq!(Harness::parse("freehand"), Ok(Harness::Freehand));
         assert_eq!(
             Harness::parse("nope").unwrap_err().to_string(),
-            "unknown harness 'nope' (known: claude, pi, codex, agy)"
+            "unknown harness 'nope' (known: claude, pi, codex, agy, freehand)"
         );
-        for h in [Harness::Claude, Harness::Pi, Harness::Codex, Harness::Agy] {
+        for h in [
+            Harness::Claude,
+            Harness::Pi,
+            Harness::Codex,
+            Harness::Agy,
+            Harness::Freehand,
+        ] {
             assert_eq!(Harness::parse(h.id()), Ok(h));
         }
     }

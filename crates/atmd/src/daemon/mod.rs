@@ -452,6 +452,7 @@ pub(crate) fn harness_kind(harness: Harness) -> HarnessKind {
         Harness::Pi => HarnessKind::Pi,
         Harness::Codex => HarnessKind::Codex,
         Harness::Agy => HarnessKind::Agy,
+        Harness::Freehand => HarnessKind::Freehand,
     }
 }
 

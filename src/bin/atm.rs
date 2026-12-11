@@ -390,7 +390,7 @@ struct SeatFields {
     /// Read the seat's soul from this file; an empty file clears it at the next start
     #[arg(long, value_name = "PATH")]
     soul_file: Option<PathBuf>,
-    /// The seat's harness: claude, pi, codex or agy
+    /// The seat's harness: claude, pi, codex, agy or freehand
     #[arg(long)]
     harness: Option<String>,
     /// The seat's model on that harness
@@ -468,7 +468,7 @@ struct StartArgs {
     /// Agent definition file (TOML, or +++ TOML frontmatter +++)
     #[arg(short = 'f', long, value_name = "FILE")]
     file: Option<PathBuf>,
-    /// claude, pi, codex or agy [default: claude]
+    /// claude, pi, codex, agy or freehand [default: claude]
     #[arg(long)]
     harness: Option<String>,
     /// Model passed to the harness [default: the seat's, else the harness's own]

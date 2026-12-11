@@ -4,7 +4,7 @@ use crate::seat_runtime::SeatLaunch;
 use atm_core::harness::{Dialect, Harness};
 use std::path::Path;
 
-/// The long-lived headless command line: program first, `extra` last.
+/// The long-lived headless command line: program first, `extra` last (before Freehand's closing `acp`).
 pub fn argv(
     harness: Harness,
     model: Option<&str>,
@@ -16,6 +16,7 @@ pub fn argv(
         Harness::Pi => atm_pi_adapter::argv(model, effort, extra),
         Harness::Codex => atm_codex_adapter::argv(model, effort, extra),
         Harness::Agy => atm_agy_adapter::argv(model, effort, extra),
+        Harness::Freehand => atm_freehand_adapter::argv(model, effort, extra),
     }
 }
 
@@ -32,7 +33,9 @@ pub fn launch_args(
         Harness::Agy => {
             atm_agy_adapter::launch_args(atm_exe.parent(), socket_dir, seat, allow, args)
         }
-        Harness::Claude | Harness::Pi | Harness::Codex => Ok([seat, args].concat()),
+        Harness::Claude | Harness::Pi | Harness::Codex | Harness::Freehand => {
+            Ok([seat, args].concat())
+        }
     }
 }
 
@@ -49,6 +52,8 @@ pub fn soul_delivery(harness: Harness, soul: &str) -> Option<SoulDelivery<'_>> {
         // No append-system-prompt equivalent was proven for Agy: the captured 1.5.x
         // stream-json interface has user messages only. Put this at the top of the first brief.
         Harness::Agy => Some(SoulDelivery::Brief(soul)),
+        // freehand 0.1.5 has no flag that adds to its system prompt, and ACP's `session/new` takes none.
+        Harness::Freehand => Some(SoulDelivery::Brief(soul)),
         // Codex has no messaging dialect in ATM. Leave its launch arguments and prompts unchanged.
         Harness::Codex => None,
     }
@@ -76,6 +81,8 @@ pub fn seat_args(harness: Harness, seat: &SeatLaunch) -> Result<Vec<String>, Str
         )),
         Harness::Codex => atm_codex_adapter::seat_args(&seat.disabled_mcps, &seat.mcps),
         Harness::Agy => Ok(atm_agy_adapter::seat_args(seat.skill_bundle_dir.as_deref())),
+        // The box hides the owner's instructions, skills and commands; nothing is asked of Freehand itself.
+        Harness::Freehand => Ok(Vec::new()),
     }
 }
 
@@ -87,6 +94,7 @@ pub fn bare_args(harness: Harness, disabled_mcps: &[String]) -> Result<Vec<Strin
         Harness::Pi => Ok(atm_pi_adapter::seat_args(&[], false)),
         Harness::Codex => atm_codex_adapter::seat_args(disabled_mcps, &[]),
         Harness::Agy => Ok(atm_agy_adapter::seat_args(None)),
+        Harness::Freehand => Ok(Vec::new()),
     }
 }
 
@@ -97,5 +105,6 @@ pub fn dialect(harness: Harness) -> Option<Box<dyn Dialect>> {
         Harness::Pi => Some(Box::new(atm_pi_adapter::Pi::default())),
         Harness::Codex => None,
         Harness::Agy => Some(Box::new(atm_agy_adapter::Agy::default())),
+        Harness::Freehand => Some(Box::new(atm_freehand_adapter::Freehand::default())),
     }
 }

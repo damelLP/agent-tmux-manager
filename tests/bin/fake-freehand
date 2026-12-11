@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Scripted `freehand acp` for the daemon's integration tests: ACP v1, one JSON-RPC message per line."""
+
+import json
+import os
+import sys
+import threading
+import time
+
+# Captured: freehand 0.1.5, 2026-12-11, with no login: the answers to `initialize` (also a second one),
+# `session/new` (also for a folder that is not there), a prompt with no login, a prompt naming no session, and
+# `session/cancel` sent with an id.
+# From freehand 0.1.5's acp.py, not yet run with a login: the `session/update` lines of a turn, the prompt's
+# response as its end, and the refusal of a prompt while one runs.
+
+out = threading.Lock()
+
+
+def write(message):
+    with out:
+        print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+
+def log(key, value):
+    if path := os.environ.get("FAKE_LOG"):
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(f"{key}: {value}\n")
+
+
+def error(rid, code, message):
+    write({"id": rid, "error": {"code": code, "message": message}})
+
+
+class Fake:
+    def __init__(self):
+        self.initialized = False
+        self.sessions = []
+        self.lock = threading.Lock()
+        self.active = False
+        self.outstanding = set()
+        # Set by a cancel while a turn runs: its gate ends at once.
+        self.stop = threading.Event()
+        self.tools = 0
+
+    def update(self, session, **update):
+        write({"method": "session/update", "params": {"sessionId": session, "update": update}})
+
+    def chunk(self, session, text):
+        self.update(session, sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+
+    def turn(self, rid, session, text):
+        """Plays the script on the prompt's last line: steps joined by ` ; `, ending in `say TEXT` (the answer).
+        `chat TEXT` says something first, `tool COMMAND` runs a tool, `gate NAME` waits for the test (or a cancel),
+        `fail` ends the turn in an error. A line that is no script is echoed."""
+        lines = text.splitlines() or [""]
+        log("got", lines[0])
+        log("text", text.replace("\n", "\\n"))
+        # atmd marks every body line "> " (render.rs).
+        script = lines[-1].removeprefix("> ")
+        if script.partition(" ")[0] not in ("say", "chat", "tool", "gate", "fail"):
+            script = "say echo: " + script
+        reply = {"result": {"stopReason": "end_turn"}}
+        self.update(session, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "Thinking"})
+        while script:
+            step, separator, rest = script.partition(" ; ")
+            verb, _, arg = step.partition(" ")
+            if verb == "say":
+                answer = arg + separator + rest
+                middle = len(answer) // 2
+                self.chunk(session, answer[:middle])
+                self.chunk(session, answer[middle:])
+                break
+            if verb == "chat":
+                self.chunk(session, arg)
+            elif verb == "tool":
+                self.tools += 1
+                call = f"call-{self.tools}"
+                self.update(session, sessionUpdate="tool_call", toolCallId=call, title="bash", kind="execute",
+                            status="in_progress", rawInput={"command": arg})
+                self.update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed",
+                            content=[{"type": "content", "content": {"type": "text", "text": f"ran {arg}"}}])
+            elif verb == "gate":
+                # Tell the test we are here, then wait for it to release us, or for a cancel.
+                with open(f"{arg}.entered", "w", encoding="utf-8"):
+                    pass
+                deadline = time.monotonic() + 30
+                while not os.path.exists(f"{arg}.release") and time.monotonic() < deadline:
+                    if self.stop.wait(0.01):
+                        break
+            elif verb == "fail":
+                reply = {"error": {"code": -32603, "message": "The Freehand turn failed or reached a usage limit."}}
+                break
+            if self.stop.is_set():
+                reply = {"result": {"stopReason": "cancelled"}}
+                break
+            script = rest
+        with self.lock:
+            self.active = False
+            self.outstanding.discard(rid)
+            write({"id": rid, **reply})
+
+    def request(self, message):
+        method, rid, params = message.get("method"), message.get("id"), message.get("params", {})
+        notification = "id" not in message
+        log("in", f"{method} {'busy' if self.active else 'idle'}")
+        if notification and method != "session/cancel":
+            return
+        if method == "initialize":
+            if self.initialized:
+                return error(rid, -32600, "Already initialized.")
+            self.initialized = True
+            return write({"id": rid, "result": {
+                "protocolVersion": 1, "agentInfo": {"name": "freehand", "version": "0.1.5"},
+                "agentCapabilities": {"loadSession": True,
+                                      "promptCapabilities": {"image": True, "embeddedContext": True},
+                                      "mcpCapabilities": {"http": True, "sse": False}},
+                "authMethods": []}})
+        if not self.initialized:
+            return error(rid, -32600, "Initialize the connection first.")
+        if method == "session/new":
+            cwd = params.get("cwd")
+            if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+                return error(rid, -32602, "cwd must be an existing absolute directory.")
+            if not isinstance(params.get("mcpServers"), list):
+                return error(rid, -32602, "Invalid session or MCP configuration.")
+            session = f"20261211-175313-{len(self.sessions):06x}"
+            self.sessions.append(session)
+            log("session", cwd)
+            return write({"id": rid, "result": {"sessionId": session}})
+        if method not in ("session/prompt", "session/cancel"):
+            return error(rid, -32601, "Method not found")
+        session = params.get("sessionId")
+        if not isinstance(session, str) or not session:
+            return error(rid, -32602, "sessionId must be a nonempty string.")
+        if session not in self.sessions:
+            return error(rid, -32602, "Unknown sessionId; create or load the session first.")
+        if method == "session/cancel":
+            with self.lock:
+                if self.active:
+                    self.stop.set()
+            if not notification:
+                write({"id": rid, "result": {}})
+            return
+        with self.lock:
+            if rid in self.outstanding:
+                return error(None, -32600, "Duplicate outstanding request id")
+            refusal = None
+            if self.active:
+                refusal = "A prompt is already running in this session."
+            # A Freehand nobody has signed in to: the marker file is in the agent's folder.
+            elif os.path.exists("no-login"):
+                refusal = "Authentication required. Run `freehand login` in a terminal first."
+            if refusal:
+                log("refused", refusal)
+                return error(rid, -32000, refusal)
+            self.active = True
+            self.outstanding.add(rid)
+            self.stop.clear()
+        blocks = params.get("prompt") or []
+        text = "\n\n".join(block.get("text", "") for block in blocks)
+        threading.Thread(target=self.turn, args=(rid, session, text), daemon=True).start()
+
+    def run(self):
+        log("argv", " ".join(sys.argv[1:]))
+        log("cwd", os.getcwd())
+        log("pid", os.getpid())
+        log("home", os.environ.get("FREEHAND_HOME", ""))
+        for line in sys.stdin:
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                error(None, -32700, "Parse error")
+                continue
+            if isinstance(message, dict) and isinstance(message.get("method"), str):
+                self.request(message)
+            else:
+                error(None, -32600, "Invalid request")
+
+
+if sys.argv[-1:] != ["acp"]:
+    sys.exit("fake-freehand: the command line must end with acp")
+Fake().run()

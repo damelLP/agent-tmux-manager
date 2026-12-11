@@ -194,7 +194,7 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                         Harness::Agy => cache
                             .other
                             .read(provider, &login, None, || agy::read(&login, cwd)),
-                        Harness::Pi => Ok(Vec::new()),
+                        Harness::Pi | Harness::Freehand => Ok(Vec::new()),
                     }
                 });
                 (provider, display, job)

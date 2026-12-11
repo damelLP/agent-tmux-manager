@@ -212,6 +212,7 @@ dependencies = [
  "atm-claude-adapter",
  "atm-codex-adapter",
  "atm-core",
+ "atm-freehand-adapter",
  "atm-pi-adapter",
  "atm-protocol",
  "atm-sandbox",

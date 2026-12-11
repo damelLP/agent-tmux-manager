@@ -331,7 +331,7 @@ fn bad_inputs() {
     for (params, message) in [
         (
             json!({"dir":dir, "harness":"nope"}),
-            "unknown harness 'nope' (known: claude, pi, codex, agy)".into(),
+            "unknown harness 'nope' (known: claude, pi, codex, agy, freehand)".into(),
         ),
         (
             json!({"dir":missing}),
@@ -786,6 +786,7 @@ fn personal_shows_a_bare_agent_the_owners_setup_and_a_seat_refuses_it() {
         ),
         ("pi", "--mode rpc"),
         ("codex", "app-server"),
+        ("freehand", "acp"),
     ] {
         let id = format!("{harness}-open");
         start(
@@ -799,7 +800,7 @@ fn personal_shows_a_bare_agent_the_owners_setup_and_a_seat_refuses_it() {
         sandbox.call("stop", json!({ "id": id })).unwrap();
     }
     // Without it, the record says it is hidden, and still nothing is written in the state folder for it to mount.
-    for harness in ["claude", "pi", "codex", "agy"] {
+    for harness in ["claude", "pi", "codex", "agy", "freehand"] {
         let id = format!("{harness}-hidden");
         start(&sandbox, json!({"dir": dir, "id": id, "harness": harness}));
         assert!(!sandbox.paths.seat_runtime(&agent_id(&id)).exists());

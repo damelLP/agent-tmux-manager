@@ -32,6 +32,14 @@ pub(super) const BINARIES: [&str; 3] = ["atm", "atmd", "atm-launcher"];
 /// How long one request to the daemon may take.
 const ASK_WAIT: Duration = Duration::from_secs(10);
 
+/// What cargo prints when `--offline` kept it from a crate it does not have: one line when the crate is not in
+/// its index, the other when the index knows it and the file is missing.
+/// Captured: cargo 1.99.1, 2026-12-11, `cargo clippy --locked --offline` with an empty `CARGO_HOME`.
+const UNCACHED: [&str; 2] = [
+    "offline mode (via `--offline`)",
+    "but --offline was specified",
+];
+
 /// A step's failure, in words for the outcome.
 type Step<T = ()> = Result<T, String>;
 
@@ -292,8 +300,8 @@ impl Updater {
         }
         let from = self.log.len();
         self.log.run(name, cargo).map_err(|failed| {
-            // Cargo names the flag when it would have needed the network.
-            if self.log.since(from).contains("offline") {
+            let printed = self.log.since(from);
+            if UNCACHED.iter().any(|said| printed.contains(said)) {
                 format!(
                     "{failed}: a dependency of this commit is not in cargo's cache, and the updater never \
                      downloads. Run `cargo fetch --locked` in the checkout, then update again"
@@ -881,15 +889,16 @@ esac
             ("test", "cargo test"),
         ] {
             let rig = Rig::new();
-            rig.mark(&format!("fail.{step}"), "the check's own words\n");
+            // A check may speak of offline boxes: only cargo's own words mean a crate is missing.
+            rig.mark(
+                &format!("fail.{step}"),
+                "the check's own words: test offline_box ... FAILED\n",
+            );
             let [_, commit, _] = &rig.commits;
             let outcome = rig.update(commit);
             assert_eq!(outcome.state, State::NotInstalled);
             let reason = outcome.reason.unwrap();
-            assert!(
-                reason.starts_with(&format!("{said} failed (exit status: 1)")),
-                "{reason}"
-            );
+            assert_eq!(reason, format!("{said} failed (exit status: 1)"));
             assert!(!outcome.swapped);
             rig.untouched();
             assert_eq!(rig.lines("systemctl.log"), [""; 0]);
@@ -907,7 +916,8 @@ esac
         let rig = Rig::new();
         rig.mark(
             "fail.clippy",
-            "error: failed to download `left-pad v1.0.0`\nattempting to make an HTTP request, but --offline was specified\n",
+            "error: no matching package named `base64` found\nlocation searched: crates.io index\n\
+             note: offline mode (via `--offline`) can sometimes cause surprising resolution failures\n",
         );
         let [_, commit, _] = &rig.commits;
         let outcome = rig.update(commit);

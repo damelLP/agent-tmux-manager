@@ -289,7 +289,7 @@ impl Talk {
 
     /// Seeing the end for two seconds clears the count, whether or not the older unread messages fit.
     pub fn tick(&mut self, c: &Common, now: u64) -> Vec<Effect> {
-        let covered = matches!(c.mode, Mode::Help | Mode::Pick(..) | Mode::Output);
+        let covered = c.mode.covers_body();
         let watching =
             c.shown && !covered && c.lost.is_none() && self.scroll == 0 && self.end_drawn;
         let status = c.status();
@@ -2641,6 +2641,100 @@ mod tests {
         a.tick(0);
         assert!(a.tick(1_999).is_empty());
         assert_eq!(a.tick(2_000), [Effect::Seen("chief".into(), "m9".into())]);
+    }
+
+    #[test]
+    fn seat_overlays_and_popups_do_not_mark_messages_seen_while_covered() {
+        use super::super::seat_create::{Proposal, Source};
+
+        let source = Box::new(Source {
+            selected: app(Kind::Talk).common.agents[0].clone(),
+            section: None,
+            new_section: false,
+        });
+        let proposal = Box::new(Proposal {
+            name: "helper".parse().unwrap(),
+            config: Default::default(),
+            section_title: None,
+            start_dir: "/work".into(),
+        });
+        for mode in [
+            Mode::ConfirmSeat(proposal),
+            Mode::Usage,
+            Mode::NamingSeat(1, source.clone()),
+            Mode::CreatingSeat,
+        ] {
+            let mut a = app(Kind::Talk);
+            if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+                s.unseen = 1;
+            }
+            a.update(Update::Message(
+                "chief".into(),
+                message("m5", "chief", "@me", "hi"),
+            ));
+            // Draw once so end_drawn and drawn hold m5 before the overlay/popup opens.
+            on_screen(&mut a, 20);
+            assert!(a.tick(0).is_empty());
+            a.common.mode = mode.clone();
+            on_screen(&mut a, 20);
+            assert!(a.tick(5_000).is_empty(), "covered by {mode:?}");
+            // Leaving the overlay/popup restarts the two-second timer once visible again.
+            a.common.mode = Mode::Normal;
+            on_screen(&mut a, 20);
+            assert!(a.tick(6_000).is_empty(), "{mode:?}");
+            assert!(a.tick(7_999).is_empty(), "{mode:?}");
+            assert_eq!(
+                a.tick(8_000),
+                [Effect::Seen("chief".into(), "m5".into())],
+                "{mode:?}"
+            );
+
+            // A reply arriving while covered also starts the unread line and waits to be seen.
+            let mut b = app(Kind::Talk);
+            b.update(Update::Message(
+                "chief".into(),
+                message("m1", "chief", "@me", "earlier"),
+            ));
+            on_screen(&mut b, 20);
+            assert!(b.tick(0).is_empty());
+            b.common.mode = mode.clone();
+            on_screen(&mut b, 20);
+            if let Some(s) = b.common.agents.iter_mut().find(|s| s.id == "chief") {
+                s.unseen = 1;
+            }
+            b.update(Update::Message(
+                "chief".into(),
+                message("m2", "chief", "@me", "reply while covered"),
+            ));
+            assert!(b.tick(1_000).is_empty(), "{mode:?}");
+            assert_eq!(
+                talk(&b)
+                    .unread_mark
+                    .first(&talk(&b).messages, "chief", 1)
+                    .map(|id| id.to_string()),
+                Some("m2".into()),
+                "{mode:?}"
+            );
+            assert!(b.tick(4_000).is_empty(), "{mode:?}");
+        }
+
+        // The footer-only name prompt leaves the conversation visible.
+        let mut a = app(Kind::Talk);
+        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
+            s.unseen = 1;
+        }
+        a.update(Update::Message(
+            "chief".into(),
+            message("m5", "chief", "@me", "hi"),
+        ));
+        a.common.mode = Mode::NameSeat {
+            source,
+            text: "helper".into(),
+            invalid: false,
+        };
+        on_screen(&mut a, 20);
+        assert!(a.tick(0).is_empty());
+        assert_eq!(a.tick(2_000), [Effect::Seen("chief".into(), "m5".into())]);
     }
 
     #[test]

@@ -8,9 +8,11 @@
 //! can write. Every later step reads only that folder.
 //!
 //! The steps that run the commit's code (its checks, its build, its `atm --version`) see a cleared environment:
-//! a home, a path, a temporary folder and cargo's target folder. So no variable of a live atm, no tmux or git
-//! variable and no session bus reaches the tests, and cargo is told never to use the network: a dependency that
-//! is not in its cache stops the update with that reason, it is never downloaded.
+//! a path, a temporary folder, where cargo and rustup keep their files, and a home folder of the updater's own
+//! that holds nothing. So no variable of a live atm, no tmux or git variable and no session bus reaches the
+//! tests, and a test that forgot to name its state folder finds an empty one, never the owner's. Cargo is told
+//! never to use the network: a dependency that is not in its cache stops the update with that reason, it is
+//! never downloaded.
 
 use super::{Job, Layout, Outcome, State, SERVICE};
 use atm_protocol::{Body, Request, Response, VersionResult};
@@ -73,7 +75,9 @@ pub(super) struct Updater {
     /// The folder of the live binaries.
     pub install: PathBuf,
     pub tools: Tools,
-    pub home: OsString,
+    /// Where cargo keeps its cache and rustup its toolchains: all the commit's code is given of the owner's home.
+    pub cargo_home: PathBuf,
+    pub rustup_home: PathBuf,
     pub path: OsString,
     pub health: Health,
     pub log: Log,
@@ -108,6 +112,7 @@ impl Updater {
     /// binaries kept. Returns the folder they are kept in.
     fn prepare(&mut self, outcome: &mut Outcome) -> Step<PathBuf> {
         self.step(outcome, "snapshot");
+        private_dir(&self.layout.home())?;
         self.snapshot()?;
         let src = self.layout.src();
         outcome.version = Some(manifest_version(&src)?);
@@ -202,13 +207,18 @@ impl Updater {
             .map_err(|seen| format!("after the restart atmd did not say it is {commit} ({seen})"))
     }
 
-    /// The kept binaries back in and the daemon restarted. Returns what to say of it.
+    /// The kept binaries back in and, if the daemon was restarted onto the new ones, restarted again. Returns
+    /// what to say of it.
     fn put_back(&mut self, outcome: &mut Outcome, kept: &Path) -> String {
+        // A swap that failed half-way never reached the restart: the daemon still runs what it ran.
+        let restarted = outcome.step != "swap";
         self.step(outcome, "rollback");
-        let back = self
-            .place(kept)
-            .and_then(|()| self.restart())
-            .and_then(|()| self.healthy(|_| true));
+        let back = self.place(kept).and_then(|()| {
+            if restarted {
+                self.restart()?;
+            }
+            self.healthy(|_| true)
+        });
         match back {
             Ok(()) => {
                 outcome.swapped = false;
@@ -301,7 +311,9 @@ impl Updater {
         command
             .current_dir(dir)
             .env_clear()
-            .env("HOME", &self.home)
+            .env("HOME", self.layout.home())
+            .env("CARGO_HOME", &self.cargo_home)
+            .env("RUSTUP_HOME", &self.rustup_home)
             .env("PATH", &self.path)
             .env("TMPDIR", "/tmp")
             .env("CARGO_TARGET_DIR", self.layout.target())
@@ -309,12 +321,13 @@ impl Updater {
         command
     }
 
-    /// Git on the updater's own repository, never inside the checkout, and never asking for a password.
+    /// Git on the updater's own repository, never inside the checkout, never asking for a password, and with
+    /// none of the owner's git settings: the empty home has none.
     fn git(&self) -> Command {
         let mut git = Command::new(&self.tools.git);
         git.current_dir(self.layout.dir())
             .env_clear()
-            .env("HOME", &self.home)
+            .env("HOME", self.layout.home())
             .env("PATH", &self.path)
             .env("GIT_TERMINAL_PROMPT", "0");
         git
@@ -579,6 +592,7 @@ if [ "$1" = install ]; then
             "$name" "$ATM_BUILD_COMMIT" "$(cat marker)" > "$root/bin/$name"
         chmod +x "$root/bin/$name"
     done
+    if [ -e "$ctl/unreadable" ]; then chmod 000 "$root/bin/atmd"; fi
 fi
 "#;
 
@@ -732,7 +746,8 @@ esac
                     cargo: self.at("tools/cargo"),
                     systemctl: self.at("tools/systemctl"),
                 },
-                home: self.at("home").into_os_string(),
+                cargo_home: self.at("cargo-home"),
+                rustup_home: self.at("rustup-home"),
                 path,
                 // The waits are for a daemon that is slow to come up. None of these tests has one: each
                 // answer is there at the first look, or never.
@@ -820,17 +835,26 @@ esac
                 ),
             ]
         );
-        // The commit's code sees a home, a path, a temporary folder and cargo's own two, and nothing else of
-        // the updater's environment: no live atm, tmux, git or session bus variable can reach it.
+        // The commit's code sees a path, a temporary folder, cargo's and rustup's folders and a home, and nothing
+        // else of the updater's environment: no live atm, tmux, git or session bus variable can reach it.
         let sealed = [
+            "CARGO_HOME",
             "CARGO_NET_OFFLINE",
             "CARGO_TARGET_DIR",
             "HOME",
             "PATH",
+            "RUSTUP_HOME",
             "TMPDIR",
         ];
         assert_eq!(seen(rig.lines("env.test")), sealed);
-        assert!(rig.lines("env.test").contains(&"TMPDIR=/tmp".to_owned()));
+        let saw = |line: String| assert!(rig.lines("env.test").contains(&line), "{line}");
+        saw("TMPDIR=/tmp".to_owned());
+        saw(format!("CARGO_HOME={}", rig.at("cargo-home").display()));
+        // The home is the updater's own and holds nothing: a test that names no state folder of its own finds
+        // an empty one there, never the owner's.
+        let home = rig.at("state/update/home");
+        saw(format!("HOME={}", home.display()));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
         let mut stamped = vec!["ATM_BUILD_COMMIT"];
         stamped.extend(sealed);
         assert_eq!(seen(rig.lines("env.install")), stamped);
@@ -963,6 +987,35 @@ esac
     }
 
     #[test]
+    fn a_swap_that_fails_half_way_puts_the_binaries_back_without_a_restart() {
+        // SAFETY: geteuid takes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads a file whatever its mode, so the swap below would not fail.
+            return;
+        }
+        let rig = Rig::new();
+        // The second of the three binaries cannot be read when it is to be put in, after the first went in.
+        rig.mark("unreadable", "");
+        rig.mark("running", "old atmd\n");
+        let [_, commit, _] = &rig.commits;
+        let outcome = rig.update(commit);
+        assert_eq!(outcome.state, State::RolledBack, "{}", rig.log(commit));
+        let reason = outcome.reason.unwrap();
+        assert!(reason.starts_with("cannot replace "), "{reason}");
+        assert!(
+            reason.ends_with("; the kept binaries are back and atmd answers"),
+            "{reason}"
+        );
+        assert!(!outcome.swapped);
+        rig.untouched();
+        // The daemon was never restarted onto the new binaries, so it is not restarted to leave them.
+        assert!(!rig
+            .lines("systemctl.log")
+            .iter()
+            .any(|line| line.contains("restart")));
+    }
+
+    #[test]
     fn a_rollback_that_cannot_restart_the_daemon_says_what_to_do_by_hand() {
         let rig = Rig::new();
         rig.mark("fail.restart", "");
@@ -1003,7 +1056,8 @@ esac
                 cargo: rig.at("tools/cargo"),
                 systemctl: rig.at("tools/systemctl"),
             },
-            home: OsString::new(),
+            cargo_home: PathBuf::new(),
+            rustup_home: PathBuf::new(),
             path: OsString::new(),
             health: Health {
                 every: Duration::from_millis(1),

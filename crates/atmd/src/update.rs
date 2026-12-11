@@ -110,6 +110,11 @@ impl Layout {
         self.dir.join("src")
     }
 
+    /// The home folder the commit's code and git are given: the updater's own, and empty.
+    fn home(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
     /// Cargo's target folder, kept from one update to the next.
     fn target(&self) -> PathBuf {
         self.dir.join("target")
@@ -331,18 +336,29 @@ fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (S
             .parent()
             .ok_or("the updater's binary has no folder")?
             .to_path_buf();
-        let home = std::env::var_os("HOME").ok_or("the updater has no HOME")?;
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("the updater has no HOME")?);
+        // Where the owner's cargo and rustup are: named in the updater's environment, or under his home.
+        let under_home = |name: &str, default: &str| {
+            std::env::var_os(name)
+                .filter(|folder| !folder.is_empty())
+                .map_or_else(|| home.join(default), PathBuf::from)
+        };
+        let homes = (
+            under_home("CARGO_HOME", ".cargo"),
+            under_home("RUSTUP_HOME", ".rustup"),
+        );
         let path = std::env::var_os("PATH").ok_or("the updater has no PATH")?;
         let tools = run::Tools::find(&path)?;
-        Ok::<_, String>((install, home, path, tools))
+        Ok::<_, String>((install, homes, path, tools))
     };
     match found() {
-        Ok((install, home, path, tools)) => Ok(run::Updater {
+        Ok((install, (cargo_home, rustup_home), path, tools)) => Ok(run::Updater {
             job: job.clone(),
             layout: layout.clone(),
             install,
             tools,
-            home,
+            cargo_home,
+            rustup_home,
             path,
             health: run::Health {
                 every: Duration::from_millis(500),

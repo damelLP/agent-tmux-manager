@@ -217,24 +217,25 @@ fn direct_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErr
 /// Shared inventory for check masks and the agent package policy, besides each harness's defaults.
 pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, &'static str> {
     let mut paths: BTreeSet<_> = d.logins.known_paths().into_iter().collect();
-    for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"] {
+    for var in [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+        "FREEHAND_HOME",
+    ] {
         if let Some(value) = env::var_os(var).filter(|value| !value.is_empty()) {
-            let path = expand_tilde(Path::new(&value), &d.config().host_home);
-            if path.is_absolute() {
-                paths.insert(path);
-            } else if let Ok(cwd) = env::current_dir() {
-                paths.insert(cwd.join(path));
-            }
+            paths.insert(PathBuf::from(value));
         }
     }
     for seat in seats
         .list_names()
         .map_err(|_| "cannot list seat login configurations")?
     {
-        if let Ok(cfg) = seats.load_config(&seat) {
-            paths.extend(cfg.sandbox.logins.into_iter().flatten());
-            paths.extend(cfg.sandbox.auth_dir);
-        }
+        let cfg = seats
+            .load_config(&seat)
+            .map_err(|_| "cannot read a seat's login configuration")?;
+        paths.extend(cfg.sandbox.logins.into_iter().flatten());
+        paths.extend(cfg.sandbox.auth_dir);
     }
     for record in d.registry().all().into_iter().flatten() {
         paths.extend(record.grants.active_login);
@@ -244,7 +245,15 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
         paths.extend(record.sandbox.auth_dir);
         paths.extend(record.sandbox.logins.into_iter().flatten());
     }
-    Ok(paths.into_iter().collect())
+    let mut absolute = BTreeSet::new();
+    for path in paths {
+        let path = expand_tilde(&path, &d.config().host_home);
+        if !path.is_absolute() {
+            return Err("a known login root must be absolute or start with ~/");
+        }
+        absolute.insert(path);
+    }
+    Ok(absolute.into_iter().collect())
 }
 
 fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireError> {
@@ -260,7 +269,7 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
         .ok_or_else(|| internal("boxed launch has no mount plan"))?;
     let known_logins = {
         let _tree = d.lock_seat_tree();
-        known_logins(d, &SeatStore::new(c.paths.clone())).map_err(internal)?
+        known_logins(d, &SeatStore::new(c.paths.clone())).map_err(refused)?
     };
     let parent = manager.or(replacement.map(|(old, _)| old));
     let login_masks = mounts

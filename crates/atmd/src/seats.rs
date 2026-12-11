@@ -157,8 +157,10 @@ impl SeatStore {
             let Ok(name) = SeatName::try_from(name) else {
                 continue;
             };
-            if fs::symlink_metadata(self.paths.seat_config(&name)).is_ok() {
-                names.push(name);
+            match fs::symlink_metadata(self.paths.seat_config(&name)) {
+                Ok(_) => names.push(name),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
             }
         }
         names.sort();

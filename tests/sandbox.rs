@@ -151,10 +151,15 @@ impl Desk {
     }
 
     fn restart(&mut self) {
+        self.restart_with_env(&[]);
+    }
+
+    fn restart_with_env(&mut self, extra: &[(&str, &Path)]) {
         self.daemon = None;
         let mut daemon = Atmd {
             child: self
                 .command(ATMD)
+                .envs(extra.iter().copied())
                 .env(
                     "PATH",
                     std::env::join_paths([self.home.join("bin"), "/usr/bin".into(), "/bin".into()])
@@ -272,6 +277,72 @@ fn start_refuses_a_saved_atm_config_login() {
 
     config_mount_refused(d.atm_output(&["start", "--seat", "reader"]), login);
     assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
+}
+
+#[test]
+fn boxed_agent_checks_all_known_login_sources_before_mounting_a_package() {
+    let mut d = Desk::new();
+    let package = d.home.join("bin");
+    let store = SeatStore::new(d.paths.clone());
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    let refused_package = |d: &Desk| {
+        let out = d.atm_output(&["start", "demo"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("overlaps a known harness login folder"),
+            "{out:?}"
+        );
+        assert!(d.registry().get(&agent_id("demo")).unwrap().is_none());
+    };
+    let config = d.paths.seat_config(&"reader".parse().unwrap());
+    let dir = json!(d.work);
+    for (field, value) in [
+        ("auth_dir", json!(package).to_string()),
+        (
+            "logins",
+            json!([d.home.join("other-account"), package]).to_string(),
+        ),
+    ] {
+        fs::write(
+            &config,
+            format!("dir = {dir}\n[sandbox]\n{field} = {value}\n"),
+        )
+        .unwrap();
+        refused_package(&d);
+    }
+    store.remove(&"reader".parse().unwrap()).unwrap();
+    for var in ["CODEX_HOME", "FREEHAND_HOME"] {
+        d.restart_with_env(&[(var, &package)]);
+        refused_package(&d);
+    }
+}
+
+#[test]
+fn boxed_agent_refuses_an_incomplete_login_inventory() {
+    let d = Desk::new();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    let config = d.paths.seat_config(&"reader".parse().unwrap());
+    let dir = json!(d.work);
+    for (fixture, diagnostic) in [
+        (
+            "auth_dir = [\"malformed-login-fixture\"]",
+            "cannot read a seat's login configuration",
+        ),
+        (
+            "auth_dir = \"relative-login-fixture\"",
+            "a known login root must be absolute",
+        ),
+    ] {
+        fs::write(&config, format!("dir = {dir}\n[sandbox]\n{fixture}\n")).unwrap();
+        let out = d.atm_output(&["start", "demo"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("login-fixture"));
+        assert!(d.registry().get(&agent_id("demo")).unwrap().is_none());
+    }
 }
 
 #[test]

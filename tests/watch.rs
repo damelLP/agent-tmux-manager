@@ -225,9 +225,11 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
         json!({"name": "worker", "dir": sb.dir.path().join("gone")}),
     )
     .unwrap();
+    // A config that cannot be read blocks the whole boxed login inventory. Use a readable config
+    // whose launch settings are invalid to test that one seat's start failure reaches its lead.
     fs::write(
         sb.paths.seat_config(&"invalid".parse().unwrap()),
-        "lead = 'z-lead'\nmanage = 'not-a-boolean'\n",
+        "lead = 'z-lead'\nmodel = 'invalid model'\n",
     )
     .unwrap();
     fs::remove_file(sb.paths.seat_config(&"deleted".parse().unwrap())).unwrap();
@@ -239,7 +241,7 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
     let mut restarted = sb.atmd(&[]);
     let expected = [
         "Could not start worker again after atmd restarted: no such folder:",
-        "Could not start invalid again after atmd restarted: invalid seat config: cannot read seat.toml",
+        "Could not start invalid again after atmd restarted: model must be a nonempty word",
     ];
     until(
         "the restored lead to get both failure notices",
@@ -266,7 +268,7 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
     assert!(expected
         .iter()
         .all(|reason| stderr.find(reason).unwrap() < lead_started));
-    assert!(!stderr.contains("not-a-boolean"));
+    assert!(!stderr.contains("invalid model"));
     assert!(notices(&sb, "z-lead")
         .iter()
         .all(|m| !m.body.contains("not-a-boolean")));

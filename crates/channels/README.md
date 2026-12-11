@@ -36,8 +36,11 @@ channel can do three things, and `atmd` itself enforces each of them:
   people sent or received, whatever addresses it asks for, also while following. What a schedule fires is
   not such a message and is never shown, whoever set the schedule and whoever it is for; the answer an agent
   then sends the person is shown, and its `reply_to` names a message the channel cannot read. A person the
-  owner removes from the list is no longer shown from that moment.
-- **Ask who it is**: `atm me` prints `channel relay, speaking as @ada, @grace`.
+  owner removes from the list is no longer shown from that moment. Conversations go by name: a person added
+  again under the same name, or a new person given a name used before, brings the earlier conversations
+  under that name back into the channel's view.
+- **Ask who it is**: `atm me` prints `channel relay, speaking as @ada, @grace`: the people on its line whom
+  the owner has listed, which are the ones it can speak as at that moment.
 
 Everything else is refused, including `atm list`, `atm person`, `atm start` and `atm stop`. A new command is
 closed to scoped channels until it is opened to them on purpose. The owner's own name can never be on a

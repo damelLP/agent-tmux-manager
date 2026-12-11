@@ -472,9 +472,13 @@ pub(super) fn dispatch(
     out: &mut Reply<'_>,
 ) -> io::Result<()> {
     match method {
+        // Whom it can speak as now: a name on its line that the owner has not listed is left out.
         "me" => out.result(&MeResult::Channel {
             name: channel.name.clone(),
-            people: channel.people.clone(),
+            people: (channel.people.iter())
+                .filter(|person| channel.speaks_for(d, &Address::Person(person.to_string())))
+                .cloned()
+                .collect(),
         }),
         "send.as" => with_params(params, out, |p, out| route::send_as(d, channel, p, out)),
         "history" => with_params(params, out, |p, out| {

@@ -1540,7 +1540,7 @@ fn me_lines(me: &MeResult, tty: bool) -> String {
                 .map(|name| format!("@{name}"))
                 .collect::<Vec<_>>();
             if people.is_empty() {
-                format!("channel {name}, speaking as nobody (an empty people line)")
+                format!("channel {name}, speaking as nobody (no listed person on its people line)")
             } else {
                 format!("channel {name}, speaking as {}", people.join(", "))
             }

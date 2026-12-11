@@ -694,7 +694,8 @@ fn a_scoped_channel_sends_as_its_people_and_reads_only_their_conversations() {
     d.ready("scoped", "bridge");
     let ended = |label: &str| d.tried("scoped", "bridge", label);
 
-    assert_eq!(ended("me"), "0: channel scoped, speaking as @ada, @carol");
+    // carol is on its line, but not a listed person: it cannot speak as her, and `me` does not say it can.
+    assert_eq!(ended("me"), "0: channel scoped, speaking as @ada");
     let hers = r#"0: ["@ada>reader:say to-ada", "reader>@ada:to-ada"]"#;
     for label in ["read all", "read after", "read reader", "read ada"] {
         assert_eq!(ended(label), hers, "{label}");

@@ -1272,6 +1272,87 @@ fn real_bwrap_runs_a_uv_tool_on_a_system_interpreter() {
     );
 }
 
+/// Captured: uv 0.13.12, 2026-12-11 — beside each interpreter uv keeps a folder link named for the minor version
+/// (`cpython-3.12-linux-x86_64-gnu -> <the same folder>/cpython-3.12.16-linux-x86_64-gnu`, an absolute link). The
+/// tool venv made here links to the patch folder, but a venv may name the minor one, so that folder link has to be
+/// in the box as well.
+#[test]
+fn real_bwrap_runs_a_uv_tool_whose_interpreter_is_named_through_a_folder_link() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    let pythons = host.home.join(".local/share/uv/python");
+    let python_root = pythons.join("cpython-3.12.16");
+    fs::create_dir_all(python_root.join("bin")).unwrap();
+    fs::copy(SH, python_root.join("bin/python3.12")).unwrap();
+    let minor = pythons.join("cpython-3.12");
+    symlink(&python_root, &minor).unwrap();
+    let (bin, _) = uv_tool(&host, &minor.join("bin/python3.12"));
+
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness_bin = bin.clone();
+    spec.harness_argv = vec![bin.to_str().unwrap().to_owned()];
+    let prepared = prepare(&spec).unwrap();
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "venv-ok\n");
+    let argv = &prepared.argv;
+    assert_eq!(
+        pos(argv, mount("--ro-bind-fd", &python_root)).len(),
+        1,
+        "{argv:?}"
+    );
+    let links: Vec<_> = pos(argv, |w| w[0] == "--symlink")
+        .into_iter()
+        .map(|at| argv[at + 2].clone())
+        .collect();
+    assert!(
+        links.contains(&minor.to_str().unwrap().to_owned()),
+        "{links:?}"
+    );
+}
+
+/// A `bin/` beside a `pyvenv.cfg` whose `python` is missing or leads nowhere is no venv atm can complete: the
+/// binary keeps the plain package rule, its own folder, as before venvs were known.
+#[test]
+fn real_bwrap_runs_a_binary_from_a_venv_folder_that_has_no_working_python() {
+    for dangling in [false, true] {
+        let host = Host::new();
+        let dir = host.work("proj");
+        let venv = host.home.join(".local/share/tools/pkg");
+        let local_bin = host.home.join(".local/bin");
+        for folder in [&venv.join("bin"), &venv.join("lib"), &local_bin] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(venv.join("pyvenv.cfg"), "home = /nowhere\n").unwrap();
+        fs::write(venv.join("lib/private"), "not needed\n").unwrap();
+        if dangling {
+            symlink("/nowhere/python3", venv.join("bin/python")).unwrap();
+        }
+        let tool = venv.join("bin/tool");
+        fs::write(&tool, format!("#!{SH}\necho plain-ok\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&tool, local_bin.join("tool")).unwrap();
+
+        let mut spec = host.spec(&dir, "", SandboxConfig::default());
+        spec.harness_bin = local_bin.join("tool");
+        spec.harness_argv = vec![local_bin.join("tool").to_str().unwrap().to_owned()];
+        let prepared = prepare(&spec).unwrap();
+        let out = run_boxed(&prepared);
+        assert_ok(&out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "plain-ok\n");
+        let argv = &prepared.argv;
+        assert_eq!(
+            pos(argv, mount("--ro-bind-fd", &venv.join("bin"))).len(),
+            1,
+            "{argv:?}"
+        );
+        assert!(
+            pos(argv, mount("--ro-bind-fd", &venv)).is_empty(),
+            "{argv:?}"
+        );
+    }
+}
+
 /// The interpreter's folder goes through the package-folder checks: one that would show home is refused.
 #[test]
 fn a_uv_tool_whose_interpreter_sits_directly_in_home_is_refused() {
@@ -1336,6 +1417,32 @@ fn real_uv_tool_install_of_freehand_runs_boxed() {
         w.len() > 2 && w[0] == "--ro-bind-fd" && Path::new(&w[2]).starts_with(&pythons)
     });
     assert_eq!(interpreters.len(), 1, "{:?}", prepared.argv);
+
+    // The same venv naming its interpreter through uv's minor-version folder link, in `bin/python` and in
+    // `pyvenv.cfg`'s `home`, as a venv of an interpreter that upgrades in place does.
+    let python = venv.join("bin/python");
+    let patch = fs::canonicalize(&python).unwrap();
+    let patch_root = patch.parent().unwrap().parent().unwrap();
+    let minor = fs::read_dir(&pythons)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_symlink() && fs::canonicalize(path).unwrap() == patch_root)
+        .expect("uv made no minor-version folder link");
+    let through = minor.join("bin").join(patch.file_name().unwrap());
+    fs::remove_file(&python).unwrap();
+    symlink(&through, &python).unwrap();
+    let cfg = fs::read_to_string(venv.join("pyvenv.cfg")).unwrap();
+    let minor_bin = minor.join("bin");
+    let renamed = cfg.replace(
+        patch.parent().unwrap().to_str().unwrap(),
+        minor_bin.to_str().unwrap(),
+    );
+    assert_ne!(renamed, cfg, "{cfg}");
+    fs::write(venv.join("pyvenv.cfg"), renamed).unwrap();
+    let prepared = prepare(&spec).unwrap();
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "freehand 0.1.5\n");
 }
 
 /// Chief m691039: a binary whose package folder would be home itself is refused before anything is written.

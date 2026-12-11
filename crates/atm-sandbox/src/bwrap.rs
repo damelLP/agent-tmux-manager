@@ -15,8 +15,8 @@ use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN};
 use crate::paths::{
-    check_grant_dir, check_login_dir, check_package_dir, interpreter_dir, link_chain, overlaps,
-    package_dir, venv_root,
+    check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
+    overlaps, package_dir, venv_root,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -1148,12 +1148,9 @@ impl<'a> FileMounts<'a> {
             }
         }
         let file = match venv_root(&chain.target).filter(|_| binary) {
-            Some(venv) => {
-                self.add_interpreter(&venv)?;
-                venv
-            }
-            None if binary => package_dir(&chain.target),
-            None => chain.target,
+            Some(venv) if self.add_interpreter(&venv)? => venv,
+            _ if binary => package_dir(&chain.target),
+            _ => chain.target,
         };
         if self.missing(&file) {
             if binary {
@@ -1168,8 +1165,12 @@ impl<'a> FileMounts<'a> {
     /// What a script in the Python venv `venv` runs under: the interpreter its `bin/python` leads to. One the box
     /// lacks (uv keeps its own under home) has its install folder mounted read-only, checked as a package folder,
     /// and each link hop outside the venv recreated; the hops inside come with the venv itself.
-    fn add_interpreter(&mut self, venv: &Path) -> Result<(), SandboxError> {
-        let chain = link_chain(&venv.join("bin/python"))?;
+    /// `false`: `bin/python` is missing or leads nowhere, so this is no venv to complete and the plain package rule
+    /// applies.
+    fn add_interpreter(&mut self, venv: &Path) -> Result<bool, SandboxError> {
+        let Ok(chain) = link_chain(&venv.join("bin/python")) else {
+            return Ok(false);
+        };
         if chain.target.starts_with(self.state)
             || chain
                 .hops
@@ -1179,6 +1180,11 @@ impl<'a> FileMounts<'a> {
             return Err(SandboxError::AgentState("contains a launch executable"));
         }
         for (link, value) in chain.hops {
+            for (folder, value) in folder_links(&link, &value) {
+                if self.missing(&folder) && !folder.starts_with(venv) {
+                    push_unique(&mut self.links, Mount::new(Kind::Symlink, value, folder));
+                }
+            }
             if self.missing(&link) && !link.starts_with(venv) {
                 push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
             }
@@ -1188,7 +1194,7 @@ impl<'a> FileMounts<'a> {
             check_package_dir(&dir, self.home, self.paths)?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Links before files: a file mounted over a link's folder covers it, while a link made inside a read-only mount

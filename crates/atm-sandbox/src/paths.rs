@@ -313,6 +313,39 @@ pub(crate) fn interpreter_dir(python: &Path) -> PathBuf {
     }
 }
 
+/// The folder links the kernel passes on its way to what the link `link` names with `value`: each as (where it is,
+/// its own value), outermost first. [`link_chain`] follows the last name of a path only, and a link that names its
+/// target through a folder link works in the box only if that folder link is there too.
+/// A folder link that itself leads through another one is followed, but only the first is given.
+/// Captured: uv 0.13.12, 2026-12-11 — `<uv python dir>/cpython-3.12-linux-x86_64-gnu`, a link to the folder of the
+/// installed patch release beside it, is the name uv gives an interpreter that upgrades in place.
+pub(crate) fn folder_links(link: &Path, value: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let named = link.parent().unwrap_or(Path::new("")).join(value);
+    let mut parts = named.components().peekable();
+    let mut links = Vec::new();
+    // Always a real path: `..` then means what it means to the kernel.
+    let mut at = PathBuf::new();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::CurDir => {}
+            _ => at.push(part),
+        }
+        if parts.peek().is_none() {
+            break;
+        }
+        if fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            let (Ok(value), Ok(real)) = (fs::read_link(&at), fs::canonicalize(&at)) else {
+                break;
+            };
+            links.push((std::mem::replace(&mut at, real), value));
+        }
+    }
+    links
+}
+
 /// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
 /// a folder that is or holds home, that is, holds or sits in atm state, atm config or a sensitive dot-folder
 /// (`~/.cargo` holds cargo's credentials; `atm` itself is mounted there as one file, never by its folder).
@@ -587,6 +620,35 @@ mod tests {
         ] {
             assert_eq!(package_dir(Path::new(target)), Path::new(package));
         }
+    }
+
+    #[test]
+    fn folder_links_on_the_way_to_a_links_target_are_found_outermost_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("python/cpython-3.12.16/bin")).unwrap();
+        fs::create_dir_all(root.join("venv/bin")).unwrap();
+        symlink(root.join("python"), root.join("py")).unwrap();
+        symlink("cpython-3.12.16", root.join("python/cpython-3.12")).unwrap();
+        let link = root.join("venv/bin/python");
+        let through_both = [
+            (root.join("py"), root.join("python")),
+            (
+                root.join("python/cpython-3.12"),
+                PathBuf::from("cpython-3.12.16"),
+            ),
+        ];
+        for value in [
+            root.join("py/cpython-3.12/bin/python3.12"),
+            PathBuf::from("../../py/cpython-3.12/bin/python3.12"),
+        ] {
+            assert_eq!(folder_links(&link, &value), through_both, "{value:?}");
+        }
+        // The last name is the chain's own next hop, and plain folders are no links.
+        let direct = root.join("python/cpython-3.12.16/bin/python3.12");
+        assert_eq!(folder_links(&link, &direct), []);
+        assert_eq!(folder_links(&link, &root.join("py")), []);
+        assert_eq!(folder_links(&link, Path::new("/nowhere/at/all")), []);
     }
 
     #[test]

@@ -290,6 +290,29 @@ pub(crate) fn package_dir(target: &Path) -> PathBuf {
     target.parent().unwrap_or(target).to_path_buf()
 }
 
+/// The Python virtual environment `target` is a script of: the folder holding `pyvenv.cfg`, when `target` sits in its
+/// `bin/`. The script names the venv's own `bin/python` and loads its modules from the venv's `lib/`, so the whole
+/// venv is its package.
+/// Captured: uv 0.13.12, 2026-12-11 — `uv tool install` puts `~/.local/bin/<tool>`, a link, in front of
+/// `<tools>/<package>/bin/<tool>`, which begins `#!<tools>/<package>/bin/python`.
+pub(crate) fn venv_root(target: &Path) -> Option<PathBuf> {
+    let bin = target.parent()?;
+    let root = bin.parent()?;
+    (bin.file_name()? == "bin" && root.join("pyvenv.cfg").is_file()).then(|| root.to_path_buf())
+}
+
+/// The install folder of the interpreter a venv's `bin/python` leads to: the folder above the `bin/` holding it,
+/// where its standard library sits beside it.
+/// Captured: uv 0.13.12, 2026-12-11 — with no system Python of the version asked for, the venv's `python` links to
+/// `<uv python dir>/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12`, with `lib/python3.12/` next to that `bin/`.
+pub(crate) fn interpreter_dir(python: &Path) -> PathBuf {
+    let bin = python.parent().unwrap_or(python);
+    match bin.parent() {
+        Some(root) if bin.file_name().is_some_and(|name| name == "bin") => root.to_path_buf(),
+        _ => bin.to_path_buf(),
+    }
+}
+
 /// Refuses `canonical` as a binary's package folder, mounted read-only: `/`, `/tmp`, `/var/tmp` or anything under it,
 /// a folder that is or holds home, that is, holds or sits in atm state, atm config or a sensitive dot-folder
 /// (`~/.cargo` holds cargo's credentials; `atm` itself is mounted there as one file, never by its folder).
@@ -563,6 +586,30 @@ mod tests {
             ),
         ] {
             assert_eq!(package_dir(Path::new(target)), Path::new(package));
+        }
+    }
+
+    #[test]
+    fn a_venv_script_has_the_venv_as_its_package_and_an_interpreter_folder_above_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let venv = root.join("tools/pkg");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::create_dir_all(root.join("plain/bin")).unwrap();
+        assert_eq!(venv_root(&venv.join("bin/tool")), None, "no pyvenv.cfg");
+        fs::write(venv.join("pyvenv.cfg"), "home = /x/bin\n").unwrap();
+        assert_eq!(venv_root(&venv.join("bin/tool")), Some(venv.clone()));
+        assert_eq!(venv_root(&venv.join("lib/tool")), None, "not in bin/");
+        assert_eq!(venv_root(&root.join("plain/bin/tool")), None);
+        assert_eq!(venv_root(Path::new("/")), None);
+        for (python, dir) in [
+            (
+                "/h/uv/python/cpython-3.12.16/bin/python3.12",
+                "/h/uv/python/cpython-3.12.16",
+            ),
+            ("/h/odd/python3", "/h/odd"),
+        ] {
+            assert_eq!(interpreter_dir(Path::new(python)), Path::new(dir));
         }
     }
 

@@ -1161,6 +1161,174 @@ fn real_bwrap_runs_binaries_through_their_links_with_their_packages() {
     );
 }
 
+/// A tool installed by `uv tool install`, as uv 0.13.12 lays it out (2026-12-11): `~/.local/bin/<tool>` links to a
+/// script in a venv's `bin/`, which names the venv's `bin/python`, which links to an interpreter uv keeps under
+/// home, its library beside its `bin/`. The box gets the whole venv and the interpreter's folder, read-only.
+/// The "interpreter" here is a copy of the shell, so the kernel follows the same chain with no Python on the host.
+fn uv_tool(host: &Host, python: &Path) -> (PathBuf, PathBuf) {
+    let venv = host.home.join(".local/share/uv/tools/pkg");
+    let local_bin = host.home.join(".local/bin");
+    for folder in [&venv.join("bin"), &venv.join("lib"), &local_bin] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(
+        venv.join("pyvenv.cfg"),
+        "include-system-site-packages = false\n",
+    )
+    .unwrap();
+    fs::write(venv.join("lib/module.sh"), "echo venv-ok\n").unwrap();
+    symlink(python, venv.join("bin/python")).unwrap();
+    let tool = venv.join("bin/tool");
+    let script = format!(
+        "#!{venv}/bin/python\n. '{venv}/lib/module.sh'\nif [ -e \"$1\" ]; then . \"$1\"; fi\n",
+        venv = venv.display()
+    );
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&tool, local_bin.join("tool")).unwrap();
+    (local_bin.join("tool"), venv)
+}
+
+#[test]
+fn real_bwrap_runs_a_uv_tool_with_its_venv_and_its_interpreter() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    let python_root = host.home.join(".local/share/uv/python/cpython-3.12.16");
+    let python = python_root.join("bin/python3.12");
+    fs::create_dir_all(python_root.join("lib")).unwrap();
+    fs::create_dir_all(python_root.join("bin")).unwrap();
+    fs::copy(SH, &python).unwrap();
+    fs::write(python_root.join("lib/stdlib.sh"), "echo stdlib-ok\n").unwrap();
+    let (bin, venv) = uv_tool(&host, &python);
+
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness_bin = bin.clone();
+    let stdlib = python_root.join("lib/stdlib.sh");
+    spec.harness_argv = vec![
+        bin.to_str().unwrap().to_owned(),
+        stdlib.to_str().unwrap().to_owned(),
+    ];
+    let prepared = prepare(&spec).unwrap();
+    let argv = &prepared.argv;
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "venv-ok\nstdlib-ok\n");
+    for folder in [&venv, &python_root] {
+        assert_eq!(
+            pos(argv, mount("--ro-bind-fd", folder)).len(),
+            1,
+            "{folder:?}: {argv:?}"
+        );
+    }
+    // Only the link outside the venv is made: `bin/python` comes with the venv.
+    let links = pos(argv, |w| w[0] == "--symlink");
+    assert_eq!(links.len(), 1, "{argv:?}");
+    assert_eq!(argv[links[0] + 2], bin.to_str().unwrap());
+
+    // Neither folder can be written from inside.
+    let script = format!(
+        "for d in '{}' '{}'; do if {{ echo x > \"$d/new\"; }} 2>/dev/null; then exit 10; fi; done",
+        venv.display(),
+        python_root.display()
+    );
+    let mut spec = host.spec(&dir, &script, SandboxConfig::default());
+    spec.harness_bin = bin;
+    assert_ok(&run_boxed(&prepare(&spec).unwrap()));
+    assert!(!venv.join("new").exists() && !python_root.join("new").exists());
+}
+
+/// A venv on the system's own interpreter needs nothing more than the venv: the box already has `/usr`.
+#[test]
+fn real_bwrap_runs_a_uv_tool_on_a_system_interpreter() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    let (bin, venv) = uv_tool(&host, Path::new(SH));
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness_bin = bin.clone();
+    spec.harness_argv = vec![bin.to_str().unwrap().to_owned()];
+    let prepared = prepare(&spec).unwrap();
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "venv-ok\n");
+    let under_home = pos(&prepared.argv, |w| {
+        w.len() > 2
+            && w[0] == "--ro-bind-fd"
+            && Path::new(&w[2]).starts_with(host.home.join(".local"))
+    });
+    assert_eq!(
+        under_home,
+        pos(&prepared.argv, mount("--ro-bind-fd", &venv)),
+        "{:?}",
+        prepared.argv
+    );
+}
+
+/// The interpreter's folder goes through the package-folder checks: one that would show home is refused.
+#[test]
+fn a_uv_tool_whose_interpreter_sits_directly_in_home_is_refused() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    fs::create_dir_all(host.home.join("bin")).unwrap();
+    let python = host.home.join("bin/python3");
+    fs::copy(SH, &python).unwrap();
+    let (bin, _) = uv_tool(&host, &python);
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness_bin = bin;
+    match atm_sandbox::resolve(&spec) {
+        Err(atm_sandbox::SandboxError::ForbiddenPath { path, why }) => {
+            assert_eq!(path, host.home);
+            assert!(why.starts_with("binary package folder"), "{why}");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("an interpreter folder that is home was accepted"),
+    }
+    assert!(!spec.scratch_dir.exists());
+}
+
+/// The real thing, as Freehand's installer does it (`uv tool install --python 3.12`), with uv's own interpreter
+/// whatever the system has. Needs `uv` and the network, and downloads about 150 MB: run with
+/// `cargo test -p atm-sandbox --test bwrap -- --ignored real_uv_tool_install`.
+#[test]
+#[ignore]
+fn real_uv_tool_install_of_freehand_runs_boxed() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    fs::create_dir_all(host.home.join(".freehand")).unwrap();
+    let installed = Command::new("uv")
+        .args(["tool", "install", "--python", "3.12"])
+        .args(["--python-preference", "only-managed", "freehand-ai==0.1.5"])
+        .env("HOME", &host.home)
+        .env_remove("UV_TOOL_DIR")
+        .env_remove("UV_TOOL_BIN_DIR")
+        .env_remove("UV_PYTHON_INSTALL_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_BIN_HOME")
+        .output()
+        .unwrap();
+    assert_ok(&installed);
+    let bin = host.home.join(".local/bin/freehand");
+    let mut spec = host.spec(&dir, "", SandboxConfig::default());
+    spec.harness = HarnessKind::Freehand;
+    spec.harness_bin = bin.clone();
+    spec.harness_argv = vec![bin.to_str().unwrap().to_owned(), "--version".to_owned()];
+    let prepared = prepare(&spec).unwrap();
+    let out = run_boxed(&prepared);
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "freehand 0.1.5\n");
+    let venv = host.home.join(".local/share/uv/tools/freehand-ai");
+    assert_eq!(
+        pos(&prepared.argv, mount("--ro-bind-fd", &venv)).len(),
+        1,
+        "{:?}",
+        prepared.argv
+    );
+    let pythons = host.home.join(".local/share/uv/python");
+    let interpreters = pos(&prepared.argv, |w| {
+        w.len() > 2 && w[0] == "--ro-bind-fd" && Path::new(&w[2]).starts_with(&pythons)
+    });
+    assert_eq!(interpreters.len(), 1, "{:?}", prepared.argv);
+}
+
 /// Chief m691039: a binary whose package folder would be home itself is refused before anything is written.
 #[test]
 fn a_binary_directly_in_home_is_refused() {

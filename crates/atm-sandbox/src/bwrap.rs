@@ -15,7 +15,8 @@ use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{default_auth_path, prepare_harness};
 use crate::paths::{
-    check_grant_dir, check_login_dir, check_package_dir, link_chain, overlaps, package_dir,
+    check_grant_dir, check_login_dir, check_package_dir, interpreter_dir, link_chain, overlaps,
+    package_dir, venv_root,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -1145,10 +1146,13 @@ impl<'a> FileMounts<'a> {
                 push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
             }
         }
-        let file = if binary {
-            package_dir(&chain.target)
-        } else {
-            chain.target
+        let file = match venv_root(&chain.target).filter(|_| binary) {
+            Some(venv) => {
+                self.add_interpreter(&venv)?;
+                venv
+            }
+            None if binary => package_dir(&chain.target),
+            None => chain.target,
         };
         if self.missing(&file) {
             if binary {
@@ -1156,6 +1160,32 @@ impl<'a> FileMounts<'a> {
             }
             // A package below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
+        }
+        Ok(())
+    }
+
+    /// What a script in the Python venv `venv` runs under: the interpreter its `bin/python` leads to. One the box
+    /// lacks (uv keeps its own under home) has its install folder mounted read-only, checked as a package folder,
+    /// and each link hop outside the venv recreated; the hops inside come with the venv itself.
+    fn add_interpreter(&mut self, venv: &Path) -> Result<(), SandboxError> {
+        let chain = link_chain(&venv.join("bin/python"))?;
+        if chain.target.starts_with(self.state)
+            || chain
+                .hops
+                .iter()
+                .any(|(link, _)| link.starts_with(self.state))
+        {
+            return Err(SandboxError::AgentState("contains a launch executable"));
+        }
+        for (link, value) in chain.hops {
+            if self.missing(&link) && !link.starts_with(venv) {
+                push_unique(&mut self.links, Mount::new(Kind::Symlink, value, link));
+            }
+        }
+        if self.missing(&chain.target) && !chain.target.starts_with(venv) {
+            let dir = interpreter_dir(&chain.target);
+            check_package_dir(&dir, self.home, self.paths)?;
+            push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
         Ok(())
     }

@@ -387,6 +387,8 @@ impl Worker {
     /// Names an opening that is in the pipe though the saved state names none: one saved before the marker was
     /// kept. Without a session the pipe holds nothing else (an interrupt needs an open turn, the after-turn question
     /// an ended one), so what is in it is the opening and is not made a second time.
+    /// It relies on a marker, once set, never being cleared (an opening asked again replaces it) and on a session,
+    /// once open, staying open: were either to change, a queued message could be taken for the opening.
     fn adopt_opening(&mut self) {
         if self.state.opening.is_none() && self.dialect.session().is_some_and(|s| !s.opened()) {
             self.state.opening = self.state.pipe.pending.front().map(|p| p.marker.clone());

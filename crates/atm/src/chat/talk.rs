@@ -1785,23 +1785,31 @@ mod tests {
     fn a_pick_past_the_current_offer_shows_and_takes_its_first_item() {
         let mut a = app(Kind::Talk);
         a.key_at(key(KeyCode::Char('i')), 0);
-        a.paste("hello :ta");
-        assert!(talk(&a).emoji_offer(&a.common).unwrap().len() > 2);
-        for _ in 0..2 {
-            assert_eq!(a.key_at(key(KeyCode::Tab), 0), []);
-        }
+        a.paste("hello :mus");
+        let wide = talk(&a).emoji_offer(&a.common).unwrap();
+        // Shift-Tab from the first item picks the end of the longer list.
+        assert_eq!(a.key_at(key(KeyCode::BackTab), 0), []);
+        assert_eq!(talk(&a).emoji_pick.at(&wide).0, wide.len() - 1);
         // Change the draft without going through the edit wrapper, as an untracked update would.
         talk_mut(&mut a)
             .drafts
             .insert("chief".into(), "hello :musc".into());
+        let offer = talk(&a).emoji_offer(&a.common).unwrap();
+        assert!(offer.len() < wide.len(), "old pick must be out of range");
+        let Item { glyph, name } = offer.items().next().unwrap();
         assert!(footer(&a).contains("Enter emoji"));
         let row = talk(&a)
             .emoji_row(&a.common, 2, 56)
             .expect("the footer promises an emoji offer");
-        assert_eq!(text(&row), "  💪 muscle");
-        assert!(row.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        let first = row
+            .spans
+            .iter()
+            .find(|span| !span.content.trim().is_empty())
+            .unwrap();
+        assert_eq!(first.content.as_ref(), format!("{glyph} {name}"));
+        assert!(first.style.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(a.key_at(key(KeyCode::Enter), 0), []);
-        assert_eq!(draft(&a, "chief"), "hello 💪");
+        assert_eq!(draft(&a, "chief"), format!("hello {glyph}"));
     }
 
     #[test]

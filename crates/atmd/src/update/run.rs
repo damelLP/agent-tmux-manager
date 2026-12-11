@@ -13,9 +13,10 @@
 //! tests, and a test that forgot to name its state folder finds an empty one, never the owner's.
 //!
 //! The updater holds no key or token, and none can reach a step: no agent socket or token variable survives
-//! the cleared environment, and the empty home has no ssh keys, no git credentials and no netrc. Cargo runs
-//! `--locked` and may download a crate the lock file names from the public registry, as a build by hand does,
-//! so a commit that adds a dependency still installs.
+//! the cleared environment, and the empty home has no ssh keys, no git credentials and no netrc. One step uses
+//! the network: `cargo fetch --locked` downloads the crates the lock file names from the public registry, as a
+//! build by hand does, so a commit that adds a dependency still installs. Every step after it, the commit's
+//! tests among them, runs with cargo told to stay offline.
 
 use super::{Job, Layout, Outcome, State, SERVICE};
 use atm_protocol::{Body, Request, Response, VersionResult};
@@ -120,6 +121,9 @@ impl Updater {
         let src = self.layout.src();
         outcome.version = Some(manifest_version(&src)?);
 
+        self.step(outcome, "fetch");
+        self.fetch()?;
+
         self.step(outcome, "checks");
         self.cargo_step("cargo fmt", &["fmt", "--all", "--check"], None)?;
         self.cargo_step(
@@ -129,6 +133,7 @@ impl Updater {
                 "--workspace",
                 "--all-targets",
                 "--locked",
+                "--offline",
                 "--",
                 "-D",
                 "warnings",
@@ -137,7 +142,13 @@ impl Updater {
         )?;
         self.cargo_step(
             "cargo test",
-            &["test", "--workspace", "--locked", "--no-fail-fast"],
+            &[
+                "test",
+                "--workspace",
+                "--locked",
+                "--offline",
+                "--no-fail-fast",
+            ],
             None,
         )?;
 
@@ -148,7 +159,15 @@ impl Updater {
         let commit = self.job.commit.to_string();
         self.cargo_step(
             "cargo install",
-            &["install", "--locked", "--path", ".", "--root", &root],
+            &[
+                "install",
+                "--locked",
+                "--offline",
+                "--path",
+                ".",
+                "--root",
+                &root,
+            ],
             Some(&commit),
         )?;
         let staged = stage.join("bin");
@@ -271,7 +290,15 @@ impl Updater {
         self.log.run("git checkout of the commit", export)
     }
 
-    /// One cargo step in the written-out commit. `stamp`: the commit the build is to carry.
+    /// The one step that may use the network: every crate the lock file names, into cargo's cache.
+    fn fetch(&mut self) -> Step {
+        let mut cargo = self.sealed(&self.tools.cargo, &self.layout.src());
+        cargo.env_remove("CARGO_NET_OFFLINE");
+        cargo.args(["fetch", "--locked"]);
+        self.log.run("cargo fetch", cargo)
+    }
+
+    /// One cargo step in the written-out commit, offline. `stamp`: the commit the build is to carry.
     fn cargo_step(&mut self, name: &str, args: &[&str], stamp: Option<&str>) -> Step {
         let mut cargo = self.sealed(&self.tools.cargo, &self.layout.src());
         cargo.args(args);
@@ -293,7 +320,8 @@ impl Updater {
             .env("RUSTUP_HOME", &self.rustup_home)
             .env("PATH", &self.path)
             .env("TMPDIR", "/tmp")
-            .env("CARGO_TARGET_DIR", self.layout.target());
+            .env("CARGO_TARGET_DIR", self.layout.target())
+            .env("CARGO_NET_OFFLINE", "true");
         command
     }
 
@@ -785,16 +813,21 @@ esac
         assert_eq!(
             rig.lines("cargo.log"),
             [
+                "fetch --locked".to_owned(),
                 "fmt --all --check".to_owned(),
-                "clippy --workspace --all-targets --locked -- -D warnings".to_owned(),
-                "test --workspace --locked --no-fail-fast".to_owned(),
-                format!("install --locked --path . --root {}", stage.display()),
+                "clippy --workspace --all-targets --locked --offline -- -D warnings".to_owned(),
+                "test --workspace --locked --offline --no-fail-fast".to_owned(),
+                format!(
+                    "install --locked --offline --path . --root {}",
+                    stage.display()
+                ),
             ]
         );
         // The commit's code sees a path, a temporary folder, cargo's and rustup's folders and a home, and nothing
         // else of the updater's environment: no live atm, tmux, git or session bus variable can reach it.
         let sealed = [
             "CARGO_HOME",
+            "CARGO_NET_OFFLINE",
             "CARGO_TARGET_DIR",
             "HOME",
             "PATH",
@@ -802,6 +835,11 @@ esac
             "TMPDIR",
         ];
         assert_eq!(seen(rig.lines("env.test")), sealed);
+        // Only the fetch may use the network: it alone is not told to stay offline.
+        let online: Vec<_> = (sealed.iter().copied())
+            .filter(|name| *name != "CARGO_NET_OFFLINE")
+            .collect();
+        assert_eq!(seen(rig.lines("env.fetch")), online);
         let saw = |line: String| assert!(rig.lines("env.test").contains(&line), "{line}");
         saw("TMPDIR=/tmp".to_owned());
         saw(format!("CARGO_HOME={}", rig.at("cargo-home").display()));
@@ -831,6 +869,7 @@ esac
     #[test]
     fn a_failed_check_stops_the_update_with_nothing_changed() {
         for (step, said) in [
+            ("fetch", "cargo fetch"),
             ("fmt", "cargo fmt"),
             ("clippy", "cargo clippy"),
             ("test", "cargo test"),

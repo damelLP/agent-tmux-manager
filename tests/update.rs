@@ -44,7 +44,7 @@ shift
 exit 0
 "#;
 
-/// Cargo's stand-in for a commit whose first check fails.
+/// Cargo's stand-in for a commit whose first step fails.
 const CARGO_FAILS: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/../cargo.log"
 exit 1
@@ -439,10 +439,10 @@ fn a_daemon_that_starts_tells_of_an_update_that_ended_or_died_without_it() {
 }
 
 /// The whole path through the real binaries, short of a build: the request, the updater as its own process, real
-/// git on a real checkout, a first check that fails, and the daemon telling. The daemon and the updater run from
+/// git on a real checkout, a first step that fails, and the daemon telling. The daemon and the updater run from
 /// a private install folder: an updater replaces the binaries beside its own.
 #[test]
-fn a_commit_whose_check_fails_is_not_installed_and_the_owner_is_told() {
+fn a_commit_whose_first_step_fails_is_not_installed_and_the_owner_is_told() {
     let sb = Sandbox::new();
     let install = sb.dir.path().join("install");
     fs::create_dir(&install).unwrap();
@@ -492,16 +492,16 @@ fn a_commit_whose_check_fails_is_not_installed_and_the_owner_is_told() {
     assert_eq!((&told[1].from, &told[1].to), (&owner(), &agent("lead")));
     assert!(
         told[1].body.starts_with(&format!(
-            "atm update to {commit}: not installed\ncargo fmt failed (exit status: 1)\nlog: "
+            "atm update to {commit}: not installed\ncargo fetch failed (exit status: 1)\nlog: "
         )),
         "{}",
         told[1].body
     );
-    assert!(updater.contains(&format!("{commit} not installed: cargo fmt failed")));
-    // The first check failed, so nothing after it ran and nothing was replaced or restarted.
+    assert!(updater.contains(&format!("{commit} not installed: cargo fetch failed")));
+    // The first step failed, so nothing after it ran and nothing was replaced or restarted.
     assert_eq!(
         fs::read_to_string(rig.sb.dir.path().join("cargo.log")).unwrap(),
-        "fmt --all --check\n"
+        "fetch --locked\n"
     );
     for name in ["atm", "atmd", "atm-launcher"] {
         assert_eq!(

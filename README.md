@@ -81,18 +81,20 @@ Only you can do this: agents and scoped channels are refused. The id must be all
 commit must be `main` or an earlier commit of it; exactly that commit is built, never whatever `main` has moved
 on to. `atmd` copies it out of the checkout into `update/` in its state folder and works only on that copy:
 
-1. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
-2. `cargo install` into a staging folder;
-3. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
-4. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
+1. `cargo fetch --locked`, the only step that uses the network;
+2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
+3. `cargo install` into a staging folder;
+4. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
+5. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
 
 If a check or the build fails, nothing is replaced. If the restarted daemon does not come up as that commit, the
 kept binaries are put back and `atmd` is restarted again. You get one line, `atm 0.9.0 (0123456789ab) live`,
 `rolled back` or `not installed`; those you named with `--notify` get the reason and the path of the log, which
 is `update/logs/<commit>.log`.
 
-The checks and the build hold no key or token: `cargo` is given `--locked` and may download a crate the lock
-file names from the public registry, as a build by hand does. They run with an empty home folder of their own:
+The checks and the build hold no key or token. One step uses the network: `cargo fetch --locked` downloads the
+crates the lock file names from the public registry, as a build by hand does. Everything after it, the tests
+included, runs with `cargo` offline. They run with an empty home folder of their own:
 of your home they are given only cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s
 session sets them, else `~/.cargo` and `~/.rustup`). `git`, `cargo` and `systemctl` are found on the `PATH` that
 `atmd` runs with. Channel bridges such as `atm-wa` are separate installs and are not updated. A state folder

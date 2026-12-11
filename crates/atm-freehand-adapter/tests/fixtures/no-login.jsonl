@@ -1,0 +1,10 @@
+{"jsonrpc": "2.0", "id": "atm-init", "result": {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": "0.1.5"}, "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true, "embeddedContext": true}, "mcpCapabilities": {"http": true, "sse": false}}, "authMethods": []}}
+{"jsonrpc": "2.0", "id": "atm-session", "result": {"sessionId": "20261211-175313-4c2993"}}
+{"jsonrpc": "2.0", "id": "p1", "error": {"code": -32000, "message": "Authentication required. Run `freehand login` in a terminal first."}}
+{"jsonrpc": "2.0", "id": "cancel:c1", "result": {}}
+{"jsonrpc": "2.0", "id": "p2", "error": {"code": -32602, "message": "sessionId must be a nonempty string."}}
+{"jsonrpc": "2.0", "id": "atm-init", "error": {"code": -32600, "message": "Already initialized."}}
+{"jsonrpc": "2.0", "id": "atm-session", "result": {"sessionId": "20261211-175316-ccf165"}}
+{"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}
+{"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}
+{"jsonrpc": "2.0", "id": "atm-session", "error": {"code": -32602, "message": "cwd must be an existing absolute directory."}}

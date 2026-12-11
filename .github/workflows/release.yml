@@ -195,7 +195,7 @@ jobs:
           # atm-standin and crates/channels/atm-wa are not published.
           CRATE_ORDER: >-
             atm-core atm-protocol atm-cli atm-agy-adapter atm-claude-adapter
-            atm-codex-adapter atm-pi-adapter atm-sandbox atmd atm
+            atm-codex-adapter atm-freehand-adapter atm-pi-adapter atm-sandbox atmd atm
         run: |
           set -euo pipefail
 

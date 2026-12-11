@@ -86,6 +86,7 @@ atm-claude-adapter = { path = "crates/atm-claude-adapter", version = "0.9.0" }
 atm-pi-adapter = { path = "crates/atm-pi-adapter", version = "0.9.0" }
 atm-codex-adapter = { path = "crates/atm-codex-adapter", version = "0.9.0" }
 atm-agy-adapter = { path = "crates/atm-agy-adapter", version = "0.9.0" }
+atm-freehand-adapter = { path = "crates/atm-freehand-adapter", version = "0.9.0" }
 atm-sandbox = { path = "crates/atm-sandbox", version = "0.9.0" }
 
 [dependencies]

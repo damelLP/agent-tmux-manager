@@ -9,7 +9,7 @@ For coding agents (and people) working in this repository. `CLAUDE.md` links her
 | `atm-core` | Pure types: ids, addresses, messages, process identity, records, limits, the state folder layout |
 | `atm-protocol` | The wire format between `atm` and `atmd`: requests, replies, error codes |
 | `atm-sandbox` | The bubblewrap box: path checks, login mounts, grant subsets, the bwrap command line |
-| `atm-{claude,pi,codex,agy}-adapter` | How atm starts each harness. Everything harness-specific lives in its adapter |
+| `atm-{claude,pi,codex,agy,freehand}-adapter` | How atm starts each harness. Everything harness-specific lives in its adapter |
 | `atmd` | The daemon: starts and stops agents, routes messages, history, schedules, channels |
 | `atm` (crate `atm-cli`) | The command line, `atm chat` and `atm web` |
 | `atm-standin` | Test tooling: a fake atmd for chat demos and tests. Not published |

@@ -153,6 +153,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atm-freehand-adapter"
+version = "0.9.0"
+dependencies = [
+ "atm-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atm-pi-adapter"
 version = "0.9.0"
 dependencies = [

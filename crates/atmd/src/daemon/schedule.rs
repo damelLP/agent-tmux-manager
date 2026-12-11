@@ -249,8 +249,8 @@ impl Scheduler {
         };
         for todo in todo {
             // The firing is admitted when it is stored, not when its turn eventually starts. Reuse the
-            // add-time check before storing each try or --say message, and before running its check command.
-            // Storing rechecks it under the routing gate, which people updates hold.
+            // add-time check here; storing each try or --say message, and saving that a check runs, check
+            // again under the routing gate, which people updates hold.
             if matches!(
                 todo.occurrence.status,
                 Status::Checking | Status::Due { .. }
@@ -279,7 +279,13 @@ impl Scheduler {
 
     fn start_check(&self, d: &Arc<Daemon>, todo: Todo) {
         let key = (todo.id, todo.occurrence.due);
-        {
+        let admitted = d.router().synchronized(|| {
+            if let Err(error) = Self::eligible(d, &todo) {
+                if let Err(save) = self.skip(&todo, &error.message) {
+                    eprintln!("atmd: cannot skip schedule {}: {save}", todo.id);
+                }
+                return false;
+            }
             let mut state = self.lock();
             let wanted = state
                 .diary
@@ -291,15 +297,19 @@ impl Scheduler {
                 || state.checking.len() >= schedule_check::MAX_RUNNING
                 || state.checking.contains_key(&key)
             {
-                return;
+                return false;
             }
             // Persist checking before starting a command that may have side effects. A failed
             // write defers this check, never the scheduler's other messages or ordinary firings.
             if let Err(error) = self.save(&state) {
                 eprintln!("atmd: cannot save checking state for {}: {error}", key.0);
-                return;
+                return false;
             }
             state.checking.insert(key, false);
+            true
+        });
+        if !admitted {
+            return;
         }
         let d = Arc::clone(d);
         let spawned = thread::Builder::new().spawn(move || {
@@ -1371,11 +1381,11 @@ mod tests {
         Caller::Person("ada".parse().unwrap())
     }
 
-    /// A firing or `--say` text that passed the look's check is admitted only if the person still allows it
-    /// when it is stored: here the assistant was revoked in between.
+    /// A firing, `--say` text or check command that passed the look's check is admitted only if the person
+    /// still allows it when it is stored or saved as running: here the assistant was revoked in between.
     #[test]
     fn a_revocation_after_the_look_check_stops_the_store() {
-        for say in [false, true] {
+        for (say, checking) in [(false, false), (true, false), (false, true)] {
             let (home, scheduler, _) = scheduler(1);
             std::fs::write(
                 home.path().join("people.json"),
@@ -1388,8 +1398,13 @@ mod tests {
                 schedule.say = say;
                 schedule.for_ = Address::Person("fixture-person".into());
                 schedule.set_by = Address::Person("fixture-person".into());
+                schedule.check = checking.then(|| "true".into());
                 let occurrence = schedule.occurrence.as_mut().unwrap();
-                occurrence.status = Status::Due { number: 1 };
+                occurrence.status = if checking {
+                    Status::Checking
+                } else {
+                    Status::Due { number: 1 }
+                };
                 // What the look read while the person still named this seat their assistant.
                 Todo {
                     id: schedule.id,
@@ -1397,29 +1412,36 @@ mod tests {
                     for_: schedule.for_.clone(),
                     set_by: schedule.set_by.clone(),
                     text: schedule.text.clone(),
-                    check: None,
+                    check: schedule.check.clone(),
                     check_result: None,
                     say,
                     occurrence: occurrence.clone(),
                     offered: None,
                 }
             };
+            let case = format!("say={say} checking={checking}");
             let d = Arc::new(Daemon::for_test(home.path(), scheduler));
-            if say {
+            if checking {
+                d.schedules().start_check(&d, todo);
+                assert!(
+                    d.schedules().lock().checking.is_empty(),
+                    "{case}: no check started"
+                );
+            } else if say {
                 d.schedules().store_text(&d, &todo);
             } else {
                 assert!(d.schedules().store_firing(&d, &todo).unwrap().is_none());
             }
-            assert_eq!(d.store().last_number(), 0, "say={say}: nothing stored");
+            assert_eq!(d.store().last_number(), 0, "{case}: nothing stored");
             let state = d.schedules().lock();
             let status = &state.diary.schedules[0].occurrence.as_ref().unwrap().status;
             assert!(
                 matches!(status, Status::Failed { why, .. } if why.contains("assistant")),
-                "say={say}: {status:?}"
+                "{case}: {status:?}"
             );
             assert!(
                 state.diary.owed.iter().all(|o| o.skip_notice),
-                "say={say}: only the skip is owed"
+                "{case}: only the skip is owed"
             );
         }
     }

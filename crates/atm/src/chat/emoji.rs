@@ -258,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn a_name_straight_after_a_backtick_stays_literal() {
+        for text in ["`:tada", "say `:tada"] {
+            assert!(offer(text, text.len(), true).is_none(), "{text:?}");
+            assert!(exact(text, text.len(), true).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn the_scanner_bound_is_exactly_the_longest_shortcode() {
         assert_eq!(
             emojis::iter()

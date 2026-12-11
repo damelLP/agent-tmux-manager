@@ -1407,6 +1407,53 @@ fn a_launch_binary_or_interpreter_that_leads_into_a_harness_login_is_refused() {
     }
 }
 
+/// A harness installed inside its own login folder (Claude Code's old local install is `~/.claude/local`) still
+/// starts: its box has that folder anyway, so mounting part of it shows nothing new. The same binary is refused
+/// for a box on another login, or of another harness, which was given no such folder.
+#[test]
+fn real_bwrap_runs_a_harness_installed_inside_the_login_folder_its_box_has() {
+    let host = Host::new();
+    let dir = host.work("proj");
+    let local = host.home.join(".claude/local");
+    fs::create_dir_all(&local).unwrap();
+    let tool = local.join("tool");
+    fs::write(&tool, format!("#!{SH}\necho own-ok\n")).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = host.home.join(".local/bin/tool");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    symlink(&tool, &bin).unwrap();
+    let spec_for = |config: SandboxConfig| {
+        let mut spec = host.spec(&dir, "", config);
+        spec.harness_bin = bin.clone();
+        spec.harness_argv = vec![bin.to_str().unwrap().to_owned()];
+        spec
+    };
+
+    let out = run_boxed(&prepare(&spec_for(SandboxConfig::default())).unwrap());
+    assert_ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "own-ok\n");
+
+    let other = host.home.join("accounts/claude-b");
+    fs::create_dir_all(&other).unwrap();
+    let on_another_login = spec_for(SandboxConfig {
+        auth_dir: Some(other),
+        ..SandboxConfig::default()
+    });
+    let mut of_another_harness = spec_for(SandboxConfig::default());
+    of_another_harness.harness = HarnessKind::Codex;
+    fs::create_dir_all(host.home.join(".codex")).unwrap();
+    for spec in [on_another_login, of_another_harness] {
+        match atm_sandbox::resolve(&spec) {
+            Err(atm_sandbox::SandboxError::ForbiddenPath { path, why }) => {
+                assert_eq!(path, local);
+                assert!(why.contains("harness login folder ~/.claude"), "{why}");
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a folder of a login the box lacks was accepted"),
+        }
+    }
+}
+
 /// The real thing, as Freehand's installer does it (`uv tool install --python 3.12`), with uv's own interpreter
 /// whatever the system has. Needs `uv` and the network, and downloads about 150 MB: run with
 /// `cargo test -p atm-sandbox --test bwrap -- --ignored real_uv_tool_install`.

@@ -13,7 +13,7 @@
 
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
-use crate::harness::{default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN};
+use crate::harness::{default_auth_dir, default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN};
 use crate::paths::{
     check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
     overlaps, package_dir, venv_root,
@@ -196,6 +196,15 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
         });
     }
     let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
+    // The login folder this box will be given, as far as it can be told here: a package folder inside it shows the
+    // box nothing new. What is wrong with a login is reported where logins are checked, below.
+    files.own_login = agent.and_then(|agent| {
+        let configured = spec.config.auth_dir.as_ref();
+        match configured.or_else(|| spec.config.logins.as_ref()?.first()) {
+            Some(raw) => check_login_dir(raw, home, spec.paths).ok(),
+            None => default_auth_dir(agent.harness, home).ok(),
+        }
+    });
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
         .transpose()?
@@ -1107,6 +1116,8 @@ struct FileMounts<'a> {
     home: &'a Path,
     state: &'a Path,
     paths: &'a Paths,
+    /// See [`check_package_dir`].
+    own_login: Option<PathBuf>,
     trees: Vec<PathBuf>,
     links: Vec<Mount>,
     files: Vec<Mount>,
@@ -1118,6 +1129,7 @@ impl<'a> FileMounts<'a> {
             home,
             state,
             paths,
+            own_login: None,
             trees: tool_trees(home),
             links: Vec::new(),
             files: Vec::new(),
@@ -1154,7 +1166,7 @@ impl<'a> FileMounts<'a> {
         };
         if self.missing(&file) {
             if binary {
-                check_package_dir(&file, self.home, self.paths)?;
+                check_package_dir(&file, self.home, self.paths, self.own_login.as_deref())?;
             }
             // A package below a writable grant could be redirected after link_chain checked it.
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, file));
@@ -1191,7 +1203,7 @@ impl<'a> FileMounts<'a> {
         }
         if self.missing(&chain.target) && !chain.target.starts_with(venv) {
             let dir = interpreter_dir(&chain.target);
-            check_package_dir(&dir, self.home, self.paths)?;
+            check_package_dir(&dir, self.home, self.paths, self.own_login.as_deref())?;
             push_unique(&mut self.files, Mount::same(Kind::RoBindFd, dir));
         }
         Ok(true)

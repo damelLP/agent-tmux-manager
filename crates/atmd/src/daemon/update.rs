@@ -48,6 +48,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_width::UnicodeWidthChar;
 
 const STARTED_HERE: &str =
     "only the owner can update atm: this request comes from a command that atmd started itself";
@@ -389,17 +390,51 @@ fn look(layout: &Layout, checkout: &Path, live: Option<&str>) -> Result<UpdateHe
 }
 
 /// A commit's subject as it is shown: one line of plain text of a bounded length. What is dropped is what
-/// could make the line read as something else: control characters, and those that change the direction of
-/// the text around them.
+/// could make the line read as something else: control characters, the characters that are not seen
+/// themselves ([`unseen`]), and all but two of the marks that sit on one character, so that no pile of them
+/// reaches over the lines around.
 fn clean(subject: &str) -> String {
-    const TURNS: [char; 12] = [
-        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
-        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
-    ];
+    let mut marks = 0;
     (subject.chars())
-        .filter(|c| !c.is_control() && !TURNS.contains(c))
+        .filter(|&c| !c.is_control() && !unseen(c))
+        .filter(|&c| {
+            if c.width() == Some(0) {
+                marks += 1;
+                marks <= 2
+            } else {
+                marks = 0;
+                true
+            }
+        })
         .take(200)
         .collect()
+}
+
+/// The format characters of Unicode and its line and paragraph separators: they turn the direction of the
+/// text around them, join or split what is beside them, break the line, or carry hidden tags.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// Why `commit` is not what a look at main would offer now. `None`: it is the head of main, and not live.
@@ -911,6 +946,20 @@ mod tests {
         let long = "x".repeat(500);
         assert_eq!(clean(&long).chars().count(), 200);
         assert_eq!(clean("größer als ü"), "größer als ü");
+        // What is not seen itself goes: a break of the line or the paragraph, what joins or has no width,
+        // a soft hyphen, hidden tags.
+        assert_eq!(clean("one\u{2028}two\u{2029}three"), "onetwothree");
+        assert_eq!(
+            clean("a\u{200b}b\u{200d}c\u{feff}d\u{ad}e\u{2060}f"),
+            "abcdef"
+        );
+        assert_eq!(clean("ok\u{e0001}\u{e0069}\u{e007f}"), "ok");
+        // A pile of marks on one character is cut to two, in any script; an accent stays.
+        assert_eq!(
+            clean("Z\u{300}\u{301}\u{302}\u{303}a\u{e49}\u{e49}\u{e49}!"),
+            "Z\u{300}\u{301}a\u{e49}\u{e49}!"
+        );
+        assert_eq!(clean("e\u{301}tude"), "e\u{301}tude");
     }
 
     /// Between the daemon starting the unit and the updater taking the lock, the update is at work all the

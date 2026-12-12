@@ -113,7 +113,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   `sudo apt update && sudo apt install --only-upgrade bubblewrap`, check the flags in step 1, then retry
   `atm start --seat hello`. For a namespace permission error, make sure you're in a host terminal, not a
   Flatpak terminal or a container. On Ubuntu, confirm the distro Bubblewrap package is current and see
-  [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
+  [Ubuntu namespace permission errors](#ubuntu-namespace-permission-errors).
 
 ## Using atm chat
 
@@ -170,6 +170,37 @@ Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process tha
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
+
+### Ubuntu namespace permission errors
+
+If `atm start --seat hello` shows `bwrap: setting up uid map: Permission denied`, check for an AppArmor
+namespace or capability denial for `bwrap` in the kernel log:
+
+```sh
+sudo journalctl -k -b --grep='apparmor="DENIED"'
+```
+
+**Proposed fix; not yet run on a real Ubuntu host.** If the log confirms this denial, and no AppArmor
+profile already attaches to `/usr/bin/bwrap`, an administrator can create `/etc/apparmor.d/atm-bwrap`
+using [Ubuntu's documented per-program profile pattern](https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890#p-99950-unprivileged-user-namespace-restrictions-15):
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+
+/usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+```
+
+Do not add this if a Bubblewrap profile already exists, such as Ubuntu 26.04's
+`/etc/apparmor.d/bwrap-userns-restrict`: ask your administrator to check that profile instead. The draft
+allows user namespaces for callers of the distro Bubblewrap binary, not all programs. It is not a full
+AppArmor confinement profile and does not replace ATM's sandbox.
+
+Load the new profile with `sudo apparmor_parser -r /etc/apparmor.d/atm-bwrap`, then retry the seat as your
+normal user. See [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
+Don't turn off AppArmor or ATM sandboxing to get through setup.
 
 ## Updating from a checkout
 

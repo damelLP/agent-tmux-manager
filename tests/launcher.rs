@@ -939,9 +939,9 @@ fn read_line_or_launcher_exit(
                 pfds[1].revents
             );
         }
-        if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             panic!(
-                "FIFO poll error ({:#x}) while waiting for {what}",
+                "FIFO hung up or errored ({:#x}) while waiting for {what}",
                 pfds[0].revents
             );
         }
@@ -950,9 +950,6 @@ fn read_line_or_launcher_exit(
             let n = ready.read_line(&mut line).unwrap();
             assert!(n > 0, "FIFO reached EOF while waiting for {what}");
             return line;
-        }
-        if pfds[0].revents & libc::POLLHUP != 0 {
-            panic!("FIFO hung up while waiting for {what}");
         }
     }
 }

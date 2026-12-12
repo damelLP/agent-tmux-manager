@@ -1085,6 +1085,7 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         "unexpected login-lock kill notice: {}",
         notice1.body
     );
+    wait_claim_released(&desk, "reviewer");
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
     assert!(desk
         .registry()
@@ -1117,6 +1118,8 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         "unexpected git-lock kill notice: {}",
         notice2.body
     );
+    wait_claim_released(&desk, "reviewer");
+    assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
     assert!(desk
         .registry()
         .get(&agent_id("reviewer"))
@@ -1210,6 +1213,8 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         "expected backtick-quoted worktree path in notice: {:?}",
         notice4.body
     );
+    wait_claim_released(&desk, "reviewer");
+    assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
 }
 
 /// Even when `atm-launcher` cannot write `lock-kill.json` (for example disk full, quota, or a
@@ -1780,6 +1785,7 @@ fn real_bwrap_parked_run_still_notifies_owner_on_lock_kill() {
         "unexpected parked lock-kill notice: {}",
         notice.body
     );
+    wait_claim_released(&desk, "reviewer");
     assert!(desk
         .registry()
         .get(&agent_id("reviewer"))

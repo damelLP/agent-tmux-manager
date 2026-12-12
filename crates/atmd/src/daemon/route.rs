@@ -560,6 +560,8 @@ pub(super) fn peer_notice(d: &Daemon, asked: &Message, body: String) -> io::Resu
     }
     d.router().synchronized(|| {
         if let Some(notice) = d.store().append_unless_answered(Draft {
+            // The peer address keeps the answer in its conversation and settles the waiter.
+            // No origin is attached: rendering identifies this as a notice from this atm.
             from: asked.to.clone(),
             to: asked.from.clone(),
             body,

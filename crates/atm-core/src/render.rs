@@ -97,11 +97,7 @@ pub fn shown(
     let first = if let Some(firing) = &message.firing {
         firing_line(message, firing, &sent, view.firing)
     } else if message.notice {
-        let notice = if from.is_local() {
-            Cow::Borrowed("a notice")
-        } else {
-            Cow::Owned(format!("a notice from {from}, in another atm install"))
-        };
+        let notice = peer_notice_attribution(message).map_or(Cow::Borrowed("a notice"), Cow::Owned);
         match &message.reply_to {
             Some(earlier) => format!("[{id}, {notice}, {sent}, about your {earlier}{nobody}]"),
             None => format!("[{id}, {notice}, {sent}{nobody}]"),
@@ -188,6 +184,19 @@ pub fn shown(
         append_check(&mut text, check);
     }
     text
+}
+
+/// Names the source of a notice concerning a peer. A local delivery failure keeps the peer
+/// address for answer routing, but only a notice received through the door has an origin.
+pub fn peer_notice_attribution(message: &Message) -> Option<String> {
+    if !message.notice || message.from.is_local() {
+        return None;
+    }
+    Some(if message.origin.is_some() {
+        format!("a notice from {}, in another atm install", message.from)
+    } else {
+        format!("a notice from this atm about {}", message.from)
+    })
 }
 
 /// The local clock time of a status change, without a date.
@@ -636,20 +645,29 @@ mod tests {
 
     #[test]
     fn remote_headers_name_provenance_and_a_notice_names_its_sender() {
-        let show = |from: &str, notice: bool| {
+        let show = |from: &str, notice: bool, received: bool| {
+            let origin = received.then(|| {
+                serde_json::from_value(serde_json::json!({
+                    "peer": "north", "store": "0123456789abcdef0123456789abcdef", "number": 2,
+                }))
+                .unwrap()
+            });
             let m = Message {
                 notice,
+                origin,
                 ..message("m17", Address::parse_wire(from).unwrap())
             };
             shown(&m, None, How::Start, false, &view())
         };
-        assert_eq!(show("coder@north", false),
+        assert_eq!(show("coder@north", false, true),
             "[m17 from coder@north, an agent in another atm install, Sat 6 Dec 14:05]\n> Is the store done?");
-        assert_eq!(show("@ada@north", false),
+        assert_eq!(show("@ada@north", false, true),
             "[m17 from @ada@north, a person in another atm install and not your owner, Sat 6 Dec 14:05]\n> Is the store done?");
-        assert_eq!(show("coder@north", true), format!(
+        assert_eq!(show("coder@north", true, true), format!(
             "[m17, a notice from coder@north, in another atm install, Sat 6 Dec 14:05. What you say at the end of this turn is sent to nobody; to tell someone, run: {ATM} send NAME \"text\"]\n> Is the store done?"
         ));
+        assert!(show("coder@north", true, false)
+            .starts_with("[m17, a notice from this atm about coder@north, "));
     }
 
     #[test]

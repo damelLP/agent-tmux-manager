@@ -1526,7 +1526,14 @@ fn error_text_from_a_peer_neither_reaches_the_waiter_nor_enters_history() {
     let body =
         "reviewer@south could not be given your message (the other install refused the message)";
     assert_eq!(stored(&sb).last().unwrap().body, body);
-    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&format!("{body}\n")));
+    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&format!(
+        "a notice from this atm about reviewer@south\n{body}\n"
+    )));
+    let history = ok_atm(&sb, &["history", "reviewer@south"]);
+    assert!(
+        history.contains("a notice from this atm about reviewer@south"),
+        "{history}"
+    );
     assert!(!format!("{output:?}").contains("untrusted instruction"));
     let log = log_of(daemon);
     assert!(log.contains(r"untrusted instruction\nsecond line"), "{log}");

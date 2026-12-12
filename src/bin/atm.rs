@@ -2105,11 +2105,8 @@ fn answered(
             ),
         )?,
         Some(m) if m.notice => {
-            if !m.from.is_local() {
-                say(
-                    out,
-                    format!("a notice from {}, in another atm install", m.from),
-                )?;
+            if let Some(source) = atm_core::render::peer_notice_attribution(&m) {
+                say(out, source)?;
             }
             say(out, shown(&m.body, tty))?;
             return Ok(ExitCode::FAILURE);
@@ -2129,7 +2126,7 @@ fn entry(m: &Message, tty: bool) -> String {
             "[schedule {} set by {} for {}, try {}]",
             f.schedule, m.from, f.for_, f.attempt
         ),
-        None => m.from.to_string(),
+        None => atm_core::render::peer_notice_attribution(m).unwrap_or_else(|| m.from.to_string()),
     };
     let mut text = format!("{}  {}  {}", m.id, from, lines.next().unwrap_or(""));
     if let Some(id) = &m.reply_to {

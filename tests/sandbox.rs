@@ -1541,6 +1541,58 @@ fn real_bwrap_lock_kill_preserves_files_when_registry_remove_fails_and_notifies_
     );
     wait_claim_released(&desk, "reviewer");
     assert!(!report_path.exists() && !killed_path.exists());
+    drop(history);
+
+    // Also verify the `agents/` 0500 + writable `agents/reviewer` case: `Registry::remove` unlinks
+    // `in` and `record.json`, treats `rmdir(agents/reviewer)` as best effort (not returning EACCES
+    // after unlinking `record.json`), delivers the owner notice, and clears the lock-kill files.
+    let seen_before = notice.id.to_string();
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec2 = desk.registry().get(&id).unwrap().unwrap();
+    let held2 = Held::open(rec2.launcher).unwrap().unwrap();
+    desk.daemon = None;
+    fs::write(&tmp_settings, r#"{"v":3}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+    assert!(held2.exited(WAIT).unwrap());
+    assert!(report_path.is_file() && killed_path.is_file());
+
+    let agents_dir = desk.paths.agents();
+    fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore_agents = RestoreDirMode(agents_dir);
+    desk.restart();
+    let mut after_parent_ro = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"after": seen_before, "follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let notice2 = loop {
+        let line: HistoryLine = serde_json::from_value(
+            after_parent_ro
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before owner notice with 0500 agents/"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
+                break msg;
+            }
+        }
+    };
+    assert!(
+        notice2.body.contains("seat reviewer")
+            && notice2
+                .body
+                .contains(&format!("Check `{}`", settings.display())),
+        "unexpected lock-kill notice with 0500 agents/: {}",
+        notice2.body
+    );
+    wait_claim_released(&desk, "reviewer");
+    assert!(desk.registry().get(&id).unwrap().is_none());
+    assert!(!report_path.exists() && !killed_path.exists());
+    drop(restore_agents);
 }
 
 /// Waits until `clean_exit` has finished clearing files and released its per-name claim.

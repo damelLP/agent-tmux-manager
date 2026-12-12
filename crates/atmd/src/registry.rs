@@ -58,20 +58,18 @@ impl Registry {
         )
     }
 
-    /// Removes `record.json` and `in`, then the folder if nothing else is left; the output file stays. Missing is Ok.
+    /// Removes `in` first, then `record.json`, and finally tries to remove the empty folder (best
+    /// effort, so an `EACCES` on `agents/` after `record.json` is unlinked cannot abort cleanup or
+    /// drop a lock-kill notice). The output file stays; missing entries are Ok.
     pub fn remove(&self, id: &AgentId) -> io::Result<()> {
-        for path in [self.paths.record(id), self.paths.input(id)] {
+        for path in [self.paths.input(id), self.paths.record(id)] {
             match fs::remove_file(path) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
                 _ => {}
             }
         }
-        match fs::remove_dir(self.paths.agent(id)) {
-            Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {
-                Err(e)
-            }
-            _ => Ok(()),
-        }
+        let _ = fs::remove_dir(self.paths.agent(id));
+        Ok(())
     }
 
     /// Every record on disk, by folder name. A folder with no `record.json` is not an entry; an unreadable record is
@@ -294,5 +292,60 @@ mod tests {
         assert_eq!(oks, vec![&good]);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].0, paths.record(&agent_id("bad")));
+    }
+
+    #[test]
+    fn remove_preserves_record_when_input_unlink_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        let reg = Registry::new(paths.clone());
+        let rec = record(&paths, "stuck");
+        reg.put(&rec).unwrap();
+        // A directory at `in` causes `remove_file(in)` to fail on every uid (including root).
+        fs::create_dir_all(paths.input(&rec.id).join("occupied")).unwrap();
+
+        assert!(reg.remove(&rec.id).is_err());
+        assert!(
+            paths.record(&rec.id).is_file(),
+            "record.json must stay intact when removing `in` fails"
+        );
+    }
+
+    #[test]
+    fn remove_succeeds_when_empty_agent_dir_rmdir_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        let reg = Registry::new(paths.clone());
+        let rec = record(&paths, "locked-parent");
+        reg.put(&rec).unwrap();
+        fs::write(paths.input(&rec.id), "").unwrap();
+
+        let agents_dir = paths.agents();
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let restore = RestoreMode(agents_dir.clone());
+        let probe = agents_dir.join(".perm-probe");
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            drop(restore);
+            eprintln!("skipping remove_succeeds_when_empty_agent_dir_rmdir_is_denied: mode 0500 did not block writes");
+            return;
+        }
+
+        // `agents/` is 0500 while `agents/<id>/` is writable: unlinking `in` and `record.json`
+        // succeeds, and best-effort `rmdir(agents/<id>)` must not turn that into an error.
+        reg.remove(&rec.id).unwrap();
+        assert!(!paths.input(&rec.id).exists());
+        assert!(!paths.record(&rec.id).exists());
+        assert!(paths.agent(&rec.id).is_dir());
+        drop(restore);
     }
 }

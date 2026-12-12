@@ -211,9 +211,11 @@ sudo apparmor_parser -a /etc/apparmor.d/atm-bwrap
 atm start --seat hello
 ```
 
-This profile fixed the denial in an Ubuntu 24.04.5 VM with AppArmor enabled. In an Ubuntu 26.04.1 VM the shipped
-`/etc/apparmor.d/bwrap-userns-restrict` profile worked without changes. If a profile already attaches to
-`/usr/bin/bwrap`, have your administrator check it rather than adding another one.
+This profile fixed the denial in an Ubuntu 24.04.5 VM with AppArmor enabled. The VM used `-r`; `-a` and `-R`
+are from the man page, and the add-only load and rollback (`-R`, then `rm`) were not run in the VM.
+
+In an Ubuntu 26.04.1 VM the shipped `/etc/apparmor.d/bwrap-userns-restrict` profile worked without changes.
+If a profile already attaches to `/usr/bin/bwrap`, have your administrator check it rather than adding another one.
 
 To undo this local change, including **before switching to a distro profile**, unload only the profile you
 added and then remove its file:

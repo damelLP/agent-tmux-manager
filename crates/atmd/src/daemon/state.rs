@@ -4,7 +4,7 @@ use super::{
     Pulse,
 };
 use crate::{registry::Registry, seen::Seen, store::Store};
-use atm_core::paths::Paths;
+use atm_core::{id::AgentId, paths::Paths, procid::ProcId};
 use std::{
     collections::HashSet,
     io,
@@ -34,6 +34,7 @@ pub struct Daemon {
     pub(super) logins: super::rollover::Logins,
     pub(super) usage: super::usage::Cache,
     busy: Mutex<HashSet<String>>,
+    lock_killed: Mutex<HashSet<(String, u32, u64)>>,
     seat_tree: Mutex<()>,
     router: Router,
 }
@@ -64,6 +65,7 @@ impl Daemon {
             seen,
             schedules,
             busy: Mutex::default(),
+            lock_killed: Mutex::default(),
             seat_tree: Mutex::default(),
             router: Router::default(),
             usage: super::usage::Cache::default(),
@@ -86,6 +88,7 @@ impl Daemon {
             channels: Arc::new(Channels::new(paths.clone(), home.to_path_buf())),
             peers: Peers::off(),
             busy: Mutex::default(),
+            lock_killed: Mutex::default(),
             seat_tree: Mutex::default(),
             router: Router::default(),
             usage: super::usage::Cache::default(),
@@ -109,6 +112,20 @@ impl Daemon {
                 },
             },
         }
+    }
+
+    pub(super) fn note_lock_killed(&self, id: &AgentId, launcher: ProcId) {
+        self.lock_killed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((id.to_string(), launcher.pid, launcher.start));
+    }
+
+    pub(super) fn take_lock_killed(&self, id: &AgentId, launcher: ProcId) -> bool {
+        self.lock_killed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(id.to_string(), launcher.pid, launcher.start))
     }
 
     pub(super) fn config(&self) -> &DaemonConfig {

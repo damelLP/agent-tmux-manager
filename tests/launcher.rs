@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_sandbox::{HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
-use atmd::launcher::{LockKillReport, Report, Spec, WatchLock};
+use atmd::launcher::{LockKillReport, Report, Spec, WatchLock, LOCK_KILL_EXIT_CODE};
 use atmd::procid::{stat, Held, ProcIdExt};
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-harness");
@@ -789,6 +789,11 @@ done
                 .exited(Duration::from_secs(10))
                 .unwrap(),
             "launcher did not exit promptly on lock detach"
+        );
+        assert_eq!(
+            guard_launcher.0.as_ref().unwrap().exit_code(),
+            Some(LOCK_KILL_EXIT_CODE),
+            "launcher must exit with LOCK_KILL_EXIT_CODE on lock detach"
         );
         assert!(
             guard_agent

@@ -403,6 +403,86 @@ impl Held {
             }
         }
     }
+
+    /// Exit code (`WEXITSTATUS`) of a held process that exited normally, read via `PIDFD_GET_INFO`
+    /// (`PIDFD_INFO_EXIT`, Linux 6.13+). Works for detached non-child processes as long as this
+    /// `Held` pidfd was opened before exit. Returns `None` while still running, if killed by a
+    /// signal, or on kernels without `PIDFD_INFO_EXIT`.
+    pub fn exit_code(&self) -> Option<i32> {
+        if !self.exited(Duration::ZERO).ok()? {
+            return None;
+        }
+        const PIDFD_INFO_EXIT: u64 = 1 << 3;
+        // `_IOWR(PIDFS_IOCTL_MAGIC = 0xFF, 11, PIDFD_INFO_SIZE_VER0 = 64)`
+        const PIDFD_GET_INFO_VER0: libc::Ioctl =
+            ((3u64 << 30) | (64u64 << 16) | (0xFFu64 << 8) | 11u64) as libc::Ioctl;
+        #[repr(C)]
+        struct PidfdInfoVer0 {
+            mask: u64,
+            cgroupid: u64,
+            pid: u32,
+            tgid: u32,
+            ppid: u32,
+            ruid: u32,
+            rgid: u32,
+            euid: u32,
+            egid: u32,
+            suid: u32,
+            sgid: u32,
+            fsuid: u32,
+            fsgid: u32,
+            exit_code: i32,
+        }
+        const _: () = assert!(std::mem::size_of::<PidfdInfoVer0>() == 64);
+        let query = || -> Option<(u64, i32)> {
+            let mut info = PidfdInfoVer0 {
+                mask: PIDFD_INFO_EXIT,
+                cgroupid: 0,
+                pid: 0,
+                tgid: 0,
+                ppid: 0,
+                ruid: 0,
+                rgid: 0,
+                euid: 0,
+                egid: 0,
+                suid: 0,
+                sgid: 0,
+                fsuid: 0,
+                fsgid: 0,
+                exit_code: 0,
+            };
+            // SAFETY: `self.fd` is a valid pidfd and `info` is a 64-byte `PIDFD_INFO_SIZE_VER0` struct.
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), PIDFD_GET_INFO_VER0, &mut info) };
+            (rc == 0).then_some((info.mask, info.exit_code))
+        };
+        let (mut mask, mut status) = query()?;
+        if (mask & PIDFD_INFO_EXIT) == 0 {
+            // `POLLIN` fires at exit while the task is still a zombie; Linux populates
+            // `PIDFD_INFO_EXIT` once reaped and signals `POLLHUP` on the pidfd.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                let mut pfd = libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: 0,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is one valid pollfd that outlives the call.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            (mask, status) = query()?;
+            if (mask & PIDFD_INFO_EXIT) == 0 {
+                return None;
+            }
+        }
+        // The kernel stores a wait(2) status in `exit_code`.
+        libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status))
+    }
 }
 
 /// Opens a pidfd for `pid`, THEN reads its stat. In that order the stat is of the held process, unless that
@@ -1037,5 +1117,53 @@ mod tests {
         assert!(proof.exited(Duration::from_secs(2)).unwrap());
         assert!(!kill_member(leader.pid, other.pid, &proof).unwrap());
         assert_eq!(ProcId::of(other.pid), Some(other));
+    }
+
+    #[test]
+    fn held_exit_code_reads_detached_non_child_exit_status() {
+        use std::io::{Read, Write};
+
+        for (exit_cmd, expected) in [("exit 77", Some(77)), ("exit 0", Some(0))] {
+            let (pid_r, pid_w) = io::pipe().unwrap();
+            let (go_r, mut go_w) = io::pipe().unwrap();
+            // Double-fork + setsid so the target is not a child of this test process.
+            let script = format!(
+                "python3 -c 'import os, sys\nif os.fork() > 0: os._exit(0)\nos.setsid()\nos.write({pw}, str(os.getpid()).encode())\nos.close({pw})\nos.read({gr}, 1)\nos._exit({code})'",
+                pw = pid_w.as_raw_fd(),
+                gr = go_r.as_raw_fd(),
+                code = exit_cmd.strip_prefix("exit ").unwrap(),
+            );
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+            let keep = [pid_w.as_raw_fd(), go_r.as_raw_fd()];
+            // SAFETY: clears CLOEXEC on the two test pipe ends before exec.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                    for fd in keep {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let mut spawner = cmd.spawn().unwrap();
+            drop(pid_w);
+            drop(go_r);
+            assert!(spawner.wait().unwrap().success());
+
+            let mut pid_str = String::new();
+            let mut pid_r = pid_r;
+            pid_r.read_to_string(&mut pid_str).unwrap();
+            let pid: u32 = pid_str.trim().parse().unwrap();
+            let held = Held::open_pid(pid).unwrap().expect("detached process live");
+            go_w.write_all(b"x").unwrap();
+            drop(go_w);
+            assert!(held.exited(Duration::from_secs(5)).unwrap());
+            assert_eq!(held.exit_code(), expected, "{exit_cmd}");
+        }
     }
 }

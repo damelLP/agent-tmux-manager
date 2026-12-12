@@ -1165,3 +1165,66 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
     );
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
 }
+
+/// Even when `atm-launcher` cannot write `lock-kill.json` (for example disk full, quota, or a
+/// blocked path), its distinct `LOCK_KILL_EXIT_CODE` still causes `atmd` to notify the owner.
+#[test]
+fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_written() {
+    let desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = desk.work.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+
+    // Block `lock-kill.json` with a non-empty directory so atomic rename in `atm-launcher` fails
+    // with EISDIR, simulating an unwritable report file without blocking `record.json` cleanup.
+    let report_blocker = desk.paths.lock_kill(&agent_id("reviewer"));
+    fs::create_dir_all(report_blocker.join("occupied")).unwrap();
+
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    let tmp_settings = settings.with_file_name(".settings.json.replace.tmp");
+    fs::write(&tmp_settings, r#"{"v":2}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+
+    assert!(held.exited(WAIT).unwrap());
+    assert_eq!(held.exit_code(), Some(atmd::launcher::LOCK_KILL_EXIT_CODE));
+
+    let notice = loop {
+        let line: HistoryLine = serde_json::from_value(
+            history
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before owner notice"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
+                break msg;
+            }
+        }
+    };
+    assert!(
+        notice.body.contains("seat reviewer")
+            && notice.body.contains("code 77")
+            && notice.body.contains("Check "),
+        "unexpected fallback lock-kill notice: {}",
+        notice.body
+    );
+    assert!(desk
+        .registry()
+        .get(&agent_id("reviewer"))
+        .unwrap()
+        .is_none());
+}

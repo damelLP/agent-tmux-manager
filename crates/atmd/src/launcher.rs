@@ -23,6 +23,11 @@ pub use ticket::Ticket;
 mod watch;
 pub use watch::WatchLock;
 
+/// Distinct exit code returned by `atm-launcher` after killing a box because a watched read-only
+/// lock detached (or `inotify` overflow could not be verified). Allows `atmd` to detect a lock kill
+/// via `PIDFD_GET_INFO` (`PIDFD_INFO_EXIT`) even if writing `lock-kill.json` failed (e.g. disk full).
+pub const LOCK_KILL_EXIT_CODE: i32 = 77;
+
 /// What to launch, read as one JSON object from the launcher's stdin.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Spec {
@@ -165,7 +170,8 @@ pub fn run() -> i32 {
     );
     let code = sweep();
     // Write after `sweep()` and before exit: `atmd` wakes on this launcher's pidfd, so the report
-    // is guaranteed to be atomically in place by the time `atmd` cleans up the dead run.
+    // is guaranteed to be atomically in place by the time `atmd` cleans up the dead run. Also exit
+    // with `LOCK_KILL_EXIT_CODE` so `atmd` still treats this as a lock kill if writing the file fails.
     if let EndReason::LockDetach(detach) = end {
         if let Some(report_path) = &spec.lock_kill_report {
             write_lock_kill_report(
@@ -177,6 +183,7 @@ pub fn run() -> i32 {
                 },
             );
         }
+        return LOCK_KILL_EXIT_CODE;
     }
     code
 }

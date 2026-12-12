@@ -74,6 +74,8 @@ pub struct Limits {
     pub peer_bind_again: Duration,
     /// How long a paired daemon that did not answer is not asked again.
     pub peer_ask_again: Duration,
+    /// The pause before trying the same outbound peer message again.
+    pub peer_ship_again: Duration,
 }
 
 /// Writes a request's reply lines.

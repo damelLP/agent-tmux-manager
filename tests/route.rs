@@ -231,27 +231,26 @@ fn send_stores_and_answers() {
 fn remote_names_are_still_refused_by_local_commands() {
     let desk = Desk::new(&[]);
     let commit = "a".repeat(40);
-    for (args, bad) in [
-        (&["send", "x@south", "hi"][..], "x@south"),
+    for (args, why) in [
         (
             &["send", "--as", "@ada@south", "reviewer", "hi"][..],
-            "@ada@south",
+            "bad address '@ada@south'",
         ),
         (
             &[
                 "schedule", "add", "reviewer", "--for", "x@south", "--in", "1h", "hi",
             ][..],
-            "x@south",
+            "a schedule is for a person or an agent in this install; x@south is in another one",
         ),
-        (&["update", &commit, "--notify", "x@south"][..], "x@south"),
+        (
+            &["update", &commit, "--notify", "x@south"][..],
+            "bad address 'x@south'",
+        ),
     ] {
         let output = desk.sb.atm(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(
-            output.stderr,
-            format!("atm: bad address '{bad}'\n").as_bytes()
-        );
+        assert_eq!(output.stderr, format!("atm: {why}\n").as_bytes());
     }
     assert!(desk.stored().is_empty());
 }

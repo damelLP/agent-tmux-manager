@@ -1133,12 +1133,19 @@ impl Worker {
                 .and_then(|d| d.people().time_zone(name)),
             _ => None,
         };
+        let federated = intro
+            && self
+                .ctx
+                .daemon
+                .upgrade()
+                .is_some_and(|d| d.peers().names(&self.id));
         let view = View {
             me: &self.id,
             atm: &self.ctx.atm.to_string_lossy(),
             time_zone: &TimeZone::system(),
             sender_time_zone: sender_time_zone.as_ref(),
             seat: brief,
+            federated,
             firing: firing.as_ref(),
         };
         let about = message

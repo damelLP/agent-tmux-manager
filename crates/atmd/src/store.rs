@@ -2,7 +2,7 @@
 
 use crate::images::{self, Imported};
 use crate::pulse::Pulse;
-use atm_core::address::Address;
+use atm_core::address::{Address, AddressKind};
 use atm_core::id::{MessageId, StoreId, ValidId};
 use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
@@ -312,7 +312,7 @@ impl Store {
             )
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let include_explicit = !(draft.final_text && matches!(draft.to, Address::Person(_)));
+        let include_explicit = !(draft.final_text && draft.to.kind() == AddressKind::Person);
         let answered = if also_answers.is_empty() {
             answered_by(&state.messages, &draft.from, include_explicit, |asked| {
                 asked == id
@@ -516,6 +516,21 @@ impl Store {
             }
         }
         (kept, next)
+    }
+
+    /// A queue count at one log cut, without copying bodies or holding the store lock across all of it.
+    pub(crate) fn count_after(&self, number: u64, keep: &dyn Fn(&Message) -> bool) -> usize {
+        let mut index = usize::try_from(number).unwrap_or(usize::MAX);
+        let end = usize::try_from(self.last_number()).unwrap_or(usize::MAX);
+        let mut count = 0;
+        while index < end {
+            let next = index.saturating_add(SCAN).min(end);
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let batch = state.messages.get(index..next).unwrap_or_default();
+            count += batch.iter().filter(|m| keep(m)).count();
+            index = next;
+        }
+        count
     }
 
     /// 0 when empty.

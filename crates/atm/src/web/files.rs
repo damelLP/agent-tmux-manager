@@ -264,11 +264,13 @@ mod tests {
         ] {
             assert!(html.contains(rejected), "{rejected} in {html}");
         }
-        message.from = "@writer".parse().unwrap();
-        let (html, files) = message_body(&message);
-        assert!(files.is_empty());
-        assert!(!html.contains("data-file-number="));
-        assert!(html.contains("[file] /demo/chart.GIF"));
+        for sender in ["@writer", "writer@south"] {
+            message.from = serde_json::from_value(json!(sender)).unwrap();
+            let (html, files) = message_body(&message);
+            assert!(files.is_empty());
+            assert!(!html.contains("data-file-number="));
+            assert!(html.contains("[file] /demo/chart.GIF"));
+        }
     }
 
     #[test]

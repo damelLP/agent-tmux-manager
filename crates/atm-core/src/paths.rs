@@ -194,6 +194,11 @@ impl Paths {
         self.messages().join("log.jsonl")
     }
 
+    /// The outbound checkpoint for a paired daemon, scoped to this store's identity.
+    pub fn peer_cursor(&self, peer: &ValidId) -> PathBuf {
+        self.root.join("peers").join(format!("{peer}.sent"))
+    }
+
     /// The key this daemon shares with the paired daemon `peer`: 32 random bytes in base64, mode 0600.
     pub fn peer_key(&self, peer: &ValidId) -> PathBuf {
         self.root.join("peers").join(format!("{peer}.key"))

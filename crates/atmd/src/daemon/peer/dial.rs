@@ -4,15 +4,16 @@
 //! a connection was made and no reply opened, because the peer closed before its nonce, closed after it
 //! with no reply, sent a reply that did not open, or the deadline passed: a wrong key, name or address on
 //! either side. After a refusal that came once the request was sent, the connector does not know whether the
-//! request was carried out. `list` changes nothing at the peer, so here that does not matter.
+//! request was carried out. `list` changes nothing at the peer; `deliver` retries with the same origin.
 
 use super::config::Peer;
 use super::door::{Answer, Asked, Listed, Row};
-use super::handshake::{strict, Calling, Failed, LINE};
+use super::handshake::{request_fits, strict, Calling, Failed, LINE};
 use super::wire::{after, Stop, Wire};
 use atm_core::registry::valid_id;
 use atm_core::render::one_line;
 use atm_protocol::code;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -30,6 +31,10 @@ pub(super) enum Outcome {
 /// Why a peer that was reached gave no list. For the local log: it holds nothing the peer sent.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Why {
+    #[error("no connection could be made")]
+    Unreachable,
+    #[error("its request line would be too long")]
+    RequestTooLong,
     #[error("{0}")]
     Handshake(#[from] Failed),
     #[error("{0}")]
@@ -44,35 +49,46 @@ pub(super) enum Why {
 
 /// Asks `peer` for the agents this install, `own`, may reach there. All of it, the connection included,
 /// ends within `exchange`.
-pub(super) fn ask(own: &str, peer: &Peer, exchange: Duration) -> Outcome {
-    let deadline = after(exchange);
-    // Exactly the address the config has for the peer.
-    let Ok(stream) = TcpStream::connect_timeout(&peer.address, CONNECT.min(exchange)) else {
-        return Outcome::Unreachable;
-    };
-    match list(own, peer, Wire::until(stream, deadline)) {
-        Ok(rows) => Outcome::Answered(rows),
+pub(super) fn ask(own: &str, peer: &Peer, limit: Duration) -> Outcome {
+    match exchange(own, peer, limit, "list", json!({})) {
+        Ok(Answer::Result(result)) => {
+            rows(result).map_or(Outcome::Refused(Why::NotAList), Outcome::Answered)
+        }
+        Ok(Answer::Error(error)) if error.code == code::UNKNOWN_METHOD => {
+            Outcome::Refused(Why::UnknownMethod)
+        }
+        Ok(Answer::Error(_)) => Outcome::Refused(Why::Error),
+        Err(Why::Unreachable) => Outcome::Unreachable,
         Err(why) => Outcome::Refused(why),
     }
 }
 
-fn list(own: &str, peer: &Peer, mut wire: Wire) -> Result<Vec<Row>, Why> {
+pub(super) fn exchange(
+    own: &str,
+    peer: &Peer,
+    limit: Duration,
+    method: &str,
+    params: impl Serialize,
+) -> Result<Answer, Why> {
+    let request = serde_json::to_vec(&Asked {
+        method: method.to_owned(),
+        params,
+    })
+    .map_err(|_| Failed::Seal)?;
+    if !request_fits(request.len()) {
+        return Err(Why::RequestTooLong);
+    }
+    let deadline = after(limit);
+    // Exactly the address the config has for the peer. Nothing is sent under a routing lock.
+    let stream = TcpStream::connect_timeout(&peer.address, CONNECT.min(limit))
+        .map_err(|_| Why::Unreachable)?;
+    let mut wire = Wire::until(stream, deadline);
     let (calling, first) = Calling::new(own, peer.name.as_str())?;
     wire.write_line(&first)?;
     let keys = calling.keys(&peer.key, &wire.read_line(LINE)?)?;
-    let request = serde_json::to_vec(&Asked {
-        method: "list".to_owned(),
-        params: json!({}),
-    })
-    .map_err(|_| Failed::Seal)?;
     let (third, opener) = keys.seal(&request)?;
     wire.write_line(&third)?;
-    let reply = opener.open(&wire.read_line(LINE)?)?;
-    match strict::<Answer>(&reply)? {
-        Answer::Result(result) => rows(result).ok_or(Why::NotAList),
-        Answer::Error(error) if error.code == code::UNKNOWN_METHOD => Err(Why::UnknownMethod),
-        Answer::Error(_) => Err(Why::Error),
-    }
+    Ok(strict::<Answer>(&opener.open(&wire.read_line(LINE)?)?)?)
 }
 
 /// The rows of a `list` result, checked here, before any local caller sees them: the peer holds the pair's

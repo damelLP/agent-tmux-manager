@@ -642,7 +642,15 @@ impl Scheduler {
             }
         };
         let for_ = match (p.for_, caller) {
-            (Some(text), _) => text.parse::<Address>().map_err(invalid_params)?,
+            (Some(text), _) => {
+                let bare = text.strip_prefix('@').unwrap_or(&text);
+                if bare.split_once('@').is_some_and(|(name, install)| {
+                    atm_core::registry::valid_id(name) && atm_core::registry::valid_id(install)
+                }) {
+                    return Err(refused(format!("a schedule is for a person or an agent in this install; {text} is in another one")));
+                }
+                text.parse::<Address>().map_err(invalid_params)?
+            },
             (None, Caller::Person(_)) => from.clone(),
             (None, Caller::Agent(_)) => {
                 return Err(invalid_params(

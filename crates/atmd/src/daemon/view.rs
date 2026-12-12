@@ -283,7 +283,8 @@ fn owed_in(store: &Store, me: &Address, seen: impl Fn(&str) -> Option<u64>) -> O
         if &m.from == me && !m.withdrawn {
             answered.extend(m.answer_ids().copied());
         }
-        if &m.to != me {
+        // Peer conversations belong to history only; don't count them in local status or chat yet.
+        if &m.to != me || !m.from.is_local() {
             return;
         }
         let with = m.from.to_string();
@@ -571,6 +572,23 @@ mod tests {
         let chief: Address = "chief".parse().unwrap();
         let owed = owed_in(&store, &chief, |_| None);
         assert!(owed.unseen.is_empty() && owed.blocked.is_empty());
+    }
+
+    #[test]
+    fn remote_senders_do_not_count_in_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for sender in ["chief@south", "@ada@south"] {
+            store
+                .append(Draft {
+                    from: serde_json::from_value(serde_json::json!(sender)).unwrap(),
+                    ..draft("chief", "@ada", true, None)
+                })
+                .unwrap();
+        }
+        let me: Address = "@ada".parse().unwrap();
+        let owed = owed_in(&store, &me, |_| Some(0));
+        assert!(owed.blocked.is_empty() && owed.unseen.is_empty());
     }
 
     #[test]

@@ -37,6 +37,17 @@ pub const VERSION: u32 = 1;
 pub const FIRST_LINE: usize = 4 * 1024;
 pub const LINE: usize = 1024 * 1024;
 
+/// The encoded request must fit before dialing, even if the peer is down. ChaCha20-Poly1305 appends
+/// a 16-byte tag; the remaining overhead is padded base64 and the JSON box (not the newline).
+pub(super) fn request_fits(plain: usize) -> bool {
+    const TAG: usize = 16;
+    const ENVELOPE: usize = br#"{"box":""}"#.len();
+    plain
+        .checked_add(TAG)
+        .and_then(|sealed| base64::encoded_len(sealed, true))
+        .is_some_and(|encoded| encoded <= LINE - ENVELOPE)
+}
+
 const REQUEST_KEY: &str = "atm-peer-v1/request-key";
 const REPLY_KEY: &str = "atm-peer-v1/reply-key";
 const REQUEST: &str = "atm-peer-v1/request";

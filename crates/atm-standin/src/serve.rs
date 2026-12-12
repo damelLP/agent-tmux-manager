@@ -365,6 +365,7 @@ fn send(shared: &Shared, me: &Address, p: SendParams, out: &mut Out<'_>) -> io::
         id: message.id,
         to: message.to.to_string(),
         waiting,
+        queued: None,
     })?;
     if !waiting {
         return Ok(());

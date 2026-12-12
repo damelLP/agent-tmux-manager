@@ -599,6 +599,9 @@ pub struct Sent {
     pub id: atm_core::id::MessageId,
     pub to: String,
     pub waiting: bool,
+    /// The outbound queue is held for the reason given here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<String>,
 }
 
 /// The second reply line of a waiting `send`. `None`: no answer yet.
@@ -718,6 +721,26 @@ pub struct PeerEntry {
     pub name: String,
     #[serde(flatten)]
     pub state: PeerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<PeerQueue>,
+}
+
+/// All messages addressed to this peer after its outbound checkpoint.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PeerQueue {
+    pub waiting: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PeerHold>,
+}
+
+/// Why the delivery worker is not advancing the queue. Listing a peer uses a separate exchange.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerHold {
+    Unreachable { since: u64 },
+    Starting { recipient: String },
+    Unsupported,
+    LocalFailure,
 }
 
 /// How asking a paired daemon ended. `since` is when it was first found so, in milliseconds since the Unix
@@ -1505,6 +1528,7 @@ mod tests {
             }),
             peers: vec![
                 PeerEntry {
+                    queue: None,
                     name: "south".into(),
                     state: PeerState::Answered {
                         agents: vec![PeerAgent {
@@ -1514,10 +1538,12 @@ mod tests {
                     },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "east".into(),
                     state: PeerState::Unreachable { since: 7 },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "west".into(),
                     state: PeerState::Refused {
                         since: 9,
@@ -1525,6 +1551,7 @@ mod tests {
                     },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "far".into(),
                     state: PeerState::Off {
                         reason: "its key file is missing".into(),

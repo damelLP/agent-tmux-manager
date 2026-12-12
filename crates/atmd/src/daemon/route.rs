@@ -5,16 +5,17 @@
 //! `waiters`, then `agents`. Nothing waits, joins a thread or writes to a client while it holds the gate.
 
 use super::channel::Scoped;
+use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
 use crate::{harness, images, store::Store};
-use atm_core::address::Address;
+use atm_core::address::{Address, AddressKind};
 use atm_core::harness::Harness;
 use atm_core::id::{AgentId, MessageId};
 use atm_core::limits::MAX_BODY;
 use atm_core::message::{Draft, Message};
 use atm_core::registry::Record;
 use atm_core::render;
-use atm_protocol::{code, Answer, QuietParams, QuietResult, SendParams, Sent, WireError};
+use atm_protocol::{code, Answer, PeerHold, QuietParams, QuietResult, SendParams, Sent, WireError};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -274,6 +275,7 @@ pub fn send(
                 id: message.id,
                 to: message.to.to_string(),
                 waiting: false,
+                queued: None,
             }),
             Err(error) => out.error(error),
         };
@@ -365,7 +367,11 @@ fn deliver(d: &Arc<Daemon>, from: Address, params: SendParams, out: &mut Reply) 
         sent_at: params.sent_at,
     };
     let posted = post(d, draft, waiting, &images);
-    let (message, waiter) = match posted {
+    let Posted {
+        message,
+        waiter,
+        queued,
+    } = match posted {
         Ok(posted) => posted,
         Err(error) => return out.error(error),
     };
@@ -373,6 +379,7 @@ fn deliver(d: &Arc<Daemon>, from: Address, params: SendParams, out: &mut Reply) 
         id: message.id,
         to: message.to.to_string(),
         waiting,
+        queued,
     };
     // `post` has already copied every attachment durably. Chat may unlink the source after this reply.
     let written = out.result(&sent);
@@ -438,6 +445,9 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
     if old.from != edit.from {
         return Err(refused(format!("{} is not yours", edit.id)));
     }
+    if !old.to.is_local() {
+        return Err(refused("a message to another install cannot be edited"));
+    }
     let Address::Agent(agent) = &old.to else {
         return Err(refused(format!("{} was not sent to an agent", edit.id)));
     };
@@ -469,13 +479,19 @@ pub(super) fn already_taken(id: MessageId) -> WireError {
     WireError::new(code::ALREADY_TAKEN, format!("{id} has already been taken"))
 }
 
+struct Posted<'a> {
+    message: Message,
+    waiter: Option<Waiter<'a>>,
+    queued: Option<String>,
+}
+
 /// Stores a new message and hands it on, with its waiter in place before anything can answer it.
 fn post<'a>(
     d: &'a Daemon,
     draft: Draft,
     waiting: bool,
     images: &[images::Imported],
-) -> Result<(Message, Option<Waiter<'a>>), WireError> {
+) -> Result<Posted<'a>, WireError> {
     let _gate = d
         .router()
         .gate
@@ -483,11 +499,30 @@ fn post<'a>(
         .unwrap_or_else(PoisonError::into_inner);
     // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
     // either the message is stored and offered first, or the change is in force and the send is refused.
-    authorize_pair(d, &draft.from, &draft.to, None)?;
+    let about = if !draft.to.is_local() && draft.to.kind() == AddressKind::Person {
+        draft.reply_to.and_then(|id| d.store().get(&id))
+    } else {
+        None
+    };
+    let hold = authorize_pair(d, &draft.from, &draft.to, about.as_ref())?;
+    let queued = match (&draft.to, hold) {
+        (Address::Remote(remote), Some(hold)) => Some(hold_reason(remote.peer(), hold)),
+        (Address::Agent(_) | Address::Person(_) | Address::Group(_), _)
+        | (Address::Remote(_), None) => None,
+    };
+    if let Some(why) = queued.as_deref().filter(|_| waiting) {
+        return Err(refused(format!(
+            "{why}; send without --blocker to queue it"
+        )));
+    }
     let message = d.store().append_images(draft, images).map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
     hand_on(d, &message).map_err(internal)?;
-    Ok((message, waiter))
+    Ok(Posted {
+        message,
+        waiter,
+        queued,
+    })
 }
 
 /// Under the routing gate, offer a stored message and record a stop notice if the thread has gone.
@@ -522,9 +557,34 @@ pub(super) fn hand_on(d: &Daemon, message: &Message) -> io::Result<()> {
     Ok(())
 }
 
+/// A failed peer delivery has the same answer path as a recipient's stop notice. Never answer a notice or
+/// a final text, and never let a refusal overtake an answer already here.
+pub(super) fn peer_notice(d: &Daemon, asked: &Message, body: String) -> io::Result<()> {
+    if !(asked.wants_answer() || asked.fyi) {
+        return Ok(());
+    }
+    d.router().synchronized(|| {
+        if let Some(notice) = d.store().append_unless_answered(Draft {
+            from: asked.to.clone(),
+            to: asked.from.clone(),
+            body,
+            reply_to: Some(asked.id),
+            firing: None,
+            blocker: false,
+            fyi: false,
+            notice: true,
+            final_text: false,
+            sent_at: None,
+        })? {
+            route(d, &notice);
+        }
+        Ok(())
+    })
+}
+
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.
 pub(super) fn tell(d: &Daemon, draft: Draft) -> Result<Message, WireError> {
-    post(d, draft, false, &[]).map(|(message, _)| message)
+    post(d, draft, false, &[]).map(|posted| posted.message)
 }
 
 fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {
@@ -552,7 +612,7 @@ fn recipient(
 ) -> Result<(Address, Option<Message>), WireError> {
     sendable(&params.body)?;
     let (to, earlier) = match (&params.to, &params.reply_to) {
-        (Some(to), None) => (to.parse().map_err(invalid_params)?, None),
+        (Some(to), None) => (Address::parse_wire(to).map_err(invalid_params)?, None),
         (None, Some(id)) => {
             let earlier = pointed_at(d, from, id)?;
             // For a firing the sides are the seat and the schedule's `for`, not its setter.
@@ -583,7 +643,11 @@ fn recipient(
                 )));
             }
         }
-        Address::Remote(_) => return Err(refused("messages to another install are not built yet")),
+        Address::Remote(_) => {
+            if !params.images.is_empty() {
+                return Err(refused("pictures cannot be sent to another install"));
+            }
+        }
     }
     if &to == from {
         return Err(refused("that is you"));
@@ -641,7 +705,7 @@ fn in_a_row(d: &Daemon, last: &Message) -> usize {
     let mut count = 0;
     let mut at = Some(last.clone());
     while let Some(message) = at {
-        if !matches!(message.from, Address::Agent(_)) {
+        if message.from.kind() != AddressKind::Agent {
             break;
         }
         count += 1;
@@ -682,7 +746,7 @@ pub(super) fn authorize_pair(
     from: &Address,
     to: &Address,
     about: Option<&Message>,
-) -> Result<(), WireError> {
+) -> Result<Option<PeerHold>, WireError> {
     if let Address::Remote(remote) = from {
         let allowed = match to {
             Address::Agent(agent) => d.peers().reaches(remote.peer(), agent),
@@ -692,7 +756,7 @@ pub(super) fn authorize_pair(
             Address::Group(_) | Address::Remote(_) => false,
         };
         return if allowed {
-            Ok(())
+            Ok(None)
         } else {
             Err(not_found("no recipient"))
         };
@@ -707,6 +771,27 @@ pub(super) fn authorize_pair(
             }
         }
     }
+    if let Address::Remote(remote) = to {
+        let hidden = || not_found(format!("no agent '{to}' is running"));
+        let agent = match from {
+            Address::Agent(id) => Some(id.as_str()),
+            Address::Person(_) => None, // Listed people already failed the reach check above.
+            Address::Group(_) | Address::Remote(_) => return Err(hidden()),
+        };
+        let hold = match d.peers().outbound(remote.peer(), agent) {
+            Outbound::Hidden => return Err(hidden()),
+            Outbound::Off(why) => return Err(refused(format!("{} is off: {why}", remote.peer()))),
+            Outbound::Ready(hold) => hold,
+        };
+        if to.kind() == AddressKind::Person
+            && !about.is_some_and(|m| &m.from == to && m.between(from, to))
+        {
+            return Err(refused(
+                "a person in another install can only be answered with --reply-to",
+            ));
+        }
+        return Ok(hold);
+    }
     if let Address::Person(name) = to {
         if !is_person(d, name) {
             return Err(not_found(format!("no person '{to}'")));
@@ -717,7 +802,19 @@ pub(super) fn authorize_pair(
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn hold_reason(peer: &str, hold: PeerHold) -> String {
+    match hold {
+        PeerHold::Unreachable { since } => format!(
+            "{peer} is unreachable since {}",
+            render::clock_time(since, &jiff::tz::TimeZone::system())
+        ),
+        PeerHold::Starting { recipient } => format!("{recipient} is being started"),
+        PeerHold::Unsupported => format!("{peer} runs an atm that does not take messages yet"),
+        PeerHold::LocalFailure => format!("delivery to {peer} is held by a local error"),
+    }
 }
 
 /// A waiting send's place in `waiters`, under the id of the message it sent.

@@ -21,15 +21,21 @@ mod config;
 mod dial;
 mod door;
 pub mod handshake;
+mod shipper;
 mod wire;
 
 use super::agent::now_ms;
 use super::{Caller, Daemon, Limits};
+use crate::store::Store;
+use atm_core::id::ValidId;
 use atm_core::paths::Paths;
-use atm_protocol::{PeerAgent, PeerDoor, PeerEntry, PeerListResult, PeerState, WireError};
+use atm_protocol::{
+    PeerAgent, PeerDoor, PeerEntry, PeerHold, PeerListResult, PeerState, WireError,
+};
 use config::{Federation, Peer};
 use dial::{Outcome, Why};
 use door::{Door, Quiet, Refusals};
+use shipper::Shipper;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -44,6 +50,9 @@ pub const BIND_AGAIN: Duration = Duration::from_secs(5);
 /// How long a paired daemon that did not answer is remembered so, and not asked again.
 pub const ASK_AGAIN: Duration = Duration::from_secs(15);
 
+/// Time between attempts to ship the same outbound message.
+pub const SHIP_AGAIN: Duration = Duration::from_secs(15);
+
 /// This daemon's federation, if its settings ask for one.
 pub(super) enum Peers {
     /// No `[federation]` section: nothing listens, nothing is asked, nothing is said.
@@ -51,6 +60,12 @@ pub(super) enum Peers {
     /// A section that was refused: off, with the fixed text that says why to the owner.
     Refused(&'static str),
     On(Arc<Live>),
+}
+
+pub(super) enum Outbound {
+    Hidden,
+    Off(String),
+    Ready(Option<PeerHold>),
 }
 
 /// A federation that is on.
@@ -63,6 +78,9 @@ pub(super) struct Live {
     calls: Mutex<Quiet>,
     /// The same for peers that gave no list: its own, so that the door's callers cannot use these up.
     asks: Mutex<Quiet>,
+    shipping_notes: Mutex<Quiet>,
+    peer_errors: Mutex<Quiet>,
+    shippers: HashMap<ValidId, Shipper>,
     /// The peers that did not answer when they were last asked, by name.
     missed: Mutex<HashMap<String, Missed>>,
 }
@@ -71,6 +89,7 @@ struct Times {
     exchange: Duration,
     bind_again: Duration,
     ask_again: Duration,
+    ship_again: Duration,
 }
 
 /// A peer that did not answer.
@@ -114,7 +133,7 @@ impl Peers {
 
     /// Reads `[federation]` and the key files. Whatever is wrong with them is said in the log and turns
     /// federation off, or the one peer: it never stops the daemon.
-    pub(super) fn open(paths: &Paths, limits: &Limits) -> Self {
+    pub(super) fn open(paths: &Paths, limits: &Limits, store: &Store) -> Self {
         let federation = match config::read(paths, |note| eprintln!("atmd: federation: {note}")) {
             Ok(Some(federation)) => federation,
             Ok(None) => return Self::None,
@@ -123,12 +142,33 @@ impl Peers {
                 return Self::Refused(refused.shown);
             }
         };
+        let store_id = store.identity();
+        let last = store.last_number();
+        let shippers = federation
+            .peers
+            .iter()
+            .map(|peer| {
+                (
+                    peer.name.clone(),
+                    Shipper::open(
+                        paths.peer_cursor(&peer.name),
+                        &peer.name,
+                        store_id.as_ref(),
+                        last,
+                    ),
+                )
+            })
+            .collect();
         Self::On(Arc::new(Live {
             federation,
+            shippers,
+            shipping_notes: Mutex::new(Quiet::shipping()),
+            peer_errors: Mutex::new(Quiet::peer_errors()),
             limits: Times {
                 exchange: limits.peer_exchange,
                 bind_again: limits.peer_bind_again,
                 ask_again: limits.peer_ask_again,
+                ship_again: limits.peer_ship_again,
             },
             door: Mutex::new(Door::Closed("it has not started".to_owned())),
             refusals: Refusals::default(),
@@ -150,11 +190,51 @@ impl Peers {
         }
     }
 
-    /// Starts the door thread when federation is on. It binds only after boot recovery finishes.
+    /// The owner (`None`) sees all peers; an agent sees only its reach lines, including off peers.
+    pub(super) fn outbound(&self, name: &str, agent: Option<&str>) -> Outbound {
+        let Self::On(live) = self else {
+            return Outbound::Hidden;
+        };
+        let sees = |reach: &config::Reach| agent.is_none_or(|id| reach.names(id));
+        if let Some(peer) = live
+            .federation
+            .peers
+            .iter()
+            .find(|p| p.name.as_str() == name && sees(&p.reach))
+        {
+            return Outbound::Ready(live.shippers.get(&peer.name).and_then(Shipper::held));
+        }
+        live.federation
+            .off
+            .iter()
+            .find(|p| p.name.as_str() == name && sees(&p.reach))
+            .map_or(Outbound::Hidden, |peer| Outbound::Off(peer.reason.clone()))
+    }
+
+    /// Whether some configured reach line names this agent, for its wake-up intro.
+    pub(super) fn names(&self, agent: &str) -> bool {
+        match self {
+            Self::On(live) => {
+                live.federation
+                    .peers
+                    .iter()
+                    .any(|peer| peer.reach.names(agent))
+                    || live
+                        .federation
+                        .off
+                        .iter()
+                        .any(|peer| peer.reach.names(agent))
+            }
+            Self::None | Self::Refused(_) => false,
+        }
+    }
+
+    /// Starts the shippers and door thread. The door binds only after boot recovery finishes.
     pub(super) fn start(&self, d: &Arc<Daemon>, recovery: Option<thread::JoinHandle<()>>) -> bool {
         let Self::On(live) = self else {
             return false;
         };
+        shipper::start(d, live);
         match door::start(Arc::clone(d), Arc::clone(live), recovery) {
             Ok(()) => true,
             Err(error) => {
@@ -193,6 +273,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
         .filter(|peer| sees(&peer.reach))
         .map(|peer| PeerEntry {
             name: peer.name.to_string(),
+            queue: None,
             state: PeerState::Off {
                 reason: peer.reason.clone(),
             },
@@ -239,6 +320,10 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
         peers: (visible.iter().zip(states))
             .map(|(peer, state)| PeerEntry {
                 name: peer.name.to_string(),
+                queue: live
+                    .shippers
+                    .get(&peer.name)
+                    .and_then(|worker| worker.queue(peer, d.store())),
                 state,
             })
             .chain(off)
@@ -347,6 +432,7 @@ mod tests {
             peer_exchange: EXCHANGE,
             peer_bind_again: BIND_AGAIN,
             peer_ask_again: ASK_AGAIN,
+            peer_ship_again: SHIP_AGAIN,
         }
     }
 
@@ -366,7 +452,7 @@ mod tests {
         for config in ["", "[[channel]]\nname = 'relay'\ncommand = '/bin/true'\n"] {
             let (dir, paths) = config::tests::home(config);
             let d = daemon(dir.path());
-            let peers = Peers::open(&paths, &limits());
+            let peers = Peers::open(&paths, &limits(), d.store());
             assert!(matches!(peers, Peers::None));
             assert!(!peers.start(&d, None));
         }
@@ -377,7 +463,7 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"north.example:7411\"\n";
         let (dir, paths) = config::tests::home(config);
         let d = daemon(dir.path());
-        let peers = Peers::open(&paths, &limits());
+        let peers = Peers::open(&paths, &limits(), d.store());
         assert!(matches!(
             peers,
             Peers::Refused("listen and address must each be an IP address and a port")
@@ -390,9 +476,10 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"127.0.0.1:7411\"\n\n\
                       [[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\nreach = \"all\"\n\n\
                       [[federation.peer]]\nname = \"east\"\naddress = \"127.0.0.1:7413\"\nreach = []\n";
-        let (_dir, paths) = config::tests::home(config);
+        let (dir, paths) = config::tests::home(config);
         config::tests::key(&paths, "south", 1);
-        let Peers::On(live) = Peers::open(&paths, &limits()) else {
+        let d = daemon(dir.path());
+        let Peers::On(live) = Peers::open(&paths, &limits(), d.store()) else {
             panic!("federation is not on");
         };
         assert_eq!(live.federation.name, "north");

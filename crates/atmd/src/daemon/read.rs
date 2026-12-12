@@ -33,7 +33,7 @@ pub fn history(
     if params.with.len() > 2 {
         return out.error(invalid_params("history takes at most two addresses"));
     }
-    let with: Vec<Address> = match params.with.iter().map(|s| s.parse()).collect() {
+    let with: Vec<Address> = match params.with.iter().map(|s| Address::parse_wire(s)).collect() {
         Ok(with) => with,
         Err(error) => return out.error(invalid_params(error)),
     };
@@ -291,4 +291,61 @@ pub fn entries(d: &Daemon, all: bool) -> Vec<ListEntry> {
     }
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn a_remote_person_does_not_get_the_local_owners_read_access() {
+        let message: Message = from_value(json!({
+            "id": "m1", "from": "helper", "to": "reviewer", "body": "only here", "at": 1,
+            "reply_to": null, "blocker": false, "notice": false,
+        }))
+        .unwrap();
+        let owner = "@ada".parse().unwrap();
+        let remote = from_value(json!("@ada@south")).unwrap();
+        assert!(can_read(&owner, &message));
+        assert!(!can_read(&remote, &message));
+    }
+
+    #[test]
+    fn a_remote_person_is_not_a_local_picture_reader() {
+        use super::super::schedule::Scheduler;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schedules = Scheduler::open(
+            dir.path().join("schedules.json"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let d = Daemon::for_test(dir.path(), schedules);
+        for (name, code) in [("@ada", "not_found"), ("@ada@south", "refused")] {
+            let (server, client) = UnixStream::pair().unwrap();
+            let mut out = Reply {
+                stream: &server,
+                id: "image".to_owned(),
+            };
+            image(
+                &d,
+                from_value(json!(name)).unwrap(),
+                HistoryImageParams {
+                    id: "m1".parse().unwrap(),
+                    number: 1,
+                },
+                &mut out,
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(client).read_line(&mut line).unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["error"]["code"], code);
+        }
+    }
 }

@@ -15,7 +15,7 @@ use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
     AgentStatus, Answer, ContextUsage, Ended, HistoryLine, HistoryParams, InterruptParams,
-    Interrupted, ListParams, ListResult, MeResult, PeerListResult, PeerState,
+    Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState,
     PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams, PersonTzParams,
     QuietParams, QuietResult, RestartParams, RestartResult, SeatNewParams, SeatRmParams,
     SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
@@ -704,7 +704,19 @@ fn run(
             };
             let mut lines = open(paths, method, &params, FIRST_LINE_WAIT)?;
             let sent: Sent = next(&mut lines, Some(FIRST_LINE_WAIT))?;
-            say(out, format!("{} sent to {}", sent.id, sent.to))?;
+            if let Some(why) = &sent.queued {
+                say(
+                    out,
+                    format!(
+                        "{} queued for {}: {}",
+                        sent.id,
+                        sent.to,
+                        line_shown(why, tty)
+                    ),
+                )?;
+            } else {
+                say(out, format!("{} sent to {}", sent.id, sent.to))?;
+            }
             if sent.waiting {
                 // atmd ends the wait: after its limit for an agent, never for a person.
                 let answer: Answer = next(&mut lines, None)?;
@@ -1418,7 +1430,8 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
     let mut lines = Vec::new();
     for peer in &peers.peers {
         let shown = line_shown(&peer.name, tty);
-        match &peer.state {
+        let clock = |since| atm_core::render::clock_time(since, zone);
+        let status = match &peer.state {
             PeerState::Answered { agents } => {
                 for agent in agents {
                     let mut line = format!("{:<width$}  running", name(&agent.id, &peer.name));
@@ -1428,26 +1441,48 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                     }
                     lines.push(line);
                 }
+                None
             }
             PeerState::Unreachable { since } => {
-                let since = i64::try_from(*since)
-                    .ok()
-                    .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
-                    .map_or_else(
-                        || "an unknown time".to_owned(),
-                        |at| at.to_zoned(zone.clone()).strftime("%H:%M").to_string(),
-                    );
-                lines.push(format!("{shown}: unreachable since {since}"));
+                Some(format!("unreachable since {}", clock(*since)))
             }
             PeerState::Refused { reason, .. } => {
                 let reason = reason
                     .as_deref()
                     .unwrap_or("check the key, the names and the address on both sides");
-                lines.push(format!("{shown}: refused ({})", line_shown(reason, tty)));
+                Some(format!("refused ({})", line_shown(reason, tty)))
             }
-            PeerState::Off { reason } => {
-                lines.push(format!("{shown}: off ({})", line_shown(reason, tty)));
-            }
+            PeerState::Off { reason } => Some(format!("off ({})", line_shown(reason, tty))),
+        };
+        let detail = if let Some(queue) = &peer.queue {
+            let noun = if queue.waiting == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            let waiting = format!("{} {noun} waiting", queue.waiting);
+            Some(match &queue.held {
+                Some(PeerHold::Unreachable { since }) => {
+                    format!("unreachable since {}, {waiting}", clock(*since))
+                }
+                Some(PeerHold::Starting { recipient }) => {
+                    format!("{waiting}: {} is being started", line_shown(recipient, tty))
+                }
+                Some(PeerHold::Unsupported) => {
+                    format!("{waiting}: it runs an atm that does not take messages yet")
+                }
+                Some(PeerHold::LocalFailure) => {
+                    format!("{waiting}: delivery is held by a local error")
+                }
+                None => {
+                    status.map_or_else(|| waiting.clone(), |status| format!("{status}, {waiting}"))
+                }
+            })
+        } else {
+            status
+        };
+        if let Some(detail) = detail {
+            lines.push(format!("{shown}: {detail}"));
         }
     }
     lines
@@ -1480,6 +1515,9 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
             PeerState::Off { reason } => lines.push(serde_json::json!({
                 "peer": peer.name, "state": "off", "reason": reason,
             })),
+        }
+        if let Some(queue) = &peer.queue {
+            lines.push(serde_json::json!({"peer": peer.name, "state": "queued", "queue": queue}));
         }
     }
     lines
@@ -2067,6 +2105,12 @@ fn answered(
             ),
         )?,
         Some(m) if m.notice => {
+            if !m.from.is_local() {
+                say(
+                    out,
+                    format!("a notice from {}, in another atm install", m.from),
+                )?;
+            }
             say(out, shown(&m.body, tty))?;
             return Ok(ExitCode::FAILURE);
         }
@@ -2520,6 +2564,7 @@ mod tests {
             id: "m17".parse().unwrap(),
             to: "reviewer".into(),
             waiting: true,
+            queued: None,
         };
         for (notice, tty, printed) in [
             (false, true, "reviewer: ok\\x1b[2J\n\tnext\\x07\n"),
@@ -2802,6 +2847,7 @@ mod tests {
             door: None,
             peers: vec![
                 PeerEntry {
+                    queue: None,
                     name: "south".into(),
                     state: PeerState::Answered {
                         agents: vec![
@@ -2817,10 +2863,12 @@ mod tests {
                     },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "east".into(),
                     state: PeerState::Unreachable { since: 0 },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "west".into(),
                     state: PeerState::Refused {
                         since: 0,
@@ -2828,6 +2876,7 @@ mod tests {
                     },
                 },
                 PeerEntry {
+                    queue: None,
                     name: "far".into(),
                     state: PeerState::Off {
                         reason: "its key file is missing".into(),

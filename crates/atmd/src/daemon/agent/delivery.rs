@@ -307,14 +307,25 @@ fn post_stop_notices(
     to: Address,
     pending: PendingForSender,
 ) -> io::Result<()> {
-    // Leave half a line for the request ID and room for the fixed notice text, addresses and envelope.
-    const IDS_BUDGET: usize = MAX_LINE / 2 - 1024;
-    let mut pending = pending
+    let pending = pending
         .unanswered
         .into_iter()
         .map(|(id, blocker)| (id, Some(blocker)))
-        .chain(pending.fyis.into_iter().map(|id| (id, None)))
-        .peekable();
+        .chain(pending.fyis.into_iter().map(|id| (id, None)));
+    if !to.is_local() {
+        for (id, request) in pending {
+            let body = if request.is_some() {
+                render::stopped(agent)
+            } else {
+                render::stopped_with_fyi(agent)
+            };
+            post_stop_notice(ctx, from, &to, id, body, Vec::new())?;
+        }
+        return Ok(());
+    }
+    // Leave half a line for the request ID and room for the fixed notice text, addresses and envelope.
+    const IDS_BUDGET: usize = MAX_LINE / 2 - 1024;
+    let mut pending = pending.peekable();
     loop {
         let (mut unanswered, mut fyis, mut blocker) = (Vec::new(), Vec::new(), None);
         let mut bytes = 0;
@@ -348,24 +359,36 @@ fn post_stop_notices(
             .chain(fyis)
             .filter(|id| *id != about)
             .collect();
-        if let Some(notice) = ctx.store.append_answer(
-            Draft {
-                firing: None,
-                from: from.clone(),
-                to: to.clone(),
-                body,
-                reply_to: Some(about),
-                blocker: false,
-                fyi: false,
-                notice: true,
-                final_text: false,
-                sent_at: None,
-            },
-            also,
-        )? {
-            (ctx.delivery.publish)(&notice);
-        }
+        post_stop_notice(ctx, from, &to, about, body, also)?;
     }
+}
+
+fn post_stop_notice(
+    ctx: &Ctx,
+    from: &Address,
+    to: &Address,
+    about: MessageId,
+    body: String,
+    also: Vec<MessageId>,
+) -> io::Result<()> {
+    if let Some(notice) = ctx.store.append_answer(
+        Draft {
+            firing: None,
+            from: from.clone(),
+            to: to.clone(),
+            body,
+            reply_to: Some(about),
+            blocker: false,
+            fyi: false,
+            notice: true,
+            final_text: false,
+            sent_at: None,
+        },
+        also,
+    )? {
+        (ctx.delivery.publish)(&notice);
+    }
+    Ok(())
 }
 
 /// Stores `notice` about a firing from `me`, and hands it on. Never the "already answered" rule of a final text: a

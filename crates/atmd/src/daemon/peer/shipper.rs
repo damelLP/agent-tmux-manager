@@ -1,0 +1,333 @@
+//! One ordered sender per enabled peer. Only the message log is a queue; a cursor is a restart hint.
+
+use super::config::Peer;
+use super::dial::{self, Why};
+use super::door::{Answer, Deliver, Delivered, Reference};
+use super::{note, now_ms, Daemon, Live};
+use crate::daemon::route;
+use crate::pulse::Pulse;
+use crate::store::Store;
+use atm_core::address::{Address, AddressKind};
+use atm_core::id::{StoreId, ValidId};
+use atm_core::message::Message;
+use atm_core::render;
+use atm_protocol::{code, PeerHold, PeerQueue};
+use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    store: StoreId,
+    number: NonZeroU64,
+}
+
+#[derive(Default)]
+struct Progress {
+    number: u64,
+    held: Option<PeerHold>,
+}
+
+pub(super) struct Shipper {
+    path: PathBuf,
+    progress: Mutex<Progress>,
+    retry: Pulse,
+}
+
+impl Shipper {
+    pub(super) fn open(
+        path: PathBuf,
+        peer: &ValidId,
+        store_id: Option<&StoreId>,
+        last: u64,
+    ) -> Self {
+        let number = store_id.map_or(0, |id| match read_cursor(&path, id) {
+            Ok(number) if number > last => {
+                eprintln!("atmd: this store has gone back behind the cursor for '{peer}'; peers may refuse its messages for a while");
+                last
+            }
+            Ok(number) => number,
+            Err(error) => {
+                eprintln!("atmd: could not read the cursor for '{peer}': {error}");
+                0
+            }
+        });
+        Self {
+            path,
+            progress: Mutex::new(Progress { number, held: None }),
+            retry: Pulse::default(),
+        }
+    }
+
+    pub(super) fn peer_is_here(&self) {
+        self.retry.bump();
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn held(&self) -> Option<PeerHold> {
+        self.progress().held.clone()
+    }
+
+    pub(super) fn queue(&self, peer: &Peer, store: &Store) -> Option<PeerQueue> {
+        let (number, held) = {
+            let progress = self.progress();
+            (progress.number, progress.held.clone())
+        };
+        let waiting = store.count_after(number, &|message| for_peer(message, peer));
+        (waiting != 0 || held.is_some()).then_some(PeerQueue { waiting, held })
+    }
+
+    fn hold(&self, why: Hold, message: &Message) {
+        let mut progress = self.progress();
+        progress.held = Some(match why {
+            Hold::NoAnswer => match progress.held.take() {
+                Some(held @ PeerHold::Unreachable { .. }) => held,
+                _ => PeerHold::Unreachable { since: now_ms() },
+            },
+            Hold::Starting => PeerHold::Starting {
+                recipient: message.to.to_string(),
+            },
+            Hold::Unsupported => PeerHold::Unsupported,
+            Hold::LocalFailure => PeerHold::LocalFailure,
+        });
+    }
+
+    fn settle(&self, live: &Live, peer: &Peer, store: StoreId, number: NonZeroU64) {
+        {
+            let mut progress = self.progress();
+            progress.number = number.get();
+            progress.held = None;
+        }
+        let cursor = Cursor { store, number };
+        let result = serde_json::to_vec(&cursor)
+            .map_err(io::Error::other)
+            .and_then(|bytes| crate::fs_atomic::write_private(&self.path, &bytes));
+        if let Err(error) = result {
+            note(&live.shipping_notes, || {
+                format!("could not save the cursor for '{}': {error}", peer.name)
+            });
+        }
+    }
+
+    fn run(&self, d: &Daemon, live: &Live, peer: &Peer) {
+        let mut scan = self.progress().number;
+        let changed = d.store().changed();
+        loop {
+            let seen = changed.count();
+            let (messages, next) = d.store().read_after(scan, &|m| for_peer(m, peer), 1);
+            if let Some(message) = messages.into_iter().next() {
+                // The same head stays here until it has a receipt, an answer, or a terminal refusal.
+                self.ship(d, live, peer, &message);
+            } else if next == scan {
+                changed.wait(seen, live.limits.ship_again);
+            }
+            scan = next;
+        }
+    }
+
+    fn ship(&self, d: &Daemon, live: &Live, peer: &Peer, message: &Message) {
+        let (Some(number), Some(store_id)) =
+            (NonZeroU64::new(message.number()), d.store().identity())
+        else {
+            return;
+        };
+        loop {
+            // A list that opens during the exchange also ends this attempt's pause.
+            let seen = self.retry.count();
+            let attempt = if d.store().answered_by(&message.id, &message.to) {
+                Attempt::Settled
+            } else {
+                attempt(d, live, peer, message, &store_id, number)
+            };
+            let hold = match attempt {
+                Attempt::Settled => break,
+                Attempt::Notice(body) => match route::peer_notice(d, message, body) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        note(&live.shipping_notes, || {
+                            format!("could not store a notice for {}: {error}", message.id)
+                        });
+                        Hold::LocalFailure
+                    }
+                },
+                Attempt::Retry(why) => why,
+            };
+            self.hold(hold, message);
+            self.retry.wait(seen, live.limits.ship_again);
+        }
+        self.settle(live, peer, store_id, number);
+    }
+}
+
+pub(super) fn start(d: &Arc<Daemon>, live: &Arc<Live>) {
+    for peer in &live.federation.peers {
+        let name = peer.name.clone();
+        let (daemon, state) = (Arc::clone(d), Arc::clone(live));
+        let spawned = thread::Builder::new()
+            .name(format!("peer-ship-{name}"))
+            .spawn(move || {
+                if let (Some(worker), Some(peer)) = (
+                    state.shippers.get(&name),
+                    state.federation.peers.iter().find(|peer| peer.name == name),
+                ) {
+                    worker.run(&daemon, &state, peer);
+                }
+            });
+        if let Err(error) = spawned {
+            if let Some(worker) = live.shippers.get(&peer.name) {
+                worker.progress().held = Some(PeerHold::LocalFailure);
+            }
+            note(&live.shipping_notes, || {
+                format!("could not start shipping to '{}': {error}", peer.name)
+            });
+        }
+    }
+}
+
+fn read_cursor(path: &Path, store_id: &StoreId) -> io::Result<u64> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    // Tiny even at the maximum number. A damaged path or file cannot block startup or exhaust memory.
+    const MAX_CURSOR: usize = 256;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("cursor is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CURSOR as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CURSOR {
+        return Err(io::Error::other("cursor is too long"));
+    }
+    let cursor: Cursor = serde_json::from_slice(&bytes)?;
+    if &cursor.store != store_id {
+        return Ok(0);
+    }
+    Ok(cursor.number.get())
+}
+
+fn for_peer(message: &Message, peer: &Peer) -> bool {
+    matches!(&message.to, Address::Remote(remote) if remote.peer() == peer.name.as_str())
+}
+
+#[derive(Clone, Copy)]
+enum Hold {
+    NoAnswer,
+    Starting,
+    Unsupported,
+    LocalFailure,
+}
+
+enum Attempt {
+    Settled,
+    Notice(String),
+    Retry(Hold),
+}
+
+fn attempt(
+    d: &Daemon,
+    live: &Live,
+    peer: &Peer,
+    message: &Message,
+    store_id: &StoreId,
+    number: NonZeroU64,
+) -> Attempt {
+    let Address::Remote(remote) = &message.to else {
+        return Attempt::Settled;
+    };
+    if !matches!(message.from, Address::Agent(_) | Address::Person(_)) {
+        return Attempt::Settled;
+    }
+    let to = if message.to.kind() == AddressKind::Person {
+        format!("@{}", remote.name_there())
+    } else {
+        remote.name_there().to_owned()
+    };
+    let about = message.reply_to.and_then(|id| d.store().get(&id));
+    let refused = |why: &str| Attempt::Notice(render::undeliverable(&message.to.to_string(), why));
+    if (message.wants_answer() || message.fyi)
+        && route::authorize_pair(d, &message.from, &message.to, about.as_ref()).is_err()
+    {
+        return refused("the sender is no longer allowed to reach this peer");
+    }
+    let reference = about.and_then(|about| match &about.origin {
+        Some(origin) if origin.peer() == &peer.name => Some(Reference {
+            install: origin.peer().clone(),
+            store: origin.store().clone(),
+            number: origin.number(),
+        }),
+        Some(_) => None,
+        None => Some(Reference {
+            install: live.federation.name.clone(),
+            store: store_id.clone(),
+            number: NonZeroU64::new(about.number())?,
+        }),
+    });
+    let request = Deliver {
+        store: store_id.clone(),
+        number,
+        from: message.from.to_string(),
+        to,
+        body: message.body.clone(),
+        blocker: message.blocker,
+        fyi: message.fyi,
+        notice: message.notice,
+        final_text: message.final_text,
+        sent_at: message.sent_at.unwrap_or(message.at),
+        reply_to: reference,
+    };
+    match dial::exchange(
+        live.federation.name.as_str(),
+        peer,
+        live.limits.exchange,
+        "deliver",
+        request,
+    ) {
+        Ok(Answer::Result(result)) => {
+            if result.is_object() && serde_json::from_value::<Delivered>(result).is_ok() {
+                Attempt::Settled
+            } else {
+                Attempt::Retry(Hold::NoAnswer)
+            }
+        }
+        Ok(Answer::Error(error)) => {
+            note(&live.peer_errors, || {
+                let preview: String = error.message.chars().take(200).collect();
+                format!(
+                    "peer '{}' gave a delivery error: {}",
+                    peer.name,
+                    render::one_line(&preview)
+                )
+            });
+            match error.code.as_str() {
+                code::NOT_FOUND => Attempt::Notice(if message.to.kind() == AddressKind::Person {
+                    format!("{} cannot be reached", message.to)
+                } else {
+                    format!("no agent '{}' is running", message.to)
+                }),
+                code::REFUSED => refused("the other install refused the message"),
+                code::INVALID_PARAMS => {
+                    refused("the other install did not accept the message format")
+                }
+                code::CONFLICT => Attempt::Retry(Hold::Starting),
+                code::UNKNOWN_METHOD => Attempt::Retry(Hold::Unsupported),
+                _ => Attempt::Retry(Hold::NoAnswer),
+            }
+        }
+        Err(Why::RequestTooLong) => refused("it is too long to cross to another install"),
+        Err(_) => Attempt::Retry(Hold::NoAnswer),
+    }
+}

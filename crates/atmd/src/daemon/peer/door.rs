@@ -56,9 +56,9 @@ pub(super) enum Door {
 /// A request as a peer sends it, inside the request box.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Asked {
+pub(super) struct Asked<P = Value> {
     pub method: String,
-    pub params: Value,
+    pub params: P,
 }
 
 /// What a peer gets back, inside the reply box.
@@ -354,7 +354,18 @@ fn serve(
 ) -> Result<(), Shut> {
     let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = answer(d, &live.federation.name, peer, &live.refusals, &request);
+    let reply = answer(
+        d,
+        &live.federation.name,
+        peer,
+        &live.refusals,
+        &request,
+        || {
+            if let Some(shipper) = live.shippers.get(&peer.name) {
+                shipper.peer_is_here();
+            }
+        },
+    );
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -393,9 +404,16 @@ fn admit(
 
 /// The reply to an opened request, as the bytes to seal. It never fails: what cannot be done is an error
 /// inside the reply.
-fn answer(d: &Daemon, own: &ValidId, peer: &Peer, refusals: &Refusals, request: &[u8]) -> Vec<u8> {
+fn answer(
+    d: &Daemon,
+    own: &ValidId,
+    peer: &Peer,
+    refusals: &Refusals,
+    request: &[u8],
+    on_list: impl FnOnce(),
+) -> Vec<u8> {
     let answer = match strict::<Asked>(request) {
-        Ok(asked) => match table(d, own, peer, refusals, &asked.method, asked.params) {
+        Ok(asked) => match table(d, own, peer, refusals, &asked.method, asked.params, on_list) {
             Ok(result) => Answer::Result(result),
             Err(error) => Answer::Error(error),
         },
@@ -413,6 +431,7 @@ fn table(
     refusals: &Refusals,
     method: &str,
     params: Value,
+    on_list: impl FnOnce(),
 ) -> Result<Value, WireError> {
     match method {
         "list" => {
@@ -422,6 +441,8 @@ fn table(
                     "list parameters must be an object",
                 ));
             }
+            // A list alone ends the retry pause. A retryable `deliver` cannot provoke one back.
+            on_list();
             serde_json::to_value(list(d, peer)).map_err(|_| internal())
         }
         "deliver" => {
@@ -638,6 +659,16 @@ impl Quiet {
         Self::new(|asks| format!("peers gave no list {asks} more times that are not logged"))
     }
 
+    pub(super) fn shipping() -> Self {
+        Self::new(|count| {
+            format!("the peer shippers had {count} more local errors that are not logged")
+        })
+    }
+
+    pub(super) fn peer_errors() -> Self {
+        Self::new(|count| format!("{count} more peer delivery replies with errors are not logged"))
+    }
+
     fn new(left_out: fn(u64) -> String) -> Self {
         Self {
             left_out,
@@ -708,6 +739,7 @@ mod tests {
             &south(),
             &Refusals::default(),
             request.as_bytes(),
+            || {},
         ))
         .unwrap()
     }
@@ -746,7 +778,7 @@ mod tests {
             format!("[federation]\nname = 'north'\nlisten = '{port}'\n"),
         )
         .unwrap();
-        let peers = Peers::open(paths, &d.config().limits);
+        let peers = Peers::open(paths, &d.config().limits, d.store());
         let Peers::On(live) = &peers else {
             panic!("federation is off");
         };

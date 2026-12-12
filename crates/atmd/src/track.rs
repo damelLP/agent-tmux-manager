@@ -1,6 +1,6 @@
 //! The tracker: what to write to an agent's pipe and what each final text answers. Pure: no I/O, no clock.
 
-use atm_core::address::Address;
+use atm_core::address::{Address, AddressKind};
 use atm_core::harness::{Event, ABORTED};
 use atm_core::id::MessageId;
 use atm_core::message::Message;
@@ -772,7 +772,7 @@ impl Tracker {
                     facts.message(id).is_some_and(|m| {
                         m.firing.is_some()
                             || (m.wants_answer()
-                                && ((has_final && matches!(m.from, Address::Person(_)))
+                                && ((has_final && m.from.kind() == AddressKind::Person)
                                     || !facts.answered(id)))
                     })
                 };

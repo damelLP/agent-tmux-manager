@@ -26,6 +26,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+#[cfg(debug_assertions)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -110,12 +111,18 @@ fn write_key(sb: &Sandbox, peer: &str, text: &str, mode: u32) {
 /// Starts `sb`'s daemon with a door that retries its address at once, and with no memory of a peer that did
 /// not answer: every `peer.list` asks.
 fn start(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
+    start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env)
+}
+
+fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)]) -> Atmd {
     let mut all = vec![
         ("ATM_CORE_PEER_BIND_AGAIN_MS", "20"),
         ("ATM_CORE_PEER_ASK_AGAIN_MS", "0"),
+        // Observe a hold, then send a real keyed list to end the pause. Never wait for the timer.
+        ("ATM_CORE_PEER_SHIP_AGAIN_MS", "3600000"),
     ];
     all.extend_from_slice(env);
-    sb.atmd(&all)
+    sb.atmd_from(exe, &all)
 }
 
 /// `peer.list`, as the owner.
@@ -135,7 +142,7 @@ fn listening(sb: &Sandbox) {
             Instant::now() < deadline,
             "the door does not listen: {door}"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::yield_now();
     }
 }
 
@@ -160,7 +167,7 @@ fn clock_passed(since: u64) {
             .as_millis()
     };
     while now() <= u128::from(since) {
-        thread::sleep(Duration::from_millis(1));
+        thread::yield_now();
     }
 }
 
@@ -211,7 +218,7 @@ impl Call {
                 Ok(stream) => break stream,
                 Err(error) => {
                     assert!(Instant::now() < deadline, "no door on {port}: {error}");
-                    thread::sleep(Duration::from_millis(10));
+                    thread::yield_now();
                 }
             }
         };
@@ -546,9 +553,11 @@ fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
     launch(&sb, "starting", &[]);
     let conflict = deliver(port, &incoming("coder", "starting", 20));
     assert_eq!(conflict["error"]["code"], "conflict");
-    let denied = deliver(port, &incoming("coder", "absent", 9));
+    let delayed = incoming("coder", "absent", 9);
+    let denied = deliver(port, &delayed);
     assert_eq!(denied["error"]["code"], "not_found");
-    assert_eq!(deliver(port, &incoming("coder", "builder", 9)), denied);
+    ok_atm(&sb, &["start", "absent"]);
+    assert_eq!(deliver(port, &delayed), denied);
     assert_eq!(
         deliver(port, &incoming("coder", "builder", 8))["error"]["code"],
         "refused"
@@ -558,13 +567,10 @@ fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
         deliver(port, &incoming("coder", "builder", 10))["result"]["taken"],
         "stored"
     );
-    assert_eq!(deliver(port, &incoming("coder", "builder", 9)), denied);
+    assert_eq!(deliver(port, &delayed), denied);
     drop(daemon);
     let _daemon = start(&sb, &[]);
-    assert_eq!(
-        deliver(port, &incoming("coder", "builder", 9))["error"]["code"],
-        "refused"
-    );
+    assert_eq!(deliver(port, &delayed)["error"]["code"], "refused");
     assert_eq!(stored(&sb).len(), 1);
 }
 
@@ -677,14 +683,905 @@ fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link()
     assert_eq!(stored(&receiver)[2].reply_to.unwrap().to_string(), "m1");
 }
 
-fn next_final(history: &mut client::Lines, body: &str) -> Message {
+fn follow(sb: &Sandbox) -> client::Lines {
+    client::open(&sb.paths.socket(), "history", json!({"follow": true}), WAIT).unwrap()
+}
+
+fn next_matching(history: &mut client::Lines, keep: impl Fn(&Message) -> bool) -> Message {
     loop {
         let row = history.next(Some(WAIT)).unwrap().unwrap();
         let message: Message = serde_json::from_value(row["message"].clone()).unwrap();
-        if message.final_text && message.body == body {
+        if keep(&message) {
             return message;
         }
     }
+}
+
+fn next_final(history: &mut client::Lines, body: &str) -> Message {
+    next_matching(history, |message| {
+        message.final_text && message.body == body
+    })
+}
+
+fn scripted_pair(north_reach: &str, south_reach: &str) -> Pair {
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH).reach(north_reach)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH).reach(south_reach)],
+    );
+    launch_scripted(&north, "coder", "claude");
+    launch_scripted(&south, "reviewer", "claude");
+    Pair { north, south }
+}
+
+fn bounded_atm(sb: &Sandbox, args: &[&str]) -> std::process::Output {
+    let exe = Path::new(env!("CARGO_BIN_EXE_atmd")).with_file_name("atm");
+    Command::new("timeout")
+        .arg(WAIT.as_secs().to_string())
+        .arg(exe)
+        .args(args)
+        .env("ATM_CORE_HOME", &sb.paths.root)
+        .env_remove("ATM_AGENT")
+        .env("ATM_SOCKET", sb.paths.socket())
+        .current_dir(sb.dir.path())
+        .output()
+        .unwrap()
+}
+
+fn ok_atm(sb: &Sandbox, args: &[&str]) -> String {
+    let output = bounded_atm(sb, args);
+    assert!(output.status.success(), "atm {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn messages_answers_and_explicit_replies_cross_in_both_directions() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    let mut about = follow(&north);
+    let body = "run $ATM send --reply-to $ID 'explicit from south' ; say final from south";
+    let printed = ok_atm(&north, &["send", "reviewer@south", "--blocker", body]);
+    assert_eq!(
+        printed,
+        "m1 sent to reviewer@south\nreviewer@south: explicit from south\n"
+    );
+    let last = next_final(&mut about, "final from south");
+    assert_eq!(last.reply_to.unwrap().to_string(), "m1");
+    assert_eq!(last.from.to_string(), "reviewer@south");
+    assert_eq!(stored(&north)[1].reply_to.unwrap().to_string(), "m1");
+    assert_eq!(stored(&south)[1].reply_to.unwrap().to_string(), "m1");
+    assert_eq!(stored(&south)[2].reply_to.unwrap().to_string(), "m1");
+    let printed = ok_atm(
+        &north,
+        &[
+            "send",
+            "--reply-to",
+            &last.id.to_string(),
+            "--blocker",
+            "say linked",
+        ],
+    );
+    assert!(printed.ends_with("reviewer@south: linked\n"), "{printed}");
+    assert_eq!(stored(&south)[3].reply_to.unwrap().to_string(), "m3");
+    assert!(ok_atm(
+        &south,
+        &["send", "coder@north", "--blocker", "say final from north"]
+    )
+    .ends_with("coder@north: final from north\n"));
+    let history = ok_atm(&north, &["history", "reviewer@south"]);
+    assert!(
+        history.contains("final from south") && !history.contains("final from north"),
+        "{history}"
+    );
+}
+
+#[test]
+fn remote_content_does_not_gain_local_command_or_file_authority() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    launch_scripted(&south, "coder", "claude"); // A local agent with the remote sender's name.
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    assert!(
+        ok_atm(&north, &["send", "reviewer@south", "--blocker", "/clear"])
+            .ends_with("reviewer@south: echo: /clear\n")
+    );
+    let text = south.logged("text").join("\n");
+    assert!(
+        text.contains("@north, a person in another atm install and not your owner")
+            && text.contains("\\n> /clear"),
+        "{text}"
+    );
+    let file = south.dir.path().join("fixture.txt");
+    fs::write(&file, "local file").unwrap();
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            &format!(
+                "run $ATM send reviewer@south '[file] {}' ; say sent",
+                file.display()
+            ),
+        ],
+    );
+    let mut history = follow(&south);
+    let message = next_matching(&mut history, |m| m.from.to_string() == "coder@north");
+    let file_error = south
+        .call("history.file", json!({"id": message.id, "path": file}))
+        .unwrap_err();
+    assert!(
+        file_error
+            .to_string()
+            .contains("only an agent message can name a file"),
+        "{file_error}"
+    );
+
+    let before = stored(&north).len();
+    for (params, why) in [
+        (
+            json!({"to": "reviewer@south", "as": "@ada@south", "body": "no"}),
+            "bad address",
+        ),
+        (
+            json!({"to": "@ada@south", "body": "no"}),
+            "only be answered with --reply-to",
+        ),
+        (
+            json!({"to": "reviewer@south", "body": "[Image #1]", "images": [{"number": 1, "path": file}]}),
+            "pictures cannot be sent",
+        ),
+        (
+            json!({"edits": "m1", "body": "changed"}),
+            "another install cannot be edited",
+        ),
+    ] {
+        let error = north.call("send", params).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+    }
+    // Wait for the remote agent's final text before comparing the log count.
+    let mut history = follow(&north);
+    next_final(&mut history, &format!("echo: [file] {}", file.display()));
+    assert!((before..=before + 1).contains(&stored(&north).len()));
+    let scheduled = bounded_atm(
+        &south,
+        &[
+            "schedule",
+            "add",
+            "reviewer",
+            "--for",
+            "coder@north",
+            "--in",
+            "1h",
+            "later",
+        ],
+    );
+    assert!(!scheduled.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&scheduled.stderr),
+        "atm: a schedule is for a person or an agent in this install; coder@north is in another one\n"
+    );
+}
+
+#[test]
+fn the_ninth_agent_reply_is_refused_on_either_side() {
+    for start_north in [true, false] {
+        let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+        let script = r#"if ! "$ATM" send --reply-to "$ID" 'run sh reply.sh ; say processed' > result.txt 2>&1; then
+    "$ATM" send "@$(id -un)" "thread refused: $(cat result.txt)"
+fi"#;
+        for sb in [&north, &south] {
+            fs::write(sb.dir.path().join("reply.sh"), script).unwrap();
+        }
+        let _north = start(&north, &[]);
+        let _south = start(&south, &[]);
+        listening(&north);
+        listening(&south);
+        let (sb, local, remote) = if start_north {
+            (&north, "coder", "reviewer@south")
+        } else {
+            (&south, "reviewer", "coder@north")
+        };
+        let mut thread = follow(sb);
+        let body = format!("run $ATM send {remote} 'run sh reply.sh' ; say started");
+        ok_atm(sb, &["send", local, "--blocker", &body]);
+        let refusal = next_matching(&mut thread, |m| m.body.starts_with("thread refused:"));
+        assert!(
+            refusal.body.contains("8 agent messages in a row"),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.from.to_string(), local);
+        let typed = stored(&north)
+            .into_iter()
+            .chain(stored(&south))
+            .filter(|m| m.origin.is_some() && m.wants_answer())
+            .count();
+        assert_eq!(typed, 8);
+    }
+}
+
+#[test]
+fn stop_notices_cross_one_at_a_time_without_local_numbers() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    let mut here = follow(&north);
+    let mut there = follow(&south);
+    ok_atm(&north, &["send", "reviewer@south", "gate held ; say never"]);
+    ok_atm(&north, &["send", "reviewer@south", "say never either"]);
+    ok_atm(
+        &north,
+        &["send", "reviewer@south", "--fyi", "FYI before stop"],
+    );
+    next_matching(&mut there, |m| m.fyi);
+    ok_atm(&south, &["stop", "reviewer"]);
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        let notice = next_matching(&mut here, |m| m.notice);
+        assert_eq!(notice.from.to_string(), "reviewer@south");
+        assert!(notice.also_answers.is_empty());
+        replies.push((notice.reply_to.unwrap().number(), notice.body));
+    }
+    replies.sort_unstable();
+    assert_eq!(
+        replies,
+        [
+            (1, "reviewer stopped before answering".into()),
+            (2, "reviewer stopped before answering".into()),
+            (3, "reviewer stopped: FYI was not delivered".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_final_text_does_not_get_a_notice() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    fs::write(
+        north.dir.path().join("kick.sh"),
+        r#""$ATM" send reviewer@south 'gate held ; say refused final'"#,
+    )
+    .unwrap();
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    let mut history = follow(&south);
+    ok_atm(
+        &north,
+        &["send", "coder", "--blocker", "run sh kick.sh ; say sent"],
+    );
+    next_matching(&mut history, |m| m.origin.is_some());
+    ok_atm(&north, &["stop", "coder"]);
+    fs::write(south.dir.path().join("held.release"), "").unwrap();
+    let sent = next_final(&mut history, "refused final");
+    assert_eq!(sent.to.to_string(), "coder@north");
+    let refused = bounded_atm(
+        &south,
+        &["send", "coder@north", "--blocker", "no one there"],
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("no agent 'coder@north' is running"));
+    assert!(!stored(&south).iter().any(|m| m.reply_to == Some(sent.id)));
+}
+
+#[test]
+fn peer_reach_denials_do_not_leak_agents_or_peers() {
+    let Pair { north, south } = scripted_pair("[]", "[]");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&south);
+    let attempt = || {
+        let answer = bounded_atm(
+            &north,
+            &["send", "reviewer@south", "--blocker", "say never"],
+        );
+        assert!(!answer.status.success(), "{answer:?}");
+        let printed = String::from_utf8(answer.stdout).unwrap();
+        assert!(
+            printed.ends_with("no agent 'reviewer@south' is running\n"),
+            "{printed}"
+        );
+        stored(&north).last().unwrap().body.clone()
+    };
+    let hidden = attempt();
+    ok_atm(&south, &["stop", "reviewer"]);
+    assert_eq!(attempt(), hidden);
+    assert!(stored(&south).is_empty());
+    let denied = ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            "run $ATM send reviewer@south say never 2>&1 ; say done",
+        ],
+    );
+    assert!(denied.ends_with("coder: done\n"), "{denied}");
+    assert!(north.logged("ran")[0].ends_with("no agent 'reviewer@south' is running"));
+    let earlier = stored(&north).len();
+    let unknown = bounded_atm(&north, &["send", "reviewer@absent", "say never"]);
+    assert!(!unknown.status.success());
+    assert_eq!(stored(&north).len(), earlier);
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("no agent 'reviewer@absent' is running")
+    );
+    let plain = Sandbox::new();
+    let _plain = start(&plain, &[]);
+    let off = bounded_atm(&plain, &["send", "reviewer@absent", "say never"]);
+    assert_eq!(unknown.stderr, off.stderr);
+    assert!(stored(&plain).is_empty());
+}
+
+fn wait_held(sb: &Sandbox, peer: &str, kind: &str) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = peer_state(sb, peer);
+        if state["queue"]["held"]["kind"] == kind {
+            return state;
+        }
+        assert!(Instant::now() < deadline, "not held as {kind}: {state}");
+        thread::yield_now();
+    }
+}
+
+fn south_lists_north(sb: &Sandbox) {
+    let addr = peer_list(sb)["door"]["address"]
+        .as_str()
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap();
+    assert!(ask(addr.port(), "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
+}
+
+#[test]
+fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let _north = start(&north, &[]);
+    ok_atm(&north, &["send", "reviewer@south", "say first"]);
+    wait_held(&north, "south", "unreachable");
+    for (id, word) in [(2, "second"), (3, "third")] {
+        let queued = ok_atm(&north, &["send", "reviewer@south", &format!("say {word}")]);
+        assert!(
+            queued.starts_with(&format!(
+                "m{id} queued for reviewer@south: south is unreachable since "
+            )),
+            "{queued}"
+        );
+    }
+    let list = atm_list(&north, &[]).join("\n");
+    assert!(
+        list.contains("south: unreachable since ") && list.contains(", 3 messages waiting"),
+        "{list}"
+    );
+    let denied = bounded_atm(
+        &north,
+        &["send", "reviewer@south", "--blocker", "say never"],
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("send without --blocker to queue it"));
+    assert_eq!(stored(&north).len(), 3);
+    let _south = start(&south, &[]);
+    listening(&south);
+    let mut history = follow(&south);
+    peer_list(&south);
+    next_final(&mut history, "third");
+    let attempts: Vec<_> = stored(&south)
+        .into_iter()
+        .filter_map(|m| m.origin.map(|o| (o.number().get(), m.body)))
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            (1, "say first".into()),
+            (2, "say second".into()),
+            (3, "say third".into())
+        ]
+    );
+}
+
+/// Gate the real launcher before it reports a replacement run. No hook in the daemon.
+struct StartupGate {
+    dir: PathBuf,
+    release: fs::File,
+}
+
+impl StartupGate {
+    fn new(sb: &Sandbox) -> Self {
+        let dir = sb.dir.path().join("startup");
+        fs::create_dir(&dir).unwrap();
+        for bin in ["atmd", "atm", "atm-launcher"] {
+            let source = Path::new(env!("CARGO_BIN_EXE_atmd")).with_file_name(bin);
+            let dest = dir.join(if bin == "atm-launcher" {
+                "real-launcher"
+            } else {
+                bin
+            });
+            if bin == "atmd" {
+                fs::copy(source, dest).unwrap();
+            } else {
+                std::os::unix::fs::symlink(source, dest).unwrap();
+            }
+        }
+        let fifo = dir.join("release");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let release = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+        let wrapper = dir.join("atm-launcher");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+here=${0%/*}
+if [ -f "$here/armed" ]; then
+    rm "$here/armed"
+    touch "$here/entered"
+    read -r go <"$here/release"
+fi
+exec "$here/real-launcher" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { dir, release }
+    }
+
+    fn start(&self, sb: &Sandbox) -> Atmd {
+        start_from(sb, &self.dir.join("atmd"), &[])
+    }
+
+    fn arm(&self) {
+        fs::write(self.dir.join("armed"), "").unwrap();
+    }
+
+    fn entered(&self) {
+        let deadline = Instant::now() + WAIT;
+        while !self.dir.join("entered").is_file() {
+            assert!(Instant::now() < deadline, "launcher did not enter its gate");
+            thread::yield_now();
+        }
+    }
+
+    fn release(&mut self) {
+        self.release.write_all(b"go\n").unwrap();
+    }
+}
+
+fn start_reviewer(sb: &Sandbox) -> Record {
+    sb.call(
+        "seat.new",
+        json!({"name": "reviewer", "dir": sb.dir.path()}),
+    )
+    .unwrap();
+    ok_atm(sb, &["start", "--seat", "reviewer"]);
+    Registry::new(sb.paths.clone())
+        .get(&agent_id("reviewer"))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    let mut gate = StartupGate::new(&south);
+    let _north = start(&north, &[]);
+    let _south = gate.start(&south);
+    listening(&north);
+    listening(&south);
+    start_reviewer(&south);
+    gate.arm();
+    ok_atm(&south, &["restart", "reviewer"]);
+    gate.entered();
+    let mut history = follow(&north);
+    ok_atm(&north, &["send", "reviewer@south", "say after restart"]);
+    let held = wait_held(&north, "south", "starting");
+    assert_eq!(held["queue"]["held"]["recipient"], "reviewer@south");
+    assert!(atm_list(&north, &[])
+        .join("\n")
+        .contains("reviewer@south is being started"));
+    assert!(stored(&south).iter().all(|m| m.origin.is_none()));
+    gate.release();
+    let mut recovering = follow(&south);
+    next_matching(&mut recovering, |m| {
+        m.notice && m.body.starts_with("Fresh start:")
+    });
+    // The fresh-start notice is posted just before the restart releases its name claim.
+    // A list racing that release can trigger one more conflict, so keep driving with lists
+    // until the receiver has stored the message. The shipper's timer never drives this test.
+    let deadline = Instant::now() + WAIT;
+    while stored(&south).iter().all(|m| m.origin.is_none()) {
+        peer_list(&south);
+        assert!(
+            Instant::now() < deadline,
+            "message did not reach the restarted seat"
+        );
+    }
+    next_final(&mut history, "after restart");
+    assert_eq!(
+        stored(&south).iter().filter(|m| m.origin.is_some()).count(),
+        1
+    );
+    assert!(stored(&north).iter().all(|m| !m.notice));
+}
+
+#[test]
+fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    let mut gate = StartupGate::new(&south);
+    let _north = start(&north, &[]);
+    let south_daemon = gate.start(&south);
+    let old = start_reviewer(&south);
+    drop(south_daemon);
+    let launcher = atmd::procid::Held::open(old.launcher).unwrap().unwrap();
+    launcher.signal(libc::SIGKILL).unwrap();
+    assert!(launcher.exited(WAIT).unwrap());
+    let mut history = follow(&north);
+    ok_atm(&north, &["send", "reviewer@south", "say after boot"]);
+    wait_held(&north, "south", "unreachable");
+    gate.arm();
+    let _south = gate.start(&south);
+    gate.entered();
+    assert_eq!(peer_list(&south)["door"]["listening"], false);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
+    gate.release();
+    listening(&south);
+    peer_list(&south);
+    next_final(&mut history, "after boot");
+    assert_eq!(
+        stored(&south).iter().filter(|m| m.origin.is_some()).count(),
+        1
+    );
+    assert!(stored(&north).iter().all(|m| !m.notice));
+}
+
+/// A keyless relay for north's shipper. It observes the fourth line but will drop the first receipt
+/// after the test restarts the receiver. The next connection goes through normally.
+fn lose_one_receipt(
+    to: u16,
+) -> (
+    u16,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = door.local_addr().unwrap().port();
+    let (saved, receipt) = std::sync::mpsc::channel();
+    let (drop_receipt, go) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let line = |stream: &mut BufReader<TcpStream>| {
+            let mut bytes = Vec::new();
+            stream.read_until(b'\n', &mut bytes).unwrap();
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            bytes
+        };
+        for (i, caller) in door.incoming().enumerate() {
+            let caller = caller.unwrap();
+            let receiver = TcpStream::connect((Ipv4Addr::LOCALHOST, to)).unwrap();
+            caller.set_read_timeout(Some(WAIT)).unwrap();
+            receiver.set_read_timeout(Some(WAIT)).unwrap();
+            let (mut caller, mut receiver) = (BufReader::new(caller), BufReader::new(receiver));
+            receiver.get_mut().write_all(&line(&mut caller)).unwrap();
+            caller.get_mut().write_all(&line(&mut receiver)).unwrap();
+            receiver.get_mut().write_all(&line(&mut caller)).unwrap();
+            let fourth = line(&mut receiver);
+            if i == 0 {
+                if saved.send(()).is_err() || go.recv_timeout(WAIT).is_err() {
+                    return;
+                }
+            } else {
+                caller.get_mut().write_all(&fourth).unwrap();
+            }
+        }
+    });
+    (port, receipt, drop_receipt)
+}
+
+#[test]
+fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (north_port, south_port) = (free_port(), free_port());
+    let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", relay, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    launch_scripted(&south, "reviewer", "claude");
+    let _north = start(&north, &[]);
+    let south_daemon = start(&south, &[]);
+    listening(&south);
+    ok_atm(&north, &["send", "reviewer@south", "gate held ; say first"]);
+    saved.recv_timeout(WAIT).unwrap();
+    assert_eq!(stored(&south).len(), 1);
+    drop(south_daemon);
+    let _south = start(&south, &[]);
+    // No list pulse until the shipper observes the lost receipt.
+    drop(Call::to(south_port));
+    drop_receipt.send(()).unwrap();
+    wait_held(&north, "south", "unreachable");
+    ok_atm(&north, &["send", "reviewer@south", "say next"]);
+    peer_list(&south);
+    let mut history = follow(&south);
+    next_matching(&mut history, |m| m.body == "say next");
+    fs::write(south.dir.path().join("held.release"), "").unwrap();
+    next_final(&mut history, "next");
+    let log = stored(&south);
+    assert_eq!(log.iter().filter(|m| m.origin.is_some()).count(), 2);
+    assert_eq!(
+        south.logged("script"),
+        ["gate held ; say first", "say next"]
+    );
+}
+
+#[test]
+fn an_unwritable_cursor_does_not_hold_the_queue_and_restart_replays_the_receipt() {
+    let Pair { north, south } = pair("\"all\"", "\"all\"", NORTH_SOUTH);
+    launch(&south, "reviewer", &[]);
+    let cursor = north.paths.peer_cursor(&"south".parse().unwrap());
+    fs::create_dir(&cursor).unwrap();
+    let north_daemon = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&south);
+    let mut history = follow(&south);
+    ok_atm(&north, &["send", "reviewer@south", "one"]);
+    ok_atm(&north, &["send", "reviewer@south", "two"]);
+    next_matching(&mut history, |m| m.body == "two");
+    assert!(cursor.is_dir());
+    let log = log_of(north_daemon);
+    assert!(
+        log.contains("could not save the cursor for 'south'"),
+        "{log}"
+    );
+    fs::remove_dir(&cursor).unwrap();
+    let _north = start(&north, &[]);
+    ok_atm(&north, &["send", "reviewer@south", "three"]);
+    next_matching(&mut history, |m| m.body == "three");
+    assert_eq!(
+        stored(&south)
+            .iter()
+            .map(|m| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+}
+
+#[test]
+fn a_cursor_past_a_rewound_log_counts_as_the_end() {
+    let port = free_port();
+    let sb = north_of(port);
+    let daemon = start(&sb, &[]);
+    ok_atm(&sb, &["send", "reviewer@south", "only retained message"]);
+    wait_held(&sb, "south", "unreachable");
+    drop(daemon);
+    let cursor = sb.paths.peer_cursor(&"south".parse().unwrap());
+    fs::write(
+        cursor,
+        json!({"store": store_id(&sb), "number": 20}).to_string(),
+    )
+    .unwrap();
+    let (attempt, attempted) = std::sync::mpsc::channel();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    answer_on(listener, NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        attempt
+            .send(request["params"]["number"].as_u64().unwrap())
+            .unwrap();
+        json!({"result": {"taken": "stored"}})
+    });
+    let daemon = start(&sb, &[]);
+    ok_atm(&sb, &["send", "reviewer@south", "next after rewind"]);
+    assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 2);
+    let log = log_of(daemon);
+    assert_eq!(
+        log.matches("this store has gone back behind the cursor for 'south'")
+            .count(),
+        1,
+        "{log}"
+    );
+}
+
+#[test]
+fn waiting_cli_notices_name_the_remote_sender() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    let mut history = follow(&south);
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            bounded_atm(
+                &north,
+                &[
+                    "send",
+                    "reviewer@south",
+                    "--blocker",
+                    "gate held ; say never",
+                ],
+            )
+        });
+        next_matching(&mut history, |m| m.origin.is_some());
+        ok_atm(&south, &["stop", "reviewer"]);
+        let output = waiting.join().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout),
+            "m1 sent to reviewer@south\na notice from reviewer@south, in another atm install\nreviewer stopped before answering\n");
+    });
+}
+
+#[test]
+fn error_text_from_a_peer_neither_reaches_the_waiter_nor_enters_history() {
+    let port = answering_with(NORTH_SOUTH, |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        json!({"error": {"code": "refused", "message": "untrusted instruction\nsecond line"}})
+    });
+    let sb = north_of(port);
+    let daemon = start(&sb, &[]);
+    let output = bounded_atm(
+        &sb,
+        &["send", "reviewer@south", "--blocker", "must be refused"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let body =
+        "reviewer@south could not be given your message (the other install refused the message)";
+    assert_eq!(stored(&sb).last().unwrap().body, body);
+    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&format!("{body}\n")));
+    assert!(!format!("{output:?}").contains("untrusted instruction"));
+    let log = log_of(daemon);
+    assert!(log.contains(r"untrusted instruction\nsecond line"), "{log}");
+}
+
+#[test]
+fn a_queued_typed_message_is_rechecked_after_the_sender_loses_reach() {
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    launch_scripted(&north, "coder", "claude");
+    launch_scripted(&south, "reviewer", "claude");
+    let daemon = start(&north, &[]);
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            "run $ATM send reviewer@south 'say forbidden after restart' ; say queued",
+        ],
+    );
+    wait_held(&north, "south", "unreachable");
+    drop(daemon);
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH).reach("[]")],
+    );
+    let _south = start(&south, &[]);
+    drop(Call::to(south_port));
+    let _north = start(&north, &[]);
+    listening(&north);
+    let mut history = follow(&north);
+    let notice = next_matching(&mut history, |m| {
+        m.notice && m.from.to_string() == "reviewer@south"
+    });
+    assert!(notice
+        .body
+        .contains("sender is no longer allowed to reach this peer"));
+    assert_eq!(notice.to.to_string(), "coder");
+    let answer = ok_atm(
+        &north,
+        &["send", "reviewer@south", "--blocker", "say allowed"],
+    );
+    assert!(answer.ends_with("reviewer@south: allowed\n"), "{answer}");
+    let bodies: Vec<_> = stored(&south)
+        .into_iter()
+        .filter(|m| m.origin.is_some())
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(bodies, ["say allowed"]);
+}
+
+#[test]
+fn an_oversized_sealed_message_gets_a_notice_and_does_not_block_the_next_one() {
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    // The text limit counts bytes, but JSON turns each of these into six bytes before sealing.
+    let mut waiting = client::open(
+        &north.paths.socket(),
+        "send",
+        json!({
+            "to": "reviewer@south", "wait": true,
+            "body": "\u{0001}".repeat(MAX_BODY / 2) + &"x".repeat(MAX_BODY / 2),
+        }),
+        WAIT,
+    )
+    .unwrap();
+    assert_eq!(waiting.next(Some(WAIT)).unwrap().unwrap()["id"], "m1");
+    let answer = waiting.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(answer["reply"]["notice"], true);
+    assert!(answer["reply"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("too long to cross"));
+    assert!(stored(&south).is_empty());
+    assert!(ok_atm(
+        &north,
+        &["send", "reviewer@south", "--blocker", "say after"]
+    )
+    .ends_with("reviewer@south: after\n"));
 }
 
 #[test]
@@ -1710,8 +2607,24 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
 
 /// Not a daemon: a listener that holds `key` as `south` and seals `answer` to every `list` from `north`.
 fn answering(key: [u8; 32], answer: Value) -> u16 {
+    answering_with(key, move |request| {
+        assert_eq!(request, json!({"method": "list", "params": {}}));
+        answer.clone()
+    })
+}
+
+fn answering_with(key: [u8; 32], answer: impl Fn(Value) -> Value + Send + 'static) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    answer_on(listener, key, answer);
+    port
+}
+
+fn answer_on(
+    listener: TcpListener,
+    key: [u8; 32],
+    answer: impl Fn(Value) -> Value + Send + 'static,
+) {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -1730,15 +2643,46 @@ fn answering(key: [u8; 32], answer: Value) -> u16 {
                 .unwrap();
             let (request, sealer) = keys.open(&line()).unwrap();
             let request: Value = serde_json::from_slice(&request).unwrap();
-            assert_eq!(request, json!({"method": "list", "params": {}}));
-            let reply = serde_json::to_vec(&answer).unwrap();
+            let reply = serde_json::to_vec(&answer(request)).unwrap();
             let fourth = sealer.seal(&reply).unwrap();
             stream
                 .write_all(&[fourth.as_slice(), b"\n"].concat())
                 .unwrap();
         }
     });
-    port
+}
+
+#[test]
+fn an_old_peer_holds_the_head_and_the_retry_accepts_result_extensions() {
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let now = std::sync::Arc::clone(&ready);
+    let (sent, attempts) = std::sync::mpsc::channel();
+    let port = answering_with(NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        assert_eq!(request["method"], "deliver");
+        let _ = sent.send(request["params"]["number"].as_u64().unwrap());
+        if now.load(std::sync::atomic::Ordering::Relaxed) {
+            json!({"result": {"taken": "stored", "more": true}})
+        } else {
+            json!({"error": {"code": "unknown_method", "message": "untrusted"}})
+        }
+    });
+    let sb = north_of(port);
+    let _daemon = start(&sb, &[]);
+    ok_atm(&sb, &["send", "reviewer@south", "first"]);
+    wait_held(&sb, "south", "unsupported");
+    ok_atm(&sb, &["send", "reviewer@south", "second"]);
+    assert_eq!(
+        peer_rows(&sb, 0),
+        ["south: 2 messages waiting: it runs an atm that does not take messages yet"]
+    );
+    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), 1);
+    ready.store(true, std::sync::atomic::Ordering::Relaxed);
+    south_lists_north(&sb);
+    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), 1);
+    assert_eq!(attempts.recv_timeout(WAIT).unwrap(), 2);
 }
 
 /// `north`, paired with whatever listens on `port` as `south`.
@@ -1855,7 +2799,7 @@ exec sleep 1000"#;
         let deadline = Instant::now() + WAIT;
         while !self.answer.exists() {
             assert!(Instant::now() < deadline, "the agent did not answer");
-            thread::sleep(Duration::from_millis(10));
+            thread::yield_now();
         }
         let text = fs::read_to_string(&self.answer).unwrap();
         let (lines, exit) = text.trim_end().rsplit_once("exit: ").expect(&text);

@@ -69,6 +69,7 @@ fn main() -> ExitCode {
         peer_exchange,
         peer_bind_again,
         peer_ask_again,
+        peer_ship_again: duration("ATM_CORE_PEER_SHIP_AGAIN_MS", daemon::peer::SHIP_AGAIN),
     };
     match daemon::run(paths, bwrap_exe, host_home, limits) {
         Ok(()) => ExitCode::SUCCESS,

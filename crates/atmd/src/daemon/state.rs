@@ -55,7 +55,7 @@ impl Daemon {
         channel_paths.root = std::fs::canonicalize(&paths.root)?;
         Ok(Self {
             channels: Arc::new(Channels::new(channel_paths, config.host_home.clone())),
-            peers: Peers::open(paths, limits),
+            peers: Peers::open(paths, limits, &store),
             registry: Registry::new(paths.clone()),
             logins: super::rollover::Logins::open(paths.root.join("login-limits.json"))?,
             people: People::open(paths.root.join("people.json"), crate::procid::own_login())?,
@@ -105,6 +105,7 @@ impl Daemon {
                     peer_exchange: super::peer::EXCHANGE,
                     peer_bind_again: super::peer::BIND_AGAIN,
                     peer_ask_again: super::peer::ASK_AGAIN,
+                    peer_ship_again: super::peer::SHIP_AGAIN,
                 },
             },
         }

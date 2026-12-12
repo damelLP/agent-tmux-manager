@@ -30,8 +30,8 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
 
    Look for both `--bind-fd` and `--ro-bind-fd`, then a tmux version. The flags first appeared upstream in
    [Bubblewrap 0.10](https://github.com/containers/bubblewrap/releases/tag/v0.10.0), but updated Ubuntu 22.04 and
-   24.04 packages have them too. If either flag is missing after updating, allow extra time to
-   [build a newer Bubblewrap](#build-a-newer-bubblewrap-on-ubuntu).
+   24.04 packages have them too. If either flag is missing on Ubuntu, check that your distro's security updates
+   are enabled and install the updated `bubblewrap` package before continuing.
 
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
    For other install methods, see [Install](#install).
@@ -105,8 +105,8 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then stop
   the agent if running (`atm stop hello`) and run `atm start --seat hello`.
 - **`bwrap: Unknown option --ro-bind-fd`:** the daemon started, but the agent's Bubblewrap is too old. Check
-  the flags in step 1 and restart `atmd` after fixing the binary. For a namespace permission error, run from
-  a host terminal and see [Ubuntu AppArmor and Bubblewrap](#ubuntu-apparmor-and-bubblewrap).
+  the flags in step 1 and restart `atmd` after updating Bubblewrap. For a namespace permission error, make sure
+  you're in a host terminal, not a Flatpak terminal or a container.
 
 ## More chat keys
 
@@ -162,50 +162,6 @@ Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process tha
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
-
-### Ubuntu AppArmor and Bubblewrap
-
-On Ubuntu 24.04, prefer the updated distro `/usr/bin/bwrap`. From a host terminal, as your normal user, run:
-
-```sh
-/usr/bin/bwrap --unshare-user --ro-bind / / -- /bin/true
-```
-
-Success prints nothing. If AppArmor denies namespace creation, Ubuntu ships an optional profile for this
-exact binary in `apparmor-profiles`. On a machine you administer, install and load it (don't overwrite an
-existing local profile):
-
-```sh
-sudo apt install -y apparmor-profiles
-sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict \
-  /etc/apparmor.d/bwrap-userns-restrict
-sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-```
-
-Repeat the test as your normal user. The profile files were checked, but this activation step has not been
-verified on a live Ubuntu 24.04 host. Don't disable AppArmor or turn off sandboxing.
-
-### Build a newer Bubblewrap on Ubuntu
-
-Use the updated system package if it has the flags in step 1. If it doesn't, or you need `--size` for boxed
-scheduled checks on Ubuntu 22.04, you can build Bubblewrap and install it alongside the system copy:
-
-```sh
-sudo apt install -y build-essential meson ninja-build pkg-config libcap-dev libselinux1-dev
-curl -fsSLO https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
-tar --no-same-owner -xf bubblewrap-0.13.1.tar.xz
-cd bubblewrap-0.13.1
-meson setup build --prefix=/usr/local -Dbash_completion=disabled -Dman=disabled
-meson compile -C build
-sudo meson install -C build
-export ATM_CORE_BWRAP=/usr/local/bin/bwrap
-"$ATM_CORE_BWRAP" --version
-```
-
-You should see `bubblewrap 0.13.1`. Keep that environment when you start `atmd` in step 4: by default `atmd`
-uses `/usr/bin/bwrap`, not `PATH`. If the custom path is denied user namespaces by AppArmor, use the updated
-system package if it meets your needs, or ask your administrator to apply the Bubblewrap policy to the
-root-owned `/usr/local/bin/bwrap`. Don't disable the system's namespace restrictions.
 
 ## Updating from a checkout
 

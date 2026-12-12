@@ -141,6 +141,15 @@ with no change. The pick is saved to the seat. Where the running agent takes the
 today), the chat also sends it `/model NAME` or `/effort LEVEL`, so the pick applies at once; otherwise it
 applies at the agent's next start. Any other draft, such as `/model NAME` or `/clear`, is sent as before.
 
+Press `a` in the agents or profile pane to choose the selected agent's skills and MCP servers in a tmux popup.
+Each row has a mark: `[x]` on, `[ ]` off, `[=]` always on (the seat's own, or one every seat gets), `[!]` named
+in the seat file but found in no atm folder, and `[-]` installed in the seat's harness, which atm lists but
+cannot give to a seat yet. `j`/`k` or the arrows move, `g` and `G` go to the first and last row, Space ticks
+or unticks, `/` filters by name, description or source, Enter saves, and Esc or `q` closes with no change.
+The picker only chooses: installing a skill or an MCP server stays with the harness's own tools. What you save
+applies at the agent's next start. A seat cannot start while its file names something found nowhere, so Enter
+does not save while a `[!]` row is still ticked: untick it first.
+
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
 

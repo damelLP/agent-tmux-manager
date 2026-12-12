@@ -90,7 +90,8 @@ pub enum Mode {
     CreatingSeat,
     /// The start was accepted; wait for the new name in the live status before selecting it.
     FinishingSeat(SeatName),
-    /// The picker of a seat's model or effort is being read or is open in its popup; its result ends this.
+    /// A picker (a seat's model or effort, or its skills and MCP servers) is being read or is open in its
+    /// popup; its result ends this.
     Choosing,
     Help,
     /// The subscription usage sheet, over the agents list.
@@ -170,6 +171,8 @@ pub enum Effect {
         setting: Setting,
         harness: Option<String>,
     },
+    /// List this seat's skills and MCP servers, let him tick them in a popup, and save the lists he changed.
+    ChooseSkills(SeatName),
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
     BriefNewSeat(SeatName),
@@ -560,6 +563,10 @@ impl App {
                 // Only the picker's own mode ends with it: it may have closed over another by now.
                 if self.common.mode == Mode::Choosing {
                     self.common.mode = Mode::Normal;
+                }
+                // What the profile shows of the seat may have changed.
+                if let (Ok(Some(_)), Part::Profile(profile)) = (&result, &mut self.part) {
+                    profile.reread();
                 }
                 // The words name their seat: the chat may show another agent by now.
                 if let Some(said) = result.transpose() {
@@ -1196,6 +1203,22 @@ impl App {
     /// Opens the profile pane, or closes it.
     pub fn profile_toggle(&mut self) -> Vec<Effect> {
         self.common.needs_tmux(Effect::ToggleProfile)
+    }
+
+    /// Opens the picker of the selected agent's skills and MCP servers; the lists he changes are saved to its
+    /// seat. One at a time: while it is open the part takes no keys.
+    pub fn choose_skills(&mut self) -> Vec<Effect> {
+        let c = &mut self.common;
+        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
+            c.say("no agent selected");
+            return Vec::new();
+        };
+        if !c.in_tmux {
+            c.say("the picker needs tmux");
+            return Vec::new();
+        }
+        c.mode = Mode::Choosing;
+        vec![Effect::ChooseSkills(seat)]
     }
 
     /// Edit the selected seat in a popup; Talk's `e` edits a message instead.
@@ -1976,11 +1999,13 @@ impl App {
                 "creating and starting…".to_owned(),
                 DIM,
             ),
-            Mode::Choosing => (
-                "CHOOSE".to_owned(),
-                "j k · Enter picks · Esc closes".to_owned(),
-                DIM,
-            ),
+            Mode::Choosing => {
+                let hints = match self.kind() {
+                    Kind::Talk => "j k · Enter picks · Esc closes",
+                    _ => "Space tick · Enter save",
+                };
+                ("CHOOSE".to_owned(), hints.to_owned(), DIM)
+            }
             Mode::FinishingSeat(_) => (
                 "CREATE".to_owned(),
                 "waiting for agent · Esc closes".to_owned(),
@@ -3145,6 +3170,76 @@ mod tests {
         a.key(key(KeyCode::Char('e')));
         a.key(key(KeyCode::Tab));
         assert_eq!(a.common.mode, Mode::Command("history reviewer ".into()));
+    }
+
+    #[test]
+    fn the_skills_picker_key_is_normal_mode_only_in_agents_and_profile() {
+        let a_key = key(KeyCode::Char('a'));
+        let held = |modifiers| KeyEvent::new(KeyCode::Char('a'), modifiers);
+        let name: SeatName = "chief".parse().unwrap();
+        for kind in [Kind::Agents, Kind::Profile] {
+            let mut a = app(kind);
+            // Held with Ctrl or Alt it is another key.
+            for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                assert!(a.key(held(modifiers)).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal);
+            }
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            assert_eq!(a.common.mode, Mode::Choosing);
+            // A 33-column sidebar leaves the footer 31: the popup's own words for the two keys fit it.
+            assert_eq!(text(&a.footer(31).0), "CHOOSE  Space tick · Enter save");
+            // One picker at a time: the popup has the keys, and one that reaches the part does nothing.
+            for code in [
+                KeyCode::Char('a'),
+                KeyCode::Char('e'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+            ] {
+                assert!(a.key(key(code)).is_empty(), "{code:?}");
+                assert_eq!(a.common.mode, Mode::Choosing, "{code:?}");
+            }
+            // Its result ends it: the words when something was saved, nothing when nothing changed.
+            let saved = "saved for next start: chief +sql-migrations";
+            a.update(Update::SeatChosen(Ok(Some(saved.into()))));
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(a.common.said, Some(Ok(saved.into())));
+            a.common.said = None;
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            a.update(Update::SeatChosen(Ok(None)));
+            assert_eq!(
+                (a.common.mode.clone(), a.common.said.clone()),
+                (Mode::Normal, None)
+            );
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            a.update(Update::SeatChosen(Err("no seat for chief".into())));
+            assert_eq!(text(&a.footer(33).0), "NORMAL  no seat for chief");
+            // The words `e` uses when there is nothing to open it for or on.
+            a.common.in_tmux = false;
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.said, Some(Err("the picker needs tmux".into())));
+            a.common.in_tmux = true;
+            a.common.focus = None;
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.said, Some(Err("no agent selected".into())));
+            assert_eq!(a.common.mode, Mode::Normal);
+            a.key(key(KeyCode::Char(':')));
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.mode, Mode::Command("a".into()));
+        }
+        // In the talk and trace parts the key is not the picker's.
+        for kind in [Kind::Talk, Kind::Trace] {
+            let mut a = app(kind);
+            assert!(a.key(a_key).is_empty(), "{kind:?}");
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+        }
+        for help in [agents::HELP, profile::HELP] {
+            let row = ("a", "choose the selected agent's skills and MCP servers");
+            assert!(help.contains(&row));
+        }
+        assert!(!talk::HELP
+            .iter()
+            .chain(trace::HELP)
+            .any(|(keys, _)| *keys == "a"));
     }
 
     #[test]

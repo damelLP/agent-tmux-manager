@@ -2,6 +2,7 @@
 //! the seat the popup was opened for. The list knows nothing of models: it shows rows and answers with one.
 
 use super::feed::Update;
+use super::picker;
 use super::text::{fit, width};
 use super::tmux::{Launch, Tmux};
 use crate::client::{self, CallError};
@@ -13,6 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -25,7 +27,7 @@ use std::time::Duration;
 const CALL_WAIT: Duration = Duration::from_secs(10);
 /// The most columns the popup asks for, its border included.
 const MAX_COLUMNS: usize = 80;
-const NO_ANSWER: &str = "the picker gave no answer";
+pub(super) const NO_ANSWER: &str = "the picker gave no answer";
 
 /// What a bare command in the message box sets on the seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +102,7 @@ pub fn start(
                 setting,
                 harness.as_deref(),
                 |method, params| client::call(&socket, method, params, CALL_WAIT),
-                |title, rows| popup(&tmux, &launch, title, rows),
+                |title, rows| popup(&tmux, &launch, title, rows, size(title, rows)),
             );
             let _ = tx.send(Update::SeatChosen(result));
         })
@@ -116,10 +118,7 @@ fn choose(
     mut call: impl FnMut(&'static str, serde_json::Value) -> Result<serde_json::Value, CallError>,
     popup: impl FnOnce(&str, &[SeatChoice]) -> Result<Option<String>, String>,
 ) -> Result<Option<String>, String> {
-    let refused = |e: CallError| match e {
-        CallError::Daemon(e) if e.code == code::NOT_FOUND => format!("no seat for {seat}"),
-        e => e.to_string(),
-    };
+    let refused = |e| refused(seat, e);
     let reply = call("seat.choices", json!({ "name": seat })).map_err(refused)?;
     let listed: SeatChoicesResult = serde_json::from_value(reply)
         .map_err(|e| format!("cannot read atmd's choices reply: {e}"))?;
@@ -172,26 +171,35 @@ fn choose(
     }
 }
 
-/// Shows `rows` in a tmux popup. None when he closed the popup without a pick.
-fn popup(
+/// Why atmd refused a request about `seat`, in the footer's words.
+pub(super) fn refused(seat: &SeatName, e: CallError) -> String {
+    match e {
+        CallError::Daemon(e) if e.code == code::NOT_FOUND => format!("no seat for {seat}"),
+        e => e.to_string(),
+    }
+}
+
+/// Shows what is `offered` in a tmux popup of `size` cells. None when he closed the popup with no answer.
+pub(super) fn popup<T: Serialize + ?Sized>(
     tmux: &Tmux,
     launch: &Launch,
     title: &str,
-    rows: &[SeatChoice],
+    offered: &T,
+    size: (u16, u16),
 ) -> Result<Option<String>, String> {
-    in_file(rows, |file| {
+    in_file(offered, |file| {
         let command = launch.command(&["chat", "choose", file]);
-        tmux.popup(title, &command, Some(size(title, rows)))
+        tmux.popup(title, &command, Some(size))
     })
 }
 
-/// Hands `rows` to the popup's program, which `show` runs with the name of a private file they are in, and
-/// returns the answer it left there: the picked row's name, or nothing when he closed the popup without a pick.
-/// A program that ended badly gave no answer: it was closed by no key of his. The answer is read through the
-/// descriptor the rows were written with, whatever the path names by then; it names a row, so one longer than
-/// the rows is none.
-fn in_file(
-    rows: &[SeatChoice],
+/// Hands what is `offered` to the popup's program, which `show` runs with the name of a private file it is
+/// in, and returns the answer it left there: the picked row's name or the rows he ticked, or nothing when he
+/// closed the popup without one. A program that ended badly gave no answer: it was closed by no key of his.
+/// The answer is read through the descriptor the offer was written with, whatever the path names by then; it
+/// names rows that were offered, so one longer than the offer is none.
+fn in_file<T: Serialize + ?Sized>(
+    offered: &T,
     show: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
     let scratch = |e: io::Error| format!("cannot use picker file: {e}");
@@ -204,7 +212,7 @@ fn in_file(
         .permissions(Permissions::from_mode(0o600))
         .tempfile_in(&private)
         .map_err(scratch)?;
-    let offered = serde_json::to_vec(rows).map_err(|e| scratch(e.into()))?;
+    let offered = serde_json::to_vec(offered).map_err(|e| scratch(e.into()))?;
     file.write_all(&offered).map_err(scratch)?;
     let path = std::path::absolute(file.path()).map_err(scratch)?;
     let name = path.to_str().ok_or("picker file path is not UTF-8")?;
@@ -260,13 +268,25 @@ fn parts(row: &SeatChoice, names: usize) -> (String, String) {
     (format!(" {mark} {name}{pad}"), description)
 }
 
-/// The hidden `atm chat choose` command: shows the rows in `file` and replaces them with the picked row's
-/// name, or with nothing when he closes the list without a pick. It fails only when it could not do that.
+/// What the hidden command finds in its file: rows to pick one of, or the skills and MCP servers to tick.
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+enum Offered {
+    Rows(Vec<SeatChoice>),
+    Ticks(picker::Offer),
+}
+
+/// The hidden `atm chat choose` command: shows what `file` offers and replaces it with the answer: the picked
+/// row's name or the rows he ticked and unticked, or nothing when he closes the list without one. It fails
+/// only when it could not do that.
 pub fn run(file: &Path) -> io::Result<()> {
     let (mut file, offered) = open(file)?;
-    let rows: Vec<SeatChoice> = serde_json::from_slice(&offered)?;
+    let offered: Offered = serde_json::from_slice(&offered)?;
     let mut term = ratatui::try_init()?;
-    let answer = pick(&mut term, List::new(rows));
+    let answer = match offered {
+        Offered::Rows(rows) => pick(&mut term, List::new(rows)),
+        Offered::Ticks(offer) => picker::pick(&mut term, offer),
+    };
     let _ = ratatui::try_restore();
     hand_back(&mut file, answer?.as_deref().unwrap_or_default())
 }
@@ -906,6 +926,26 @@ mod tests {
             "the picker's file is longer than a wire line"
         );
         assert_eq!(std::fs::metadata(&rows).unwrap().len(), MAX_LINE as u64 + 1);
+    }
+
+    #[test]
+    fn the_hidden_command_tells_rows_to_pick_from_skills_and_mcp_servers_to_tick() {
+        let rows = of_kind(ChoiceKind::Model);
+        let one = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Offered>(&one).unwrap(),
+            Offered::Rows(rows)
+        );
+        let ticks = json!({ "harness": "claude", "rows": of_kind(ChoiceKind::Skill) });
+        let offered: Offered = serde_json::from_value(ticks.clone()).unwrap();
+        let Offered::Ticks(offer) = offered else {
+            panic!("not the picker's offer")
+        };
+        assert_eq!(json!(offer), ticks);
+        // Anything else is neither, and nothing is shown.
+        for other in ["{}", "[1]", "\"claude-opus-5-5\"", ""] {
+            assert!(serde_json::from_str::<Offered>(other).is_err(), "{other}");
+        }
     }
 
     fn key(code: KeyCode) -> Event {

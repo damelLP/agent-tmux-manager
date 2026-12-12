@@ -224,6 +224,11 @@ impl App {
                 {
                     self.edit_seat()
                 }
+                KeyCode::Char('a')
+                    if !alt && matches!(self.kind(), Kind::Agents | Kind::Profile) =>
+                {
+                    self.choose_skills()
+                }
                 KeyCode::Char('y') if self.kind() == Kind::Talk => self.copy_message(),
                 KeyCode::Enter => match self.kind() {
                     Kind::Agents => self.go_talk(),

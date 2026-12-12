@@ -14,6 +14,7 @@ pub(crate) mod markdown;
 mod name_popup;
 mod nvim;
 mod panes;
+mod picker;
 mod picture;
 mod profile;
 mod run;

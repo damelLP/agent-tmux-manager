@@ -10,7 +10,7 @@ use super::links::Marks;
 use super::panes::{self, programs};
 use super::text::now_ms;
 use super::tmux::{classify, marked, open_for, Launch, Pane, Tmux};
-use super::{choices, name_popup, picture, scratch, seat_create, seat_edit, voice};
+use super::{choices, name_popup, picker, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -470,6 +470,19 @@ impl Runner<'_> {
                     .and_then(|t| {
                         let launch = self.launch.clone();
                         choices::start(socket, t, launch, seat, setting, harness, tx)
+                            .map_err(|e| format!("cannot start the picker: {e}"))
+                    });
+                if let Err(why) = started {
+                    self.app.update(Update::SeatChosen(Err(why)));
+                }
+            }
+            Effect::ChooseSkills(seat) => {
+                let started = self
+                    .tmux
+                    .clone()
+                    .ok_or_else(|| "the picker needs tmux".to_owned())
+                    .and_then(|t| {
+                        picker::start(socket, t, self.launch.clone(), seat, tx)
                             .map_err(|e| format!("cannot start the picker: {e}"))
                     });
                 if let Err(why) = started {

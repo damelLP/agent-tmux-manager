@@ -126,16 +126,14 @@ fn accept(d: &Arc<Daemon>, live: &Arc<Live>, listener: &TcpListener) -> String {
     loop {
         let (stream, source) = match listener.accept() {
             Ok(accepted) => accepted,
-            Err(error) => match error.kind() {
-                // The caller gave up before it was accepted.
-                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
-                // Not the listener's fault and not lasting: no descriptor or no memory for this one call.
-                _ if temporary(&error) => {
+            Err(error) => match failure(&error) {
+                Failure::ThatCall => continue,
+                Failure::NoRoom => {
                     live.note_refused(|| format!("the peer door could not take a call: {error}"));
                     thread::sleep(ACCEPT_PAUSE);
                     continue;
                 }
-                _ => return error.to_string(),
+                Failure::Listener => return error.to_string(),
             },
         };
         let (daemon, federation) = (Arc::clone(d), Arc::clone(live));
@@ -148,11 +146,40 @@ fn accept(d: &Arc<Daemon>, live: &Arc<Live>, listener: &TcpListener) -> String {
     }
 }
 
-fn temporary(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-    )
+/// What an accept that failed says about the door.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// Something about the one call that was next. The listener is as it was: take the next call.
+    ThatCall,
+    /// This machine has no descriptor or no memory for a call right now. Wait a little, then go on.
+    NoRoom,
+    /// The listener itself. It is dropped, and its address bound again.
+    Listener,
+}
+
+/// Only what is really the listener's ends it: until its address is bound again, another process of this
+/// machine could take the port.
+fn failure(error: &io::Error) -> Failure {
+    match error.raw_os_error() {
+        // The caller gave up before it was accepted, or a signal came.
+        Some(libc::ECONNABORTED | libc::EINTR | libc::EAGAIN) => Failure::ThatCall,
+        // Linux hands `accept` the network error that was pending on the new connection, as its own error
+        // (accept(2)): these are about that connection, and are to be retried like EAGAIN. EPERM is a
+        // firewall rule that forbids the one connection.
+        Some(
+            libc::ENETDOWN
+            | libc::EPROTO
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::ENONET
+            | libc::EHOSTUNREACH
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH
+            | libc::EPERM,
+        ) => Failure::ThatCall,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => Failure::NoRoom,
+        _ => Failure::Listener,
+    }
 }
 
 /// One connection, from accept to close.
@@ -407,6 +434,36 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_failure_of_the_listener_itself_ends_it() {
+        let os = io::Error::from_raw_os_error;
+        // What Linux passes on from the connection that was next, and a caller that gave up.
+        for errno in [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+            libc::ECONNABORTED,
+            libc::EINTR,
+            libc::EAGAIN,
+        ] {
+            assert_eq!(failure(&os(errno)), Failure::ThatCall, "{}", os(errno));
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(failure(&os(errno)), Failure::NoRoom, "{}", os(errno));
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EFAULT] {
+            assert_eq!(failure(&os(errno)), Failure::Listener, "{}", os(errno));
+        }
+        let made_up = io::Error::other("no errno");
+        assert_eq!(failure(&made_up), Failure::Listener);
     }
 
     #[test]

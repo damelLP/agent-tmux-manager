@@ -729,8 +729,12 @@ pub enum PeerState {
     Answered { agents: Vec<PeerAgent> },
     /// No connection could be made.
     Unreachable { since: u64 },
-    /// It was reached and gave no reply that opened: a wrong key, name or address on either side.
-    Refused { since: u64 },
+    /// It was reached and did not give a list. With no reason, check the key, names and addresses.
+    Refused {
+        since: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// It is in the settings and is not asked, and to the door it is nobody: its key file cannot be used.
     Off { reason: String },
 }
@@ -1515,7 +1519,10 @@ mod tests {
                 },
                 PeerEntry {
                     name: "west".into(),
-                    state: PeerState::Refused { since: 9 },
+                    state: PeerState::Refused {
+                        since: 9,
+                        reason: None,
+                    },
                 },
                 PeerEntry {
                     name: "far".into(),

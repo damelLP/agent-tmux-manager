@@ -3,12 +3,13 @@
 use crate::images::{self, Imported};
 use crate::pulse::Pulse;
 use atm_core::address::Address;
-use atm_core::id::MessageId;
-use atm_core::message::{Draft, Message};
+use atm_core::id::{MessageId, StoreId, ValidId};
+use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,6 +29,56 @@ struct State {
     messages: Vec<Message>,
     /// Replacement IDs, in log order. Recovery can replay edits without cloning the whole log.
     edits: Vec<MessageId>,
+    origins: Origins,
+}
+
+#[derive(Default)]
+struct Origins {
+    ids: HashMap<Origin, MessageId>,
+    high: HashMap<ValidId, HashMap<StoreId, NonZeroU64>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OriginStatus {
+    New,
+    Had,
+    BelowMark,
+}
+
+pub(crate) enum PeerAppend {
+    Stored(Box<Message>),
+    Had,
+    BelowMark,
+}
+
+impl Origins {
+    fn status(&self, origin: &Origin) -> OriginStatus {
+        if self.ids.contains_key(origin) {
+            OriginStatus::Had
+        } else if self
+            .high
+            .get(origin.peer())
+            .and_then(|stores| stores.get(origin.store()))
+            .is_some_and(|high| origin.number() <= *high)
+        {
+            OriginStatus::BelowMark
+        } else {
+            OriginStatus::New
+        }
+    }
+
+    fn record(&mut self, message: &Message) {
+        if let Some(origin) = &message.origin {
+            self.ids.entry(origin.clone()).or_insert(message.id);
+            let high = self
+                .high
+                .entry(origin.peer().clone())
+                .or_default()
+                .entry(origin.store().clone())
+                .or_insert(origin.number());
+            *high = (*high).max(origin.number());
+        }
+    }
 }
 
 /// The most messages [`Store::read_after`] looks at under the lock, however far behind its reader is.
@@ -61,7 +112,7 @@ impl Store {
             .mode(0o600)
             .open(&path)?;
         log.set_permissions(Permissions::from_mode(0o600))?;
-        let (messages, good_len) = load(&log, &path)?;
+        let (messages, good_len, origins) = load(&log, &path)?;
         let edits = messages
             .iter()
             .filter(|m| m.edits.is_some())
@@ -77,10 +128,29 @@ impl Store {
                 good_len: Some(good_len),
                 messages,
                 edits,
+                origins,
             }),
             images,
             changed: Arc::default(),
         })
+    }
+
+    /// Called at startup only, and only with federation configured. An empty recovered log must not
+    /// reuse an id: this store will number its next message 1 again.
+    pub(crate) fn federation_id(&self, path: &Path) -> io::Result<StoreId> {
+        if self.last_number() != 0 {
+            match read_store_id(path) {
+                Ok(id) => return Ok(id),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+        let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = StoreId::try_from(text).map_err(io::Error::other)?;
+        crate::fs_atomic::write_private(path, id.as_str().as_bytes())?;
+        Ok(id)
     }
 
     /// Moved on by every message stored.
@@ -99,9 +169,44 @@ impl Store {
             images,
             None,
             Vec::new(),
+            None,
         )?;
         self.changed.bump();
         Ok(message)
+    }
+
+    /// Lets the door answer a retry before consulting today's reach or running agents.
+    pub(crate) fn origin_status(&self, origin: &Origin) -> OriginStatus {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .origins
+            .status(origin)
+    }
+
+    pub(crate) fn by_origin(&self, origin: &Origin) -> Option<Message> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = state.origins.ids.get(origin)?;
+        state.messages.get(index(*id)?).cloned()
+    }
+
+    /// One durable append per peer origin, including when two calls race.
+    pub(crate) fn append_peer(&self, draft: Draft, origin: Origin) -> io::Result<PeerAppend> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.origins.status(&origin) {
+            OriginStatus::Had => return Ok(PeerAppend::Had),
+            OriginStatus::BelowMark => return Ok(PeerAppend::BelowMark),
+            OriginStatus::New => (),
+        }
+        if !matches!(&draft.from, Address::Remote(remote) if remote.peer() == origin.peer().as_str())
+        {
+            return Err(io::Error::other("peer message and origin disagree"));
+        }
+        let message = self.append_locked(&mut state, draft, &[], None, Vec::new(), Some(origin))?;
+        state.origins.record(&message);
+        drop(state);
+        self.changed.bump();
+        Ok(PeerAppend::Stored(Box::new(message)))
     }
 
     /// Commits an edit in one log line. Only after the append succeeds is the old message marked
@@ -131,7 +236,7 @@ impl Store {
             firing: None,
             sent_at,
         };
-        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new())?;
+        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new(), None)?;
         if let Some(old) = state.messages.get_mut(index) {
             old.withdrawn = true;
         }
@@ -206,7 +311,7 @@ impl Store {
         if answered {
             return Ok(None);
         }
-        let message = self.append_locked(&mut state, draft, &[], None, also_answers)?;
+        let message = self.append_locked(&mut state, draft, &[], None, also_answers, None)?;
         drop(state);
         self.changed.bump();
         Ok(Some(message))
@@ -219,6 +324,7 @@ impl Store {
         images: &[Imported],
         edits: Option<MessageId>,
         also_answers: Vec<MessageId>,
+        origin: Option<Origin>,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -245,7 +351,7 @@ impl Store {
             firing: draft.firing,
             at,
             sent_at: draft.sent_at.map(|sent_at| sent_at.min(at)),
-            origin: None,
+            origin,
         };
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
@@ -416,10 +522,27 @@ fn answered_by(
     })
 }
 
-fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64)> {
+fn read_store_id(path: &Path) -> io::Result<StoreId> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(io::Error::other(
+            "store-id must be a regular file with mode 0600",
+        ));
+    }
+    let mut text = String::new();
+    file.take(33).read_to_string(&mut text)?;
+    StoreId::try_from(text).map_err(|_| io::Error::other("invalid store-id"))
+}
+
+fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins)> {
     let len = log.metadata()?.len();
     let mut reader = BufReader::new(log);
     let mut messages: Vec<Message> = Vec::new();
+    let mut origins = Origins::default();
     let mut good_len = 0;
     let mut line = Vec::new();
     loop {
@@ -461,10 +584,11 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64)> {
                 .ok_or_else(|| bad_line(&format!("invalid edit of {id}")))?;
             original.withdrawn = true;
         }
+        origins.record(&message);
         messages.push(message);
         good_len = end;
     }
-    Ok((messages, good_len))
+    Ok((messages, good_len, origins))
 }
 
 #[cfg(test)]
@@ -493,6 +617,50 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn concurrent_peer_appends_store_once_and_recovery_keeps_the_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let origin = |number| {
+            serde_json::from_value::<Origin>(serde_json::json!({
+                "peer": "south", "store": "0123456789abcdef0123456789abcdef", "number": number,
+            }))
+            .unwrap()
+        };
+        let draft = || Draft {
+            from: serde_json::from_str(r#""coder@south""#).unwrap(),
+            ..draft()
+        };
+        let gate = std::sync::Barrier::new(2);
+        let (one, two) = std::thread::scope(|scope| {
+            let append = || {
+                gate.wait();
+                store.append_peer(draft(), origin(4)).unwrap()
+            };
+            let one = scope.spawn(append);
+            let two = append();
+            (one.join().unwrap(), two)
+        });
+        let saved = match (one, two) {
+            (PeerAppend::Stored(saved), PeerAppend::Had)
+            | (PeerAppend::Had, PeerAppend::Stored(saved)) => saved,
+            _ => panic!("one call must append and the other must return had"),
+        };
+        assert_eq!(store.last_number(), 1);
+        drop(store);
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.by_origin(&origin(4)).as_ref(), Some(saved.as_ref()));
+        assert!(matches!(
+            store.append_peer(draft(), origin(4)).unwrap(),
+            PeerAppend::Had
+        ));
+        assert!(matches!(
+            store.append_peer(draft(), origin(3)).unwrap(),
+            PeerAppend::BelowMark
+        ));
+        assert_eq!(store.last_number(), 1);
     }
 
     #[test]

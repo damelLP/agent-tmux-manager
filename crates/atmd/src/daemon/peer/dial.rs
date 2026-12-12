@@ -12,6 +12,7 @@ use super::handshake::{strict, Calling, Failed, LINE};
 use super::wire::{after, Stop, Wire};
 use atm_core::registry::valid_id;
 use atm_core::render::one_line;
+use atm_protocol::code;
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -33,6 +34,8 @@ pub(super) enum Why {
     Handshake(#[from] Failed),
     #[error("{0}")]
     Wire(#[from] Stop),
+    #[error("it does not understand the peer list request")]
+    UnknownMethod,
     #[error("its reply opened and was an error")]
     Error,
     #[error("its reply opened and was not a list")]
@@ -67,13 +70,14 @@ fn list(own: &str, peer: &Peer, mut wire: Wire) -> Result<Vec<Row>, Why> {
     let reply = opener.open(&wire.read_line(LINE)?)?;
     match strict::<Answer>(&reply)? {
         Answer::Result(result) => rows(result).ok_or(Why::NotAList),
+        Answer::Error(error) if error.code == code::UNKNOWN_METHOD => Err(Why::UnknownMethod),
         Answer::Error(_) => Err(Why::Error),
     }
 }
 
 /// The rows of a `list` result, checked here, before any local caller sees them: the peer holds the pair's
-/// key, and is still another machine. They are read strictly, as objects with exactly their fields, and
-/// every name must be a name; a result that is anything else is no list. A summary is made one line: an
+/// key, and is still another machine. Objects may carry additional fields, but every name must be a name;
+/// a result that is anything else is no list. A summary is made one line: an
 /// agent reads `atm list` through a pipe, where nothing else would stop a newline in a remote summary from
 /// adding a row.
 fn rows(result: Value) -> Option<Vec<Row>> {
@@ -104,13 +108,19 @@ mod tests {
     }
 
     #[test]
-    fn the_rows_of_a_reply_are_read_strictly() {
+    fn the_rows_of_a_reply_require_names_and_summaries_but_allow_extensions() {
         assert_eq!(ids(json!({"agents": []})), Some(vec![]));
         assert_eq!(
             ids(
                 json!({"agents": [{"name": "builder", "summary": "Builds"}, {"name": "a.b", "summary": ""}]})
             ),
             Some(vec!["builder".to_owned(), "a.b".to_owned()])
+        );
+        assert_eq!(
+            ids(
+                json!({"agents": [{"name": "builder", "summary": "Builds", "extra": true}], "more": 1})
+            ),
+            Some(vec!["builder".to_owned()])
         );
         // A summary is made one line, whatever it carries.
         let listed = rows(json!({"agents": [{
@@ -127,10 +137,8 @@ mod tests {
             json!([]),
             json!([[]]),
             json!({"agents": {}}),
-            json!({"agents": [], "more": 1}),
             json!({"agents": [{"name": "builder"}]}),
             json!({"agents": [{"id": "builder", "summary": ""}]}),
-            json!({"agents": [{"name": "builder", "summary": "", "running": true}]}),
             json!({"agents": [["builder", ""]]}),
             json!({"agents": [{"name": "not a name", "summary": ""}]}),
             json!({"agents": [{"name": "", "summary": ""}]}),

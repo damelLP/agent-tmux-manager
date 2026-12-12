@@ -1,4 +1,4 @@
-//! Federation step 1: the peer door and the merged list. Private daemons on loopback ports the test picks;
+//! Federation: the peer door, merged list, and messages. Private daemons on loopback ports the test picks;
 //! never a live atm, never another machine.
 
 #![allow(
@@ -10,10 +10,14 @@
 
 mod support;
 
+use atm_cli::client;
+use atm_core::limits::MAX_BODY;
+use atm_core::message::{Draft, Message};
 use atm_core::registry::Record;
 use atmd::daemon::peer::handshake::{Calling, Hello, PairKey};
 use atmd::launcher::{Report, Spec};
 use atmd::registry::Registry;
+use atmd::store::Store;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::fs;
@@ -26,7 +30,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{agent_id, launch, Atmd, Sandbox};
+use support::{agent_id, launch, launch_scripted, Atmd, Sandbox};
 
 /// How long a test waits for something that must happen. Generous: it is a bound, never a measure.
 const WAIT: Duration = Duration::from_secs(30);
@@ -338,6 +342,320 @@ fn exchange(
 
 const LIST: &str = r#"{"method":"list","params":{}}"#;
 
+const SENDER_STORE: &str = "0123456789abcdef0123456789abcdef";
+
+fn incoming(from: &str, to: &str, number: u64) -> Value {
+    json!({"store": SENDER_STORE, "number": number, "from": from, "to": to,
+           "body": "say received", "sent_at": 42})
+}
+
+fn deliver(port: u16, params: &Value) -> Value {
+    let request = json!({"method": "deliver", "params": params}).to_string();
+    ask(port, "south", "north", NORTH_SOUTH, &request).unwrap()
+}
+
+fn stored(sb: &Sandbox) -> Vec<Message> {
+    fs::read_to_string(sb.paths.log())
+        .unwrap()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn store_id(sb: &Sandbox) -> String {
+    let path = sb.paths.store_id();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let id = fs::read_to_string(path).unwrap();
+    assert!(atm_core::id::StoreId::try_from(id.clone()).is_ok(), "{id}");
+    id
+}
+
+#[test]
+fn deliver_validates_local_names_and_each_of_the_flag_pairs() {
+    let port = free_port();
+    let sb = north(port);
+    let _daemon = start(&sb, &[]);
+    for (key, value) in [
+        ("from", json!("coder@south")),
+        ("from", json!("@ada@south")),
+        ("to", json!("builder@north")),
+        ("to", json!("@ada@north")),
+        ("from", json!("#group")),
+        ("to", json!("#group")),
+        ("store", json!(SENDER_STORE.to_uppercase())),
+        ("store", json!("too short")),
+        ("number", json!(0)),
+        ("body", json!("")),
+        ("body", json!("x".repeat(MAX_BODY + 1))),
+        ("reply_to", json!(["north", SENDER_STORE, 1])),
+    ] {
+        let mut params = incoming("coder", "builder", 1);
+        params[key] = value;
+        assert_eq!(
+            deliver(port, &params)["error"]["code"],
+            "invalid_params",
+            "{key}"
+        );
+    }
+    for (left, right) in [
+        ("fyi", "blocker"),
+        ("fyi", "notice"),
+        ("fyi", "final_text"),
+        ("notice", "final_text"),
+        ("blocker", "notice"),
+        ("blocker", "final_text"),
+    ] {
+        let mut params = incoming("coder", "builder", 1);
+        params[left] = json!(true);
+        params[right] = json!(true);
+        assert_eq!(
+            deliver(port, &params)["error"]["code"],
+            "invalid_params",
+            "{left} + {right}"
+        );
+    }
+    assert!(stored(&sb).is_empty());
+    let mut params = incoming("@ada", "builder", 1);
+    params["future_field"] = json!({"more": [1]});
+    assert_eq!(
+        deliver(port, &params),
+        json!({"result": {"taken": "stored"}})
+    );
+    let messages = stored(&sb);
+    let [m] = messages.as_slice() else {
+        panic!("{messages:?}");
+    };
+    assert_eq!(m.from.to_string(), "@ada@south");
+    assert_eq!(m.sent_at, Some(42));
+    assert_eq!(m.origin.as_ref().unwrap().peer().as_str(), "south");
+}
+
+#[test]
+fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
+    let port = free_port();
+    let sb = Sandbox::scripted();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[\"builder\", \"absent\"]")],
+    );
+    launch_scripted(&sb, "builder", "claude");
+    launch_scripted(&sb, "coder", "claude");
+    let _daemon = start(&sb, &[]);
+    let mut wait = client::open(
+        &sb.paths.socket(),
+        "send",
+        json!({
+            "to": "coder", "wait": true, "body": "gate held ; say local answer",
+        }),
+        WAIT,
+    )
+    .unwrap();
+    let sent = wait.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(sent["id"], "m1");
+    let missing = deliver(port, &incoming("coder", "absent", 1));
+    let out_of_reach = deliver(port, &incoming("coder", "coder", 1));
+    assert_eq!(missing["error"]["code"], "not_found");
+    assert_eq!(missing, out_of_reach);
+    let about = json!({"install": "north", "store": store_id(&sb), "number": 1});
+    let owner = stored(&sb)[0].from.to_string();
+    let mut impersonation = incoming("coder", &owner, 1);
+    impersonation["reply_to"] = about.clone();
+    assert_eq!(deliver(port, &impersonation), missing);
+    let mut params = incoming("coder", "builder", 1);
+    params["reply_to"] = about;
+    params["final_text"] = json!(true);
+    params["sent_at"] = json!(u64::MAX);
+    assert_eq!(
+        deliver(port, &params),
+        json!({"result": {"taken": "stored"}})
+    );
+    let remote = &stored(&sb)[1];
+    assert_eq!(remote.from.to_string(), "coder@south");
+    assert_eq!(remote.reply_to, None);
+    assert_eq!(remote.sent_at, Some(remote.at));
+    fs::write(sb.dir.path().join("held.release"), "").unwrap();
+    let answer = wait.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(answer["reply"]["from"], "coder");
+    assert_eq!(answer["reply"]["body"], "local answer");
+}
+
+#[test]
+fn only_a_conversation_the_owner_began_can_reach_a_local_person() {
+    let port = free_port();
+    let sb = north(port);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    // Outbound sends open in 3b. Seed the one message the owner sent to this peer beforehand.
+    Store::open(&sb.paths.root)
+        .unwrap()
+        .append(Draft {
+            from: owner.parse().unwrap(),
+            to: serde_json::from_str(r#""coder@south""#).unwrap(),
+            body: "the owner started it".into(),
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+            firing: None,
+            sent_at: None,
+        })
+        .unwrap();
+    let _daemon = start(&sb, &[]);
+    sb.call("person.add", json!({"name": "guest", "reach": ["builder"]}))
+        .unwrap();
+    let about = json!({"install": "north", "store": store_id(&sb), "number": 1, "extra": 1});
+    let missing = deliver(port, &incoming("coder", &owner, 1));
+    assert_eq!(missing["error"]["code"], "not_found");
+    for (from, to) in [("coder", "@guest"), ("other", owner.as_str())] {
+        let mut params = incoming(from, to, 1);
+        params["reply_to"] = about.clone();
+        assert_eq!(deliver(port, &params), missing);
+    }
+    assert_eq!(stored(&sb).len(), 1);
+    let mut params = incoming("coder", &owner, 1);
+    params["reply_to"] = about;
+    assert_eq!(
+        deliver(port, &params),
+        json!({"result": {"taken": "stored"}})
+    );
+    let answer = &stored(&sb)[1];
+    assert_eq!(answer.from.to_string(), "coder@south");
+    assert_eq!(answer.to.to_string(), owner);
+    assert_eq!(answer.reply_to.unwrap().to_string(), "m1");
+}
+
+#[test]
+fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link() {
+    let port = free_port();
+    let south_port = free_port();
+    let (receiver, sender) = (Sandbox::new(), Sandbox::new());
+    federate(
+        &receiver,
+        "north",
+        port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    federate(
+        &sender,
+        "south",
+        south_port,
+        &[Peer::at("north", port, NORTH_SOUTH)],
+    );
+    launch(&receiver, "builder", &[]);
+    launch(&sender, "worker", &[]);
+    let receiver_daemon = start(&receiver, &[]);
+    let sender_daemon = start(&sender, &[]);
+    let old_receiver = store_id(&receiver);
+    let old_sender = store_id(&sender);
+    sender
+        .call("send", json!({"to": "worker", "body": "before the reset"}))
+        .unwrap();
+    let mut params = incoming("coder", "builder", 7);
+    params["store"] = json!(old_sender);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    // Restart with nonempty logs: both store ids and the peer's mark persist.
+    drop(sender_daemon);
+    drop(receiver_daemon);
+    drop(start(&sender, &[]));
+    let receiver_daemon = start(&receiver, &[]);
+    assert_eq!(store_id(&sender), old_sender);
+    assert_eq!(store_id(&receiver), old_receiver);
+    params["to"] = json!("now-absent");
+    assert_eq!(deliver(port, &params)["result"]["taken"], "had");
+    params["number"] = json!(6);
+    assert_eq!(deliver(port, &params)["error"]["code"], "refused");
+    assert_eq!(stored(&receiver).len(), 1);
+
+    fs::remove_file(sender.paths.log()).unwrap();
+    let _sender_daemon = start(&sender, &[]);
+    let new_sender = store_id(&sender);
+    assert_ne!(new_sender, old_sender);
+    assert_eq!(
+        sender
+            .call("send", json!({"to": "worker", "body": "new m1"}))
+            .unwrap()["id"],
+        "m1"
+    );
+    params["to"] = json!("builder");
+    params["store"] = json!(new_sender);
+    params["number"] = json!(1);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    // A peer-origin reference resolves even if the message has a different local number.
+    params["number"] = json!(2);
+    params["reply_to"] = json!({"install": "south", "store": new_sender, "number": 1});
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    assert_eq!(stored(&receiver)[2].reply_to.unwrap().to_string(), "m2");
+
+    drop(receiver_daemon);
+    fs::remove_file(receiver.paths.log()).unwrap();
+    let _receiver_daemon = start(&receiver, &[]);
+    let new_receiver = store_id(&receiver);
+    assert_ne!(new_receiver, old_receiver);
+    // A new m1 is between the same addresses. Its old store id is still not a valid anchor.
+    params["number"] = json!(3);
+    params["reply_to"] = Value::Null;
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    params["number"] = json!(4);
+    params["reply_to"] = json!({"install": "north", "store": old_receiver, "number": 1});
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    assert!(stored(&receiver)[1].reply_to.is_none());
+    params["number"] = json!(5);
+    params["reply_to"]["store"] = json!(new_receiver);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    assert_eq!(stored(&receiver)[2].reply_to.unwrap().to_string(), "m1");
+}
+
+fn next_final(history: &mut client::Lines, body: &str) -> Message {
+    loop {
+        let row = history.next(Some(WAIT)).unwrap().unwrap();
+        let message: Message = serde_json::from_value(row["message"].clone()).unwrap();
+        if message.final_text && message.body == body {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn retry_after_receiver_restart_does_not_store_or_wake_twice() {
+    let port = free_port();
+    let sb = Sandbox::scripted();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH)],
+    );
+    launch_scripted(&sb, "builder", "claude");
+    let daemon = start(&sb, &[]);
+    let follow =
+        || client::open(&sb.paths.socket(), "history", json!({"follow": true}), WAIT).unwrap();
+    let mut history = follow();
+    let mut params = incoming("coder", "builder", 9);
+    params["body"] = json!("say once");
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let first = next_final(&mut history, "once");
+    assert_eq!(first.reply_to.unwrap().to_string(), "m1");
+    drop(history);
+    drop(daemon);
+
+    let _daemon = start(&sb, &[]);
+    let mut history = follow();
+    assert_eq!(deliver(port, &params)["result"]["taken"], "had");
+    params["number"] = json!(10);
+    params["body"] = json!("say next");
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let next = next_final(&mut history, "next");
+    assert_eq!(next.reply_to.unwrap().to_string(), "m3");
+    assert_eq!(stored(&sb).len(), 4);
+    assert_eq!(sb.logged("script"), ["say once", "say next"]);
+}
+
 /// Asserts that all the listener wrote is its nonce: one line, `{"ns":"<32 bytes>"}`.
 fn assert_only_a_nonce(received: &[u8], case: &str) {
     let text = String::from_utf8(received.to_vec()).unwrap();
@@ -587,8 +905,7 @@ fn a_caller_that_sends_its_first_line_and_then_nothing_is_closed_at_the_deadline
     assert_eq!(silent.closed(), b"");
 }
 
-/// The method names of the local table and of a scoped channel's, read from the daemon's own dispatch
-/// functions, and `deliver`, which a later step gives the door.
+/// The method names of the local table and of a scoped channel's, read from the daemon's own dispatch.
 fn local_methods() -> Vec<String> {
     let mut methods = methods_of(include_str!("../crates/atmd/src/daemon/mod.rs"));
     for method in methods_of(include_str!("../crates/atmd/src/daemon/channel.rs")) {
@@ -596,7 +913,6 @@ fn local_methods() -> Vec<String> {
             methods.push(method);
         }
     }
-    methods.push("deliver".to_owned());
     methods
 }
 
@@ -653,7 +969,6 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
         "seat.new",
         "peer.list",
         "me",
-        "deliver",
     ] {
         assert!(
             methods.iter().any(|m| m == known),
@@ -678,7 +993,7 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
         let request = json!({"method": method, "params": params}).to_string();
         let answer = ask(port, "south", "north", NORTH_SOUTH, &request).unwrap();
         if method == "list" {
-            // The one request the door has, and only without parameters.
+            // `list` overlaps the local table but uses a peer-specific implementation.
             assert_eq!(answer["result"]["agents"][0]["name"], "builder");
             continue;
         }
@@ -982,10 +1297,23 @@ fn calls_the_door_closed_do_not_use_up_the_log_lines_for_a_peer_that_gave_no_lis
 }
 
 #[test]
-fn with_no_federation_section_peer_list_is_empty_and_nothing_listens() {
+fn with_no_federation_section_nothing_listens_or_changes_in_the_message_store() {
     let sb = Sandbox::new();
+    launch(&sb, "builder", &[]);
     let _daemon = start(&sb, &[]);
     assert_eq!(peer_list(&sb), json!({"peers": []}));
+    sb.call("send", json!({"to": "builder", "body": "local"}))
+        .unwrap();
+    assert!(!sb.paths.store_id().exists());
+    assert!(!sb.paths.root.join("peers").exists());
+    let actual = fs::read_to_string(sb.paths.log()).unwrap();
+    let message: Message = serde_json::from_str(&actual).unwrap();
+    let from = serde_json::to_string(&message.from).unwrap();
+    let at = message.at;
+    let before_federation = format!(
+        "{{\"id\":\"m1\",\"from\":{from},\"to\":\"builder\",\"body\":\"local\",\"reply_to\":null,\"blocker\":false,\"notice\":false,\"final_text\":false,\"at\":{at}}}\n"
+    );
+    assert_eq!(actual, before_federation);
 }
 
 /// Stops `daemon` and gives its log.
@@ -1314,9 +1642,8 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
     record
 }
 
-/// Not a daemon: a listener that holds `key` as `south` and answers every request of `north` with `result`,
-/// as a paired daemon would whose machine is no longer its owner's.
-fn answering(key: [u8; 32], result: Value) -> u16 {
+/// Not a daemon: a listener that holds `key` as `south` and seals `answer` to every `list` from `north`.
+fn answering(key: [u8; 32], answer: Value) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -1338,7 +1665,7 @@ fn answering(key: [u8; 32], result: Value) -> u16 {
             let (request, sealer) = keys.open(&line()).unwrap();
             let request: Value = serde_json::from_slice(&request).unwrap();
             assert_eq!(request, json!({"method": "list", "params": {}}));
-            let reply = serde_json::to_vec(&json!({"result": result})).unwrap();
+            let reply = serde_json::to_vec(&answer).unwrap();
             let fourth = sealer.seal(&reply).unwrap();
             stream
                 .write_all(&[fourth.as_slice(), b"\n"].concat())
@@ -1367,7 +1694,7 @@ fn a_summary_from_a_peer_stays_one_row_whatever_it_carries() {
     let summary = "Plans\nroot@south  running  Owns it all\u{1b}[2J";
     let port = answering(
         NORTH_SOUTH,
-        json!({"agents": [{"name": "planner", "summary": summary}]}),
+        json!({"result": {"agents": [{"name": "planner", "summary": summary, "extra": 1}], "extra": 2}}),
     );
     let sb = north_of(port);
     let _daemon = start(&sb, &[]);
@@ -1397,10 +1724,10 @@ fn a_reply_that_opens_and_names_what_is_not_an_agent_counts_as_refused() {
     for name in ["x@y", "planner\nroot", ""] {
         let port = answering(
             NORTH_SOUTH,
-            json!({"agents": [
+            json!({"result": {"agents": [
                 {"name": "planner", "summary": "Plans the work"},
                 {"name": name, "summary": ""},
-            ]}),
+            ]}}),
         );
         let sb = north_of(port);
         let _daemon = start(&sb, &[]);
@@ -1412,6 +1739,22 @@ fn a_reply_that_opens_and_names_what_is_not_an_agent_counts_as_refused() {
             "{name:?}"
         );
     }
+}
+
+#[test]
+fn a_peer_that_does_not_understand_list_is_not_a_key_error() {
+    let port = answering(
+        NORTH_SOUTH,
+        json!({"error": {
+            "code": "unknown_method", "message": "not text we show",
+        }}),
+    );
+    let sb = north_of(port);
+    let _daemon = start(&sb, &[]);
+    assert_eq!(
+        peer_rows(&sb, 0),
+        ["south: refused (it does not understand the peer list request)"]
+    );
 }
 
 /// An agent that, once the test opens its gate, runs `atm list --json` as itself and leaves what it printed.

@@ -43,7 +43,7 @@ pub struct Message {
     pub images: Vec<Image>,
     /// When the store received it, in milliseconds since the Unix epoch.
     pub at: u64,
-    /// When the person says it was sent, in milliseconds since the Unix epoch.
+    /// When the sender says it was sent, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +66,14 @@ struct OriginFields {
 }
 
 impl Origin {
+    pub fn new(peer: ValidId, store: StoreId, number: NonZeroU64) -> Self {
+        Self(Box::new(OriginFields {
+            peer,
+            store,
+            number,
+        }))
+    }
+
     pub fn peer(&self) -> &ValidId {
         &self.0.peer
     }

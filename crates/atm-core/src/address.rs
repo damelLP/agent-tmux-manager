@@ -2,7 +2,7 @@
 //! person `@ada`, a group `#ci`. A peer's agent or person adds `@PEER` to its local form. Each name and peer
 //! must pass `registry::valid_id`.
 
-use crate::registry::valid_id;
+use crate::{id::ValidId, registry::valid_id};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -64,6 +64,16 @@ impl Address {
         !matches!(self, Address::Remote(_))
     }
 
+    /// Qualifies a checked local name with its install. Groups cannot cross installs.
+    pub fn remote(name: &ValidId, peer: &ValidId, kind: AddressKind) -> Option<Self> {
+        let person = match kind {
+            AddressKind::Agent => false,
+            AddressKind::Person => true,
+            AddressKind::Group => return None,
+        };
+        Some(Self::remote_parts(name.as_str(), peer.as_str(), person))
+    }
+
     /// Read a stored or wire address, local or remote. Use `FromStr` for local input.
     pub fn parse_wire(text: &str) -> Result<Self, BadAddress> {
         let person = text.starts_with('@');
@@ -74,11 +84,15 @@ impl Address {
         if !valid_id(name_there) || !valid_id(peer) {
             return Err(BadAddress(text.to_owned()));
         }
-        Ok(Address::Remote(RemoteAddress {
+        Ok(Self::remote_parts(name_there, peer, person))
+    }
+
+    fn remote_parts(name_there: &str, peer: &str, person: bool) -> Self {
+        Self::Remote(RemoteAddress {
             name_there: name_there.into(),
             peer: peer.into(),
             person,
-        }))
+        })
     }
 }
 

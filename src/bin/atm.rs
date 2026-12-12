@@ -1439,9 +1439,12 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                     );
                 lines.push(format!("{shown}: unreachable since {since}"));
             }
-            PeerState::Refused { .. } => lines.push(format!(
-                "{shown}: refused (check the key, the names and the address on both sides)"
-            )),
+            PeerState::Refused { reason, .. } => {
+                let reason = reason
+                    .as_deref()
+                    .unwrap_or("check the key, the names and the address on both sides");
+                lines.push(format!("{shown}: refused ({})", line_shown(reason, tty)));
+            }
             PeerState::Off { reason } => {
                 lines.push(format!("{shown}: off ({})", line_shown(reason, tty)));
             }
@@ -1466,9 +1469,14 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
             PeerState::Unreachable { since } => lines.push(serde_json::json!({
                 "peer": peer.name, "state": "unreachable", "since": since,
             })),
-            PeerState::Refused { since } => lines.push(serde_json::json!({
-                "peer": peer.name, "state": "refused", "since": since,
-            })),
+            PeerState::Refused { since, reason } => {
+                let mut row =
+                    serde_json::json!({"peer": peer.name, "state": "refused", "since": since});
+                if let (Some(row), Some(reason)) = (row.as_object_mut(), reason) {
+                    row.insert("reason".to_owned(), serde_json::json!(reason));
+                }
+                lines.push(row);
+            }
             PeerState::Off { reason } => lines.push(serde_json::json!({
                 "peer": peer.name, "state": "off", "reason": reason,
             })),
@@ -2814,7 +2822,10 @@ mod tests {
                 },
                 PeerEntry {
                     name: "west".into(),
-                    state: PeerState::Refused { since: 0 },
+                    state: PeerState::Refused {
+                        since: 0,
+                        reason: None,
+                    },
                 },
                 PeerEntry {
                     name: "far".into(),

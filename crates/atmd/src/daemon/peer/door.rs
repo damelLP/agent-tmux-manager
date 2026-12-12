@@ -23,12 +23,17 @@ use super::config::{Federation, Peer};
 use super::handshake::{strict, Failed, Hello, ReplySealer, FIRST_LINE, LINE};
 use super::wire::{Stop, Wire};
 use super::Live;
-use crate::daemon::{read, Daemon};
+use crate::daemon::{read, route, Daemon};
+use crate::store::{OriginStatus, PeerAppend};
+use atm_core::address::Address;
+use atm_core::id::{MessageId, StoreId, ValidId};
+use atm_core::message::{Draft, Message, Origin};
 use atm_protocol::{code, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,9 +68,8 @@ pub(super) enum Answer {
     Error(WireError),
 }
 
-/// The result of `list`.
+/// The result of `list`. Receivers ignore fields added by later doors.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Listed {
     pub agents: Vec<Row>,
 }
@@ -74,10 +78,49 @@ pub(super) struct Listed {
 /// type, never a local one: what crosses to another install is closed by default, like the table, and a
 /// field added to the local list stays here until it is added here on purpose.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Row {
     pub name: String,
     pub summary: String,
+}
+
+/// `deliver` on the wire. The sender and recipient are written in their own install's local form.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Deliver {
+    pub store: StoreId,
+    pub number: NonZeroU64,
+    pub from: String,
+    pub to: String,
+    pub body: String,
+    #[serde(default)]
+    pub blocker: bool,
+    #[serde(default)]
+    pub fyi: bool,
+    #[serde(default)]
+    pub notice: bool,
+    #[serde(default)]
+    pub final_text: bool,
+    pub sent_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<Reference>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Reference {
+    pub install: ValidId,
+    pub store: StoreId,
+    pub number: NonZeroU64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Delivered {
+    pub taken: Taken,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Taken {
+    Stored,
+    Had,
 }
 
 /// What is sent if an answer cannot be written as JSON, so that the one path to a reply never fails.
@@ -208,7 +251,7 @@ fn calls_from(peer: &Peer, source: IpAddr) -> bool {
 
 /// One connection, from accept to close.
 fn call(d: &Daemon, live: &Live, stream: TcpStream, source: SocketAddr) {
-    if let Err(shut) = serve(d, &live.federation, stream, source, live.limits.exchange) {
+    if let Err(shut) = serve(d, live, stream, source, live.limits.exchange) {
         // The names in `shut` passed the name check when the first line was read: at most 64 characters of
         // letters, digits, '.', '_' and '-'. Nothing else of what the caller sent is said.
         live.note_refused(|| format!("the peer door closed a call from {}: {shut}", source.ip()));
@@ -217,14 +260,14 @@ fn call(d: &Daemon, live: &Live, stream: TcpStream, source: SocketAddr) {
 
 fn serve(
     d: &Daemon,
-    federation: &Federation,
+    live: &Live,
     stream: TcpStream,
     source: SocketAddr,
     limit: Duration,
 ) -> Result<(), Shut> {
-    let (mut wire, peer, request, sealer) = admit(federation, stream, source.ip(), limit)?;
+    let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = answer(d, peer, &request);
+    let reply = answer(d, &live.federation.name, &live.store_id, peer, &request);
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -263,9 +306,9 @@ fn admit(
 
 /// The reply to an opened request, as the bytes to seal. It never fails: what cannot be done is an error
 /// inside the reply.
-fn answer(d: &Daemon, peer: &Peer, request: &[u8]) -> Vec<u8> {
+fn answer(d: &Daemon, own: &ValidId, store_id: &StoreId, peer: &Peer, request: &[u8]) -> Vec<u8> {
     let answer = match strict::<Asked>(request) {
-        Ok(asked) => match table(d, peer, &asked.method, asked.params) {
+        Ok(asked) => match table(d, own, store_id, peer, &asked.method, asked.params) {
             Ok(result) => Answer::Result(result),
             Err(error) => Answer::Error(error),
         },
@@ -276,19 +319,155 @@ fn answer(d: &Daemon, peer: &Peer, request: &[u8]) -> Vec<u8> {
 
 /// The requests of a peer: a table of its own. A method that is not named here is unknown and does nothing,
 /// whatever the local table knows by that name.
-fn table(d: &Daemon, peer: &Peer, method: &str, params: Value) -> Result<Value, WireError> {
+fn table(
+    d: &Daemon,
+    own: &ValidId,
+    store_id: &StoreId,
+    peer: &Peer,
+    method: &str,
+    params: Value,
+) -> Result<Value, WireError> {
     match method {
         "list" => {
-            if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+            if !params.is_object() {
                 return Err(WireError::new(
                     code::INVALID_PARAMS,
-                    "list takes no parameters",
+                    "list parameters must be an object",
                 ));
             }
-            serde_json::to_value(list(d, peer))
-                .map_err(|error| WireError::new(code::INTERNAL, error.to_string()))
+            serde_json::to_value(list(d, peer)).map_err(|_| internal())
+        }
+        "deliver" => {
+            let taken = d
+                .router()
+                .synchronized(|| deliver(d, own, store_id, peer, params))?;
+            serde_json::to_value(Delivered { taken }).map_err(|_| internal())
         }
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
+    }
+}
+
+fn no_recipient() -> WireError {
+    WireError::new(code::NOT_FOUND, "no such recipient")
+}
+
+fn below_mark() -> WireError {
+    WireError::new(
+        code::REFUSED,
+        "the message number is below the store's mark",
+    )
+}
+
+fn internal() -> WireError {
+    WireError::new(code::INTERNAL, "the request could not be completed")
+}
+
+/// Read, authorize, append, and offer under one routing cut. No network I/O here.
+fn deliver(
+    d: &Daemon,
+    own: &ValidId,
+    store_id: &StoreId,
+    peer: &Peer,
+    params: Value,
+) -> Result<Taken, WireError> {
+    let invalid = |why| WireError::new(code::INVALID_PARAMS, why);
+    let local = |text: &str| match text.parse().ok() {
+        Some(address @ (Address::Agent(_) | Address::Person(_))) => Ok(address),
+        Some(Address::Remote(_) | Address::Group(_)) | None => {
+            Err(invalid("from and to must be local agent or person names"))
+        }
+    };
+    if !params.is_object()
+        || params
+            .get("reply_to")
+            .is_some_and(|r| !r.is_null() && !r.is_object())
+    {
+        return Err(invalid("invalid deliver parameters"));
+    }
+    let p: Deliver =
+        serde_json::from_value(params).map_err(|_| invalid("invalid deliver parameters"))?;
+    let from = local(&p.from)?;
+    let to = local(&p.to)?;
+    if (p.fyi && (p.blocker || p.notice || p.final_text))
+        || (p.notice && p.final_text)
+        || (p.blocker && (p.notice || p.final_text))
+    {
+        return Err(invalid("incompatible message flags"));
+    }
+    route::sendable(&p.body).map_err(|_| invalid("the message body is empty or too long"))?;
+    let name: ValidId = p
+        .from
+        .strip_prefix('@')
+        .unwrap_or(&p.from)
+        .parse()
+        .map_err(|_| invalid("from must be a local agent or person name"))?;
+    let from = Address::remote(&name, &peer.name, from.kind())
+        .ok_or_else(|| invalid("from must be a local agent or person name"))?;
+    let origin = Origin::new(peer.name.clone(), p.store, p.number);
+    match d.store().origin_status(&origin) {
+        OriginStatus::Had => return Ok(Taken::Had),
+        OriginStatus::BelowMark => return Err(below_mark()),
+        OriginStatus::New => (),
+    }
+
+    let resolve = || {
+        let r = p.reply_to.as_ref()?;
+        let message = if &r.install == own && &r.store == store_id {
+            d.store().get(&MessageId::new(r.number.get())?)
+        } else if r.install == peer.name {
+            d.store()
+                .by_origin(&Origin::new(peer.name.clone(), r.store.clone(), r.number))
+        } else {
+            None
+        }?;
+        message.between(&from, &to).then_some(message)
+    };
+    let about: Option<Message> = match &to {
+        Address::Agent(name) => {
+            route::authorize_pair(d, &from, &to, None).map_err(|_| no_recipient())?;
+            let id = name.parse().map_err(|_| invalid("invalid recipient"))?;
+            route::agent_recipient(d, &id).map_err(|error| match error {
+                route::AgentRecipient::Missing => no_recipient(),
+                route::AgentRecipient::Starting => {
+                    WireError::new(code::REFUSED, "the recipient is still starting")
+                }
+                route::AgentRecipient::Unmessageable(_) => {
+                    WireError::new(code::REFUSED, "the recipient's harness cannot be messaged")
+                }
+                route::AgentRecipient::Internal(_) => internal(),
+            })?;
+            resolve()
+        }
+        Address::Person(_) => {
+            let about = resolve();
+            route::authorize_pair(d, &from, &to, about.as_ref()).map_err(|_| no_recipient())?;
+            about
+        }
+        Address::Remote(_) | Address::Group(_) => return Err(no_recipient()),
+    };
+    let draft = Draft {
+        from,
+        to,
+        body: p.body,
+        reply_to: about.map(|m| m.id),
+        blocker: p.blocker,
+        fyi: p.fyi,
+        notice: p.notice,
+        final_text: p.final_text,
+        firing: None,
+        sent_at: Some(p.sent_at),
+    };
+    match d
+        .store()
+        .append_peer(draft, origin)
+        .map_err(|_| internal())?
+    {
+        PeerAppend::Stored(message) => {
+            route::hand_on(d, &message).map_err(|_| internal())?;
+            Ok(Taken::Stored)
+        }
+        PeerAppend::Had => Ok(Taken::Had),
+        PeerAppend::BelowMark => Err(below_mark()),
     }
 }
 
@@ -390,16 +569,22 @@ mod tests {
     }
 
     fn answered(d: &Daemon, request: &str) -> Value {
-        serde_json::from_slice(&answer(d, &south(), request.as_bytes())).unwrap()
+        let own = "north".parse().unwrap();
+        let store_id = StoreId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap();
+        serde_json::from_slice(&answer(d, &own, &store_id, &south(), request.as_bytes())).unwrap()
     }
 
     #[test]
-    fn list_is_the_one_request_of_the_table() {
+    fn only_list_and_deliver_are_in_the_peer_table() {
         let home = tempfile::tempdir().unwrap();
         let d = daemon(home.path());
         assert_eq!(
             answered(&d, r#"{"method":"list","params":{}}"#),
             json!({"result": {"agents": []}})
+        );
+        assert_eq!(
+            answered(&d, r#"{"method":"deliver","params":{}}"#)["error"]["code"],
+            "invalid_params"
         );
         // Every method the local table has, and a few it does not.
         for method in [
@@ -427,7 +612,6 @@ mod tests {
             "seen",
             "quiet",
             "peer.list",
-            "deliver",
             "LIST",
             "list ",
             "",
@@ -460,11 +644,15 @@ mod tests {
                 "{request}"
             );
         }
-        for params in ["{\"all\":true}", "[]", "null", "1"] {
+        assert_eq!(
+            answered(&d, r#"{"method":"list","params":{"extra":true}}"#),
+            json!({"result": {"agents": []}})
+        );
+        for params in ["[]", "null", "1"] {
             let request = format!(r#"{{"method":"list","params":{params}}}"#);
             assert_eq!(
                 answered(&d, &request),
-                json!({"error": {"code": "invalid_params", "message": "list takes no parameters"}}),
+                json!({"error": {"code": "invalid_params", "message": "list parameters must be an object"}}),
                 "{request}"
             );
         }

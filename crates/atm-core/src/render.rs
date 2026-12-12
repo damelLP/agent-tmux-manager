@@ -444,6 +444,11 @@ pub fn stopped(agent: &str) -> String {
     format!("{agent} stopped before answering")
 }
 
+/// A stop notice for a single FYI going back to another install, where the local id means nothing.
+pub fn stopped_with_fyi(agent: &str) -> String {
+    format!("{agent} stopped: FYI was not delivered")
+}
+
 /// One stop notice for a sender's unanswered requests and untaken FYIs.
 pub fn stopped_with_pending(agent: &str, unanswered: &[MessageId], fyis: &[MessageId]) -> String {
     let join = |ids: &[MessageId]| {

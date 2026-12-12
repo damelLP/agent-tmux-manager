@@ -149,6 +149,12 @@ Lone slash commands are separate turns: send them without `--fyi`. Use `--edits`
 undelivered FYI without changing how it is delivered. If a batch cannot fit in a harness's input pipe,
 the waking message goes through on its own and the FYIs stay queued.
 
+## Release notes
+
+**Federation message stores cannot be downgraded to an atmd from before federation step 2.** Once a message
+with a remote name is in the log, those older daemons cannot open the store. This step does not change the
+log of an install that does not use federation.
+
 ## Install
 
 The [Quickstart](#quickstart) installer puts the latest x86_64 Linux (glibc) release in `~/.local/bin`;

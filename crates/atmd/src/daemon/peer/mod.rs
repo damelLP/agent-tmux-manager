@@ -25,10 +25,12 @@ mod wire;
 
 use super::agent::now_ms;
 use super::{Caller, Daemon, Limits};
+use crate::store::Store;
+use atm_core::id::StoreId;
 use atm_core::paths::Paths;
 use atm_protocol::{PeerAgent, PeerDoor, PeerEntry, PeerListResult, PeerState, WireError};
 use config::{Federation, Peer};
-use dial::Outcome;
+use dial::{Outcome, Why};
 use door::{Door, Quiet};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,6 +58,7 @@ pub(super) enum Peers {
 /// A federation that is on.
 pub(super) struct Live {
     federation: Federation,
+    store_id: StoreId,
     limits: Times,
     door: Mutex<Door>,
     /// The log's few lines a minute for calls the door closed, which anyone who reaches the door can cause.
@@ -74,19 +77,32 @@ struct Times {
 
 /// A peer that did not answer.
 struct Missed {
-    /// Reached, and no reply opened. Otherwise: not reached.
-    refused: bool,
+    why: Miss,
     /// When it was first found so, in milliseconds since the Unix epoch.
     since: u64,
     asked: Instant,
 }
 
+#[derive(PartialEq, Eq)]
+enum Miss {
+    Unreachable,
+    Refused,
+    UnknownMethod,
+}
+
 impl Missed {
     fn state(&self) -> PeerState {
-        if self.refused {
-            PeerState::Refused { since: self.since }
-        } else {
-            PeerState::Unreachable { since: self.since }
+        let since = self.since;
+        match self.why {
+            Miss::Unreachable => PeerState::Unreachable { since },
+            Miss::Refused => PeerState::Refused {
+                since,
+                reason: None,
+            },
+            Miss::UnknownMethod => PeerState::Refused {
+                since,
+                reason: Some(Why::UnknownMethod.to_string()),
+            },
         }
     }
 }
@@ -100,25 +116,46 @@ impl Peers {
 
     /// Reads `[federation]` and the key files. Whatever is wrong with them is said in the log and turns
     /// federation off, or the one peer: it never stops the daemon.
-    pub(super) fn open(paths: &Paths, limits: &Limits) -> Self {
-        match config::read(paths, |note| eprintln!("atmd: federation: {note}")) {
-            Ok(Some(federation)) => Self::On(Arc::new(Live {
-                federation,
-                limits: Times {
-                    exchange: limits.peer_exchange,
-                    bind_again: limits.peer_bind_again,
-                    ask_again: limits.peer_ask_again,
-                },
-                door: Mutex::new(Door::Closed("it has not started".to_owned())),
-                calls: Mutex::new(Quiet::calls()),
-                asks: Mutex::new(Quiet::asks()),
-                missed: Mutex::default(),
-            })),
-            Ok(None) => Self::None,
+    pub(super) fn open(paths: &Paths, limits: &Limits, store: &Store) -> Self {
+        let federation = match config::read(paths, |note| eprintln!("atmd: federation: {note}")) {
+            Ok(Some(federation)) => federation,
+            Ok(None) => return Self::None,
             Err(refused) => {
                 eprintln!("atmd: federation is off: {}", refused.detail);
-                Self::Refused(refused.shown)
+                return Self::Refused(refused.shown);
             }
+        };
+        let store_id = match store.federation_id(&paths.store_id()) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("atmd: federation is off: store-id: {error}");
+                return Self::Refused("the message store id could not be opened");
+            }
+        };
+        Self::On(Arc::new(Live {
+            federation,
+            store_id,
+            limits: Times {
+                exchange: limits.peer_exchange,
+                bind_again: limits.peer_bind_again,
+                ask_again: limits.peer_ask_again,
+            },
+            door: Mutex::new(Door::Closed("it has not started".to_owned())),
+            calls: Mutex::new(Quiet::calls()),
+            asks: Mutex::new(Quiet::asks()),
+            missed: Mutex::default(),
+        }))
+    }
+
+    /// Whether the enabled peer's reach line names this local agent.
+    pub(super) fn reaches(&self, peer: &str, agent: &str) -> bool {
+        match self {
+            Self::On(live) => live
+                .federation
+                .peers
+                .iter()
+                .any(|paired| paired.name.as_str() == peer && paired.reach.names(agent)),
+            Self::None | Self::Refused(_) => false,
         }
     }
 
@@ -234,7 +271,7 @@ impl Live {
             return state;
         }
         let outcome = dial::ask(&self.federation.name, peer, self.limits.exchange);
-        let refused = match outcome {
+        let why = match outcome {
             Outcome::Answered(rows) => {
                 (self.missed.lock().unwrap_or_else(PoisonError::into_inner)).remove(name);
                 return PeerState::Answered {
@@ -246,21 +283,24 @@ impl Live {
                         .collect(),
                 };
             }
-            Outcome::Unreachable => false,
+            Outcome::Unreachable => Miss::Unreachable,
             Outcome::Refused(why) => {
                 note(&self.asks, || {
                     format!("peer '{name}' was reached and gave no list: {why}")
                 });
-                true
+                match why {
+                    Why::UnknownMethod => Miss::UnknownMethod,
+                    _ => Miss::Refused,
+                }
             }
         };
         let mut missed = self.missed.lock().unwrap_or_else(PoisonError::into_inner);
         // Still as it was found before: since then.
         let since = (missed.get(name))
-            .filter(|before| before.refused == refused)
+            .filter(|before| before.why == why)
             .map_or_else(now_ms, |before| before.since);
         let now = Missed {
-            refused,
+            why,
             since,
             asked: Instant::now(),
         };
@@ -335,9 +375,11 @@ mod tests {
     fn with_no_federation_section_nothing_is_on_and_no_listener_is_started() {
         for config in ["", "[[channel]]\nname = 'relay'\ncommand = '/bin/true'\n"] {
             let (dir, paths) = config::tests::home(config);
-            let peers = Peers::open(&paths, &limits());
+            let d = daemon(dir.path());
+            let peers = Peers::open(&paths, &limits(), d.store());
             assert!(matches!(peers, Peers::None));
-            assert!(!peers.start(&daemon(dir.path())));
+            assert!(!peers.start(&d));
+            assert!(!paths.store_id().exists());
         }
     }
 
@@ -345,12 +387,14 @@ mod tests {
     fn a_section_that_is_refused_turns_federation_off() {
         let config = "[federation]\nname = \"north\"\nlisten = \"north.example:7411\"\n";
         let (dir, paths) = config::tests::home(config);
-        let peers = Peers::open(&paths, &limits());
+        let d = daemon(dir.path());
+        let peers = Peers::open(&paths, &limits(), d.store());
         assert!(matches!(
             peers,
             Peers::Refused("listen and address must each be an IP address and a port")
         ));
-        assert!(!peers.start(&daemon(dir.path())));
+        assert!(!peers.start(&d));
+        assert!(!paths.store_id().exists());
     }
 
     #[test]
@@ -358,9 +402,10 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"127.0.0.1:7411\"\n\n\
                       [[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\nreach = \"all\"\n\n\
                       [[federation.peer]]\nname = \"east\"\naddress = \"127.0.0.1:7413\"\nreach = []\n";
-        let (_dir, paths) = config::tests::home(config);
+        let (dir, paths) = config::tests::home(config);
         config::tests::key(&paths, "south", 1);
-        let Peers::On(live) = Peers::open(&paths, &limits()) else {
+        let d = daemon(dir.path());
+        let Peers::On(live) = Peers::open(&paths, &limits(), d.store()) else {
             panic!("federation is not on");
         };
         assert_eq!(live.federation.name, "north");

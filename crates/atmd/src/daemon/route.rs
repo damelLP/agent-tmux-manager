@@ -9,7 +9,7 @@ use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon,
 use crate::{harness, images, store::Store};
 use atm_core::address::Address;
 use atm_core::harness::Harness;
-use atm_core::id::MessageId;
+use atm_core::id::{AgentId, MessageId};
 use atm_core::limits::MAX_BODY;
 use atm_core::message::{Draft, Message};
 use atm_core::registry::Record;
@@ -121,7 +121,7 @@ pub(super) fn scheduled_message(
 ) -> io::Result<()> {
     d.router().synchronized(|| {
         if skip_notice {
-            if let Err(error) = authorize_pair(d, &from, &to) {
+            if let Err(error) = authorize_pair(d, &from, &to, None) {
                 eprintln!(
                     "atmd: not delivering a schedule skip from {from} to {to}: {}",
                     error.message
@@ -461,7 +461,7 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
-    authorize_pair(d, &edit.from, &old.to)?;
+    authorize_pair(d, &edit.from, &old.to, None)?;
     Ok(agent.clone())
 }
 
@@ -483,34 +483,43 @@ fn post<'a>(
         .unwrap_or_else(PoisonError::into_inner);
     // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
     // either the message is stored and offered first, or the change is in force and the send is refused.
-    authorize_pair(d, &draft.from, &draft.to)?;
+    authorize_pair(d, &draft.from, &draft.to, None)?;
     let message = d.store().append_images(draft, images).map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
-    if !route(d, &message) {
-        // The recipient's thread ended since `recipient` looked: it cannot answer or take this FYI.
-        let recipient = message.to.to_string();
-        let body = if message.fyi {
-            render::stopped_with_pending(&recipient, &[], &[message.id])
-        } else {
-            render::stopped(&recipient)
-        };
-        let notice = Draft {
-            firing: None,
-            from: message.to.clone(),
-            to: message.from.clone(),
-            body,
-            reply_to: Some(message.id),
-            blocker: false,
-            fyi: false,
-            notice: true,
-            final_text: false,
-            sent_at: None,
-        };
-        if let Some(notice) = d.store().append_unless_answered(notice).map_err(internal)? {
-            route(d, &notice);
-        }
-    }
+    hand_on(d, &message).map_err(internal)?;
     Ok((message, waiter))
+}
+
+/// Under the routing gate, offer a stored message and record a stop notice if the thread has gone.
+/// A notice or final text from a peer never gets a notice back.
+pub(super) fn hand_on(d: &Daemon, message: &Message) -> io::Result<()> {
+    if route(d, message) || (!message.from.is_local() && !(message.wants_answer() || message.fyi)) {
+        return Ok(());
+    }
+    let recipient = message.to.to_string();
+    let body = if !message.fyi {
+        render::stopped(&recipient)
+    } else if message.from.is_local() {
+        render::stopped_with_pending(&recipient, &[], &[message.id])
+    } else {
+        render::stopped_with_fyi(&recipient)
+    };
+    let notice = Draft {
+        firing: None,
+        from: message.to.clone(),
+        to: message.from.clone(),
+        body,
+        reply_to: Some(message.id),
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        sent_at: None,
+    };
+    if let Some(notice) = d.store().append_unless_answered(notice)? {
+        route(d, &notice);
+    }
+    Ok(())
 }
 
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.
@@ -553,28 +562,20 @@ fn recipient(
         (Some(_), Some(_)) => return Err(invalid_params("give a NAME or --reply-to, not both")),
         (None, None) => return Err(invalid_params("give a NAME or --reply-to")),
     };
-    authorize_pair(d, from, &to)?;
+    authorize_pair(d, from, &to, earlier.as_ref())?;
     match &to {
         Address::Group(_) => return Err(refused("groups are not built yet")),
         Address::Person(_) => (),
         Address::Agent(id) => {
-            let record = d
-                .registry()
-                .get(&id.parse().map_err(invalid_params)?)
-                .map_err(internal)?;
-            let record = record.ok_or_else(|| not_found(format!("no agent '{to}' is running")))?;
-            let dialect = Harness::parse(&record.harness)
-                .ok()
-                .and_then(harness::dialect);
-            if dialect.is_none() {
-                return Err(refused(format!(
-                    "{to} runs on {}, which cannot be messaged yet",
-                    record.harness
-                )));
-            }
-            if d.router().agent(id).is_none() {
-                return Err(refused(format!("{to} is still starting; try again")));
-            }
+            let agent_id = id.parse().map_err(invalid_params)?;
+            let record = agent_recipient(d, &agent_id).map_err(|error| match error {
+                AgentRecipient::Missing => not_found(format!("no agent '{to}' is running")),
+                AgentRecipient::Unmessageable(harness) => refused(format!(
+                    "{to} runs on {harness}, which cannot be messaged yet"
+                )),
+                AgentRecipient::Starting => refused(format!("{to} is still starting; try again")),
+                AgentRecipient::Internal(error) => internal(error),
+            })?;
             // Old boxes have no mounted inbox. Refuse rather than deliver a path they cannot open.
             if !params.images.is_empty() && !d.config().paths.image_inbox(&record.id).is_dir() {
                 return Err(invalid_params(format!(
@@ -588,6 +589,33 @@ fn recipient(
         return Err(refused("that is you"));
     }
     Ok((to, earlier))
+}
+
+pub(super) enum AgentRecipient {
+    Missing,
+    Unmessageable(String),
+    Starting,
+    Internal(io::Error),
+}
+
+/// A running agent's record, with a messageable harness and a delivery thread.
+pub(super) fn agent_recipient(d: &Daemon, id: &AgentId) -> Result<Record, AgentRecipient> {
+    let record = d
+        .registry()
+        .get(id)
+        .map_err(AgentRecipient::Internal)?
+        .ok_or(AgentRecipient::Missing)?;
+    if Harness::parse(&record.harness)
+        .ok()
+        .and_then(harness::dialect)
+        .is_none()
+    {
+        return Err(AgentRecipient::Unmessageable(record.harness));
+    }
+    if d.router().agent(id.as_str()).is_none() {
+        return Err(AgentRecipient::Starting);
+    }
+    Ok(record)
 }
 
 /// The message `id`, if `from` may point at it: `from` sent it or received it, and, for an agent, the thread
@@ -628,7 +656,7 @@ fn in_a_row(d: &Daemon, last: &Message) -> usize {
 }
 
 /// A message must not be empty and is at most `MAX_BODY` bytes.
-fn sendable(body: &str) -> Result<(), WireError> {
+pub(super) fn sendable(body: &str) -> Result<(), WireError> {
     if body.is_empty() {
         return Err(invalid_params("nothing to send"));
     }
@@ -646,9 +674,29 @@ fn is_person(d: &Daemon, name: &str) -> bool {
     d.people().is_owner(name) || d.people().is_listed(name)
 }
 
-/// An explicit send involving a listed person must respect reach. The final check runs under the routing gate.
-/// Automatic answers to already accepted messages are kept even if reach has changed.
-fn authorize_pair(d: &Daemon, from: &Address, to: &Address) -> Result<(), WireError> {
+/// An explicit send involving a listed person must respect reach. A peer delivering a message supplies
+/// the resolved conversation anchor for an owner recipient; an agent recipient needs only the reach line.
+/// The final check runs under the routing gate. Local automatic answers to accepted messages are kept.
+pub(super) fn authorize_pair(
+    d: &Daemon,
+    from: &Address,
+    to: &Address,
+    about: Option<&Message>,
+) -> Result<(), WireError> {
+    if let Address::Remote(remote) = from {
+        let allowed = match to {
+            Address::Agent(agent) => d.peers().reaches(remote.peer(), agent),
+            Address::Person(name) => {
+                d.people().is_owner(name) && about.is_some_and(|m| m.between(from, to))
+            }
+            Address::Group(_) | Address::Remote(_) => false,
+        };
+        return if allowed {
+            Ok(())
+        } else {
+            Err(not_found("no recipient"))
+        };
+    }
     if let Address::Person(name) = from {
         if !d.people().is_owner(name) {
             if !is_person(d, name) {

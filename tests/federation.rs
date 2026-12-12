@@ -1497,6 +1497,7 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         south_port,
         &[Peer::at("north", north_port, NORTH_SOUTH)],
     );
+    launch_scripted(&north, "coder", "claude");
     launch_scripted(&south, "other", "claude");
     let mut gate = StartupGate::new(&south);
     let north_daemon = start(&north, &[]);
@@ -1526,18 +1527,25 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     assert_eq!(sent["to"], "reviewer@south", "{sent}");
     assert_eq!(sent["waiting"], true, "{sent}");
     assert_eq!(sent["queued"], "reviewer@south is being started", "{sent}");
-    let mut other = client::open(
-        &north.paths.socket(),
-        "send",
-        json!({
-            "to": "other@south", "body": "say other answered", "wait": true, "blocker": true,
-        }),
-        WAIT,
-    )
-    .unwrap();
-    let sent = other.next(Some(WAIT)).unwrap().unwrap();
-    assert_eq!(sent["to"], "other@south", "{sent}");
-    assert_eq!(sent["waiting"], true, "{sent}");
+    let owner = bounded_atm(
+        &north,
+        &["send", "other@south", "--blocker", "say never queued"],
+    );
+    assert!(!owner.status.success());
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("reviewer@south is being started"));
+    ok_atm(&north, &[
+        "send", "coder", "--blocker",
+        "run $ATM send other@south 'say other answered' ; run $ATM send other@south --blocker 'say never queued' 2>&1 ; say checked",
+    ]);
+    let ran = north.logged("ran");
+    let queued = ran[0].split_once(" -> 0: ").unwrap().1;
+    assert!(
+        queued
+            .ends_with("queued for other@south: delivery to south waits behind an earlier message"),
+        "{queued}"
+    );
+    let refused = ran[1].split_once(" -> 1: ").unwrap().1;
+    assert_eq!(refused, "atm: delivery to south waits behind an earlier message; send without --blocker to queue it");
     gate.release();
     // The daemon reports completion only after releasing the name claim. One keyed list
     // now releases the shipper, and the same ordered queue carries all three messages.
@@ -1546,8 +1554,10 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     next_final(&mut history, "after restart");
     let reply = reviewer.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(reply["reply"]["body"], "waiting answered", "{reply}");
-    let reply = other.next(Some(WAIT)).unwrap().unwrap();
-    assert_eq!(reply["reply"]["body"], "other answered", "{reply}");
+    let reached = next_matching(&mut follow(&south), |m| {
+        m.origin.is_some() && m.body == "say other answered"
+    });
+    assert_eq!(reached.from.to_string(), "coder@north");
     let incoming: Vec<_> = stored(&south)
         .into_iter()
         .filter(|m| m.origin.is_some())

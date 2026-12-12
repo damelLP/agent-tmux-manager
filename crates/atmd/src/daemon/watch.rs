@@ -72,24 +72,28 @@ fn clean_exit(
         else {
             return Ok(None);
         };
-        let restarting = d.router().agent(id.as_str()).filter(|run| {
-            record.seat.is_some()
-                && run.run() == launcher
-                && run.drain_output()
-                && run.restart_pending()
-        });
-        if let Some(run) = restarting {
-            // Give the restart the first chance at cleanup, but check again if it left this record alone.
-            drop(claim);
-            while run.restart_pending() {
-                thread::sleep(poll);
-            }
-            continue;
-        }
-        if super::agent::parked(&d.config().paths.delivery(id), launcher).map_err(io_error)? {
-            return Ok(None);
-        }
+        // Check lock-detach kills BEFORE yielding to a pending restart or returning early for a
+        // parked rollover run: a lock-killed seat must always be announced and never auto-restarted.
         let lock_kill = take_lock_kill(d, &record, exit_code);
+        if lock_kill.is_none() {
+            let restarting = d.router().agent(id.as_str()).filter(|run| {
+                record.seat.is_some()
+                    && run.run() == launcher
+                    && run.drain_output()
+                    && run.restart_pending()
+            });
+            if let Some(run) = restarting {
+                // Give the restart the first chance at cleanup, but check again if it left this record alone.
+                drop(claim);
+                while run.restart_pending() {
+                    thread::sleep(poll);
+                }
+                continue;
+            }
+            if super::agent::parked(&d.config().paths.delivery(id), launcher).map_err(io_error)? {
+                return Ok(None);
+            }
+        }
         cleanup(&record)?;
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));

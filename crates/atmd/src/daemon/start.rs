@@ -553,6 +553,11 @@ fn launch_prepared(
         internal(error)
     })?;
 
+    if let Some(old) = replacement {
+        if let Some(report) = super::watch::take_lock_kill(d, old, None) {
+            super::watch::notify_lock_kill(d, old, &report);
+        }
+    }
     let _ = fs::remove_file(paths.lock_kill(&id));
     let boxed = prepared.boxed();
     let watch_locks: Vec<launcher::WatchLock> = prepared

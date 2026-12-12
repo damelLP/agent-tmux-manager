@@ -25,13 +25,18 @@ pub fn stop(d: &Arc<Daemon>, caller: &Caller, p: StopParams) -> Result<StopResul
         .map_err(|err| stop_error(&id, err))?
         .ok_or_else(|| super::not_found(format!("no agent '{id}'")))?;
     caller.authorize_stop(d, &record)?;
-    let was_running = stop_claimed(d, &record)?;
+    let outcome = stop_claimed(d, &record)?;
     let schedules = d.schedules().stop_line(&id);
     Ok(StopResult {
         id: id.to_string(),
-        was_running,
+        was_running: outcome.was_running,
         schedules,
     })
+}
+
+pub(super) struct StopOutcome {
+    pub was_running: bool,
+    pub lock_killed: bool,
 }
 
 fn stop_error(id: &str, why: impl std::fmt::Display) -> WireError {
@@ -39,7 +44,7 @@ fn stop_error(id: &str, why: impl std::fmt::Display) -> WireError {
 }
 
 /// Stops this recorded generation with its name already claimed.
-pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<bool, WireError> {
+pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutcome, WireError> {
     let id = &record.id;
     crate::launcher::Ticket::revoke(&d.config().paths.agent(id), record.launcher)
         .map_err(|e| stop_error(id, e))?;
@@ -51,10 +56,16 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<bool, Wir
     d.registry().remove(id).map_err(|err| stop_error(id, err))?;
     route::detach(d, id, true);
     let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
-    if let Some(report) = lock_kill {
+    let lock_killed = if let Some(report) = lock_kill {
         watch::notify_lock_kill(d, record, &report);
-    }
-    Ok(was_running)
+        true
+    } else {
+        false
+    };
+    Ok(StopOutcome {
+        was_running,
+        lock_killed,
+    })
 }
 
 /// Stop just the recorded process generation. Delivery and schedule obligations are not process resources.

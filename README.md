@@ -415,16 +415,22 @@ With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME`
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be
 visible through the read-only host root.
 
-When a process outside a running box atomically replaces a read-only locked file inside a host-writable login or
-repository folder by rename (for example Claude saving `settings.json`, Freehand saving `config.json`, or host
-`git config --local` rewriting `.git/config`), Linux detaches the box's bind mount on that file. To cover this:
+When a process outside a running box atomically replaces a read-only locked file or seat mask inside a host-mounted
+login or repository folder by rename (for example Claude saving `settings.json`, Freehand saving `config.json`, Agy
+replacing `~/.gemini/config/mcp_config.json`, or host `git config --local` rewriting `.git/config`), Linux detaches
+the box's bind mount on that file. To cover this:
 
-- Agy seats mount `~/.gemini/config/` as a private read-only `tmpfs`, so host renames there cannot detach seat masks
-  or MCP overlays.
-- For locks inside host-writable login and Git folders, `atm-launcher` watches their parent folders with `inotify`,
-  verifies every lock's inode after `bwrap` finishes mounting and before the agent starts, and immediately `SIGKILL`s
-  the box on any detach or event-queue overflow. `atmd` then sends you a notice naming the stopped seat or agent and
-  the replaced file so you can check it before running unboxed.
+- `atm-launcher` watches the parent directories of every host-mounted lock, mask, and overlay with `inotify`, verifies
+  every lock's inode before releasing `bwrap`, and immediately `SIGKILL`s the box on any detach. If the `inotify`
+  queue overflows (for example from a sibling box renaming its own temp files), `atm-launcher` checks the box's
+  `/proc/<child_pid>/mountinfo` and kills the box only if a lock mount is actually gone or `mountinfo` cannot be
+  verified. `atmd` then sends you a notice naming the stopped seat or agent and the replaced file so you can check it
+  before running unboxed, and will not auto-restart that seat.
+- Running `git config`, `git push -u`, `gh pr checkout`, or Claude `/model` outside a box rewrites locked files by
+  rename and will stop running boxes that share that repository or login.
+- Each boxed agent uses one `inotify` instance (and one watch per unique locked parent folder); if the kernel's
+  per-user `fs.inotify.max_user_instances` or `fs.inotify.max_user_watches` limit is exhausted, boxed starts fail
+  closed rather than running unwatched.
 - **Residual race:** `inotify` is asynchronous, so a brief scheduling window (typically microseconds, longer under
   heavy load) remains between the host rename and `SIGKILL` landing in which a box racing that path could write to
   the replacement file. Always inspect the file named in the notice before running your harness or `git` unboxed, and

@@ -1228,3 +1228,177 @@ fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_writt
         .unwrap()
         .is_none());
 }
+
+fn make_sandbox_fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(
+        unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// A seat with a pending `atm restart` that is killed for a lock detach must deliver the owner
+/// notice, fail the pending restart, and stay stopped rather than auto-restarting.
+#[test]
+fn real_bwrap_pending_restart_does_not_restart_a_lock_killed_seat() {
+    use std::io::{BufRead, BufReader};
+
+    let desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = desk.work.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+
+    // Hold the seat deterministically mid-turn via two FIFOs (zero sleeps).
+    let in_turn_fifo = desk.work.join("in_turn.fifo");
+    let gate_fifo = desk.work.join("gate.fifo");
+    make_sandbox_fifo(&in_turn_fifo);
+    make_sandbox_fifo(&gate_fifo);
+    let in_turn_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&in_turn_fifo)
+        .unwrap();
+    let _gate_hold = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate_fifo)
+        .unwrap();
+    let mut in_turn = BufReader::new(in_turn_file);
+
+    desk.atm(&[
+        "send",
+        "reviewer",
+        "run sh -c 'echo IN_TURN > in_turn.fifo; read _ < gate.fifo'",
+    ]);
+    let mut marker = String::new();
+    in_turn.read_line(&mut marker).unwrap();
+    assert_eq!(marker.trim(), "IN_TURN");
+
+    // Queue a pending restart while the seat is mid-turn.
+    desk.atm(&["restart", "reviewer"]);
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    // Detach settings.json on the host while the restart is pending.
+    let tmp_settings = settings.with_file_name(".settings.json.replace.tmp");
+    fs::write(&tmp_settings, r#"{"v":2}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+
+    assert!(held.exited(WAIT).unwrap());
+
+    let mut saw_lock_notice = false;
+    let mut saw_restart_refused = false;
+    while !(saw_lock_notice && saw_restart_refused) {
+        let line: HistoryLine = serde_json::from_value(
+            history
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before both notices arrived"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.to == owner {
+                if msg.from == Address::Agent("reviewer".into())
+                    && msg.body.contains("seat reviewer")
+                    && msg.body.contains(&settings.display().to_string())
+                {
+                    saw_lock_notice = true;
+                } else if msg.from == Address::Agent("atmd".into())
+                    && msg.body.contains("Could not restart reviewer")
+                {
+                    saw_restart_refused = true;
+                }
+            }
+        }
+    }
+    assert!(
+        desk.registry()
+            .get(&agent_id("reviewer"))
+            .unwrap()
+            .is_none(),
+        "lock-killed seat must stay stopped when a restart was pending"
+    );
+}
+
+/// A run parked for subscription rollover still announces a lock-detach kill to the owner instead
+/// of silently leaving the report unannounced.
+#[test]
+fn real_bwrap_parked_run_still_notifies_owner_on_lock_kill() {
+    let desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = desk.work.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+
+    // Complete one turn so `delivery.json` exists on disk for this run, then mark it parked.
+    desk.atm(&["send", "reviewer", "--wait", "say ready"]);
+    let delivery_path = desk.paths.delivery(&agent_id("reviewer"));
+    let mut saved: Value = serde_json::from_slice(&fs::read(&delivery_path).unwrap()).unwrap();
+    saved["parked"] = json!({
+        "login": desk.home.join(".claude"),
+        "observed": 1,
+        "reset": Value::Null,
+    });
+    fs::write(&delivery_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    let tmp_settings = settings.with_file_name(".settings.json.replace.tmp");
+    fs::write(&tmp_settings, r#"{"v":2}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+
+    assert!(held.exited(WAIT).unwrap());
+
+    let notice = loop {
+        let line: HistoryLine = serde_json::from_value(
+            history
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before parked lock-kill notice"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
+                break msg;
+            }
+        }
+    };
+    assert!(
+        notice.body.contains("seat reviewer")
+            && notice.body.contains(&settings.display().to_string())
+            && notice.body.contains("Check "),
+        "unexpected parked lock-kill notice: {}",
+        notice.body
+    );
+    assert!(desk
+        .registry()
+        .get(&agent_id("reviewer"))
+        .unwrap()
+        .is_none());
+}

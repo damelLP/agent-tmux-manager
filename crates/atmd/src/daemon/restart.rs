@@ -104,7 +104,12 @@ fn replace(d: &Arc<Daemon>, old: &Record) -> Result<(), WireError> {
     // Reload once the turn ends, but validate the new harness before we stop anything. Start uses this exact
     // configuration, even if seat.toml is edited by hand while the old process is stopping.
     let cfg = checked_config(d, &record)?;
-    stop::stop_claimed(d, &record)?;
+    let outcome = stop::stop_claimed(d, &record)?;
+    if outcome.lock_killed {
+        return Err(refused(
+            "a read-only box lock detached; inspect the replaced file before starting again",
+        ));
+    }
     start::restart_claimed(d, &record, cfg)?;
     notice(d, Address::Agent(id.to_string()), FRESH.into());
     Ok(())

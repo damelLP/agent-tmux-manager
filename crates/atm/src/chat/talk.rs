@@ -83,12 +83,15 @@ pub const HELP_WRITING: &[(&str, &str)] = &[
     ),
 ];
 
-/// Snapshot of the draft at Enter. The draft and its picture files stay editable until the send is acknowledged.
+/// A send in flight. At Enter all the send was made from moves here out of the box: the draft's text and
+/// pictures, the message it answers, the edit it was. Success drops them; a refusal moves them back, an edit as
+/// an ordinary draft. What is written or picked meanwhile is new, and nothing is compared with it.
 #[derive(Debug)]
 struct PendingDraft {
     text: String,
-    picture_count: usize,
-    picked: Option<MessageId>,
+    pictures: Vec<(u32, Picture)>,
+    /// The picked message a reply was sent to.
+    reply_to: Option<MessageId>,
     /// The send is an edit of this message.
     edits: Option<MessageId>,
 }
@@ -380,6 +383,10 @@ impl Talk {
         {
             return c.say("the box has a draft; send or clear it first");
         }
+        // A refusal would put the text in flight in front of the edit.
+        if self.send_pending(&agent) {
+            return c.say("still sending this draft");
+        }
         let text = m.body.clone();
         // The cursor goes after the text.
         self.editor.forget_draft();
@@ -391,7 +398,8 @@ impl Talk {
         self.enter_box(c, true);
     }
 
-    /// The picked message can be edited: his own, not yet taken by the agent, and without pictures.
+    /// The picked message can be edited: his own, not yet taken by the agent, and without pictures. Not while a
+    /// send to the agent is in flight (see `edit`).
     pub fn can_edit(&self, c: &Common) -> bool {
         self.picked
             .and_then(|id| self.message(id))
@@ -401,6 +409,7 @@ impl Talk {
                     && m.images.is_empty()
                     && untaken(c).contains(&m.id)
             })
+            && !c.agent().is_some_and(|agent| self.send_pending(agent))
     }
 
     /// The message being edited, in the conversation shown.
@@ -658,7 +667,8 @@ impl Talk {
             return Vec::new();
         }
         let kept = self.pictures.get(&agent).map_or(&[][..], Vec::as_slice);
-        // Deleting a label excludes that file from the send and its limits. Keep it for undo or retry.
+        // Deleting a label excludes that file from the send and its limits. Its picture still leaves the box
+        // with the text below: success removes the file, a refusal brings it back.
         let attached: Vec<_> = kept
             .iter()
             .filter(|(number, _)| body.contains(&picture::label(*number)))
@@ -707,12 +717,28 @@ impl Talk {
                 path: picture.path.to_string_lossy().into_owned(),
             })
             .collect();
+        let text = self
+            .drafts
+            .insert(agent.clone(), String::new())
+            .unwrap_or_default();
+        let pictures = self.pictures.remove(&agent).unwrap_or_default();
+        // The edit and the reply target go with the text: the box is not editing or answering anything from
+        // here on. An edit's message is only let go: a refused edit does not come back picked.
+        let reply_to = self.picked.filter(|_| edits.is_none());
+        if edits.is_some() {
+            self.editing = None;
+        }
+        self.deselect();
+        // The box is empty at once, for Vim too: the next key starts a new draft.
+        self.editor.forget_draft();
+        self.emoji_pick = Pick::default();
+        self.box_top.set(0);
         self.pending.insert(
             agent.clone(),
             PendingDraft {
-                text: draft.clone(),
-                picture_count: kept.len(),
-                picked: self.picked,
+                text,
+                pictures,
+                reply_to,
                 edits,
             },
         );
@@ -723,55 +749,41 @@ impl Talk {
         self.pending.contains_key(agent)
     }
 
-    /// A refusal leaves text, pictures, and reply selection alone. Success consumes only the unchanged draft
-    /// for the agent it was sent to, not new edits or the draft for another agent. True when an edit was
-    /// refused: its text stays, as an ordinary draft from then on.
+    /// Success drops what the send held and removes its picture files. A refusal moves the text and pictures
+    /// back into the box, in front of what was written meanwhile, and picks the message it answered again if
+    /// its conversation is shown with nothing picked since. True when an edit was refused: its text comes back
+    /// as an ordinary draft.
     pub fn finish_send(&mut self, c: &Common, agent: &str, sent: bool) -> bool {
         let Some(pending) = self.pending.remove(agent) else {
             return false;
         };
-        // Made, or refused (the daemon can no longer take the old message back): either way the box no longer
-        // holds an edit, and its message does not stay picked.
-        let edit =
-            pending.edits.is_some() && self.editing.as_ref().is_some_and(|(to, _)| to == agent);
-        if edit {
-            self.editing = None;
-        }
+        let shown = c.agent() == Some(agent);
         if !sent {
-            if edit {
-                self.deselect();
+            let draft = self.drafts.entry(agent.to_owned()).or_default();
+            draft.insert_str(0, &pending.text);
+            let kept = self.pictures.entry(agent.to_owned()).or_default();
+            kept.splice(0..0, pending.pictures);
+            // Dictation writes the draft again from where it began.
+            if let Some(speech) = self.speech.as_mut().filter(|s| s.agent == agent) {
+                let base = speech.base.get_or_insert_default();
+                base.insert_str(0, &pending.text);
             }
-            return edit;
+            if shown {
+                self.editor.forget_draft();
+                self.picked = self.picked.or(pending.reply_to);
+            }
+            return pending.edits.is_some();
         }
-        if c.agent() == Some(agent) {
+        for (_, picture) in pending.pictures {
+            let _ = std::fs::remove_file(picture.path);
+        }
+        if shown {
             self.unread_mark = if c.status().is_some_and(|s| s.unseen > 0) {
                 UnreadMark::Dismissed
             } else {
                 UnreadMark::Off
             };
-        }
-        if self.pictures.get(agent).map_or(0, Vec::len) != pending.picture_count {
-            return false;
-        }
-        let Some(draft) = self
-            .drafts
-            .get_mut(agent)
-            .filter(|draft| **draft == pending.text)
-        else {
-            return false;
-        };
-        draft.clear();
-        for (_, picture) in self.pictures.remove(agent).unwrap_or_default() {
-            let _ = std::fs::remove_file(picture.path);
-        }
-        if c.agent() == Some(agent) {
-            self.editor.forget_draft();
-            self.emoji_pick = Pick::default();
-            self.box_top.set(0);
             self.scroll = 0;
-            if self.picked == pending.picked {
-                self.deselect();
-            }
         }
         false
     }
@@ -785,15 +797,18 @@ impl Talk {
     }
 
     /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
-    /// used twice in one draft, so undoing a deleted label brings back the picture it stood for.
+    /// used twice in one draft, so undoing a deleted label brings back the picture it stood for; nor is the
+    /// number of a picture held by a send in flight, which a refusal brings back into this draft.
     pub fn attach(&mut self, c: &mut Common, agent: &str, picture: Picture) {
         if c.agent() != Some(agent) {
             // Read for a draft no longer shown: there is no cursor to put its label at.
             let _ = std::fs::remove_file(&picture.path);
             return;
         }
+        let held = self.pending.get(agent).map_or(&[][..], |p| &p.pictures);
         let kept = self.pictures.entry(agent.to_owned()).or_default();
-        let number = kept.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
+        let numbers = held.iter().chain(kept.iter()).map(|(number, _)| *number);
+        let number = numbers.max().unwrap_or(0) + 1;
         kept.push((number, picture));
         let label = picture::label(number);
         let draft = self.drafts.entry(agent.to_owned()).or_default();
@@ -1920,7 +1935,7 @@ mod tests {
             (p.to.as_deref(), p.blocker, p.wait, p.reply_to),
             (Some("reviewer"), true, false, None)
         );
-        assert_eq!(draft(&a, "reviewer"), "x");
+        assert_eq!(draft(&a, "reviewer"), "", "the box is empty at once");
         a.update(Update::Sent(agent, Ok("m1 sent to reviewer".into())));
         assert_eq!(draft(&a, "reviewer"), "");
         a.key(key(KeyCode::Char('y')));
@@ -4355,22 +4370,24 @@ mod tests {
     }
 
     #[test]
-    fn send_results_do_not_overwrite_edits_or_another_agents_draft() {
+    fn send_results_do_not_touch_a_new_draft_or_another_agents_draft() {
         let mut a = app(Kind::Talk);
         type_text(&mut a, "ichief draft");
         assert!(
             matches!(a.key(key(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "chief")
         );
-        a.paste(" edited while sending");
+        a.paste(" written while sending");
         a.common.focus = Some("reviewer".into());
         a.switched();
         a.paste("reviewer draft");
         assert!(
             matches!(a.key(alt(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "reviewer")
         );
+        // Each agent's box holds only what was written since its Enter.
+        assert_eq!(draft(&a, "chief"), " written while sending");
+        assert_eq!(draft(&a, "reviewer"), "");
         a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
-        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
-        assert_eq!(draft(&a, "reviewer"), "reviewer draft");
+        assert_eq!(draft(&a, "chief"), " written while sending");
         a.update(Update::Sent(
             "reviewer".into(),
             Err("agent is offline".into()),
@@ -4387,7 +4404,305 @@ mod tests {
             Ok("m2 sent to reviewer".into()),
         ));
         assert_eq!(draft(&a, "reviewer"), "");
-        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
+        assert_eq!(draft(&a, "chief"), " written while sending");
+    }
+
+    /// Enter in the box, as the keys do it: the one send it makes.
+    fn enter_sends(a: &mut App) -> SendParams {
+        let mut sent = a.key(key(KeyCode::Enter));
+        let Some(Effect::Send(_, params)) = sent.pop().filter(|_| sent.is_empty()) else {
+            panic!("expected one send")
+        };
+        params
+    }
+
+    #[test]
+    fn a_key_after_enter_starts_a_new_draft_whatever_the_send_comes_to() {
+        for vim in [false, true] {
+            for refused in [false, true] {
+                let mut a = match vim {
+                    true => match vim_app() {
+                        Some(a) => a,
+                        None => return,
+                    },
+                    false => app(Kind::Talk),
+                };
+                type_text(&mut a, "ihello");
+                assert_eq!(enter_sends(&mut a).body, "hello");
+                // The text is the send's now: the box is empty at once, and the next key starts a new draft.
+                assert_eq!(draft(&a, "chief"), "", "vim: {vim}");
+                type_text(&mut a, "'");
+                assert_eq!(draft(&a, "chief"), "'", "vim: {vim}");
+                assert!(text(&a.footer(80).0).contains("sending draft"));
+                assert!(a.key(key(KeyCode::Enter)).is_empty(), "one send in flight");
+                assert_eq!(a.common.said, Some(Err("still sending this draft".into())));
+                if refused {
+                    // It comes back in front of what was typed meanwhile, to be sent again.
+                    a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+                    assert_eq!(draft(&a, "chief"), "hello'", "vim: {vim}");
+                    type_text(&mut a, "!");
+                    assert_eq!(enter_sends(&mut a).body, "hello'!", "vim: {vim}");
+                } else {
+                    a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+                    assert_eq!(draft(&a, "chief"), "'", "vim: {vim}");
+                    type_text(&mut a, "!");
+                    assert_eq!(enter_sends(&mut a).body, "'!", "vim: {vim}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_the_vim_box_a_draft_begun_on_vims_keys_after_enter_is_new_too() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "ione two");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(enter_sends(&mut a).body, "one two");
+        // Vim's buffer went with the text: nothing to move over, to undo back to, or to put.
+        type_text(&mut a, "0xup");
+        assert_eq!(draft(&a, "chief"), "");
+        type_text(&mut a, "inext");
+        assert_eq!(draft(&a, "chief"), "next");
+        a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        assert_eq!(draft(&a, "chief"), "one twonext");
+        // The box shows what came back, and the next key writes at its end.
+        let (rows, _) = talk(&a).input(&a.common, 70, 3);
+        assert!(rows.iter().any(|row| text(row).contains("one twonext")));
+        type_text(&mut a, "!");
+        assert_eq!(draft(&a, "chief"), "one twonext!");
+    }
+
+    #[test]
+    fn pictures_go_with_the_send_and_one_pasted_meanwhile_gets_its_own_number() {
+        for refused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = app(Kind::Talk);
+            type_text(&mut a, "ilook at ");
+            let first = png(&dir, "a.png", 100);
+            let second = png(&dir, "b.png", 200);
+            a.update(Update::Picture("chief".into(), Ok(first.clone())));
+            let sent = enter_sends(&mut a);
+            let image = |number, picture: &Picture| SendImage {
+                number,
+                path: picture.path.to_string_lossy().into_owned(),
+            };
+            assert_eq!(sent.images, [image(1, &first)]);
+            // The box names no picture now, and one pasted during the flight does not reuse the held number.
+            assert!(!bottom_edge(&a, 70).contains("Image"));
+            a.update(Update::Picture("chief".into(), Ok(second.clone())));
+            assert_eq!(draft(&a, "chief"), "[Image #2]");
+            assert!(bottom_edge(&a, 70).contains("╰─ Image #2  PNG  200 B ─"));
+            if refused {
+                a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+                assert_eq!(draft(&a, "chief"), "look at [Image #1][Image #2]");
+                assert!(first.path.exists() && second.path.exists());
+                let again = enter_sends(&mut a);
+                assert_eq!(again.images, [image(1, &first), image(2, &second)]);
+            } else {
+                a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+                assert_eq!(draft(&a, "chief"), "[Image #2]");
+                assert!(!first.path.exists() && second.path.exists());
+                assert_eq!(enter_sends(&mut a).images, [image(2, &second)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_edit_comes_back_as_an_ordinary_draft_with_what_was_typed_meanwhile() {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, "!");
+        assert_eq!(enter_sends(&mut a).edits.as_deref(), Some("m4"));
+        type_text(&mut a, "x");
+        assert_eq!(draft(&a, "chief"), "x");
+        a.update(Update::Sent(
+            "chief".into(),
+            Err("m4 has already been taken".into()),
+        ));
+        assert_eq!(draft(&a, "chief"), "also the lints!x");
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "m4 has already been taken; Enter sends it as a new one".into()
+            ))
+        );
+        assert_eq!(
+            (talk(&a).editing(&a.common), talk(&a).picked()),
+            (None, None)
+        );
+        let again = enter_sends(&mut a);
+        assert_eq!(
+            (again.edits.as_deref(), again.to.as_deref()),
+            (None, Some("chief"))
+        );
+
+        // While a send is in flight no edit starts, and none is offered: its text could come back into the box.
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m2");
+        assert!(footer(&a).contains("r reply · y copy"), "{}", footer(&a));
+        assert!(!footer(&a).contains("e edit"), "{}", footer(&a));
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(a.common.said, Some(Err("still sending this draft".into())));
+        assert_eq!(
+            (talk(&a).editing(&a.common), draft(&a, "chief")),
+            (None, String::new())
+        );
+        // After the answer it is offered again.
+        a.update(Update::Sent("chief".into(), Ok("m5 sent to chief".into())));
+        a.common.said = None;
+        assert!(footer(&a).contains("· e edit ·"), "{}", footer(&a));
+    }
+
+    /// An edit of m4 ("also the lints!") in flight, with x typed into the box since.
+    fn edit_in_flight() -> App {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, "!");
+        assert_eq!(enter_sends(&mut a).edits.as_deref(), Some("m4"));
+        // The edit went with the text: the box is not editing or answering anything, and what is typed is a
+        // new draft.
+        assert_eq!(
+            (talk(&a).editing(&a.common), talk(&a).picked()),
+            (None, None)
+        );
+        type_text(&mut a, "x");
+        a
+    }
+
+    #[test]
+    fn an_edit_in_flight_leaves_the_new_draft_alone_when_another_agent_is_shown() {
+        for refused in [false, true] {
+            let mut a = edit_in_flight();
+            a.common.focus = Some("reviewer".into());
+            a.switched();
+            a.update(Update::Message(
+                "reviewer".into(),
+                message("m7", "reviewer", "@ada", "done"),
+            ));
+            pick_message(&mut a, "m7");
+            assert_eq!(draft(&a, "chief"), "x");
+            if refused {
+                a.update(Update::Sent(
+                    "chief".into(),
+                    Err("m4 has already been taken".into()),
+                ));
+                assert_eq!(draft(&a, "chief"), "also the lints!x");
+                assert_eq!(
+                    a.common.said,
+                    Some(Err(
+                        "chief: m4 has already been taken; Enter sends it as a new one".into()
+                    ))
+                );
+            } else {
+                a.update(Update::Sent("chief".into(), Ok("m5 sent".into())));
+                assert_eq!(draft(&a, "chief"), "x");
+            }
+            // The answer is about chief's conversation: what is picked in the one shown stays picked.
+            assert_eq!(talk(&a).picked(), "m7".parse().ok());
+        }
+    }
+
+    #[test]
+    fn an_edit_in_flight_leaves_the_new_draft_alone_on_esc() {
+        let mut a = edit_in_flight();
+        // Esc leaves the box, a second Esc lets go: there is no edit to drop any more.
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!((talk(&a).picked(), draft(&a, "chief")), (None, "x".into()));
+        a.update(Update::Sent(
+            "chief".into(),
+            Err("m4 has already been taken".into()),
+        ));
+        assert_eq!(draft(&a, "chief"), "also the lints!x");
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "m4 has already been taken; Enter sends it as a new one".into()
+            ))
+        );
+    }
+
+    /// A reply "a" to m3 in flight.
+    fn reply_in_flight() -> App {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('r')));
+        type_text(&mut a, "a");
+        assert_eq!(enter_sends(&mut a).reply_to.as_deref(), Some("m3"));
+        // The reply target went with the text: nothing is picked for the new draft.
+        assert_eq!(talk(&a).picked(), None);
+        a
+    }
+
+    #[test]
+    fn a_message_picked_again_during_the_flight_is_a_new_pick_the_answer_leaves_alone() {
+        let mut a = reply_in_flight();
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('r')));
+        type_text(&mut a, "b");
+        a.update(Update::Sent("chief".into(), Ok("m5 answers m3".into())));
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        let next = enter_sends(&mut a);
+        assert_eq!(
+            (next.body.as_str(), next.reply_to.as_deref()),
+            ("b", Some("m3"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_comes_back_with_its_target_unless_another_is_picked_or_shown() {
+        let refuse = |a: &mut App| {
+            a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        };
+        // Nothing picked meanwhile: the text is back, and it still answers the same message.
+        let mut a = reply_in_flight();
+        type_text(&mut a, "b");
+        refuse(&mut a);
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        let again = enter_sends(&mut a);
+        assert_eq!(
+            (again.body.as_str(), again.reply_to.as_deref()),
+            ("ab", Some("m3"))
+        );
+
+        // Another message picked meanwhile: that pick stays.
+        let mut a = reply_in_flight();
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m1");
+        refuse(&mut a);
+        assert_eq!(
+            (talk(&a).picked(), draft(&a, "chief")),
+            ("m1".parse().ok(), "a".into())
+        );
+
+        // Another agent shown: nothing of chief's is picked in its conversation.
+        let mut a = reply_in_flight();
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        refuse(&mut a);
+        assert_eq!((talk(&a).picked(), draft(&a, "chief")), (None, "a".into()));
+    }
+
+    #[test]
+    fn a_refused_send_comes_back_under_words_being_dictated() {
+        let mut a = app(Kind::Talk);
+        type_text(&mut a, "ihello");
+        enter_sends(&mut a);
+        type_text(&mut a, "?");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        assert_eq!(draft(&a, "chief"), "hello?");
+        a.update(Update::DictationPreview(1, "more".into()));
+        assert_eq!(draft(&a, "chief"), "hello? more");
+        // Dropping the dictation drops its words only.
+        a.cancel_dictation();
+        assert_eq!(draft(&a, "chief"), "hello?");
     }
 
     #[test]

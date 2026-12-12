@@ -48,7 +48,10 @@ pub(super) struct Live {
     federation: Federation,
     limits: Times,
     door: Mutex<Door>,
-    quiet: Mutex<Quiet>,
+    /// The log's few lines a minute for calls the door closed, which anyone who reaches the door can cause.
+    calls: Mutex<Quiet>,
+    /// The same for peers that gave no list: its own, so that the door's callers cannot use these up.
+    asks: Mutex<Quiet>,
     /// The peers that did not answer when they were last asked, by name.
     missed: Mutex<HashMap<String, Missed>>,
 }
@@ -97,7 +100,8 @@ impl Peers {
                     ask_again: limits.peer_ask_again,
                 },
                 door: Mutex::new(Door::Closed("it has not started".to_owned())),
-                quiet: Mutex::new(Quiet::new()),
+                calls: Mutex::new(Quiet::calls()),
+                asks: Mutex::new(Quiet::asks()),
                 missed: Mutex::default(),
             })),
             Ok(None) => Self::None,
@@ -234,7 +238,9 @@ impl Live {
             }
             Outcome::Unreachable => false,
             Outcome::Refused(why) => {
-                self.note_refused(|| format!("peer '{name}' was reached and gave no list: {why}"));
+                note(&self.asks, || {
+                    format!("peer '{name}' was reached and gave no list: {why}")
+                });
                 true
             }
         };
@@ -269,16 +275,20 @@ impl Live {
         *current = door;
     }
 
-    /// Says in the log that a call was refused, unless this minute's lines are used up.
+    /// Says in the log that the door closed a call, unless this minute's lines for that are used up.
     fn note_refused(&self, line: impl FnOnce() -> String) {
-        let lines = self
-            .quiet
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .lines(Instant::now(), line);
-        for line in lines {
-            eprintln!("atmd: {line}");
-        }
+        note(&self.calls, line);
+    }
+}
+
+/// Says `line` in the log, unless this minute's lines of `quiet` are used up.
+fn note(quiet: &Mutex<Quiet>, line: impl FnOnce() -> String) {
+    let lines = quiet
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .lines(Instant::now(), line);
+    for line in lines {
+        eprintln!("atmd: {line}");
     }
 }
 

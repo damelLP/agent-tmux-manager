@@ -918,6 +918,44 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
 }
 
 #[test]
+fn calls_the_door_closed_do_not_use_up_the_log_lines_for_a_peer_that_gave_no_list() {
+    // Not a daemon: a listener that takes `north`'s call and closes it, so that `north` finds `south`
+    // reached and without a list.
+    let closing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let south_port = closing.local_addr().unwrap().port();
+    thread::spawn(move || closing.incoming().for_each(drop));
+    let port = free_port();
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    let daemon = start(&sb, &[]);
+    // The door is up once it answers. `south` is not asked for that, which would be a line about it.
+    assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).is_ok());
+    // More calls from an address that is no peer's than the door logs in a minute, which any process on
+    // this machine can make. Each is closed after its line is logged, or counted and left out.
+    for _ in 0..8 {
+        assert_eq!(Call::from(Ipv4Addr::new(127, 0, 0, 3), port).closed(), b"");
+    }
+    let state = peer_state(&sb, "south");
+    assert_eq!(state["state"], "refused", "{state}");
+    let log = log_of(daemon);
+    let closed = "atmd: the peer door closed a call from 127.0.0.3: ";
+    let lines = |start: &str| log.lines().filter(|line| line.starts_with(start)).count();
+    // The door's lines for this minute were used up (five, or more if a minute ended among the calls)...
+    assert!((5..=8).contains(&lines(closed)), "{log}");
+    // ...and the line about the peer is there all the same.
+    assert_eq!(
+        lines("atmd: peer 'south' was reached and gave no list: "),
+        1,
+        "{log}"
+    );
+}
+
+#[test]
 fn with_no_federation_section_peer_list_is_empty_and_nothing_listens() {
     let sb = Sandbox::new();
     let _daemon = start(&sb, &[]);

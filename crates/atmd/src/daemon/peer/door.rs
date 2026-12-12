@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 /// How long the door waits after an accept that failed for a reason of this machine (no descriptors left).
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
-/// How many refused calls are logged in one minute. The rest are counted.
+/// How many lines of one kind are logged in one minute. The rest are counted.
 const LOGGED_A_MINUTE: u32 = 5;
 
 /// Whether the door listens, for `peer.list` and the log.
@@ -305,34 +305,47 @@ fn list(d: &Daemon, peer: &Peer) -> Listed {
     Listed { agents }
 }
 
-/// Keeps the log to a few lines a minute, whatever calls the door: a refused call costs its caller nothing.
+/// Keeps one kind of line in the log to a few a minute, whatever causes them: a refused call costs its
+/// caller nothing. The door's calls and the asking of peers each have their own, so that neither's lines
+/// can use up the other's.
 pub(super) struct Quiet {
+    /// The line that counts what a minute left out.
+    left_out: fn(u64) -> String,
     since: Instant,
     logged: u32,
     dropped: u64,
 }
 
 impl Quiet {
-    pub(super) fn new() -> Self {
+    /// For the calls the door closed.
+    pub(super) fn calls() -> Self {
+        Self::new(|calls| format!("the peer door closed {calls} more calls that are not logged"))
+    }
+
+    /// For the peers that were reached and gave no list.
+    pub(super) fn asks() -> Self {
+        Self::new(|asks| format!("peers gave no list {asks} more times that are not logged"))
+    }
+
+    fn new(left_out: fn(u64) -> String) -> Self {
         Self {
+            left_out,
             since: Instant::now(),
             logged: 0,
             dropped: 0,
         }
     }
 
-    /// The lines to log now for one more refused call: none once this minute's are used up, and first the
+    /// The lines to log now for one more of its kind: none once this minute's are used up, and first the
     /// count of what the last minute left out.
     pub(super) fn lines(&mut self, now: Instant, line: impl FnOnce() -> String) -> Vec<String> {
         let mut lines = Vec::new();
         if now.saturating_duration_since(self.since) >= Duration::from_secs(60) {
             if self.dropped > 0 {
-                lines.push(format!(
-                    "the peer door closed {} more calls that are not logged",
-                    self.dropped
-                ));
+                lines.push((self.left_out)(self.dropped));
             }
             *self = Self {
+                left_out: self.left_out,
                 since: now,
                 logged: 0,
                 dropped: 0,
@@ -521,7 +534,7 @@ mod tests {
     #[test]
     fn a_few_refused_calls_a_minute_are_logged_and_the_rest_counted() {
         let start = Instant::now();
-        let mut quiet = Quiet::new();
+        let mut quiet = Quiet::calls();
         quiet.since = start;
         let mut logged = 0;
         for _ in 0..100 {
@@ -539,5 +552,19 @@ mod tests {
         // A quiet minute leaves nothing to count.
         let much_later = later + Duration::from_secs(60);
         assert_eq!(quiet.lines(much_later, || "closed".to_owned()), ["closed"]);
+
+        // The asking of peers counts its own, in its own words.
+        let mut quiet = Quiet::asks();
+        quiet.since = start;
+        for _ in 0..7 {
+            quiet.lines(start, || "no list".to_owned());
+        }
+        assert_eq!(
+            quiet.lines(later, || "no list".to_owned()),
+            [
+                "peers gave no list 2 more times that are not logged",
+                "no list"
+            ]
+        );
     }
 }

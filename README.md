@@ -6,7 +6,7 @@ and its trace.
 
 ## Quickstart
 
-Allow about five minutes on x86_64 Linux (Ubuntu 26.04 or current Arch) if you already have a Claude subscription.
+Allow about five minutes on x86_64 Linux (Ubuntu or current Arch) if you already have a Claude subscription.
 Run these commands as your normal user in a host terminal, not in a Flatpak terminal or a container.
 
 1. **Install the dependencies.** On Ubuntu:
@@ -21,8 +21,17 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    sudo pacman -S --needed bubblewrap tmux curl ca-certificates
    ```
 
-   `bwrap --version` must show **0.10 or newer**, and `tmux -V` should print a version. The stock Bubblewrap on
-   Ubuntu 22.04 and 24.04 is too old; use newer Ubuntu or get a supported newer Bubblewrap before continuing.
+   Check the Bubblewrap binary the daemon uses by default, and tmux:
+
+   ```sh
+   /usr/bin/bwrap --help | grep -E -- '--(ro-)?bind-fd '
+   tmux -V
+   ```
+
+   Look for both `--bind-fd` and `--ro-bind-fd`, then a tmux version. The flags first appeared upstream in
+   [Bubblewrap 0.10](https://github.com/containers/bubblewrap/releases/tag/v0.10.0), but updated Ubuntu 22.04 and
+   24.04 packages have them too. If either flag is missing after updating, allow extra time to
+   [build a newer Bubblewrap](#build-a-newer-bubblewrap-on-ubuntu).
 
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
    For other install methods, see [Install](#install).
@@ -94,10 +103,11 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   `atm version` in the chat terminal should show both versions before you continue.
 - **Claude asks you to log in:** repeat `claude auth login --claudeai` as the same user who runs `atmd` and
   check `claude auth status`. Then stop the agent if running (`atm stop hello`) and run `atm start --seat hello`.
-- **Bubblewrap refuses to start:** check `bwrap --version` and run ATM from a host terminal. For a namespace
-  permission error on Ubuntu, check that the system Bubblewrap package and its
+- **`bwrap: Unknown option --ro-bind-fd`:** the daemon started, but the agent's Bubblewrap is too old. Check
+  the flags in step 1 and restart `atmd` after fixing the binary. For a namespace permission error, run from
+  a host terminal. On Ubuntu, check the
   [AppArmor policy](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions)
-  are in place; don't turn off sandboxing to get through setup.
+  rather than turning off sandboxing.
 
 ## More chat keys
 
@@ -153,6 +163,28 @@ Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process tha
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
+
+### Build a newer Bubblewrap on Ubuntu
+
+Use the updated system package if it has the flags in step 1. If it doesn't, or you need `--size` for boxed
+scheduled checks on Ubuntu 22.04, you can build Bubblewrap and install it alongside the system copy:
+
+```sh
+sudo apt install -y build-essential meson ninja-build pkg-config libcap-dev libselinux1-dev
+curl -fsSLO https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
+tar --no-same-owner -xf bubblewrap-0.13.1.tar.xz
+cd bubblewrap-0.13.1
+meson setup build --prefix=/usr/local -Dbash_completion=disabled -Dman=disabled
+meson compile -C build
+sudo meson install -C build
+export ATM_CORE_BWRAP=/usr/local/bin/bwrap
+"$ATM_CORE_BWRAP" --version
+```
+
+You should see `bubblewrap 0.13.1`. Keep that environment when you start `atmd` in step 4: by default `atmd`
+uses `/usr/bin/bwrap`, not `PATH`. If the custom path is denied user namespaces by AppArmor, use the updated
+system package if it meets your needs, or ask your administrator to apply the Bubblewrap policy to the
+root-owned `/usr/local/bin/bwrap`. Don't disable the system's namespace restrictions.
 
 ## Updating from a checkout
 

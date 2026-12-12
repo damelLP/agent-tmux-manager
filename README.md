@@ -151,9 +151,9 @@ the waking message goes through on its own and the FYIs stay queued.
 
 ## Release notes
 
-**atmd 0.9.0 and older cannot open a store that holds a message to or from another install.** Once a
-message with a remote name is in the log, do not downgrade to those releases. The log of an install that
-does not use federation is unchanged.
+**Released atmd 0.9.0 and older cannot open a store that holds a message to or from another install.**
+Once a message with a remote name is in the log, do not downgrade to those releases. The log of an
+install that does not use federation is unchanged.
 
 ## Paired installs
 
@@ -176,7 +176,7 @@ and in every peer's settings.
 
 A held message holds up every later message to that peer until it clears. This can happen when a recipient
 is starting, the peer returns an internal error, or a large message hits the exchange deadline on a slow
-link. `atm status` shows the hold; `atm list` also shows how many messages are waiting.
+link. The owner's `atm status` shows the hold; `atm list` also shows how many messages are waiting.
 
 ## Install
 

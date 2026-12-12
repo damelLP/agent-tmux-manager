@@ -2968,7 +2968,14 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
             json!({"error": {"code": "internal", "message": "peer diagnostic, not for the owner"}})
         }
     });
-    let sb = north_of(port);
+    let sb = Sandbox::scripted();
+    federate(
+        &sb,
+        "north",
+        free_port(),
+        &[Peer::at("south", port, NORTH_SOUTH)],
+    );
+    launch_scripted(&sb, "builder", "claude");
     let daemon = start(&sb, &[]);
     let mut status =
         client::open(&sb.paths.socket(), "status", json!({"follow":true}), WAIT).unwrap();
@@ -3000,7 +3007,7 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
         "m2 queued for other@south: delivery to south is held at the peer\n"
     );
     assert_eq!(
-        peer_rows(&sb, 0),
+        peer_rows(&sb, 1),
         ["south: 2 messages waiting: delivery is held at the peer"]
     );
     assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 1);
@@ -3009,16 +3016,63 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
 
+    ok_atm(
+        &sb,
+        &[
+            "send",
+            "builder",
+            "--blocker",
+            "run $ATM status --json ; say checked",
+        ],
+    );
+    let ran = sb.logged("ran");
+    let own: Value = serde_json::from_str(ran[0].split_once(" -> 0: ").unwrap().1).unwrap();
+    assert!(
+        !own["agents"].is_null() && own.get("peer_holds").is_none(),
+        "{own}"
+    );
+    assert_eq!(
+        sb.call("status", json!({})).unwrap()["peer_holds"]["south"]["kind"],
+        "at_peer"
+    );
+
     recovered.store(true, Ordering::Relaxed);
     south_lists_north(&sb);
     assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 1);
     assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 2);
-    assert!(status
+    // Reading the agent's status may have produced intervening local work updates.
+    while status
         .next(Some(WAIT))
         .unwrap()
         .unwrap()
         .get("peer_holds")
-        .is_none());
+        .is_some()
+    {}
+}
+
+#[test]
+fn authenticated_malformed_replies_hold_delivery_at_the_peer() {
+    for reply in [
+        json!({"result": {"taken": "queued"}}),
+        json!({"unexpected": true}),
+    ] {
+        let port = answering_with(NORTH_SOUTH, move |request| {
+            if request["method"] == "list" {
+                json!({"result": {"agents": []}})
+            } else {
+                assert_eq!(request["method"], "deliver");
+                reply.clone()
+            }
+        });
+        let sb = north_of(port);
+        let daemon = start(&sb, &[]);
+        ok_atm(&sb, &["send", "reviewer@south", "queued"]);
+        wait_held(&daemon, &sb, "south", "at_peer");
+        assert_eq!(
+            sb.call("status", json!({})).unwrap()["peer_holds"]["south"],
+            json!({"kind":"at_peer"})
+        );
+    }
 }
 
 #[test]

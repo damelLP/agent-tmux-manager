@@ -3,8 +3,9 @@
 //! The owner must be able to tell two failures apart. *Unreachable*: no connection could be made. *Refused*:
 //! a connection was made and no reply opened, because the peer closed before its nonce, closed after it
 //! with no reply, sent a reply that did not open, or the deadline passed: a wrong key, name or address on
-//! either side. After a refusal that came once the request was sent, the connector does not know whether the
-//! request was carried out. `list` changes nothing at the peer; `deliver` retries with the same origin.
+//! either side. A reply that opens still needs to carry the expected answer. If a request was sent but
+//! there was no usable reply, the connector does not know whether the request was carried out. `list`
+//! changes nothing at the peer; `deliver` retries with the same origin.
 
 use super::config::Peer;
 use super::door::{Answer, Asked, Listed, Row};
@@ -45,6 +46,8 @@ pub(super) enum Why {
     Error,
     #[error("its reply opened and was not a list")]
     NotAList,
+    #[error("its reply opened and was not a peer answer")]
+    MalformedReply,
 }
 
 /// Asks `peer` for the agents this install, `own`, may reach there. All of it, the connection included,
@@ -88,7 +91,8 @@ pub(super) fn exchange(
     let keys = calling.keys(&peer.key, &wire.read_line(LINE)?)?;
     let (third, opener) = keys.seal(&request)?;
     wire.write_line(&third)?;
-    Ok(strict::<Answer>(&opener.open(&wire.read_line(LINE)?)?)?)
+    let reply = opener.open(&wire.read_line(LINE)?)?;
+    strict::<Answer>(&reply).map_err(|_| Why::MalformedReply)
 }
 
 /// The rows of a `list` result, checked here, before any local caller sees them: the peer holds the pair's

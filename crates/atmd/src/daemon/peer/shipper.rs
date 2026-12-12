@@ -335,7 +335,7 @@ fn attempt(
             if result.is_object() && serde_json::from_value::<Delivered>(result).is_ok() {
                 Attempt::Settled
             } else {
-                Attempt::Retry(Hold::NoAnswer)
+                Attempt::Retry(Hold::AtPeer)
             }
         }
         Ok(Answer::Error(error)) => {
@@ -364,6 +364,7 @@ fn attempt(
             }
         }
         Err(Why::RequestTooLong) => refused("it is too long to cross to another install"),
+        Err(Why::MalformedReply) => Attempt::Retry(Hold::AtPeer),
         Err(_) => Attempt::Retry(Hold::NoAnswer),
     }
 }

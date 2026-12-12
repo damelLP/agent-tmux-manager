@@ -57,13 +57,6 @@ pub fn status_line(status: &StatusLine) -> String {
             .filter(|peer| !peer.blocked.is_empty())
             .count();
     let mut line = format!("◐ {working} working  ● {blocked} blocked on you");
-    for (from, owed) in &status.peer_owed {
-        if owed.unseen > 0 {
-            line.push_str(&format!("  {from}: {} unseen", owed.unseen));
-        } else if !owed.blocked.is_empty() {
-            line.push_str(&format!("  {from}: waiting on you"));
-        }
-    }
     for (peer, hold) in &status.peer_holds {
         let reason = match hold {
             PeerHold::Starting { recipient } => format!("{recipient} is being started"),
@@ -74,13 +67,40 @@ pub fn status_line(status: &StatusLine) -> String {
         };
         line.push_str(&format!("  {peer}: {reason}"));
     }
+    for (from, owed) in &status.peer_owed {
+        if owed.unseen > 0 {
+            line.push_str(&format!("  {from}: {} unseen", owed.unseen));
+        } else if !owed.blocked.is_empty() {
+            line.push_str(&format!("  {from}: waiting on you"));
+        }
+    }
     line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atm_protocol::AgentStatus;
+    use atm_protocol::{AgentStatus, PeerOwed};
+
+    #[test]
+    fn status_line_shows_holds_before_remote_sender_counts() {
+        let status = StatusLine {
+            peer_owed: [(
+                "coder@south".into(),
+                PeerOwed {
+                    unseen: 1,
+                    blocked: vec![],
+                },
+            )]
+            .into(),
+            peer_holds: [("south".into(), PeerHold::AtPeer)].into(),
+            ..StatusLine::default()
+        };
+        assert_eq!(
+            status_line(&status),
+            "◐ 0 working  ● 0 blocked on you  south: delivery held at the peer  coder@south: 1 unseen"
+        );
+    }
 
     #[test]
     fn status_line_counts_working_and_blocked() {

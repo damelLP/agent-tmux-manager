@@ -1,9 +1,107 @@
 # atm
 
 atm starts and stops coding agents through its daemon, `atmd`, and lets you message them. `atm chat` is the
-terminal client: in tmux, one window with the running agents, the selected agent's profile, your conversation,
-and its trace. A red number counts unseen messages from that agent and clears after two seconds at the end of
-its conversation; the red `new` line marks where those messages began.
+terminal client: one tmux window with the running agents, the selected agent's profile, your conversation,
+and its trace.
+
+## Quickstart
+
+Allow about five minutes on x86_64 Linux (Ubuntu 26.04 or current Arch) if you already have a Claude subscription.
+Run these commands as your normal user in a host terminal, not in a Flatpak terminal or a container.
+
+1. **Install the dependencies.** On Ubuntu:
+
+   ```sh
+   sudo apt update && sudo apt install -y bubblewrap tmux curl ca-certificates
+   ```
+
+   On Arch:
+
+   ```sh
+   sudo pacman -S --needed bubblewrap tmux curl ca-certificates
+   ```
+
+   `bwrap --version` must show **0.10 or newer**, and `tmux -V` should print a version. The stock Bubblewrap on
+   Ubuntu 22.04 and 24.04 is too old; use newer Ubuntu or get a supported newer Bubblewrap before continuing.
+
+2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
+   For other install methods, see [Install](#install).
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | bash
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+
+3. **Install Claude Code and sign in.** This opens a browser or prints a link. Use your Claude subscription,
+   not an API key or Anthropic Console billing. `claude auth status` should show `"loggedIn": true`.
+
+   ```sh
+   curl -fsSL https://claude.ai/install.sh | bash
+   claude auth login --claudeai
+   claude auth status
+   ```
+
+   For other harnesses, see `atm seat new --help` and [Freehand agents](#freehand-agents).
+
+4. **Start the daemon.** Use that same terminal so it can find Claude on `PATH`:
+
+   ```sh
+   atmd
+   ```
+
+   It stays in the foreground and may print nothing. Leave that terminal open while you use ATM.
+   In a second terminal, open a tmux session:
+
+   ```sh
+   tmux new-session -s atm-chat
+   ```
+
+   If you're already in tmux, open a new window instead (`Ctrl-b`, then `c` with the default bindings).
+   In the shell inside tmux, check the connection:
+
+   ```sh
+   export PATH="$HOME/.local/bin:$PATH"
+   atm version
+   ```
+
+   You should see both `atm` and `atmd` versions. To keep finding the commands in new shells, add that `export`
+   line to your shell startup file.
+
+5. **Create and start a seat.** A seat saves the agent's settings; starting it makes the agent appear in
+   `atm list`. Use a small folder under your home directory, not your home itself or a temp directory.
+
+   ```sh
+   mkdir -p "$HOME/atm-hello"
+   atm seat new hello --harness claude --dir "$HOME/atm-hello"
+   atm start --seat hello
+   atm list
+   ```
+
+   Look for `seat hello created`, then `hello started`, and a `hello` row in the list.
+
+6. **Talk to it.** In the same tmux shell, run `atm chat`. With `hello` selected in the agents list, press `i`,
+   type `Say hello in one sentence.`, and press Enter. Your message and the reply appear in the conversation.
+   Press Esc to leave the message box (twice if using the Vim input box), then uppercase `J`/`K` to switch to the
+   previous/next agent, `?` for keys, or type `:qa` and press Enter to quit chat. The agent and daemon keep
+   running. To stop this agent, run `atm stop hello` in the shell.
+
+**If you get stuck:**
+
+- **`atm`, `atmd` or `claude` not found:** `command -v atm atmd claude` should print all three paths. Export the
+  `PATH` above in each terminal. If `atmd` was already running, press `Ctrl-C` in its terminal and run it again.
+- **`atmd is not running`:** look at the daemon terminal for an error, then run `atmd` there and leave it running.
+  `atm version` in the chat terminal should show both versions before you continue.
+- **Claude asks you to log in:** repeat `claude auth login --claudeai` as the same user who runs `atmd` and
+  check `claude auth status`. Then stop the agent if running (`atm stop hello`) and run `atm start --seat hello`.
+- **Bubblewrap refuses to start:** check `bwrap --version` and run ATM from a host terminal. For a namespace
+  permission error on Ubuntu, check that the system Bubblewrap package and its
+  [AppArmor policy](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions)
+  are in place; don't turn off sandboxing to get through setup.
+
+## More chat keys
+
+A red number counts unseen messages from an agent and clears after two seconds at the end of its conversation;
+the red `new` line marks where those messages began.
 
 The agents list groups seats by lead. A managing seat heads its own section even if it has no lead or
 reports; other seats head a section only if agents report to them.
@@ -35,18 +133,13 @@ the waking message goes through on its own and the FYIs stay queued.
 
 ## Install
 
-On x86_64 Linux (glibc), install the latest release into `~/.local/bin` (override with `ATM_INSTALL_DIR`):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | bash
-```
-
+The [Quickstart](#quickstart) installer puts the latest x86_64 Linux (glibc) release in `~/.local/bin`;
+set `ATM_INSTALL_DIR` to install somewhere else and put that folder on `PATH`.
 With Rust 1.99 or newer, use `cargo install atm --locked`, or run `cargo install --path . --locked` from
 this checkout to build from source. All three methods install `atm`, `atmd`, and `atm-launcher`.
 
-Install `bubblewrap` and `tmux` using your system package manager. `nvim` 0.10 or newer is optional and gives
-the chat input box Vim keys; older versions (Ubuntu 24.04 ships 0.9) leave the plain box. Make sure the install
-folder is on `PATH`, run `atmd` in a terminal to start the daemon, then run `atm help` in another terminal.
+`nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
+0.9) leave the plain box.
 
 `atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
 scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of

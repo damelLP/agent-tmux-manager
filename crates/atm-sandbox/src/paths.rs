@@ -771,7 +771,6 @@ mod tests {
             home.join(".freehand"),
             home.join(".freehand/sessions"),
             home.join(".local/share/atm-sandbox/shared/pi-auth"),
-            home.join(".local/share/atm-sandbox/shared/freehand-auth"),
             // A folder holding one shows it too.
             home.join(".local/share/atm-sandbox"),
             elsewhere.clone(),

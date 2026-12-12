@@ -148,12 +148,8 @@ fn a_freehand_agent_is_opened_once_then_messaged_and_answered() {
     assert_eq!(d.sb.logged("argv"), ["--model m1 acp"]);
     assert_eq!(
         d.sb.logged("home"),
-        [d.sb
-            .user_home()
-            .join(".local/share/atm-sandbox/shared/freehand-auth")
-            .to_str()
-            .unwrap()],
-        "FREEHAND_HOME names the boxes' own login folder, never ~/.freehand"
+        [d.sb.user_home().join(".freehand").to_str().unwrap()],
+        "FREEHAND_HOME names the login folder"
     );
 
     let answer = d.atm(&[

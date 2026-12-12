@@ -240,15 +240,14 @@ Use `atm seat update NAME --no-voice` to clear it. Voice changes don't require a
 ## Freehand agents
 
 `--harness freehand` runs an agent on Microsoft's Freehand through `freehand acp`. Install Freehand with its own
-installer. Boxed agents have their own login folder, so log in once more for them, with the same account:
+installer and log in:
 
 ```sh
-FREEHAND_HOME="$HOME/.local/share/atm-sandbox/shared/freehand-auth" freehand login
+freehand login
 ```
 
-atm sets no API key. A box never gets your own `~/.freehand`: Freehand keeps its settings, the commands it runs
-and its local server's token in that one folder, and a box that could write there could make your own Freehand
-run commands. Without a sandbox (`provider = "none"`) an agent uses your own Freehand setup as it is.
+atm sets no API key. A boxed agent uses your own `~/.freehand`, as a Claude agent uses `~/.claude`. Without a
+sandbox (`provider = "none"`) an agent uses your Freehand setup as it is.
 
 This is a first step, with limits:
 
@@ -256,10 +255,12 @@ This is a first step, with limits:
 - A seat's skills are not passed on, and a seat with MCPs does not start.
 - The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
 - A seat's soul opens its first message, since Freehand has no option for it.
-- All boxed Freehand agents share the one login folder. `config.json`, `AGENTS.md`, `skills` and `commands` in it
-  are read-only in a box, and atm creates them empty if they are missing. The rest is not kept apart yet: one
-  agent can read another's sessions, and could make another run a command through the undo snapshots Freehand
-  keeps there. Until that is closed, give Freehand seats the same access.
+- In a box, `config.json`, `AGENTS.md`, `skills` and `commands` in `~/.freehand` are read-only, and atm creates
+  them empty if they are missing. The rest stays writable and is not kept apart yet: an agent can read your
+  sessions and other agents', and could make your own Freehand or another agent's run a command through the
+  sessions and undo snapshots kept there. A lock on a file also stops holding once Freehand outside the box saves
+  that file again (`config.json`, when you change a setting) until the agent is restarted. Until that is closed,
+  give a Freehand agent only work you would trust with your own Freehand.
 
 ## Subscription usage
 

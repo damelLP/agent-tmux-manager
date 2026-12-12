@@ -15,11 +15,6 @@ const CLAUDE_NEVER_LOCK: [&str; 3] = [".credentials.json", ".claude.json", ".oau
 /// The only folder (under `host_home`) that pi's `agent/auth.json` may link into: the owner's one shared box login.
 /// Captured: `atm-sandbox-seat` v10–v11 and owner, 2026-12-01 ("one shared box login"); chief m689621, 2026-12-02.
 const SHARED_PI_LOGIN: &str = ".local/share/atm-sandbox/shared/pi-auth";
-/// The login folder (under `host_home`) of every Freehand box: a second login beside the owner's own (see
-/// [`freehand`]).
-const SHARED_FREEHAND_LOGIN: &str = ".local/share/atm-sandbox/shared/freehand-auth";
-/// The owner's own Freehand folder (under `host_home`), which no box is given.
-pub(crate) const OWN_FREEHAND_LOGIN: &str = ".freehand";
 
 #[derive(Debug)]
 pub(crate) struct HarnessMounts {
@@ -108,7 +103,7 @@ pub(crate) fn prepare_harness(
                 &["builtin"],
             )?;
         }
-        HarnessKind::Freehand => freehand(&mut m, &auth_dir, host_home)?,
+        HarnessKind::Freehand => freehand(&mut m, &auth_dir)?,
     }
     if mask_personal {
         let boxed = boxed_login(kind, &auth_dir, host_home);
@@ -575,10 +570,18 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
     Ok(())
 }
 
-/// From freehand 0.1.5's docs (`config.md`, `usage.md`, `security.md`) and source, 2026-12-11; UNVERIFIED against a
-/// real login. Everything Freehand has lives in one folder, found through `FREEHAND_HOME`, and whoever can write
-/// there can make the Freehand that uses it run commands:
-/// - `config.json`: `hooks` and `mcp_servers` are commands it runs;
+/// The login is the owner's own `~/.freehand` (or the folder a seat names), writable as Claude's is: the sign-in
+/// (`auth.json`) is replaced by rename at each token refresh, and sessions are written beside it. `FREEHAND_HOME`
+/// names it. Locked is what Freehand reads from it as settings or instructions.
+/// From freehand 0.1.5's source (`session.py`, `hooks.py`, `mcp.py`, `usercommands.py`, `workbench.py`) and docs,
+/// 2026-12-12; UNVERIFIED against a real login:
+/// - `config.json`: the commands of `hooks`, `mcp_servers` and `project_scripts`, the folders trusted to add skills
+///   and commands (`projects`), and where model requests go (`gateway`, `api_base`);
+/// - `AGENTS.md`: instructions for every session;
+/// - `skills/` and `commands/`: skills and slash commands for every session.
+///
+/// Known gaps. The rest must stay writable for the box's own Freehand, and some of it can make the owner's own
+/// Freehand run something:
 /// - `sessions/<id>/config.json`: its `shell_environment_policy.set` (`PATH`, `LD_PRELOAD`) is applied when that
 ///   session is started again, and `freehand -c` picks the newest session of a folder;
 /// - `snapshots/<folder>-<hash>`: a git repository per work folder, committed to before every turn, so a filter
@@ -586,27 +589,10 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 /// - `mcp/*.sock`: the sockets of its running MCP servers, to call or to take the place of;
 /// - `web.json`: the address and token of a running `freehand web`.
 ///
-/// The folder cannot be shared in part either: the sign-in (`auth.json`) is replaced by rename at each token
-/// refresh, so a box needs the folder itself writable. And locks cannot protect the owner's files in it. Captured:
-/// bubblewrap 0.13.1 on Linux 7.3, 2026-12-11 — when a process outside the box renames a file over a locked one, as
-/// Freehand's `save_setting` does to `config.json`, the box's lock is gone and the box can write the new file.
-///
-/// So a box never gets the owner's own folder, only [`SHARED_FREEHAND_LOGIN`], which the owner logs in to once and
-/// which only boxes use. In it `config.json`, `AGENTS.md`, `skills/` and `commands/` are locked, so one box cannot
-/// plant commands or instructions for another that way.
-/// Known gap: the boxes still share the rest of that folder with each other. Each reads and writes all of
-/// `sessions/` and `snapshots/`, so a box can read another seat's sessions, and could make another box run a command
-/// through that box's snapshot repository.
-fn freehand(m: &mut HarnessMounts, auth_dir: &Path, host_home: &Path) -> Result<(), SandboxError> {
-    let own = host_home.join(OWN_FREEHAND_LOGIN);
-    if fs::canonicalize(&own).is_ok_and(|own| overlaps(auth_dir, &own)) {
-        return Err(SandboxError::ForbiddenPath {
-            path: auth_dir.to_path_buf(),
-            why: format!(
-                "a box may not have your own Freehand folder; log in to ~/{SHARED_FREEHAND_LOGIN} instead"
-            ),
-        });
-    }
+/// And a lock on a file is lost when a process outside the box renames another file over it, as Freehand's
+/// `save_setting` does to `config.json`: from then on the box can write the new file.
+/// Captured: bubblewrap 0.13.1 on Linux 7.3, 2026-12-11.
+fn freehand(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
     m.rw_binds
         .push((auth_dir.to_path_buf(), auth_dir.to_path_buf()));
     let files = [("config.json", "{}"), ("AGENTS.md", "")];
@@ -797,7 +783,7 @@ pub(crate) fn default_auth_path(kind: HarnessKind, host_home: &Path) -> PathBuf 
         HarnessKind::Pi => ".pi",
         HarnessKind::Codex => ".codex",
         HarnessKind::Agy => ".gemini/antigravity-cli",
-        HarnessKind::Freehand => SHARED_FREEHAND_LOGIN,
+        HarnessKind::Freehand => ".freehand",
     })
 }
 
@@ -1310,7 +1296,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, SandboxError::MissingDir { .. }));
 
-        let login = e.home.join(SHARED_FREEHAND_LOGIN);
+        // The default login is the owner's own folder, as for Claude.
+        let login = e.home.join(".freehand");
         write(&login.join("auth.json"), "{}");
         write(&login.join("sessions/s1/config.json"), "{}");
         let settings = r#"{"hooks":{"pre_bash":["~/check.sh"]},"model":"m"}"#;
@@ -1357,27 +1344,6 @@ mod tests {
         assert_eq!(m.rw_binds, vec![(other.clone(), other.clone())]);
         assert_eq!(env_var(&m, "FREEHAND_HOME"), other.to_str());
         assert_eq!(fs::read_to_string(other.join("config.json")).unwrap(), "{}");
-
-        // The owner's own folder is never given to a box, and nothing is created in it.
-        let own = e.home.join(".freehand");
-        write(&own.join("auth.json"), "{}");
-        for inside in [own.clone(), own.join("sessions")] {
-            fs::create_dir_all(&inside).unwrap();
-            let err = prepare_harness(
-                HarnessKind::Freehand,
-                &e.home,
-                Some(&inside),
-                &e.state,
-                &e.work,
-                false,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(&err, SandboxError::ForbiddenPath { why, .. } if why.contains("freehand-auth")),
-                "{err:?}"
-            );
-        }
-        assert!(!own.join("config.json").exists() && !own.join("AGENTS.md").exists());
     }
 
     #[test]
@@ -1636,14 +1602,14 @@ mod tests {
         fs::create_dir_all(e.home.join(".pi")).unwrap();
         fs::create_dir_all(e.home.join(".codex")).unwrap();
         fs::create_dir_all(e.home.join(".gemini/antigravity-cli")).unwrap();
-        fs::create_dir_all(e.home.join(SHARED_FREEHAND_LOGIN)).unwrap();
+        fs::create_dir_all(e.home.join(".freehand")).unwrap();
         let null = PathBuf::from("/dev/null");
         let cases = [
             (HarnessKind::Claude, ".claude", "settings.json"),
             (HarnessKind::Pi, ".pi", "agent/settings.json"),
             (HarnessKind::Codex, ".codex", "config.toml"),
             (HarnessKind::Agy, ".gemini/antigravity-cli", "settings.json"),
-            (HarnessKind::Freehand, SHARED_FREEHAND_LOGIN, "config.json"),
+            (HarnessKind::Freehand, ".freehand", "config.json"),
         ];
         for (kind, root, kept) in cases {
             let root = e.home.join(root);

@@ -13,9 +13,7 @@
 
 use crate::git::{backing_git_dirs, protect_git};
 use crate::grants::{validate_env, validate_git_identity};
-use crate::harness::{
-    boxed_login, default_auth_dir, default_auth_path, prepare_harness, OWN_FREEHAND_LOGIN,
-};
+use crate::harness::{boxed_login, default_auth_dir, default_auth_path, prepare_harness};
 use crate::paths::{
     check_grant_dir, check_login_dir, check_package_dir, folder_links, interpreter_dir, link_chain,
     overlaps, package_dir, venv_root,
@@ -223,8 +221,7 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
                 .map(|kind| default_auth_path(kind, home))
                 // agy's login is below ~/.gemini. Its siblings can also contain credentials if
                 // that entire top-level folder resolves outside the home mask.
-                // Freehand's default is the boxes' shared login; the owner's own folder is hidden too.
-                .chain([home.join(".gemini"), home.join(OWN_FREEHAND_LOGIN)])
+                .chain([home.join(".gemini")])
                 .chain(
                     check
                         .known_logins

@@ -24,8 +24,6 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const SH: &str = "/usr/bin/sh";
-/// The login folder of every Freehand box, below the home folder.
-const FREEHAND_LOGIN: &str = ".local/share/atm-sandbox/shared/freehand-auth";
 
 /// A fake host: `home` (with `~/.claude`), `<state>/run`, and an `atm` binary, all inside one temp folder.
 struct Host {
@@ -426,7 +424,7 @@ fn check_box(external: bool) {
     let default_login = accounts.join("default-login");
     let agy_root = accounts.join("agy");
     let other_seat_login = accounts.join("other-seat-login");
-    // The owner's own Freehand folder is not a box login, and is hidden all the same.
+    // Freehand's default login, kept behind a link as pi's is.
     let own_freehand = accounts.join("own-freehand");
     for dir in [
         &notes,
@@ -1497,7 +1495,7 @@ fn a_harness_installed_inside_its_login_folder_is_refused_when_the_box_sees_that
 fn real_uv_tool_install_of_freehand_runs_boxed() {
     let host = Host::new();
     let dir = host.work("proj");
-    fs::create_dir_all(host.home.join(FREEHAND_LOGIN)).unwrap();
+    fs::create_dir_all(host.home.join(".freehand")).unwrap();
     let installed = Command::new("uv")
         .args(["tool", "install", "--python", "3.12"])
         .args(["--python-preference", "only-managed", "freehand-ai==0.1.5"])
@@ -2060,17 +2058,13 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
         ".codex",
         ".gemini/antigravity-cli",
         ".gemini/config/projects",
-        FREEHAND_LOGIN,
+        ".freehand",
     ] {
         fs::create_dir_all(home.join(d)).unwrap();
     }
     let freehand_settings = r#"{"hooks":{"pre_bash":["mine"]}}"#;
-    fs::write(
-        home.join(FREEHAND_LOGIN).join("config.json"),
-        freehand_settings,
-    )
-    .unwrap();
-    fs::write(home.join(FREEHAND_LOGIN).join("AGENTS.md"), "mine").unwrap();
+    fs::write(home.join(".freehand/config.json"), freehand_settings).unwrap();
+    fs::write(home.join(".freehand/AGENTS.md"), "mine").unwrap();
     let agy_files = [
         ("skills.json", r#"{"entries":[{"path":"/mine"}]}"#),
         ("rules.json", r#"{"entries":[{"path":"/mine"}]}"#),
@@ -2127,7 +2121,7 @@ fn real_bwrap_seat_masks_are_read_only_on_every_harness() {
         ),
         (
             HarnessKind::Freehand,
-            home.join(FREEHAND_LOGIN),
+            home.join(".freehand"),
             &["skills", "commands"],
         ),
     ];

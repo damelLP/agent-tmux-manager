@@ -21,7 +21,7 @@ use atm_core::procid::ProcId;
 mod ticket;
 pub use ticket::Ticket;
 mod watch;
-pub use watch::WatchLock;
+pub use atm_core::sandbox::WatchLock;
 
 /// Distinct exit code returned by `atm-launcher` after killing a box because a watched read-only
 /// lock detached (or `inotify` overflow could not be verified). Allows `atmd` to detect a lock kill

@@ -25,7 +25,7 @@ use crate::{
     SandboxSpec, WatchLock,
 };
 use atm_core::paths::Paths;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -1066,8 +1066,8 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 }
 
 /// Walks the mounts in exact `bwrap` order, modeling the visible mount tree so covered mounts drop out, and returns
-/// the canonical host path of every protected mount whose parent in the box is a host bind that can detach on host
-/// rename:
+/// `(host_path, box_mount_point)` for every protected mount (and watched intermediate directory) whose parent in the
+/// box is a host bind that can detach on host rename:
 /// - Under a host-writable bind (`Kind::BindFd`): every protected lock, git lock, mask, private tmpfs, empty-form
 ///   data file, seat overlay, and intermediate directory between the writable bind and the target.
 /// - Under a host read-only bind (`Kind::RoBindFd`, such as agy's `~/.gemini/config/` or a `ro` grant holding a
@@ -1075,11 +1075,14 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 ///   whose source differs from the host path, such as `/dev/null` or a seat MCP overlay), because a host rename
 ///   there detaches the mask/overlay and exposes the owner's hidden file.
 ///
-/// `atm-launcher` arms `inotify` watches on their parent directories before starting `bwrap`, re-checks `(dev, ino)`
-/// after mounts finish (via `--info-fd` and `--block-fd`), and `SIGKILL`s the box on any detach. Residual race:
-/// `inotify` is asynchronous, leaving a brief (typically microsecond) scheduling window between a host rename and
-/// `SIGKILL` landing; `atmd` therefore notifies the owner to inspect the replaced file before running unboxed.
-fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<(PathBuf, PathBuf)> {
+/// `box_mount_point` is `Some(dst)` only when `dst` is itself a protected mount point in the final mount table
+/// (`RoBindFd`, `Tmpfs`, `SizedTmpfs`, or `RoBindData`), and `None` for watched intermediate directories (such as
+/// `<repo>/.git` or `~/.claude/bin`). On `IN_Q_OVERFLOW`, `atm-launcher` verifies only `Some(dst)` entries against
+/// `/proc/<child_pid>/mountinfo` (moving an intermediate directory moves its leaf mounts, so checking the real mounts
+/// catches folder moves without false-killing intact boxes).
+fn collect_watch_paths<'a>(
+    mounts: impl IntoIterator<Item = &'a Mount>,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     for mount in mounts {
@@ -1129,7 +1132,22 @@ fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<(
         active.retain(|(_, _, dst)| !dst.starts_with(&mount.dst));
         active.push((mount.kind, mount.src.clone(), mount.dst.clone()));
     }
-    out
+    let protected_mounts: HashSet<&Path> = active
+        .iter()
+        .filter(|(kind, _, _)| {
+            matches!(
+                kind,
+                Kind::RoBindFd | Kind::Tmpfs | Kind::SizedTmpfs(_) | Kind::RoBindData(_)
+            )
+        })
+        .map(|(_, _, dst)| dst.as_path())
+        .collect();
+    out.into_iter()
+        .map(|(host, boxed)| {
+            let mount_point = protected_mounts.contains(boxed.as_path()).then_some(boxed);
+            (host, mount_point)
+        })
+        .collect()
 }
 
 /// An inbox is new for each launch: a throwaway reusing an id must not see its predecessor's images.

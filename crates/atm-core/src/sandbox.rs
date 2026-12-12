@@ -70,3 +70,22 @@ pub struct EffectiveGrants {
     #[serde(default)]
     pub personal: bool,
 }
+
+/// A host file or directory whose mount point inside a `bwrap` box sits below a host bind (writable
+/// or read-only). If a host process replaces or removes it (for example via atomic rename), the
+/// kernel detaches the box's mount at that dentry; `atm-launcher` watches its parent directory and
+/// verifies `(dev, ino)` so any detach stops the box.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchLock {
+    /// Canonical host path of the locked file, mask mount point, or watched intermediate directory.
+    pub path: PathBuf,
+    /// Mount point path inside the box (column 5 of `/proc/<child_pid>/mountinfo`) when `path` is
+    /// itself a protected mount point; `None` for watched intermediate directories (such as
+    /// `<repo>/.git` or `~/.claude/bin`) that are not protected mount points themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_path: Option<PathBuf>,
+    /// `st_dev` observed when the sandbox was prepared.
+    pub dev: u64,
+    /// `st_ino` observed when the sandbox was prepared.
+    pub ino: u64,
+}

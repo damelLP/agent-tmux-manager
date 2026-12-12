@@ -10,7 +10,7 @@
 //! `atmd` always notifies the owner to inspect the file before running unboxed.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -20,27 +20,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use atm_core::procid::ProcId;
-use serde::{Deserialize, Serialize};
+use atm_core::sandbox::WatchLock;
 
 use crate::procid;
-
-/// One host path whose mount point inside the box sits below a host bind.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchLock {
-    pub path: PathBuf,
-    /// Mount point path inside the box (column 5 of `/proc/<child_pid>/mountinfo`).
-    /// Defaults to `path` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub box_path: Option<PathBuf>,
-    pub dev: u64,
-    pub ino: u64,
-}
-
-impl WatchLock {
-    pub(crate) fn mount_point(&self) -> &Path {
-        self.box_path.as_deref().unwrap_or(self.path.as_path())
-    }
-}
 
 /// Identifies PID 1 inside a `bwrap` box and its mount namespace, captured from `bwrap --info-fd`
 /// after mounts finish. Used to inspect `/proc/<child_pid>/mountinfo` on `IN_Q_OVERFLOW` without
@@ -298,54 +280,63 @@ impl LockWatch {
         Ok(())
     }
 
-    /// Verifies that every watched lock's box mount point is still present in the box child's
-    /// `/proc/<child_pid>/mountinfo`, failing closed with [`Detach::Overflow`] if the child
-    /// identity, mount namespace, or `mountinfo` cannot be verified.
+    /// Verifies that every real protected lock mount point (`box_path: Some(_)`) is still present
+    /// in the box child's `/proc/<child_pid>/mountinfo`, failing closed with [`Detach::Overflow`]
+    /// if the child identity, mount namespace, or `mountinfo` cannot be verified (or if no lock
+    /// carries a mount point). Opens `/proc/<child_pid>` once as a directory descriptor so `stat`,
+    /// `ns/mnt`, and `mountinfo` all refer to the exact same process instance without PID-reuse
+    /// TOCTOU.
     pub(crate) fn verify_mountinfo(&self, box_ns: Option<&BoxMountNs>) -> Result<(), Detach> {
+        const STAT_LIMIT: u64 = 64 * 1024;
         const MOUNTINFO_LIMIT: u64 = 16 * 1024 * 1024;
         let Some(ns) = box_ns else {
             return Err(Detach::Overflow);
         };
-        let Some(before) = procid::stat(ns.child.pid) else {
+        let Ok(proc_dir) = open_proc_dir(ns.child.pid) else {
             return Err(Detach::Overflow);
         };
-        if before.zombie || before.start != ns.child.start {
+        let Ok(stat_bytes) = read_at_bounded(proc_dir.as_raw_fd(), c"stat", STAT_LIMIT) else {
+            return Err(Detach::Overflow);
+        };
+        let Some(stat) = procid::parse(&String::from_utf8_lossy(&stat_bytes)) else {
+            return Err(Detach::Overflow);
+        };
+        if stat.zombie || stat.start != ns.child.start {
             return Err(Detach::Overflow);
         }
         let expected_ns = OsString::from(format!("mnt:[{}]", ns.mnt_namespace));
-        let Ok(actual_ns) = fs::read_link(format!("/proc/{}/ns/mnt", ns.child.pid)) else {
+        let Ok(before_ns) = readlink_at(proc_dir.as_raw_fd(), c"ns/mnt") else {
             return Err(Detach::Overflow);
         };
-        if actual_ns != expected_ns {
+        if before_ns != expected_ns {
             return Err(Detach::Overflow);
         }
-        let Ok(file) = File::open(format!("/proc/{}/mountinfo", ns.child.pid)) else {
+        let Ok(bytes) = read_at_bounded(proc_dir.as_raw_fd(), c"mountinfo", MOUNTINFO_LIMIT) else {
             return Err(Detach::Overflow);
         };
-        let mut bytes = Vec::new();
-        if file
-            .take(MOUNTINFO_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > MOUNTINFO_LIMIT
-        {
-            return Err(Detach::Overflow);
-        }
-        let Some(after) = procid::stat(ns.child.pid) else {
+        let Ok(after_ns) = readlink_at(proc_dir.as_raw_fd(), c"ns/mnt") else {
             return Err(Detach::Overflow);
         };
-        if after.start != ns.child.start {
+        if after_ns != expected_ns {
             return Err(Detach::Overflow);
         }
         let Ok(mount_points) = parse_mountinfo_points(&bytes) else {
             return Err(Detach::Overflow);
         };
+        let mut checked_any = false;
         for lock in &self.locks {
-            if !mount_points.contains(lock.mount_point()) {
+            let Some(mount_point) = lock.box_path.as_deref() else {
+                continue;
+            };
+            checked_any = true;
+            if !mount_points.contains(mount_point) {
                 return Err(Detach::MountDetached {
                     path: lock.path.clone(),
                 });
             }
+        }
+        if !checked_any {
+            return Err(Detach::Overflow);
         }
         Ok(())
     }
@@ -359,6 +350,70 @@ impl LockWatch {
         }
         Ok(())
     }
+}
+
+fn open_proc_dir(pid: u32) -> io::Result<OwnedFd> {
+    let path = CString::new(format!("/proc/{pid}")).map_err(|_| io::Error::other("bad pid"))?;
+    // SAFETY: `path` is a valid NUL-terminated C string.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh directory descriptor returned by `open`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn read_at_bounded(dir_fd: RawFd, rel: &CStr, limit: u64) -> io::Result<Vec<u8>> {
+    // SAFETY: `dir_fd` is a valid directory fd and `rel` is a valid NUL-terminated C string.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            rel.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh file descriptor returned by `openat`.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("proc file exceeded size limit"));
+    }
+    Ok(bytes)
+}
+
+fn readlink_at(dir_fd: RawFd, rel: &CStr) -> io::Result<OsString> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `dir_fd` is a valid directory fd, `rel` is a valid C string, and `buf` is writable.
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            rel.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let Ok(len) = usize::try_from(n) else {
+        return Err(io::Error::other("invalid readlinkat length"));
+    };
+    if len >= buf.len() {
+        return Err(io::Error::other("proc symlink target too long"));
+    }
+    let Some(slice) = buf.get(..len) else {
+        return Err(io::Error::other("readlinkat length exceeded buffer"));
+    };
+    Ok(OsString::from_vec(slice.to_vec()))
 }
 
 fn verify_one(lock: &WatchLock) -> Result<(), Detach> {

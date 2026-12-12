@@ -2624,6 +2624,43 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
         &[claude.clone(), claude.join(".credentials.json")],
     );
 
+    let assert_box_path = |prepared: &PreparedSandbox, path: &Path, expected: Option<&Path>| {
+        let found = prepared
+            .watch_locks
+            .iter()
+            .find(|w| w.path == path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing watch lock {} in {:?}",
+                    path.display(),
+                    prepared.watch_locks
+                )
+            });
+        assert_eq!(
+            found.box_path.as_deref(),
+            expected,
+            "unexpected box_path for {}",
+            path.display()
+        );
+    };
+    assert_box_path(&prepared, &claude.join("bin"), None);
+    assert_box_path(
+        &prepared,
+        &claude.join("bin/guard"),
+        Some(&claude.join("bin/guard")),
+    );
+    assert_box_path(
+        &prepared,
+        &claude.join("settings.json"),
+        Some(&claude.join("settings.json")),
+    );
+    assert_box_path(&prepared, &dir.join(".git"), None);
+    assert_box_path(
+        &prepared,
+        &dir.join(".git/config"),
+        Some(&dir.join(".git/config")),
+    );
+
     // 2. Pi with relocated auth_dir + seat personal masks + seat mcp.json overlay:
     //    watch paths must be the host backing paths under `pi_auth`, not `~/.pi`.
     //    Custom login roots cannot sit under /tmp, even inside a fake home.
@@ -2663,13 +2700,14 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
             host.home.join(".pi/agent/mcp.json"),
         ],
     );
-    // Relocated Pi locks carry the host backing path in `path` and `~/.pi/...` in `box_path`.
-    let pi_mcp_lock = prepared
-        .watch_locks
-        .iter()
-        .find(|w| w.path == pi_auth.join("agent/mcp.json"))
-        .unwrap();
-    assert_eq!(pi_mcp_lock.box_path, host.home.join(".pi/agent/mcp.json"));
+    // Relocated Pi locks carry the host backing path in `path` and `~/.pi/...` in `box_path` for
+    // real protected mounts, while watched intermediate dirs like `agent/` have `box_path: None`.
+    assert_box_path(&prepared, &pi_auth.join("agent"), None);
+    assert_box_path(
+        &prepared,
+        &pi_auth.join("agent/mcp.json"),
+        Some(&host.home.join(".pi/agent/mcp.json")),
+    );
 
     // 3. Codex seat: config.toml, shell_snapshots, and skills mask watched; skill overlay inside
     //    the private `skills/` tmpfs is not watched.
@@ -2721,6 +2759,13 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
         &[freehand.join("auth.json")],
     );
 
+    assert_box_path(&prepared, &freehand.join("scripts"), None);
+    assert_box_path(
+        &prepared,
+        &freehand.join("scripts/hook.sh"),
+        Some(&freehand.join("scripts/hook.sh")),
+    );
+
     // 5. Agy seat: antigravity-cli locks AND present personal masks/empty-forms/overlays under
     //    `~/.gemini/config/` (host read-only bind) are watched without listing `config/`;
     //    `~/.gemini/config/` itself, non-personal entries inside it, and `~/.gemini/GEMINI.md`
@@ -2763,6 +2808,11 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
                 agy_cfg.join("config.json"),
                 host.home.join(".gemini/GEMINI.md"),
             ],
+        );
+        assert_box_path(
+            &prepared,
+            &agy_cfg.join("mcp_config.json"),
+            Some(&agy_cfg.join("mcp_config.json")),
         );
     }
 }

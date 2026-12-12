@@ -3,7 +3,7 @@
 
 use atm_core::id::{AgentId, SeatName};
 use atm_core::paths::Paths;
-pub use atm_core::sandbox::{EffectiveGrants, HarnessKind, SandboxConfig};
+pub use atm_core::sandbox::{EffectiveGrants, HarnessKind, SandboxConfig, WatchLock};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -120,23 +120,6 @@ pub struct CheckSpec {
     pub command: String,
 }
 
-/// A host file or directory whose mount point inside the box sits below a host-writable bind.
-/// If a process on the host replaces or removes this path (for example via atomic rename), the
-/// kernel detaches the box's mount at that dentry; `atm-launcher` watches its parent directory
-/// and verifies `(dev, ino)` so any detach stops the box.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WatchLock {
-    /// Canonical host path of the locked file, mask mount point, or intermediate directory.
-    pub path: PathBuf,
-    /// Mount point path inside the box (column 5 of `/proc/<child_pid>/mountinfo`).
-    /// Differs from `path` when the parent bind is relocated (e.g. Pi `auth_dir` mounted at `~/.pi`).
-    pub box_path: PathBuf,
-    /// `st_dev` observed when the sandbox was prepared.
-    pub dev: u64,
-    /// `st_ino` observed when the sandbox was prepared.
-    pub ino: u64,
-}
-
 pub struct PreparedSandbox {
     /// `bwrap_program` first, ready for the launcher's `Spec.argv`.
     pub argv: Vec<String>,
@@ -148,8 +131,8 @@ pub struct PreparedSandbox {
     /// close-on-exec on them in the child it runs `argv` in, and closes its own copies once `bwrap` has started; `bwrap`
     /// closes its copies before it runs the box. So a prepared box runs once.
     pub fds: Vec<OwnedFd>,
-    /// Host paths whose box mount points sit below a host-writable bind and must stay attached
-    /// while the box runs.
+    /// Host paths whose box mount points sit below a host bind (writable or read-only) and must
+    /// stay attached while the box runs.
     pub watch_locks: Vec<WatchLock>,
 }
 

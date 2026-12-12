@@ -229,7 +229,7 @@ fn pidfd(pid: u32) -> io::Result<Option<OwnedFd>> {
 }
 
 /// Fields are counted after the last `)`: the name (field 2) can hold spaces and parentheses.
-fn parse(line: &str) -> Option<Stat> {
+pub(crate) fn parse(line: &str) -> Option<Stat> {
     let mut fields = line.get(line.rfind(')')? + 1..)?.split_ascii_whitespace();
     let state = fields.next()?; // field 3
     let ppid = fields.next()?.parse().ok()?; // field 4

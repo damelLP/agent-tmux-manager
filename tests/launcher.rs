@@ -499,16 +499,6 @@ fn launch_real_box(
 ) -> (Spec, Report, ChildStdout) {
     let run_dir = host.state.join("agents/a");
     fs::create_dir_all(&run_dir).unwrap();
-    let watch_locks: Vec<WatchLock> = prepared
-        .watch_locks
-        .into_iter()
-        .map(|w| WatchLock {
-            path: w.path,
-            box_path: Some(w.box_path),
-            dev: w.dev,
-            ino: w.ino,
-        })
-        .collect();
     let fds: Vec<i32> = prepared.fds.iter().map(AsRawFd::as_raw_fd).collect();
     let spec = Spec {
         dir: prepared.dir,
@@ -519,7 +509,7 @@ fn launch_real_box(
         grace_ms,
         replacement: None,
         fds: fds.clone(),
-        watch_locks,
+        watch_locks: prepared.watch_locks,
         bwrap_mount_sync: true,
         lock_kill_report: Some(run_dir.join("lock-kill.json")),
     };
@@ -904,48 +894,148 @@ fn flood_sibling_renames(dir: &Path) {
 }
 
 /// Real kernel `IN_Q_OVERFLOW` from sibling temp-file renames checks `/proc/<child_pid>/mountinfo`:
-/// - When every lock mount is still intact (tested on both Claude and relocated Pi where
-///   `box_path != path`), the box stays alive (preventing cross-seat overflow DoS), and a
+/// - When every real protected lock mount (`box_path: Some(_)`) is still intact — including boxes
+///   with watched non-mount intermediate directories such as `<repo>/.git`, `~/.claude/bin`, and
+///   relocated Pi `agent/` — the box stays alive (preventing cross-seat overflow DoS), and a
 ///   subsequent real detach still kills it.
-/// - When a real detach was hidden inside the overflow flood, `mountinfo` catches the missing mount
-///   and immediately `SIGKILL`s the box, naming the detached file in `LockKillReport`.
+/// - When a real detach (either replacing a leaf lock or moving a watched intermediate directory
+///   like `<repo>/.git` or `~/.claude/bin`) was hidden inside the overflow flood, `mountinfo`
+///   catches the missing leaf mount and immediately `SIGKILL`s the box.
 #[test]
 fn real_bwrap_overflow_verifies_mountinfo_to_survive_sibling_flood_and_catch_real_detach() {
     #[derive(Clone, Copy)]
     enum OverflowCase {
         ClaudeSibling,
         ClaudeDetach,
+        ClaudeGitAndNestedHookSibling,
+        ClaudeGitDirMoveDuringOverflow,
+        ClaudeNestedHookDirMoveDuringOverflow,
         PiRelocatedSibling,
     }
     for case in [
         OverflowCase::ClaudeSibling,
         OverflowCase::ClaudeDetach,
+        OverflowCase::ClaudeGitAndNestedHookSibling,
+        OverflowCase::ClaudeGitDirMoveDuringOverflow,
+        OverflowCase::ClaudeNestedHookDirMoveDuringOverflow,
         OverflowCase::PiRelocatedSibling,
     ] {
         let host = RealBoxHost::new();
-        let ready_fifo = host.work.join("ready.fifo");
-        make_fifo(&ready_fifo);
-        let ready_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&ready_fifo)
-            .unwrap();
-        let mut ready = BufReader::new(ready_file);
 
-        let (_keep, harness, config, seat, flood_dir, target, detach_during_overflow) = match case {
+        struct OverflowSetup {
+            _keep: Option<tempfile::TempDir>,
+            harness: HarnessKind,
+            config: SandboxConfig,
+            seat: Option<SeatMounts>,
+            work_dir: PathBuf,
+            flood_dir: PathBuf,
+            /// Paths that must appear in `watch_locks` with `box_path: None`.
+            expected_intermediates: Vec<PathBuf>,
+            /// Action run inside the overflow flood (after filling the queue) when testing a hidden detach.
+            hidden_detach: Option<Box<dyn FnOnce()>>,
+            /// Expected prefix/exact path named in `LockKillReport.path` on a hidden detach.
+            expected_detach_prefix: Option<PathBuf>,
+            /// Action run after proving the box survived an intact overflow flood.
+            post_survive_detach: Option<Box<dyn FnOnce()>>,
+        }
+
+        let setup = match case {
             OverflowCase::ClaudeSibling | OverflowCase::ClaudeDetach => {
                 let claude = host.home.join(".claude");
                 let settings = claude.join("settings.json");
                 fs::write(&settings, r#"{"v":1}"#).unwrap();
-                (
-                    None,
-                    HarnessKind::Claude,
-                    SandboxConfig::default(),
-                    None,
-                    claude,
-                    settings,
-                    matches!(case, OverflowCase::ClaudeDetach),
+                let is_detach = matches!(case, OverflowCase::ClaudeDetach);
+                let target_a = settings.clone();
+                let target_b = settings.clone();
+                OverflowSetup {
+                    _keep: None,
+                    harness: HarnessKind::Claude,
+                    config: SandboxConfig::default(),
+                    seat: None,
+                    work_dir: host.work.clone(),
+                    flood_dir: claude,
+                    expected_intermediates: Vec::new(),
+                    hidden_detach: is_detach.then(|| {
+                        Box::new(move || atomic_replace(&target_a, r#"{"v":2}"#))
+                            as Box<dyn FnOnce()>
+                    }),
+                    expected_detach_prefix: is_detach.then_some(settings),
+                    post_survive_detach: (!is_detach).then(|| {
+                        Box::new(move || atomic_replace(&target_b, r#"{"v":2}"#))
+                            as Box<dyn FnOnce()>
+                    }),
+                }
+            }
+            OverflowCase::ClaudeGitAndNestedHookSibling
+            | OverflowCase::ClaudeGitDirMoveDuringOverflow => {
+                let repo = host.home.join("repo");
+                fs::create_dir_all(&repo).unwrap();
+                run_git(&repo, &["init", "-b", "main"]);
+                let claude = host.home.join(".claude");
+                let bin_dir = claude.join("bin");
+                fs::create_dir_all(&bin_dir).unwrap();
+                fs::write(bin_dir.join("guard"), "#!/bin/sh\n").unwrap();
+                fs::write(
+                    claude.join("settings.json"),
+                    r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
                 )
+                .unwrap();
+                let dot_git = repo.join(".git");
+                let is_move = matches!(case, OverflowCase::ClaudeGitDirMoveDuringOverflow);
+                let git_move = dot_git.clone();
+                let repo_for_git = repo.clone();
+                OverflowSetup {
+                    _keep: None,
+                    harness: HarnessKind::Claude,
+                    config: SandboxConfig {
+                        git: Some("Boxed <boxed@example.com>".into()),
+                        ..Default::default()
+                    },
+                    seat: None,
+                    work_dir: repo,
+                    flood_dir: dot_git.clone(),
+                    expected_intermediates: vec![dot_git.clone(), bin_dir],
+                    hidden_detach: is_move.then(|| {
+                        Box::new(move || {
+                            fs::rename(&git_move, git_move.with_file_name(".gx")).unwrap();
+                            fs::create_dir(&git_move).unwrap();
+                        }) as Box<dyn FnOnce()>
+                    }),
+                    expected_detach_prefix: is_move.then_some(dot_git),
+                    post_survive_detach: (!is_move).then(|| {
+                        Box::new(move || {
+                            run_git(&repo_for_git, &["config", "--local", "user.name", "Host"]);
+                        }) as Box<dyn FnOnce()>
+                    }),
+                }
+            }
+            OverflowCase::ClaudeNestedHookDirMoveDuringOverflow => {
+                let claude = host.home.join(".claude");
+                let bin_dir = claude.join("bin");
+                fs::create_dir_all(&bin_dir).unwrap();
+                let guard_path = bin_dir.join("guard");
+                fs::write(&guard_path, "#!/bin/sh\n").unwrap();
+                fs::write(
+                    claude.join("settings.json"),
+                    r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
+                )
+                .unwrap();
+                let bin_move = bin_dir.clone();
+                OverflowSetup {
+                    _keep: None,
+                    harness: HarnessKind::Claude,
+                    config: SandboxConfig::default(),
+                    seat: None,
+                    work_dir: host.work.clone(),
+                    flood_dir: claude,
+                    expected_intermediates: vec![bin_dir],
+                    hidden_detach: Some(Box::new(move || {
+                        fs::rename(&bin_move, bin_move.with_file_name("bin.old")).unwrap();
+                        fs::create_dir(&bin_move).unwrap();
+                    })),
+                    expected_detach_prefix: Some(guard_path),
+                    post_survive_detach: None,
+                }
             }
             OverflowCase::PiRelocatedSibling => {
                 let accounts = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -954,24 +1044,40 @@ fn real_bwrap_overflow_verifies_mountinfo_to_survive_sibling_flood_and_catch_rea
                 fs::create_dir_all(&agent_dir).unwrap();
                 let settings = agent_dir.join("settings.json");
                 fs::write(&settings, r#"{"v":1}"#).unwrap();
-                (
-                    Some(accounts),
-                    HarnessKind::Pi,
-                    SandboxConfig {
+                let target = settings.clone();
+                OverflowSetup {
+                    _keep: Some(accounts),
+                    harness: HarnessKind::Pi,
+                    config: SandboxConfig {
                         auth_dir: Some(pi_auth),
                         ..Default::default()
                     },
-                    Some(SeatMounts {
+                    seat: Some(SeatMounts {
                         mask_harness_personal: true,
                         ..Default::default()
                     }),
-                    agent_dir,
-                    settings,
-                    false,
-                )
+                    work_dir: host.work.clone(),
+                    flood_dir: agent_dir.clone(),
+                    expected_intermediates: vec![agent_dir],
+                    hidden_detach: None,
+                    expected_detach_prefix: None,
+                    post_survive_detach: Some(Box::new(move || {
+                        atomic_replace(&target, r#"{"v":2}"#);
+                    })),
+                }
             }
         };
 
+        let ready_fifo = setup.work_dir.join("ready.fifo");
+        if !ready_fifo.exists() {
+            make_fifo(&ready_fifo);
+        }
+        let ready_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready_fifo)
+            .unwrap();
+        let mut ready = BufReader::new(ready_file);
         let script = format!(
             r#"trap '' TERM
 printf 'READY\n' > '{ready}'
@@ -981,8 +1087,28 @@ done
 "#,
             ready = ready_fifo.display()
         );
-        let prepared =
-            atm_sandbox::prepare(&host.sandbox_spec(harness, &script, config, seat)).unwrap();
+        let mut sspec = host.sandbox_spec(setup.harness, &script, setup.config, setup.seat);
+        sspec.dir = setup.work_dir;
+        let prepared = atm_sandbox::prepare(&sspec).unwrap();
+        for inter in &setup.expected_intermediates {
+            let found = prepared
+                .watch_locks
+                .iter()
+                .find(|w| &w.path == inter)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing intermediate {} in {:?}",
+                        inter.display(),
+                        prepared.watch_locks
+                    )
+                });
+            assert_eq!(
+                found.box_path,
+                None,
+                "intermediate dir {} must not require a mountinfo entry",
+                inter.display()
+            );
+        }
         let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
         let (launcher, agent) = match report {
             Report::Started { launcher, agent } => (launcher, agent),
@@ -996,16 +1122,18 @@ done
         assert_eq!(line.trim(), "READY");
 
         let held_launcher = guard_launcher.0.as_ref().unwrap();
+        let hidden_detach = setup.hidden_detach;
+        let expect_kill = hidden_detach.is_some();
         while_launcher_stopped(held_launcher, launcher.pid, || {
-            // Flood sibling renames first so the inotify queue is already full, then (in the
-            // detach case) replace the lock so its IN_MOVED_TO event is dropped by the kernel.
-            flood_sibling_renames(&flood_dir);
-            if detach_during_overflow {
-                atomic_replace(&target, r#"{"v":2}"#);
+            // Flood sibling renames first so the inotify queue is already full, then (in detach
+            // cases) perform the host replace/move so its inotify event is dropped by the kernel.
+            flood_sibling_renames(&setup.flood_dir);
+            if let Some(action) = hidden_detach {
+                action();
             }
         });
 
-        if detach_during_overflow {
+        if expect_kill {
             assert!(
                 held_launcher.exited(Duration::from_secs(10)).unwrap(),
                 "launcher did not kill box when real detach was hidden by IN_Q_OVERFLOW"
@@ -1023,13 +1151,21 @@ done
             let kill_report: LockKillReport =
                 serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
             assert_eq!(kill_report.launcher, launcher);
-            assert_eq!(kill_report.path.as_deref(), Some(target.as_path()));
+            let prefix = setup.expected_detach_prefix.as_ref().unwrap();
+            assert!(
+                kill_report
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(prefix)),
+                "expected detached path under {}: {kill_report:?}",
+                prefix.display()
+            );
             assert!(
                 kill_report.reason.contains("mount detached"),
                 "unexpected mountinfo detach reason: {kill_report:?}"
             );
         } else {
-            // Sibling flood caused IN_Q_OVERFLOW, but mountinfo confirmed all locks stayed mounted.
+            // Sibling flood caused IN_Q_OVERFLOW, but mountinfo confirmed all real mounts stayed intact.
             {
                 let mut pipe = fs::OpenOptions::new()
                     .write(true)
@@ -1050,7 +1186,7 @@ done
             );
 
             // A real host rename afterwards still kills the box immediately.
-            atomic_replace(&target, r#"{"v":2}"#);
+            setup.post_survive_detach.unwrap()();
             assert!(held_launcher.exited(Duration::from_secs(10)).unwrap());
             assert!(guard_agent
                 .0

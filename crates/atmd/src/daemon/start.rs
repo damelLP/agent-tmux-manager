@@ -560,16 +560,7 @@ fn launch_prepared(
     }
     let _ = fs::remove_file(paths.lock_kill(&id));
     let boxed = prepared.boxed();
-    let watch_locks: Vec<launcher::WatchLock> = prepared
-        .watch_locks
-        .into_iter()
-        .map(|lock| launcher::WatchLock {
-            path: lock.path,
-            box_path: Some(lock.box_path),
-            dev: lock.dev,
-            ino: lock.ino,
-        })
-        .collect();
+    let watch_locks = prepared.watch_locks;
     let bwrap_mount_sync = boxed && !watch_locks.is_empty();
     let lock_kill_report = (!watch_locks.is_empty()).then(|| paths.lock_kill(&id));
     let spec = Spec {

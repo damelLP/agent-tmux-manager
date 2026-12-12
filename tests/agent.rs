@@ -583,9 +583,9 @@ fn a_dead_pipe_is_not_written() {
 fn early_harness_steps_preserve_the_plain_or_scheduled_turn_starter() {
     let b = Bench::new(WAIT);
     // Report a real step before the lifecycle event that identifies the input.
-    fs::write(
-        b.sb.dir.path().join("bin/claude"),
-        r#"#!/usr/bin/python3
+    support::write_executable(
+        &b.sb.dir.path().join("bin/claude"),
+        br#"#!/usr/bin/python3
 import json, sys
 for line in sys.stdin:
     marker = json.loads(line)["uuid"]
@@ -593,8 +593,8 @@ for line in sys.stdin:
     print(json.dumps({"type":"command_lifecycle","state":"started","command_uuid":marker}))
     print(json.dumps({"type":"result","subtype":"success","result":"done"}), flush=True)
 "#,
-    )
-    .unwrap();
+        0o755,
+    );
     let record = b.launch("early");
     let handle = b.spawn(&record, true);
     let plain = b.offer(&handle, "early", "first", false);

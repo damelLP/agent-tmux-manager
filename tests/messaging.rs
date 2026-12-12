@@ -236,11 +236,11 @@ fn model_limit_retries_only_the_refused_seat_and_guides_fresh_starts() {
     for dir in [&a, &b] {
         fs::create_dir(dir).unwrap();
     }
-    fs::write(
-        sb.dir.path().join("bin/claude"),
+    support::write_executable(
+        &sb.dir.path().join("bin/claude"),
         include_bytes!("bin/limited-claude"),
-    )
-    .unwrap();
+        0o755,
+    );
     let d = Desk {
         daemon: Some(sb.atmd(&[("FAKE_LIMIT_MODEL", LIMITED), ("FAKE_ALIAS_MODEL", LIMITED)])),
         sb,
@@ -335,11 +335,11 @@ fn rollover_case(case: Case) {
         fs::create_dir(p).unwrap();
     }
     // Synthetic Claude terminal plan refusal on A; record exactly what each generation receives.
-    fs::write(
-        sb.dir.path().join("bin/claude"),
+    support::write_executable(
+        &sb.dir.path().join("bin/claude"),
         include_bytes!("bin/limited-claude"),
-    )
-    .unwrap();
+        0o755,
+    );
     let unusable = logins.path().join("unusable");
     let dirs = if case == Case::Skip {
         fs::create_dir(&unusable).unwrap();
@@ -362,7 +362,7 @@ fn rollover_case(case: Case) {
     std::os::unix::fs::symlink(atm_exe(), bin.join("atm")).unwrap();
     let launcher = bin.join("atm-launcher");
     let report = sb.dir.path().join("held-report");
-    fs::write(
+    support::write_executable(
         &launcher,
         format!(
             r#"#!/bin/sh
@@ -379,11 +379,10 @@ printf '%s\n' "$r"
             real = env!("CARGO_BIN_EXE_atm-launcher"),
             cut = sb.dir.path().join("cut").display(),
             report = report.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        )
+        .as_bytes(),
+        0o700,
+    );
     let env: &[(&str, &str)] = if case == Case::ModelWait {
         &[
             ("FAKE_LIMIT_MODEL", "test-model"),

@@ -92,9 +92,9 @@ impl Desk {
         ] {
             fs::create_dir_all(dir).unwrap();
         }
-        for name in ["claude", "pi"] {
-            fs::copy(BIN, bin.join(name)).unwrap();
-        }
+        let claude = bin.join("claude");
+        let pi = bin.join("pi");
+        support::copy_executables(&[(Path::new(BIN), &claude), (Path::new(BIN), &pi)]);
         let override_path = state_override.as_ref().map(|dir| {
             if matches!(location, StateLocation::ExternalAlias) {
                 let alias = home.join("state-alias");

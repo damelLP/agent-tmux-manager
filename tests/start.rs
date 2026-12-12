@@ -478,16 +478,15 @@ fn start_cli_reports_the_last_output_of_an_early_exit() {
     let sandbox = Sandbox::new();
     let _daemon = sandbox.atmd(&[]);
     let wrapper = sandbox.dir.path().join("fail-wrapper");
-    fs::write(
+    support::write_executable(
         &wrapper,
-        r#"#!/bin/sh
+        br#"#!/bin/sh
 printf '%s\n' 'old output' two three four five six seven
 printf 'cannot initialize\033[2J\n' >&2
 exit 1
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let result = sandbox.atm(&["start", "broken", "--wrapper", wrapper.to_str().unwrap()]);
     assert!(!result.status.success());
     assert!(result.stdout.is_empty(), "{:?}", result.stdout);

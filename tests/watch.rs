@@ -398,11 +398,11 @@ fn failed_boot_restarts_are_logged_even_if_the_lead_also_fails() {
 #[test]
 fn reload_leaves_a_dead_parked_seat_to_rollover() {
     let sb = Sandbox::scripted();
-    fs::write(
-        sb.dir.path().join("bin/claude"),
+    support::write_executable(
+        &sb.dir.path().join("bin/claude"),
         include_bytes!("bin/limited-claude"),
-    )
-    .unwrap();
+        0o755,
+    );
     let mut atmd = sb.atmd(&[("FAKE_LIMIT_LOGIN", ".claude")]);
     let old = start_seat(&sb, "parked", "claude", None);
     atm(&sb, &["send", "parked", "original"]);

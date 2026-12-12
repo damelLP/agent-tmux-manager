@@ -23,12 +23,12 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{agent_id, launch, launch_scripted, Sandbox};
@@ -47,18 +47,95 @@ with socket.socket(socket.AF_UNIX) as sock:
     print(sock.makefile().readline().strip())
 "#;
 
-/// A loopback port nothing listens on now, and one this test binary has not given out before: its tests run
-/// side by side, and a port given to one must not be given to another while the first has yet to bind it.
-fn free_port() -> u16 {
-    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if !given.contains(&port) {
-            given.push(port);
-            return port;
+/// Reserves a loopback port with a non-listening `SO_REUSEADDR` socket until dropped.
+///
+/// Keeping the port in the kernel's bind table without `listen()` stops concurrent `bind(0)` and
+/// ephemeral `connect()` calls from stealing it before a daemon binds or across restarts, while
+/// still returning `ECONNREFUSED` when no daemon listens and letting `atmd`'s `TcpListener::bind`
+/// (which sets `SO_REUSEADDR`) bind and rebind cleanly.
+struct ReservedPort {
+    _socket: OwnedFd,
+    port: u16,
+}
+
+impl ReservedPort {
+    fn bind() -> Self {
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: `sockaddr_in` is plain old data; zeroing initializes all fields including padding.
+        let mut bound: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: `fd` is wrapped in `OwnedFd` immediately; stack structs outlive each syscall.
+        let (socket, port) = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let socket = OwnedFd::from_raw_fd(fd);
+            let yes: libc::c_int = 1;
+            assert_eq!(
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    std::ptr::from_ref(&yes).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ),
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::bind(fd, std::ptr::from_ref(&addr).cast(), len),
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::getsockname(fd, std::ptr::from_mut(&mut bound).cast(), &mut len),
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            (socket, u16::from_be(bound.sin_port))
+        };
+        assert_ne!(port, 0);
+        Self {
+            _socket: socket,
+            port,
         }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// A sandbox paired with port reservations that must stay held while it lives.
+struct Node {
+    sb: Sandbox,
+    ports: Vec<ReservedPort>,
+}
+
+impl Node {
+    fn new(sb: Sandbox, ports: Vec<ReservedPort>) -> Self {
+        Self { sb, ports }
+    }
+
+    fn port(&self) -> u16 {
+        self.ports[0].port()
+    }
+}
+
+impl std::ops::Deref for Node {
+    type Target = Sandbox;
+
+    fn deref(&self) -> &Sandbox {
+        &self.sb
     }
 }
 
@@ -163,18 +240,35 @@ impl Atmd {
     }
 
     fn listening(&self) {
-        self.line("atmd: the peer door listens on ");
+        let _ = self.listening_port();
+    }
+
+    fn listening_port(&self) -> u16 {
+        let prefix = "atmd: the peer door listens on ";
+        let log = self.wait_log(prefix, |log| {
+            log.text.lines().any(|line| line.starts_with(prefix))
+        });
+        log.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+            .map(|addr| addr.port())
+            .unwrap_or_else(|| panic!("no listening address in daemon log:\n{log}"))
     }
 }
 
-/// Starts `sb`'s daemon and waits for the configured door's first state change. That may be a
-/// deliberate bind failure or boot recovery, in which case the test waits for listening later.
-/// The door retries immediately; every `peer.list` asks again.
+/// Starts `sb`'s daemon and, when `[federation]` is configured, waits for the door to bind.
+/// Every `peer.list` asks again; the door retries immediately when started closed.
 fn start(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
-    start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env)
+    start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env, true)
 }
 
-fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)]) -> Atmd {
+/// Starts `sb`'s daemon and waits only for the door's first state change, for tests that
+/// deliberately hold the port, refuse the config section, or gate boot recovery.
+fn start_unready(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
+    start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env, false)
+}
+
+fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)], wait_listening: bool) -> Atmd {
     let mut all = vec![
         ("ATM_CORE_PEER_BIND_AGAIN_MS", "20"),
         ("ATM_CORE_PEER_ASK_AGAIN_MS", "0"),
@@ -186,13 +280,17 @@ fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)]) -> Atmd {
     if fs::read_to_string(sb.paths.config())
         .is_ok_and(|text| text.lines().any(|line| line.trim() == "[federation]"))
     {
-        daemon.wait_log("initial peer door state", |log| {
-            log.text.lines().any(|line| {
-                line.starts_with("atmd: the peer door listens on ")
-                    || line.starts_with("atmd: the peer door is not listening on ")
-                    || line.starts_with("atmd: federation is off: ")
-            })
-        });
+        if wait_listening {
+            daemon.listening();
+        } else {
+            daemon.wait_log("initial peer door state", |log| {
+                log.text.lines().any(|line| {
+                    line.starts_with("atmd: the peer door listens on ")
+                        || line.starts_with("atmd: the peer door is not listening on ")
+                        || line.starts_with("atmd: federation is off: ")
+                })
+            });
+        }
     }
     daemon
 }
@@ -310,26 +408,29 @@ fn seated(sb: &Sandbox, name: &str, summary: &str) {
 /// Two installs paired with each other, not started. `north` lets `south` reach what `north_reach` says,
 /// and the other way round.
 struct Pair {
-    north: Sandbox,
-    south: Sandbox,
+    north: Node,
+    south: Node,
 }
 
 fn pair(north_reach: &str, south_reach: &str, south_key: [u8; 32]) -> Pair {
     let (north, south) = (Sandbox::new(), Sandbox::new());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_port, south_port) = (ReservedPort::bind(), ReservedPort::bind());
     federate(
         &north,
         "north",
-        north_port,
-        &[Peer::at("south", south_port, NORTH_SOUTH).reach(north_reach)],
+        north_port.port(),
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach(north_reach)],
     );
     federate(
         &south,
         "south",
-        south_port,
-        &[Peer::at("north", north_port, south_key).reach(south_reach)],
+        south_port.port(),
+        &[Peer::at("north", north_port.port(), south_key).reach(south_reach)],
     );
-    Pair { north, south }
+    Pair {
+        north: Node::new(north, vec![north_port]),
+        south: Node::new(south, vec![south_port]),
+    }
 }
 
 /// One raw connection to a door: what the test sends, and every byte the listener wrote.
@@ -497,11 +598,7 @@ const LOGIN_REACH: &str = "\"all\"\nlogin = \"ada@example.org\"";
 fn whois_stub(sb: &Sandbox, body: &str) -> PathBuf {
     let bin = sb.dir.path().join("bin");
     let stub = bin.join("tailscale");
-    // Install by rename so another concurrently forked test process cannot inherit a writer to the executable.
-    let temp = bin.join("tailscale.new");
-    fs::write(&temp, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&temp, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::rename(temp, stub).unwrap();
+    support::write_executable(&stub, format!("#!/bin/sh\n{body}\n").as_bytes(), 0o700);
     bin
 }
 
@@ -516,12 +613,12 @@ fn retry_login() -> Value {
 #[test]
 fn a_peer_login_is_checked_on_every_authenticated_call_and_only_for_an_enabled_link() {
     let sb = Sandbox::new();
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach(LOGIN_REACH)],
     );
     let bin = whois_stub(
         &sb,
@@ -543,6 +640,7 @@ printf '%s\n' "$reply"
             ("WHOIS_INPUT", input.to_str().unwrap()),
         ],
     );
+    let port = daemon.listening_port();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     let attempt = |n| deliver(port, &incoming("reviewer", &owner, n));
     let next = |reply| fs::write(&input, format!("{reply}\n")).unwrap();
@@ -605,12 +703,12 @@ printf '%s\n' "$reply"
 #[test]
 fn a_peer_without_a_login_never_runs_whois_but_a_configured_login_requires_it() {
     let sb = Sandbox::new();
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH)],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH)],
     );
     let mark = sb.dir.path().join("whois.mark");
     let bin = whois_stub(&sb, r#"printf 'called\n' >> "$WHOIS_MARK"; exit 1"#);
@@ -619,22 +717,21 @@ fn a_peer_without_a_login_never_runs_whois_but_a_configured_login_requires_it() 
         ("WHOIS_MARK", mark.to_str().unwrap()),
     ];
     let daemon = start(&sb, &env);
-    daemon.listening();
+    let port = daemon.listening_port();
     assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
     assert!(!mark.exists());
     drop(daemon);
 
     fs::remove_file(bin.join("tailscale")).unwrap();
-    // The second daemon need not rebind the port of the prior authenticated connection.
-    let port = free_port();
+    // Port 0 gives the restarted daemon a fresh OS-assigned port without rebinding the prior one.
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach(LOGIN_REACH)],
     );
     let daemon = start(&sb, &env);
-    daemon.listening();
+    let port = daemon.listening_port();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     assert_eq!(
         deliver(port, &incoming("reviewer", &owner, 1)),
@@ -649,12 +746,12 @@ fn a_peer_without_a_login_never_runs_whois_but_a_configured_login_requires_it() 
 #[test]
 fn a_slow_tailnet_lookup_is_reaped_and_keeps_delivery_retryable() {
     let sb = Sandbox::new();
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach(LOGIN_REACH)],
     );
     let gate = sb.dir.path().join("lookup.gate");
     let name = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
@@ -677,6 +774,7 @@ IFS= read -r pending < "$WHOIS_GATE"
             ("WHOIS_GATE", gate.to_str().unwrap()),
         ],
     );
+    let port = daemon.listening_port();
     thread::scope(|scope| {
         let owner = format!("@{}", atmd::procid::own_login().unwrap());
         let calling = scope.spawn(move || deliver(port, &incoming("reviewer", &owner, 1)));
@@ -700,7 +798,8 @@ IFS= read -r pending < "$WHOIS_GATE"
 #[test]
 fn a_temporary_whois_failure_holds_the_same_delivery_until_the_lookup_recovers() {
     let (north, south) = (Sandbox::new(), Sandbox::new());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -755,7 +854,8 @@ fi
 #[test]
 fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
     let (north, south) = (Sandbox::new(), Sandbox::new());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -817,9 +917,9 @@ fn store_id(sb: &Sandbox) -> String {
 
 #[test]
 fn deliver_validates_local_names_and_each_of_the_flag_pairs() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     for (key, value) in [
         ("from", json!("coder@south")),
         ("from", json!("@ada@south")),
@@ -877,17 +977,18 @@ fn deliver_validates_local_names_and_each_of_the_flag_pairs() {
 
 #[test]
 fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     let sb = Sandbox::scripted();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[\"builder\", \"absent\"]")],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach("[\"builder\", \"absent\"]")],
     );
     launch_scripted(&sb, "builder", "claude");
     launch_scripted(&sb, "coder", "claude");
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let mut wait = client::open(
         &sb.paths.socket(),
         "send",
@@ -935,16 +1036,17 @@ fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
 
 #[test]
 fn a_peer_can_send_to_the_owner_but_not_to_other_local_people() {
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     let sb = Sandbox::new();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[]")],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach("[]")],
     );
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     sb.call("person.add", json!({"name": "guest", "reach": ["builder"]}))
         .unwrap();
     let mut history = follow(&sb);
@@ -989,7 +1091,6 @@ fn a_peer_can_send_to_the_owner_but_not_to_other_local_people() {
 
 #[test]
 fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
-    let port = free_port();
     let remote = answering_with(NORTH_SOUTH, |request| {
         if request["method"] == "list" {
             json!({"result":{"agents":[]}})
@@ -998,14 +1099,10 @@ fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
         }
     });
     let sb = Sandbox::scripted();
-    federate(
-        &sb,
-        "north",
-        port,
-        &[Peer::at("south", remote, NORTH_SOUTH)],
-    );
+    federate(&sb, "north", 0, &[Peer::at("south", remote, NORTH_SOUTH)]);
     launch_scripted(&sb, "builder", "claude");
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     let mut params = incoming("coder", &owner, 1);
     params["blocker"] = json!(true);
@@ -1086,9 +1183,9 @@ fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
 
 #[test]
 fn a_removed_peer_leaves_unseen_messages_without_an_unanswerable_blocker() {
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     let mut params = incoming("coder", &owner, 1);
     params["blocker"] = json!(true);
@@ -1100,7 +1197,7 @@ fn a_removed_peer_leaves_unseen_messages_without_an_unanswerable_blocker() {
     );
 
     drop(daemon);
-    federate(&sb, "north", port, &[]);
+    federate(&sb, "north", 0, &[]);
     let _daemon = start(&sb, &[]);
     assert_eq!(
         status()["peer_owed"],
@@ -1115,9 +1212,9 @@ fn a_removed_peer_leaves_unseen_messages_without_an_unanswerable_blocker() {
 
 #[test]
 fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     // A record filed since startup has no delivery thread yet.
     launch(&sb, "starting", &[]);
     let conflict = deliver(port, &incoming("coder", "starting", 20));
@@ -1138,16 +1235,17 @@ fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
     );
     assert_eq!(deliver(port, &delayed), denied);
     drop(daemon);
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     assert_eq!(deliver(port, &delayed)["error"]["code"], "refused");
     assert_eq!(stored(&sb).len(), 1);
 }
 
 #[test]
 fn reusing_a_stored_number_with_other_content_is_not_a_retry() {
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let mut params = incoming("coder", "builder", 1);
     assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
     params["sent_at"] = json!(u64::MAX);
@@ -1173,19 +1271,20 @@ fn reusing_a_stored_number_with_other_content_is_not_a_retry() {
 
 #[test]
 fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link() {
-    let port = free_port();
-    let south_port = free_port();
+    let north_port = ReservedPort::bind();
+    let south_port = ReservedPort::bind();
+    let port = north_port.port();
     let (receiver, sender) = (Sandbox::new(), Sandbox::new());
     federate(
         &receiver,
         "north",
         port,
-        &[Peer::at("south", south_port, NORTH_SOUTH)],
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH)],
     );
     federate(
         &sender,
         "south",
-        south_port,
+        south_port.port(),
         &[Peer::at("north", port, NORTH_SOUTH)],
     );
     launch(&receiver, "builder", &[]);
@@ -1273,31 +1372,26 @@ fn next_final(history: &mut client::Lines, body: &str) -> Message {
 }
 
 fn scripted_pair(north_reach: &str, south_reach: &str) -> Pair {
-    scripted_pair_at(north_reach, south_reach, free_port(), free_port())
-}
-
-fn scripted_pair_at(
-    north_reach: &str,
-    south_reach: &str,
-    north_port: u16,
-    south_port: u16,
-) -> Pair {
+    let (north_port, south_port) = (ReservedPort::bind(), ReservedPort::bind());
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
     federate(
         &north,
         "north",
-        north_port,
-        &[Peer::at("south", south_port, NORTH_SOUTH).reach(north_reach)],
+        north_port.port(),
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach(north_reach)],
     );
     federate(
         &south,
         "south",
-        south_port,
-        &[Peer::at("north", north_port, NORTH_SOUTH).reach(south_reach)],
+        south_port.port(),
+        &[Peer::at("north", north_port.port(), NORTH_SOUTH).reach(south_reach)],
     );
     launch_scripted(&north, "coder", "claude");
     launch_scripted(&south, "reviewer", "claude");
-    Pair { north, south }
+    Pair {
+        north: Node::new(north, vec![north_port]),
+        south: Node::new(south, vec![south_port]),
+    }
 }
 
 fn bounded_atm(sb: &Sandbox, args: &[&str]) -> std::process::Output {
@@ -1722,8 +1816,8 @@ fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
 
 #[test]
 fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
-    let (north_port, south_port) = (free_port(), free_port());
-    let Pair { north, south } = scripted_pair_at("\"all\"", "\"all\"", north_port, south_port);
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let (north_port, south_port) = (north.port(), south.port());
     let daemon = start(&north, &[]);
     ok_atm(&north, &["send", "reviewer@south", "say first"]);
     wait_held(&daemon, &north, "south", "unreachable");
@@ -1848,8 +1942,8 @@ fn a_new_session_gets_the_paired_install_intro_while_its_link_is_off() {
 
 #[test]
 fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
-    let north_port = free_port();
-    let Pair { north, south } = scripted_pair_at("\"all\"", "\"all\"", north_port, free_port());
+    let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
+    let north_port = north.port();
     let _north = start(&north, &[]);
     let _south = start(&south, &[]);
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
@@ -1932,7 +2026,8 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
 fn off_finishes_a_call_already_under_way_and_immediate_on_keeps_the_cancelled_queue() {
     use std::sync::mpsc;
     let north = Sandbox::new();
-    let north_port = free_port();
+    let north_reserved = ReservedPort::bind();
+    let north_port = north_reserved.port();
     let (hitting, hit) = mpsc::channel();
     let (release, finish) = mpsc::channel();
     let south_port = answering_with(NORTH_SOUTH, move |request| {
@@ -1993,7 +2088,6 @@ fn off_finishes_a_call_already_under_way_and_immediate_on_keeps_the_cancelled_qu
 fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
     use std::sync::mpsc;
     let north = Sandbox::new();
-    let north_port = free_port();
     let (calls, arrived) = mpsc::channel();
     let (release, finish) = mpsc::channel();
     let south_port = answering_with(NORTH_SOUTH, move |request| {
@@ -2009,10 +2103,11 @@ fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
     federate(
         &north,
         "north",
-        north_port,
+        0,
         &[Peer::at("south", south_port, NORTH_SOUTH)],
     );
-    let _north = start(&north, &[("ATM_CORE_PEER_EXCHANGE_MS", "30000")]);
+    let north_daemon = start(&north, &[("ATM_CORE_PEER_EXCHANGE_MS", "30000")]);
+    let north_port = north_daemon.listening_port();
     let wait = |body| {
         client::open(
             &north.paths.socket(),
@@ -2057,9 +2152,9 @@ fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
 
 #[test]
 fn an_owner_status_follow_recounts_blockers_without_an_append_at_either_switch() {
-    let port = free_port();
-    let north = north(port);
-    let _north = start(&north, &[]);
+    let north = north();
+    let daemon = start(&north, &[]);
+    let port = daemon.listening_port();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
     let mut params = incoming("reviewer", &owner, 1);
     params["blocker"] = json!(true);
@@ -2084,9 +2179,9 @@ fn an_owner_status_follow_recounts_blockers_without_an_append_at_either_switch()
 
 #[test]
 fn an_unusable_off_marker_leaves_the_link_off_and_reports_uncertain_durability() {
-    let port = free_port();
-    let north = north(port);
-    let _north = start(&north, &[]);
+    let north = north();
+    let daemon = start(&north, &[]);
+    let port = daemon.listening_port();
     let marker = north.paths.peer_off(&"south".parse().unwrap());
     fs::create_dir(&marker).unwrap();
     for action in ["off", "on"] {
@@ -2109,9 +2204,10 @@ fn an_unusable_off_marker_leaves_the_link_off_and_reports_uncertain_durability()
 #[test]
 fn a_peer_switch_is_owner_only_even_when_the_peer_has_no_key() {
     let sb = Sandbox::scripted();
-    let mut south = Peer::at("south", free_port(), NORTH_SOUTH);
+    let south_port = ReservedPort::bind();
+    let mut south = Peer::at("south", south_port.port(), NORTH_SOUTH);
     south.key = None;
-    federate(&sb, "north", free_port(), &[south]);
+    federate(&sb, "north", 0, &[south]);
     launch_scripted(&sb, "coder", "claude");
     let _north = start(&sb, &[]);
     ok_atm(&sb, &["person", "add", "lee", "--reach", "coder"]);
@@ -2206,7 +2302,8 @@ fn probe_results(sb: &Sandbox, name: &str) -> Value {
 
 #[test]
 fn a_remote_turn_loses_manage_rights_and_the_same_seats_local_turn_keeps_them() {
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
     let (sent_east, arriving_east) = std::sync::mpsc::channel();
     let east_port = answering_as("east", NORTH_EAST, move |request| {
@@ -2815,7 +2912,7 @@ impl StartupGate {
                 bin
             });
             if bin == "atmd" {
-                fs::copy(source, dest).unwrap();
+                support::copy_executable(&source, &dest);
             } else {
                 std::os::unix::fs::symlink(source, dest).unwrap();
             }
@@ -2832,9 +2929,9 @@ impl StartupGate {
             .open(fifo)
             .unwrap();
         let wrapper = dir.join("atm-launcher");
-        fs::write(
+        support::write_executable(
             &wrapper,
-            r#"#!/bin/sh
+            br#"#!/bin/sh
 set -eu
 here=${0%/*}
 if [ -f "$here/armed" ]; then
@@ -2844,14 +2941,17 @@ if [ -f "$here/armed" ]; then
 fi
 exec "$here/real-launcher" "$@"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         Self { dir, release }
     }
 
     fn start(&self, sb: &Sandbox) -> Atmd {
-        start_from(sb, &self.dir.join("atmd"), &[])
+        start_from(sb, &self.dir.join("atmd"), &[], true)
+    }
+
+    fn start_unready(&self, sb: &Sandbox) -> Atmd {
+        start_from(sb, &self.dir.join("atmd"), &[], false)
     }
 
     fn arm(&self) {
@@ -2883,7 +2983,8 @@ fn start_reviewer(sb: &Sandbox) -> Record {
 #[test]
 fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -3015,7 +3116,8 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
 #[test]
 fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -3040,7 +3142,7 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     ok_atm(&north, &["send", "reviewer@south", "say after boot"]);
     wait_held(&north_daemon, &north, "south", "unreachable");
     gate.arm();
-    let south_daemon = gate.start(&south);
+    let south_daemon = gate.start_unready(&south);
     gate.entered();
     assert_eq!(peer_list(&south)["door"]["listening"], false);
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
@@ -3100,7 +3202,8 @@ fn lose_one_receipt(
 #[test]
 fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
     federate(
         &north,
@@ -3144,7 +3247,8 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
 #[test]
 fn a_sealed_off_after_a_lost_receipt_does_not_claim_non_delivery() {
     let (north, south) = (Sandbox::new(), Sandbox::new());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
     federate(
         &north,
@@ -3213,7 +3317,8 @@ fn an_unwritable_cursor_does_not_hold_the_queue_and_restart_replays_the_receipt(
 
 #[test]
 fn a_cursor_past_a_rewound_log_counts_as_the_end() {
-    let port = free_port();
+    let reserved = ReservedPort::bind();
+    let port = reserved.port();
     let sb = north_of(port);
     let daemon = start(&sb, &[]);
     ok_atm(&sb, &["send", "reviewer@south", "only retained message"]);
@@ -3312,7 +3417,8 @@ fn error_text_from_a_peer_neither_reaches_the_waiter_nor_enters_history() {
 #[test]
 fn a_queued_typed_message_is_rechecked_after_the_sender_loses_reach() {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -3405,16 +3511,17 @@ fn an_oversized_sealed_message_gets_a_notice_and_does_not_block_the_next_one() {
 
 #[test]
 fn retry_after_receiver_restart_does_not_store_or_wake_twice() {
-    let port = free_port();
+    let south_port = ReservedPort::bind();
     let sb = Sandbox::scripted();
     federate(
         &sb,
         "north",
-        port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH)],
+        0,
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH)],
     );
     launch_scripted(&sb, "builder", "claude");
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let follow =
         || client::open(&sb.paths.socket(), "history", json!({"follow": true}), WAIT).unwrap();
     let mut history = follow();
@@ -3426,7 +3533,8 @@ fn retry_after_receiver_restart_does_not_store_or_wake_twice() {
     drop(history);
     drop(daemon);
 
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let mut history = follow();
     assert_eq!(deliver(port, &params)["result"]["taken"], "had");
     params["number"] = json!(10);
@@ -3454,20 +3562,26 @@ fn assert_only_a_nonce(received: &[u8], case: &str) {
 }
 
 /// `north`, with the agent `builder` running, paired with `south` at 127.0.0.1 and `east` at 127.0.0.2.
-fn north(port: u16) -> Sandbox {
+/// Binds port 0 so `atmd` picks and reports its own door port with no pick-then-bind race.
+fn north() -> Node {
+    north_at(0)
+}
+
+fn north_at(port: u16) -> Node {
     let sb = Sandbox::new();
+    let south_port = ReservedPort::bind();
     federate(
         &sb,
         "north",
         port,
         &[
-            Peer::at("south", free_port(), NORTH_SOUTH),
+            Peer::at("south", south_port.port(), NORTH_SOUTH),
             // `east` calls from another address than `south`.
             Peer::at("east", 1, NORTH_EAST).address("127.0.0.2:7413"),
         ],
     );
     launch(&sb, "builder", &[]);
-    sb
+    Node::new(sb, vec![south_port])
 }
 
 fn first_line(from: &str, to: &str) -> String {
@@ -3476,9 +3590,9 @@ fn first_line(from: &str, to: &str) -> String {
 
 #[test]
 fn the_right_key_and_names_get_the_list() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap(),
         json!({"result": {"agents": [{"name": "builder", "summary": ""}]}})
@@ -3487,9 +3601,9 @@ fn the_right_key_and_names_get_the_list() {
 
 #[test]
 fn a_wrong_key_is_closed_after_the_nonce() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     // Another pair's key, and a key of nobody.
     for key in [NORTH_EAST, [9; 32]] {
         let received = ask(port, "south", "north", key, LIST).unwrap_err();
@@ -3499,9 +3613,9 @@ fn a_wrong_key_is_closed_after_the_nonce() {
 
 #[test]
 fn a_request_box_that_does_not_open_is_closed_after_the_nonce() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     for (case, third) in [
         (
             "not a box",
@@ -3521,9 +3635,9 @@ fn a_request_box_that_does_not_open_is_closed_after_the_nonce() {
 
 #[test]
 fn a_first_line_with_wrong_names_is_closed_with_nothing_written() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     for (case, from, to) in [
         ("a `to` that is not the listener's name", "south", "west"),
         ("a `to` that is the caller's name", "south", "south"),
@@ -3552,10 +3666,10 @@ fn the_source_address_is_checked_before_the_first_read_and_again_for_the_peer_na
         Ipv4Addr::new(127, 0, 0, 2),
         Ipv4Addr::new(127, 0, 0, 3),
     );
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     // An exchange may take ten minutes here: no close below is the deadline's.
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "600000")]);
+    let daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "600000")]);
+    let port = daemon.listening_port();
     listening(&sb);
 
     // 127.0.0.3 is no peer's address. Nothing is sent: a listener that waited for the first line would
@@ -3591,9 +3705,9 @@ fn the_source_address_is_checked_before_the_first_read_and_again_for_the_peer_na
 
 #[test]
 fn an_unknown_field_in_a_line_is_closed_with_nothing_more_written() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let nc = STANDARD.encode([7; 32]);
 
     for (case, first) in [
@@ -3638,10 +3752,10 @@ fn an_unknown_field_in_a_line_is_closed_with_nothing_more_written() {
 
 #[test]
 fn a_first_line_over_four_kib_is_closed_with_nothing_written() {
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     // An exchange may take ten minutes here: the close below is the limit's, not the deadline's.
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "600000")]);
+    let daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "600000")]);
+    let port = daemon.listening_port();
     // A line that would be right, were it not padded past the limit. No newline is sent: the listener
     // stops at the limit, while it reads.
     let mut line = first_line("south", "north");
@@ -3665,12 +3779,12 @@ fn a_first_line_over_four_kib_is_closed_with_nothing_written() {
 
 #[test]
 fn a_caller_that_sends_its_first_line_and_then_nothing_is_closed_at_the_deadline() {
-    let port = free_port();
-    let sb = north(port);
+    let sb = north();
     // Nothing here has to happen inside the limit. The test waits for the door to close, however long that
     // is, and takes what the door wrote by then: its nonce, if it read the first line inside the limit, and
     // nothing if this machine was too slow for that. That a first line gets a nonce is for the tests above.
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
+    let daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
+    let port = daemon.listening_port();
     // The door's clock for a call starts when it takes the call, which is after this.
     let before = Instant::now();
     let silent = Call::to(port);
@@ -3737,9 +3851,9 @@ fn log_and_registry(sb: &Sandbox) -> (Option<Vec<u8>>, Vec<Recorded>) {
 
 #[test]
 fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() {
-    let port = free_port();
-    let sb = north(port);
-    let _daemon = start(&sb, &[]);
+    let sb = north();
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     let methods = local_methods();
     for known in [
         "start",
@@ -3797,20 +3911,21 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
 
 #[test]
 fn a_peer_sees_only_the_agents_its_reach_line_names() {
-    let port = free_port();
+    let (south_port, east_port) = (ReservedPort::bind(), ReservedPort::bind());
     let sb = Sandbox::new();
     federate(
         &sb,
         "north",
-        port,
+        0,
         &[
-            Peer::at("south", free_port(), NORTH_SOUTH).reach("[\"builder\"]"),
-            Peer::at("east", free_port(), NORTH_EAST).reach("[]"),
+            Peer::at("south", south_port.port(), NORTH_SOUTH).reach("[\"builder\"]"),
+            Peer::at("east", east_port.port(), NORTH_EAST).reach("[]"),
         ],
     );
     launch(&sb, "builder", &[]);
     launch(&sb, "reviewer", &[]);
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap(),
         json!({"result": {"agents": [{"name": "builder", "summary": ""}]}})
@@ -3823,10 +3938,11 @@ fn a_peer_sees_only_the_agents_its_reach_line_names() {
 
 #[test]
 fn a_door_whose_port_is_taken_starts_listening_once_the_port_is_free() {
-    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = holder.local_addr().unwrap().port();
-    let sb = north(port);
-    let daemon = start(&sb, &[]);
+    let reserved = ReservedPort::bind();
+    let port = reserved.port();
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let sb = north_at(port);
+    let daemon = start_unready(&sb, &[]);
     // The daemon is up and answers locally while another process has its door's port.
     assert!(sb.atm(&["list"]).status.success());
     let door = peer_list(&sb)["door"].clone();
@@ -3966,7 +4082,8 @@ fn a_wrong_key_on_one_side_is_refused_on_both_and_not_unreachable() {
 #[test]
 fn a_peer_that_knows_this_install_by_another_name_or_address_refuses() {
     let (north, south) = (Sandbox::new(), Sandbox::new());
-    let (north_port, south_port) = (free_port(), free_port());
+    let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
+    let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
     federate(
         &north,
         "north",
@@ -4008,7 +4125,7 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
     federate(
         &sb,
         "north",
-        free_port(),
+        0,
         &[Peer::at(
             "south",
             silent.local_addr().unwrap().port(),
@@ -4047,15 +4164,15 @@ fn calls_the_door_closed_do_not_use_up_the_log_lines_for_a_peer_that_gave_no_lis
     let closing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let south_port = closing.local_addr().unwrap().port();
     thread::spawn(move || closing.incoming().for_each(drop));
-    let port = free_port();
     let sb = Sandbox::new();
     federate(
         &sb,
         "north",
-        port,
+        0,
         &[Peer::at("south", south_port, NORTH_SOUTH)],
     );
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     // The door is up once it answers. `south` is not asked for that, which would be a line about it.
     assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).is_ok());
     // More calls from an address that is no peer's than the door logs in a minute, which any process on
@@ -4108,7 +4225,8 @@ fn log_of(mut daemon: Atmd) -> String {
 #[test]
 fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
     let sb = Sandbox::new();
-    let port = free_port();
+    let reserved = ReservedPort::bind();
+    let port = reserved.port();
     fs::create_dir_all(&sb.paths.root).unwrap();
     fs::write(
         sb.paths.config(),
@@ -4116,7 +4234,7 @@ fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
     )
     .unwrap();
     let builder = Asker::start(&sb, "builder");
-    let daemon = start(&sb, &[]);
+    let daemon = start_unready(&sb, &[]);
     assert_eq!(
         sb.call("list", json!({})).unwrap()["ids"],
         json!(["builder"])
@@ -4140,7 +4258,7 @@ fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
 #[test]
 fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_works() {
     let sb = Sandbox::new();
-    let port = free_port();
+    let (east_port, west_port) = (ReservedPort::bind(), ReservedPort::bind());
     // Where the peer with no key file is said to be, something listens: it must not be called.
     let uncalled = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut missing = Peer::at("south", uncalled.local_addr().unwrap().port(), NORTH_SOUTH);
@@ -4148,16 +4266,17 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
     federate(
         &sb,
         "north",
-        port,
+        0,
         &[
             missing,
-            Peer::at("east", free_port(), NORTH_EAST),
-            Peer::at("west", free_port(), [3; 32]),
+            Peer::at("east", east_port.port(), NORTH_EAST),
+            Peer::at("west", west_port.port(), [3; 32]),
         ],
     );
     write_key(&sb, "east", &STANDARD.encode(NORTH_EAST), 0o644);
     launch(&sb, "builder", &[]);
     let daemon = start(&sb, &[]);
+    let port = daemon.listening_port();
     listening(&sb);
     assert_eq!(
         sb.call("list", json!({})).unwrap()["ids"],
@@ -4341,12 +4460,13 @@ fn atm_list_says_unreachable_for_a_stopped_peer_and_refused_for_a_wrong_key() {
 
 #[test]
 fn atm_list_says_that_the_door_is_not_listening_until_its_port_is_free() {
-    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = holder.local_addr().unwrap().port();
+    let reserved = ReservedPort::bind();
+    let port = reserved.port();
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
     let sb = Sandbox::new();
     federate(&sb, "north", port, &[]);
     launch(&sb, "builder", &[]);
-    let daemon = start(&sb, &[]);
+    let daemon = start_unready(&sb, &[]);
     let rows = peer_rows(&sb, 1);
     let [row] = rows.as_slice() else {
         panic!("{rows:?}");
@@ -4510,12 +4630,7 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
         }
     });
     let sb = Sandbox::scripted();
-    federate(
-        &sb,
-        "north",
-        free_port(),
-        &[Peer::at("south", port, NORTH_SOUTH)],
-    );
+    federate(&sb, "north", 0, &[Peer::at("south", port, NORTH_SOUTH)]);
     launch_scripted(&sb, "builder", "claude");
     let daemon = start(&sb, &[]);
     let mut status =
@@ -4652,12 +4767,7 @@ fn an_old_peer_holds_the_head_and_the_retry_accepts_result_extensions() {
 /// `north`, paired with whatever listens on `port` as `south`.
 fn north_of(port: u16) -> Sandbox {
     let sb = Sandbox::new();
-    federate(
-        &sb,
-        "north",
-        free_port(),
-        &[Peer::at("south", port, NORTH_SOUTH)],
-    );
+    federate(&sb, "north", 0, &[Peer::at("south", port, NORTH_SOUTH)]);
     sb
 }
 
@@ -4824,16 +4934,17 @@ fn the_door_is_told_to_the_owner_and_to_no_agent() {
     // that address. `south` may reach `builder` here, and nobody else.
     let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = holder.local_addr().unwrap().port();
+    let south_port = ReservedPort::bind();
     let sb = Sandbox::new();
     federate(
         &sb,
         "north",
         port,
-        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[\"builder\"]")],
+        &[Peer::at("south", south_port.port(), NORTH_SOUTH).reach("[\"builder\"]")],
     );
     let builder = Asker::start(&sb, "builder");
     let reviewer = Asker::start(&sb, "reviewer");
-    let _daemon = start(&sb, &[]);
+    let _daemon = start_unready(&sb, &[]);
     let door = format!("the peer door is not listening on 127.0.0.1:{port}: ");
 
     // The owner is told.

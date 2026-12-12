@@ -562,7 +562,7 @@ fn interrupt_is_refused_plainly() {
     let desk = Desk::new(&[]);
     desk.start("a", &["--harness", "claude"]);
     let plain = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
-    fs::copy(plain, desk.sb.dir.path().join("bin/codex")).unwrap();
+    support::copy_executable(&plain, &desk.sb.dir.path().join("bin/codex"));
     desk.start("c", &["--harness", "codex"]);
     let refused = |id: &str| desk.refusal("interrupt", json!({"id": id}));
     assert_eq!(

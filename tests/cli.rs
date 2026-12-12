@@ -7,6 +7,8 @@
     clippy::unwrap_used
 )]
 
+mod support;
+
 use atm_core::message::{Firing, Image, Message};
 use atm_core::paths::Paths;
 use serde_json::{json, Value};
@@ -1925,16 +1927,11 @@ fn chat_name_runs_atm_chat_name_from_path() {
     let bin = e.work.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("atm-chat-hello");
-    std::fs::write(
+    support::write_executable(
         &program,
-        "#!/bin/sh\necho \"hello $1 from $ATM_CORE_HOME\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+        b"#!/bin/sh\necho \"hello $1 from $ATM_CORE_HOME\"\n",
+        0o755,
+    );
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let person = || vec![result(json!({"kind": "person", "address": "@ana"}))];
     let server = serve_each(&e.root, vec![person(), person()]);
@@ -2015,8 +2012,7 @@ fn every_atm_chat_command_refuses_an_agent() {
     let bin = e.work.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let hello = bin.join("atm-chat-hello");
-    std::fs::write(&hello, "#!/bin/sh\necho ran\n").unwrap();
-    std::fs::set_permissions(&hello, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    support::write_executable(&hello, b"#!/bin/sh\necho ran\n", 0o755);
     let agent = || vec![result(json!({"kind": "agent", "id": "claude-1"}))];
     let server = serve_each(&e.root, vec![agent(), agent(), agent()]);
     let path = format!("{}:/usr/bin:/bin", bin.display());

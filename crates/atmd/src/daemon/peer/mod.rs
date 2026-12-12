@@ -504,13 +504,14 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
     // agent that no reach line names is so told what it would be with no section at all.
     let door = owner.then(|| {
         let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
+        let (address, listening, reason) = match &*door {
+            Door::Listening(bound) => (bound.to_string(), true, None),
+            Door::Closed(why) => (live.federation.listen.to_string(), false, Some(why.clone())),
+        };
         PeerDoor {
-            address: live.federation.listen.to_string(),
-            listening: *door == Door::Listening,
-            reason: match &*door {
-                Door::Listening => None,
-                Door::Closed(why) => Some(why.clone()),
-            },
+            address,
+            listening,
+            reason,
         }
     });
     Ok(PeerListResult {
@@ -654,10 +655,10 @@ impl Live {
         if *current == door {
             return;
         }
-        let address = self.federation.listen;
         match &door {
-            Door::Listening => eprintln!("atmd: the peer door listens on {address}"),
+            Door::Listening(bound) => eprintln!("atmd: the peer door listens on {bound}"),
             Door::Closed(why) => {
+                let address = self.federation.listen;
                 eprintln!("atmd: the peer door is not listening on {address}: {why}");
             }
         }

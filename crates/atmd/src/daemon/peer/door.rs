@@ -52,7 +52,8 @@ const LOGGED_A_MINUTE: u32 = 5;
 /// Whether the door listens, for `peer.list` and the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Door {
-    Listening,
+    /// Listening at its actual bound address (resolved when `listen` asks for port 0).
+    Listening(SocketAddr),
     /// Not listening, and why.
     Closed(String),
 }
@@ -261,7 +262,8 @@ fn listen(d: &Arc<Daemon>, live: &Arc<Live>) {
         // The standard library never sets SO_REUSEPORT: an address another process listens on is refused.
         match TcpListener::bind(address) {
             Ok(listener) => {
-                live.set_door(Door::Listening);
+                let bound = listener.local_addr().unwrap_or(address);
+                live.set_door(Door::Listening(bound));
                 let why = accept(d, live, &listener);
                 live.set_door(Door::Closed(why));
             }

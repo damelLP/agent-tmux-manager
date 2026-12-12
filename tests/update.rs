@@ -16,7 +16,6 @@ use atm_core::message::Message;
 use atmd::update::{Layout, Outcome, State};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -73,9 +72,11 @@ struct Rig {
 }
 
 fn stand_in(sb: &Sandbox, name: &str, script: &str) {
-    let path = sb.dir.path().join("bin").join(name);
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(
+        &sb.dir.path().join("bin").join(name),
+        script.as_bytes(),
+        0o755,
+    );
 }
 
 impl Rig {
@@ -947,9 +948,15 @@ fn a_commit_whose_first_step_fails_is_not_installed_and_the_owner_is_told() {
     let install = sb.dir.path().join("install");
     fs::create_dir(&install).unwrap();
     let built = Path::new(env!("CARGO_BIN_EXE_atmd")).parent().unwrap();
-    for name in ["atm", "atmd", "atm-launcher"] {
-        fs::copy(built.join(name), install.join(name)).unwrap();
-    }
+    let copies: Vec<_> = ["atm", "atmd", "atm-launcher"]
+        .into_iter()
+        .map(|name| (built.join(name), install.join(name)))
+        .collect();
+    let pairs: Vec<(&Path, &Path)> = copies
+        .iter()
+        .map(|(src, dst)| (src.as_path(), dst.as_path()))
+        .collect();
+    support::copy_executables(&pairs);
     let rig = Rig::started(sb, true, |sb| {
         stand_in(sb, "systemd-run", SYSTEMD_RUN_NOW);
         stand_in(sb, "cargo", CARGO_FAILS);

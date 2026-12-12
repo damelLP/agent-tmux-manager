@@ -909,12 +909,10 @@ esac
 
 #[test]
 fn the_example_saves_its_place_first_so_a_crash_or_a_failed_send_repeats_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
-    fs::write(at("atm"), STAND_IN_ATM).unwrap();
-    fs::set_permissions(at("atm"), fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&at("atm"), STAND_IN_ATM.as_bytes(), 0o755);
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/channels/echo/echo.py");
     let run = || {
         std::process::Command::new("/usr/bin/python3")

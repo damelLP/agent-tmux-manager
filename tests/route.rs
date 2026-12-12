@@ -449,7 +449,7 @@ fn send_refusals() {
     {
         let bin = desk.sb.dir.path().join("bin");
         let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
-        fs::copy(plain, bin.join("codex")).unwrap();
+        support::copy_executable(&plain, &bin.join("codex"));
         desk.atm(&["start", "c", "--harness", "codex"]);
     }
     // A record `atmd` has not been told about: what `atm start` leaves before it has finished.
@@ -1047,7 +1047,7 @@ fn codex_cannot_be_messaged() {
     let desk = Desk::new(&[]);
     let bin = desk.sb.dir.path().join("bin");
     let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
-    fs::copy(plain, bin.join("codex")).unwrap();
+    support::copy_executable(&plain, &bin.join("codex"));
     desk.atm(&["start", "c", "--harness", "codex"]);
     assert_eq!(
         desk.refusal("send", json!({"to": "c", "body": "hi", "wait": true})),

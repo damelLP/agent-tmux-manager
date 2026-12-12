@@ -32,6 +32,60 @@ pub const DISABLED_HARNESSES: &[&str] = &[
     "freehand",
 ];
 
+/// Installs executables in a single-threaded child process so no concurrent test `fork()` in this
+/// test runner can inherit a writable fd to a fresh executable inode and trigger `ETXTBSY` on `exec`.
+pub fn copy_executables(pairs: &[(&Path, &Path)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mut command = Command::new("/bin/sh");
+    command
+        .stdin(Stdio::null())
+        .arg("-c")
+        .arg(
+            r#"set -eu
+while [ "$#" -ge 2 ]; do
+    rm -f "$2"
+    cp "$1" "$2"
+    shift 2
+done"#,
+        )
+        .arg("copy-executables");
+    for (src, dst) in pairs {
+        command.arg(src).arg(dst);
+    }
+    let status = command.status().unwrap();
+    assert!(status.success(), "copy_executables failed: {status}");
+}
+
+pub fn copy_executable(src: &Path, dst: &Path) {
+    copy_executables(&[(src, dst)]);
+}
+
+/// Writes an executable file in a single-threaded child process so no concurrent test `fork()` can
+/// inherit a writable fd to the executable inode (`ETXTBSY` on `exec`).
+pub fn write_executable(dst: &Path, content: &[u8], mode: u32) {
+    let parent = dst.parent().unwrap();
+    let mut stage = tempfile::NamedTempFile::new_in(parent).unwrap();
+    stage.write_all(content).unwrap();
+    let stage = stage.into_temp_path();
+    let status = Command::new("/bin/sh")
+        .stdin(Stdio::null())
+        .arg("-c")
+        .arg(r#"set -eu; rm -f "$2"; cp "$1" "$2"; chmod "$3" "$2""#)
+        .arg("write-executable")
+        .arg(&stage)
+        .arg(dst)
+        .arg(format!("{mode:o}"))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "write_executable failed for {}: {status}",
+        dst.display()
+    );
+}
+
 pub fn agent_id(text: &str) -> atm_core::id::AgentId {
     text.parse().unwrap()
 }
@@ -92,14 +146,20 @@ impl Sandbox {
                 &["claude", "pi", "codex", "agy", "freehand"],
             )]
         };
+        let mut copies = Vec::new();
         for (fake, harnesses) in fakes {
             let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/bin")
                 .join(fake);
             for harness in *harnesses {
-                fs::copy(&fake, bin.join(harness)).unwrap();
+                copies.push((fake.clone(), bin.join(harness)));
             }
         }
+        let pairs: Vec<(&Path, &Path)> = copies
+            .iter()
+            .map(|(src, dst)| (src.as_path(), dst.as_path()))
+            .collect();
+        copy_executables(&pairs);
         Self {
             dir,
             paths,

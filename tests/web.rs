@@ -187,10 +187,8 @@ fn wait_for(stream: &mut BufReader<TcpStream>, pattern: &str) {
 fn the_paired_update_button_result_is_on_web_and_terminal_status() {
     let sb = Sandbox::new();
     let bin = sb.dir.path().join("bin");
-    let stub = |name, body| {
-        let path = bin.join(name);
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let stub = |name, body: &str| {
+        support::write_executable(&bin.join(name), body.as_bytes(), 0o700);
     };
     stub("systemctl", "#!/bin/sh\ncat \"$FAKE_LOG.pid\"\n");
     // This fake unit completes before returning. It leaves the outcome the updater would have written.
@@ -365,11 +363,10 @@ fn only_the_owner_can_follow_a_trace_and_read_step_bodies() {
     let sb = Sandbox::scripted();
     // The scripted fixture supplies Claude and Pi; explicitly add a fake for the untraced harness.
     #[cfg(feature = "codex")]
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
-        sb.dir.path().join("bin/codex"),
-    )
-    .unwrap();
+    support::copy_executable(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
+        &sb.dir.path().join("bin/codex"),
+    );
     let _daemon = sb.atmd(&[]);
     let agents = [
         ("reader", "claude"),

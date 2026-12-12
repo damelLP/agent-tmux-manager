@@ -76,12 +76,16 @@ impl Shipper {
         self.progress().held.clone()
     }
 
-    pub(super) fn queue(&self, peer: &Peer, store: &Store) -> Option<PeerQueue> {
+    pub(super) fn queue(
+        &self,
+        store: &Store,
+        keep: &dyn Fn(&Message) -> bool,
+    ) -> Option<PeerQueue> {
         let (number, held) = {
             let progress = self.progress();
             (progress.number, progress.held.clone())
         };
-        let waiting = store.count_after(number, &|message| for_peer(message, peer));
+        let waiting = store.count_after(number, keep);
         (waiting != 0 || held.is_some()).then_some(PeerQueue { waiting, held })
     }
 
@@ -126,18 +130,32 @@ impl Shipper {
     }
 
     fn run(&self, d: &Daemon, live: &Live, peer: &Peer) {
-        let mut scan = self.progress().number;
         let changed = d.store().changed();
         loop {
             let seen = changed.count();
-            let (messages, next) = d.store().read_after(scan, &|m| for_peer(m, peer), 1);
-            if let Some(message) = messages.into_iter().next() {
+            if let Some(message) = self.next(d.store(), &|m| for_peer(m, peer)) {
                 // The same head stays here until it has a receipt, an answer, or a terminal refusal.
                 self.ship(d, live, peer, &message);
-            } else if next == scan {
+            } else {
                 changed.wait(seen, live.limits.ship_again);
             }
-            scan = next;
+        }
+    }
+
+    fn next(&self, store: &Store, keep: &dyn Fn(&Message) -> bool) -> Option<Message> {
+        let mut number = self.progress().number;
+        loop {
+            let (messages, next) = store.read_after(number, keep, 1);
+            if next == number {
+                return None;
+            }
+            let head = messages.into_iter().next();
+            // Skip unrelated messages for both the next scan and the queue count. Include an unsettled head.
+            self.progress().number = head.as_ref().map_or(next, |m| m.number().saturating_sub(1));
+            if head.is_some() {
+                return head;
+            }
+            number = next;
         }
     }
 
@@ -238,7 +256,7 @@ fn read_cursor(path: &Path, store_id: &StoreId) -> io::Result<u64> {
     Ok(cursor.number.get())
 }
 
-fn for_peer(message: &Message, peer: &Peer) -> bool {
+pub(super) fn for_peer(message: &Message, peer: &Peer) -> bool {
     matches!(&message.to, Address::Remote(remote) if remote.peer() == peer.name.as_str())
 }
 
@@ -366,5 +384,69 @@ fn attempt(
         Err(Why::RequestTooLong) => refused("it is too long to cross to another install"),
         Err(Why::MalformedReply) => Attempt::Retry(Hold::AtPeer),
         Err(_) => Attempt::Retry(Hold::NoAnswer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atm_core::message::Draft;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_queue_count_starts_at_the_unsettled_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let peer = Peer {
+            name: "south".parse().unwrap(),
+            address: "127.0.0.1:7412".parse().unwrap(),
+            reach: super::super::config::Reach::All,
+            key: super::super::handshake::PairKey::new([1; 32]),
+        };
+        let path = dir.path().join("south.cursor");
+        let shipper = Shipper::open(path.clone(), &peer.name, None, 0);
+        let append = |to| {
+            store
+                .append(Draft {
+                    from: Address::Person("ada".into()),
+                    to,
+                    body: "hello".into(),
+                    reply_to: None,
+                    blocker: false,
+                    fyi: false,
+                    notice: false,
+                    final_text: false,
+                    firing: None,
+                    sent_at: None,
+                })
+                .unwrap()
+        };
+        let checked = Cell::new(0);
+        let keep = |m: &Message| {
+            checked.set(checked.get() + 1);
+            for_peer(m, &peer)
+        };
+        for _ in 0..2048 {
+            append(Address::Agent("reviewer".into()));
+        }
+        assert!(shipper.next(&store, &keep).is_none());
+        assert_eq!(checked.replace(0), 2048);
+        assert!(shipper.queue(&store, &keep).is_none());
+        assert_eq!(checked.get(), 0);
+
+        append(Address::Agent("reviewer".into()));
+        let to = Address::parse_wire("reviewer@south").unwrap();
+        let first = append(to.clone());
+        append(to.clone());
+        append(to);
+        let head = shipper.next(&store, &keep).unwrap();
+        assert_eq!(head.id, first.id);
+        shipper.hold(Hold::AtPeer, &head);
+        checked.set(0);
+        let queue = shipper.queue(&store, &keep).unwrap();
+        assert_eq!(queue.waiting, 3);
+        assert_eq!(queue.held, Some(PeerHold::AtPeer));
+        assert_eq!(checked.get(), 3);
+        assert!(!path.exists(), "a scan is not a settlement");
     }
 }

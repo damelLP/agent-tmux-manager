@@ -1999,18 +1999,42 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     );
     let refused = ran[1].split_once(" -> 1: ").unwrap().1;
     assert_eq!(refused, "atm: delivery to south waits behind an earlier message; send without --blocker to queue it");
+    fs::write(north.dir.path().join("request.py"), RAW_REQUEST).unwrap();
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            r#"run python3 request.py send '{"to":"reviewer@south","body":"say agent answered","wait":true,"blocker":true}' ; say checked"#,
+        ],
+    );
+    let ran = north.logged("ran");
+    let queued: Value = serde_json::from_str(ran[2].split_once(" -> 0: ").unwrap().1).unwrap();
+    assert_eq!(queued["result"]["to"], "reviewer@south");
+    assert_eq!(queued["result"]["waiting"], true);
+    assert_eq!(
+        queued["result"]["queued"],
+        "delivery to south waits behind an earlier message"
+    );
     gate.release();
     // The daemon reports completion only after releasing the name claim. One keyed list
-    // now releases the shipper, and the same ordered queue carries all three messages.
+    // now releases the shipper and its ordered queue.
     south_daemon.line("atmd: restarted reviewer");
     peer_list(&south);
     next_final(&mut history, "after restart");
     let reply = reviewer.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(reply["reply"]["body"], "waiting answered", "{reply}");
-    let reached = next_matching(&mut follow(&south), |m| {
+    let mut there = follow(&south);
+    let reached = next_matching(&mut there, |m| {
         m.origin.is_some() && m.body == "say other answered"
     });
     assert_eq!(reached.from.to_string(), "coder@north");
+    let own = next_matching(&mut there, |m| {
+        m.origin.is_some() && m.body == "say agent answered"
+    });
+    assert!(own.blocker);
+    assert_eq!(own.from.to_string(), "coder@north");
     let incoming: Vec<_> = stored(&south)
         .into_iter()
         .filter(|m| m.origin.is_some())
@@ -2021,7 +2045,8 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         [
             "say after restart",
             "say waiting answered",
-            "say other answered"
+            "say other answered",
+            "say agent answered"
         ]
     );
     assert!(stored(&north).iter().all(|m| !m.notice));

@@ -503,11 +503,13 @@ fn post<'a>(
     // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
     // either the message is stored and offered first, or the change is in force and the send is refused.
     let hold = authorize_pair(d, &draft.from, &draft.to)?;
-    // A live peer asked us to retry while a seat starts. Only a waiting send to that seat can queue.
+    // Only a waiting send to the starting seat can queue. That admission difference can still confirm
+    // a guessed recipient; the reason shown to an agent deliberately never confirms it in words.
     let starting = matches!(&hold, Some(PeerHold::Starting { recipient }) if recipient == &draft.to.to_string());
     let queued = match (&draft.to, hold) {
         (Address::Remote(remote), Some(hold)) => {
-            Some(hold_reason(remote.peer(), hold, &draft.to, &draft.from))
+            let owner = matches!(&draft.from, Address::Person(name) if d.people().is_owner(name));
+            Some(hold_reason(remote.peer(), hold, owner))
         }
         (Address::Agent(_) | Address::Person(_) | Address::Group(_), _)
         | (Address::Remote(_), None) => None,
@@ -833,17 +835,13 @@ pub(super) fn authorize_pair(
     Ok(None)
 }
 
-fn hold_reason(peer: &str, hold: PeerHold, to: &Address, from: &Address) -> String {
+fn hold_reason(peer: &str, hold: PeerHold, owner: bool) -> String {
     match hold {
         PeerHold::Unreachable { since } => format!(
             "{peer} is unreachable since {}",
             render::clock_time(since, &jiff::tz::TimeZone::system())
         ),
-        PeerHold::Starting { recipient }
-            if matches!(from, Address::Person(_)) || recipient == to.to_string() =>
-        {
-            format!("{recipient} is being started")
-        }
+        PeerHold::Starting { recipient } if owner => format!("{recipient} is being started"),
         PeerHold::Starting { .. } => format!("delivery to {peer} waits behind an earlier message"),
         PeerHold::AtPeer => format!("delivery to {peer} is held at the peer"),
         PeerHold::Unsupported => format!("{peer} runs an atm that does not take messages yet"),

@@ -10,7 +10,24 @@ env:
 
 jobs:
   atm:
+    name: ${{ matrix.job_name }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: full
+            job_name: atm
+            flags: ''
+          - mode: claude
+            job_name: atm (Claude-only)
+            # Workspace members are built even if nothing depends on them.
+            flags: >-
+              --no-default-features --features claude
+              --exclude atm-pi-adapter --exclude atm-codex-adapter
+              --exclude atm-agy-adapter --exclude atm-freehand-adapter
+    env:
+      ATM_FEATURE_FLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,11 +46,20 @@ jobs:
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build Claude-only binaries
+        if: matrix.mode == 'claude'
+        run: cargo build --locked --no-default-features --features claude
+      - name: Check each optional adapter on its own
+        if: matrix.mode == 'claude'
+        run: |
+          for adapter in pi codex agy freehand; do
+            cargo check --locked --no-default-features --features "$adapter" || exit 1
+          done
+      - run: cargo clippy --workspace --all-targets --locked $ATM_FEATURE_FLAGS -- -D warnings
       - name: Tests
         run: |
           set -o pipefail
-          cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --workspace --locked --no-fail-fast $ATM_FEATURE_FLAGS 2>&1 | tee "$RUNNER_TEMP/test.log"
       # Job logs need a GitHub login; annotations do not. Put each failing test's panic in one.
       - name: Report failing tests
         if: failure()

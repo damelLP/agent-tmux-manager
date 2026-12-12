@@ -128,7 +128,18 @@ fn all_adapters_start_with_none() {
     config(&sb, "[sandbox]\nprovider = 'none'\n");
     let absent = sb.dir.path().join("missing-bwrap");
     let _daemon = sb.atmd(&[("ATM_CORE_BWRAP", absent.to_str().unwrap())]);
-    for harness in ["claude", "pi", "codex", "agy", "freehand"] {
+    let harnesses = [
+        "claude",
+        #[cfg(feature = "pi")]
+        "pi",
+        #[cfg(feature = "codex")]
+        "codex",
+        #[cfg(feature = "agy")]
+        "agy",
+        #[cfg(feature = "freehand")]
+        "freehand",
+    ];
+    for harness in harnesses {
         let out = sb.atm(&["start", "worker", "--harness", harness]);
         assert!(
             out.status.success(),
@@ -143,7 +154,7 @@ fn all_adapters_start_with_none() {
         assert!(run.grants.active_login.is_none());
         success(&sb, &["stop", "worker"]);
     }
-    assert_eq!(sb.logged("argv").len(), 5);
+    assert_eq!(sb.logged("argv").len(), harnesses.len());
     assert!(sb.logged("boxed").is_empty());
 }
 

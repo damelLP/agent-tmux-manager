@@ -1,16 +1,14 @@
 //! Fresh seat restarts, at a turn boundary or after daemon startup. Unlike rollover they read seat.toml again.
 
 use super::{
-    agent, internal, invalid_params, not_found, refused, route, seat, start, stop, Caller, Daemon,
+    agent, available_harness, internal, invalid_params, not_found, refused, route, seat, start,
+    stop, Caller, Daemon,
 };
 use crate::{
     harness,
     seats::{SeatError, SeatStore},
 };
-use atm_core::{
-    address::Address, harness::Harness, id::AgentId, limits::TICK, registry::Record,
-    seat::SeatConfig,
-};
+use atm_core::{address::Address, id::AgentId, limits::TICK, registry::Record, seat::SeatConfig};
 use atm_protocol::{code, RestartParams, RestartResult, WireError};
 use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
@@ -199,7 +197,7 @@ fn checked_config(d: &Daemon, record: &Record) -> Result<SeatConfig, WireError> 
 }
 
 fn check_harness(name: &str) -> Result<(), WireError> {
-    let harness = Harness::parse(name).map_err(invalid_params)?;
+    let harness = available_harness(name)?;
     if harness::dialect(harness).is_none() {
         return Err(refused(format!(
             "restart is not available for {} seats yet; use atm stop and atm start --seat",

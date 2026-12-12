@@ -22,6 +22,7 @@ use atmd::registry::Registry;
 use atmd::seats::SeatStore;
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(feature = "pi")]
 use std::net::TcpListener;
 use std::os::unix::fs::{symlink, FileTypeExt};
 use std::path::{Path, PathBuf};
@@ -685,7 +686,13 @@ fn boxed_agent_hides_home_and_other_pipes_while_messaging_works() {
     fs::create_dir(desk.home.join(".ssh")).unwrap();
     fs::write(desk.home.join(".ssh/id_ed25519"), "fake private key").unwrap();
     desk.start("a", &[]);
-    desk.start("b", &["--harness", "pi"]);
+    desk.start(
+        "b",
+        &[
+            "--harness",
+            if cfg!(feature = "pi") { "pi" } else { "claude" },
+        ],
+    );
     assert!(fs::metadata(desk.paths.input(&agent_id("b")))
         .unwrap()
         .file_type()
@@ -849,7 +856,13 @@ printf 'alternate' > "$CLAUDE_CONFIG_DIR/.credentials.json"
 fn daemon_restart_preserves_sandbox_messaging_and_stop_cleans_scratch() {
     let mut desk = Desk::new();
     let a = desk.start("a", &[]);
-    desk.start("b", &["--harness", "pi"]);
+    desk.start(
+        "b",
+        &[
+            "--harness",
+            if cfg!(feature = "pi") { "pi" } else { "claude" },
+        ],
+    );
     let scratch = desk.paths.scratch(&agent_id("a"));
     desk.probe(
         "a",
@@ -971,6 +984,7 @@ grep -F 'privilege escalation refused' refused || { cat refused; exit 1; }
     assert!(Held::open(worker.launcher).unwrap().is_none());
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn offline_agent_cannot_reach_loopback_tcp_but_can_message() {
     let desk = Desk::new();

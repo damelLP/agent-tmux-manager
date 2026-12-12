@@ -180,6 +180,7 @@ fn reboot_starts_the_running_seat_but_not_the_one_stopped_with_atm() {
     );
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn reboot_can_restart_codex_and_store_the_notice() {
     let sb = Sandbox::new();

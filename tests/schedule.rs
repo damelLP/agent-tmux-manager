@@ -722,6 +722,7 @@ fn a_paused_check_result_is_discarded_even_if_resumed_before_it_exits() {
     assert!(d.firings("s1").is_empty());
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn a_check_hides_a_login_known_only_from_another_seat() {
     let mut d = Desk::with(REAL_CHECKS);
@@ -1885,6 +1886,7 @@ fn done_11_pause_resume_stop_and_seat_rm() {
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn done_12_a_seat_on_another_harness_knows_its_schedules_and_gets_the_next_firing() {
     let d = Desk::new();
@@ -2097,6 +2099,7 @@ fn review_1_a_firing_that_finished_while_atmd_was_down_runs_once() {
     assert_eq!(d.firings("s1").len(), 1);
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn review_3_a_seat_that_cannot_take_a_firing_uses_its_tries_and_its_person_is_told() {
     let d = Desk::new();
@@ -2421,6 +2424,7 @@ fn review_10_a_reply_in_mid_turn_does_not_settle_the_firing() {
     assert_eq!(d.firings("s1").len(), 3);
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn review_10_a_firing_the_harness_refuses_uses_its_tries() {
     let d = Desk::new();

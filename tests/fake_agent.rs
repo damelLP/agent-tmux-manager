@@ -8,9 +8,12 @@
 mod support;
 
 use serde_json::{json, Value};
+#[cfg(feature = "pi")]
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "pi")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(feature = "pi")]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -288,6 +291,7 @@ fn pi_failed_turn_settles() {
     fake.pi_settled();
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn launch_scripted_uses_sandbox_state() {
     let sb = Sandbox::scripted();

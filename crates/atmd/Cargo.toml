@@ -12,14 +12,23 @@ categories.workspace = true
 publish.workspace = true
 autobins = false
 
+[features]
+default = ["claude", "pi", "codex", "agy", "freehand"]
+# Claude is part of the core even when no features are requested.
+claude = []
+pi = ["dep:atm-pi-adapter"]
+codex = ["dep:atm-codex-adapter"]
+agy = ["dep:atm-agy-adapter"]
+freehand = ["dep:atm-freehand-adapter"]
+
 [dependencies]
 atm-core = { workspace = true }
 atm-protocol = { workspace = true }
 atm-claude-adapter = { workspace = true }
-atm-pi-adapter = { workspace = true }
-atm-codex-adapter = { workspace = true }
-atm-agy-adapter = { workspace = true }
-atm-freehand-adapter = { workspace = true }
+atm-pi-adapter = { workspace = true, optional = true }
+atm-codex-adapter = { workspace = true, optional = true }
+atm-agy-adapter = { workspace = true, optional = true }
+atm-freehand-adapter = { workspace = true, optional = true }
 atm-sandbox = { workspace = true }
 base64 = { workspace = true }
 chacha20poly1305 = { workspace = true }

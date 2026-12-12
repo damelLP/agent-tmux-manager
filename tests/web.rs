@@ -271,13 +271,19 @@ fn paired_web_sends_and_follows_messages_and_reads_pictures() {
 fn only_the_owner_can_follow_a_trace_and_read_step_bodies() {
     let sb = Sandbox::scripted();
     // The scripted fixture supplies Claude and Pi; explicitly add a fake for the untraced harness.
+    #[cfg(feature = "codex")]
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
         sb.dir.path().join("bin/codex"),
     )
     .unwrap();
     let _daemon = sb.atmd(&[]);
-    for (id, harness) in [("reader", "claude"), ("untraced", "codex")] {
+    let agents = [
+        ("reader", "claude"),
+        #[cfg(feature = "codex")]
+        ("untraced", "codex"),
+    ];
+    for (id, harness) in agents {
         sb.call(
             "start",
             json!({"id":id, "harness":harness, "dir": sb.dir.path()}),
@@ -327,22 +333,25 @@ fn only_the_owner_can_follow_a_trace_and_read_step_bodies() {
             );
         }
     }
-    // Use the untraced agent's actual run to reach the daemon's unsupported-harness refusal.
-    let record = atmd::registry::Registry::new(sb.paths.clone())
-        .get(&"untraced".parse().unwrap())
-        .unwrap()
-        .unwrap();
-    let untraced_step = format!(
-        "/api/trace/untraced/step/1?run={}.{}",
-        record.launcher.pid, record.launcher.start
-    );
-    for path in ["/api/trace/untraced", &untraced_step] {
-        let (headers, body) = web.request("GET", path, cookie, None);
-        assert!(headers.starts_with("HTTP/1.1 403"), "{headers} {body:?}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["error"],
-            "untraced runs on codex, which atm does not follow"
+    #[cfg(feature = "codex")]
+    {
+        // Use the untraced agent's actual run to reach the daemon's unsupported-harness refusal.
+        let record = atmd::registry::Registry::new(sb.paths.clone())
+            .get(&"untraced".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let untraced_step = format!(
+            "/api/trace/untraced/step/1?run={}.{}",
+            record.launcher.pid, record.launcher.start
         );
+        for path in ["/api/trace/untraced", &untraced_step] {
+            let (headers, body) = web.request("GET", path, cookie, None);
+            assert!(headers.starts_with("HTTP/1.1 403"), "{headers} {body:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"],
+                "untraced runs on codex, which atm does not follow"
+            );
+        }
     }
     let mut trace = BufReader::new(web.connect("GET", "/api/trace/reader", cookie, None));
     let mut backlog = String::new();

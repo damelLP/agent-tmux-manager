@@ -361,22 +361,26 @@ fn start_seat_uses_defaults_and_overrides_while_throwaways_keep_working() {
     );
     d.atm(&["stop", "r"]);
 
-    // Switching harness without explicit model or auth must not carry over the Claude defaults.
-    fs::write(d.home.join(".pi/agent/auth.json"), "{}").unwrap();
-    let pi = d.start_seat("r", &["--harness", "pi"]);
-    assert_eq!(pi.harness, "pi");
-    assert_eq!(pi.model, None);
-    assert_eq!(pi.grants.custom_auth_dir, None);
-    d.probe(
-        "r",
-        &seat_dir,
-        r#"
+    #[cfg(feature = "pi")]
+    {
+        // Switching harness without explicit model or auth must not carry over the Claude defaults.
+        fs::write(d.home.join(".pi/agent/auth.json"), "{}").unwrap();
+        let pi = d.start_seat("r", &["--harness", "pi"]);
+        assert_eq!(pi.harness, "pi");
+        assert_eq!(pi.model, None);
+        assert_eq!(pi.grants.custom_auth_dir, None);
+        d.probe(
+            "r",
+            &seat_dir,
+            r#"
 test "$(cat "$HOME/.pi/agent/auth.json")" = '{}'
 test ! -e "$HOME/.claude-seat"
 "#,
-    );
+        );
+    }
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_memory_survives_a_restart_in_the_seats_own_notes() {
     let d = Desk::new();
@@ -502,6 +506,7 @@ PY
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn cross_harness_handover_preserves_notes_and_message_history() {
     let d = Desk::new();
@@ -583,6 +588,7 @@ fn only_the_selected_login_is_visible_in_the_box() {
     d.atm(&["stop", "r"]);
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_can_mount_the_selected_login_at_its_usual_in_box_name() {
     let d = Desk::new();
@@ -628,14 +634,16 @@ fn personal_global_skills_are_masked_inside_seat_box() {
         r#"{"mcpServers":{"personal":{"command":"/bin/false"}}}"#,
     )
     .unwrap();
-    for (harness, skills, config) in [
+    let harnesses = [
         (
             "claude",
             ".claude/skills",
             "$ATM_CORE_HOME/agents/r/seat-runtime/mcp.json",
         ),
+        #[cfg(feature = "pi")]
         ("pi", ".pi/agent/skills", "$HOME/.pi/agent/mcp.json"),
-    ] {
+    ];
+    for (harness, skills, config) in harnesses {
         d.start_seat("r", &["--harness", harness]);
         d.probe(
             "r",
@@ -675,13 +683,15 @@ PY
         fs::write(d.paths.seat_config(&"broken".parse().unwrap()), toml).unwrap();
         d.refused(&["start", "--seat", "broken"], error);
     }
-    // All four harnesses support MCPs; the Codex adapter still refuses the HTTP transport.
-    d.new_seat("http", &["--harness", "codex", "--mcp", "m2"]);
-    d.refused(
-        &["start", "--seat", "http"],
-        "does not support HTTP seat MCPs yet (MCP 'm2')",
-    );
-    assert!(!d.paths.seat_runtime(&agent_id("http")).exists());
+    #[cfg(feature = "codex")]
+    {
+        d.new_seat("http", &["--harness", "codex", "--mcp", "m2"]);
+        d.refused(
+            &["start", "--seat", "http"],
+            "does not support HTTP seat MCPs yet (MCP 'm2')",
+        );
+        assert!(!d.paths.seat_runtime(&agent_id("http")).exists());
+    }
 }
 
 #[test]
@@ -713,7 +723,13 @@ fn agent_discovers_peer_via_list_and_seat_show_and_messages_it() {
         ],
     );
     d.start_seat("a", &[]);
-    d.start_seat("b", &["--harness", "pi"]);
+    d.start_seat(
+        "b",
+        &[
+            "--harness",
+            if cfg!(feature = "pi") { "pi" } else { "claude" },
+        ],
+    );
     d.probe(
         "a",
         &d.work,
@@ -790,8 +806,8 @@ refused rm spare
 #[test]
 fn subscription_usage_is_per_login_cached_and_restricted() {
     let d = Desk::new();
-    d.new_seat("chief", &["--manage", "--harness", "pi"]);
-    d.new_seat("worker", &["--harness", "pi"]);
+    d.new_seat("chief", &["--manage"]);
+    d.new_seat("worker", &[]);
     d.start_seat("chief", &[]);
     d.start_seat("worker", &[]);
 
@@ -871,6 +887,7 @@ grep -F 'worker is not allowed to manage subscription usage' refusal
     assert_eq!(calls, [".claude", ".claude-alt", ".claude-no-plan"]);
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn codex_usage_reads_only_chatgpt_accounts() {
     let d = Desk::new();
@@ -938,6 +955,7 @@ printf '\n'
     );
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_usage_reads_only_the_default_login() {
     let d = Desk::new();

@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::{alive, Sandbox};
 
+#[cfg(feature = "pi")]
 const FAKE_WRAPPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-wrapper");
 
 fn start(sandbox: &Sandbox, params: Value) -> StartResult {
@@ -128,6 +129,7 @@ fn defaults() {
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn login_lists_narrow_same_harness_children_without_blocking_pi_default() {
     let sb = Sandbox::scripted();
@@ -187,6 +189,7 @@ fn login_lists_narrow_same_harness_children_without_blocking_pi_default() {
     }
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn every_option() {
     let sandbox = Sandbox::new();
@@ -218,6 +221,7 @@ fn every_option() {
     assert_eq!(saved.output, sandbox.paths.output(&agent_id("reviewer")));
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn codex_starts() {
     let sandbox = Sandbox::new();
@@ -232,6 +236,7 @@ fn codex_starts() {
     );
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_gets_the_atm_and_socket_folders() {
     let sandbox = Sandbox::new();
@@ -397,6 +402,58 @@ fn missing_harness_is_refused() {
         "claude is not on atmd's PATH"
     );
     assert_eq!(fs::read_dir(sandbox.paths.agents()).unwrap().count(), 0);
+}
+
+#[cfg(not(all(
+    feature = "pi",
+    feature = "codex",
+    feature = "agy",
+    feature = "freehand"
+)))]
+#[test]
+fn disabled_harness_cannot_launch_but_its_saved_seat_is_listed() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+    for harness in [
+        #[cfg(not(feature = "pi"))]
+        "pi",
+        #[cfg(not(feature = "codex"))]
+        "codex",
+        #[cfg(not(feature = "agy"))]
+        "agy",
+        #[cfg(not(feature = "freehand"))]
+        "freehand",
+    ] {
+        let name = format!("old-{harness}");
+        let seat = name.parse().unwrap();
+        let refused = |args: &[&str]| {
+            let out = sb.atm(args);
+            assert!(!out.status.success(), "{args:?}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(stderr.contains(&format!("harness '{harness}'")), "{stderr}");
+            assert!(
+                stderr.contains(&format!("missing Cargo feature '{harness}'")),
+                "{stderr}"
+            );
+        };
+        refused(&["seat", "new", &name, "--harness", harness]);
+        assert!(!sb.paths.seat(&seat).exists());
+        refused(&["start", &name, "--harness", harness]);
+
+        fs::create_dir_all(sb.paths.seat(&seat)).unwrap();
+        fs::write(
+            sb.paths.seat_config(&seat),
+            format!("harness = '{harness}'\n"),
+        )
+        .unwrap();
+        let list = sb.atm(&["seat", "list"]);
+        assert!(list.status.success());
+        assert!(String::from_utf8(list.stdout).unwrap().contains(&name));
+        refused(&["start", "--seat", &name]);
+        assert!(!sb.paths.agent(&agent_id(&name)).exists());
+        assert!(sb.paths.seat_config(&seat).is_file());
+    }
+    assert!(sb.logged("argv").is_empty());
 }
 
 #[test]
@@ -592,6 +649,7 @@ fn the_box_gets_its_own_environment_and_login() {
     assert!(home.join(".claude/settings.json").is_file());
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn wrapper_runs_inside_sandbox_command_not_before_bwrap() {
     let sandbox = Sandbox::new();
@@ -722,18 +780,21 @@ fn manager_agent_can_start_and_stop_within_its_grants_and_is_refused_outside() {
         );
     }
     assert!(!sandbox.paths.agent(&agent_id("bad-word")).exists());
-    // Another harness, with that harness's default login: no wider than the chief's own grants.
-    let cross = agent_runs(
-        &sandbox,
-        "chief",
-        &format!("{} --harness pi", start_in("cross", &sub_a)),
-    );
-    assert!(cross.starts_with("0: cross started (pid "), "{cross}");
-    assert_eq!(record(&sandbox, "cross").harness, "pi");
-    assert_eq!(
-        agent_runs(&sandbox, "chief", r#""$ATM" stop cross"#),
-        "0: cross stopped"
-    );
+    #[cfg(feature = "pi")]
+    {
+        // Another harness's default login is no wider than the chief's own grants.
+        let cross = agent_runs(
+            &sandbox,
+            "chief",
+            &format!("{} --harness pi", start_in("cross", &sub_a)),
+        );
+        assert!(cross.starts_with("0: cross started (pid "), "{cross}");
+        assert_eq!(record(&sandbox, "cross").harness, "pi");
+        assert_eq!(
+            agent_runs(&sandbox, "chief", r#""$ATM" stop cross"#),
+            "0: cross stopped"
+        );
+    }
     let started = agent_runs(
         &sandbox,
         "chief",
@@ -779,15 +840,19 @@ fn personal_shows_a_bare_agent_the_owners_setup_and_a_seat_refuses_it() {
     let sandbox = Sandbox::new();
     let _daemon = sandbox.atmd(&[]);
     let dir = sandbox.dir.path();
-    for (harness, argv) in [
+    let harnesses = [
         (
             "claude",
             "-p --input-format stream-json --output-format stream-json --verbose --dangerously-skip-permissions --thinking-display summarized",
         ),
+        #[cfg(feature = "pi")]
         ("pi", "--mode rpc"),
+        #[cfg(feature = "codex")]
         ("codex", "app-server"),
+        #[cfg(feature = "freehand")]
         ("freehand", "--model gpt-6.2-astra acp"),
-    ] {
+    ];
+    for (harness, argv) in harnesses {
         let id = format!("{harness}-open");
         start(
             &sandbox,
@@ -800,7 +865,18 @@ fn personal_shows_a_bare_agent_the_owners_setup_and_a_seat_refuses_it() {
         sandbox.call("stop", json!({ "id": id })).unwrap();
     }
     // Without it, the record says it is hidden, and still nothing is written in the state folder for it to mount.
-    for harness in ["claude", "pi", "codex", "agy", "freehand"] {
+    let harnesses = [
+        "claude",
+        #[cfg(feature = "pi")]
+        "pi",
+        #[cfg(feature = "codex")]
+        "codex",
+        #[cfg(feature = "agy")]
+        "agy",
+        #[cfg(feature = "freehand")]
+        "freehand",
+    ];
+    for harness in harnesses {
         let id = format!("{harness}-hidden");
         start(&sandbox, json!({"dir": dir, "id": id, "harness": harness}));
         assert!(!sandbox.paths.seat_runtime(&agent_id(&id)).exists());
@@ -952,6 +1028,7 @@ fn new_seat(sandbox: &Sandbox, params: Value) {
 }
 
 /// A shared skill `name` in `<state>/skills/`.
+#[cfg(feature = "pi")]
 fn shared_skill(sandbox: &Sandbox, name: &str) -> std::path::PathBuf {
     let dir = sandbox.paths.shared_skills().join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -992,7 +1069,9 @@ fn claude_launch_adds_trace_resource_attributes() {
             Some("service.name=test,region=local,atm.seat=Trace.Seat_2,atm.agent=Trace.Seat_2"),
         ),
         ("claude", None, Some(""), Some("atm.agent=claude-1")),
+        #[cfg(feature = "pi")]
         ("pi", Some(SEAT), None, None),
+        #[cfg(feature = "pi")]
         (
             "pi",
             Some(SEAT),
@@ -1030,6 +1109,7 @@ fn claude_launch_adds_trace_resource_attributes() {
 
 /// `seat.toml` fills what the start does not give; a harness switch drops the seat's model and effort.
 /// Explicit dir and manage settings win, and the seat's id is its name.
+#[cfg(feature = "pi")]
 #[test]
 fn start_with_seat_uses_defaults_and_harness_switch_drops_model_and_effort() {
     let sandbox = Sandbox::new();
@@ -1120,6 +1200,7 @@ fn start_with_seat_uses_defaults_and_harness_switch_drops_model_and_effort() {
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn seat_effort_updates_and_start_override_do_not_change_the_saved_default() {
     let sandbox = Sandbox::new();
@@ -1437,7 +1518,16 @@ fn soul_is_one_launch_argument_or_the_agy_first_message() {
     let sandbox = Sandbox::new();
     let _daemon = sandbox.atmd(&[]);
     let soul = "- Write with care: \"steady\".\nBe concise. é\u{7f}";
-    for harness in ["claude", "pi", "codex", "agy"] {
+    let harnesses = [
+        "claude",
+        #[cfg(feature = "pi")]
+        "pi",
+        #[cfg(feature = "codex")]
+        "codex",
+        #[cfg(feature = "agy")]
+        "agy",
+    ];
+    for harness in harnesses {
         new_seat(
             &sandbox,
             json!({"name": "sitter", "harness": harness, "responsibilities": "Own the release notes."}),
@@ -1573,6 +1663,7 @@ fn first_message_to_seat_includes_responsibilities_and_handover_notes_across_res
 
 /// Task i8 (chief note b): agy takes one `--settings`, so a seat's MCP permissions join the caller's own list there;
 /// the record keeps what the caller asked for.
+#[cfg(feature = "agy")]
 #[test]
 fn agy_seat_mcp_permissions_join_the_callers_settings() {
     let sandbox = Sandbox::new();

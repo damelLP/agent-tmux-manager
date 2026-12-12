@@ -445,10 +445,13 @@ fn fyi_conflicts_print_one_line_with_an_alternative() {
 fn send_refusals() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let bin = desk.sb.dir.path().join("bin");
-    let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
-    fs::copy(plain, bin.join("codex")).unwrap();
-    desk.atm(&["start", "c", "--harness", "codex"]);
+    #[cfg(feature = "codex")]
+    {
+        let bin = desk.sb.dir.path().join("bin");
+        let plain = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness");
+        fs::copy(plain, bin.join("codex")).unwrap();
+        desk.atm(&["start", "c", "--harness", "codex"]);
+    }
     // A record `atmd` has not been told about: what `atm start` leaves before it has finished.
     support::launch_scripted(&desk.sb, "x", "claude");
     let me = me().to_string();
@@ -493,6 +496,7 @@ fn send_refusals() {
             code::NOT_FOUND,
             "no agent 'ghost' is running".to_owned(),
         ),
+        #[cfg(feature = "codex")]
         (
             "c",
             "hi",
@@ -1037,6 +1041,7 @@ fn restart_mid_turn_keeps_everything() {
     assert_eq!(reply.body, "still here");
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn codex_cannot_be_messaged() {
     let desk = Desk::new(&[]);

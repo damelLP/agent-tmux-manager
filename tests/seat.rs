@@ -896,6 +896,7 @@ fn agents_see_seats_without_secret_values() {
 
 /// Sandbox design goal 7 bounds folders, network, wrapper and a login folder other than a harness's default. A seat
 /// on another harness, with that harness's default login, is none of them.
+#[cfg(feature = "pi")]
 #[test]
 fn manager_agent_staffs_a_seat_on_another_harness() {
     let sb = Sandbox::scripted();

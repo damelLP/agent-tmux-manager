@@ -28,6 +28,7 @@ pub(super) enum StartError {
 }
 
 impl Probe {
+    #[cfg(any(test, feature = "codex", feature = "agy"))]
     pub(super) fn start(command: Command, timeout: Duration) -> Result<Self, StartError> {
         Self::before(command, Instant::now() + timeout)
     }
@@ -63,6 +64,7 @@ impl Probe {
         self.child.stdin.take();
     }
 
+    #[cfg(any(test, feature = "agy"))]
     pub(super) fn read_text(&mut self) -> Result<String, String> {
         let mut bytes = Vec::new();
         self.output.read_to_end(&mut bytes).map_err(read_error)?;

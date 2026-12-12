@@ -115,6 +115,7 @@ impl Fifo {
         );
     }
 
+    #[cfg(feature = "agy")]
     fn agy(&self, fresh: bool) -> Worker {
         self.worker_with(Box::new(atm_agy_adapter::Agy::default()), fresh)
     }
@@ -710,19 +711,25 @@ fn recover(w: &mut Worker) {
 }
 
 // Captured: agy 1.5.22, 2026-12-02. Fields not read by the dialect are omitted.
+#[cfg(feature = "agy")]
 const AGY_INPUT_0: &str = r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#;
+#[cfg(feature = "agy")]
 const AGY_INPUT_2: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"user_input"}}"#;
+#[cfg(feature = "agy")]
 const AGY_INPUT_4: &str = r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"user_input"}}"#;
+#[cfg(feature = "agy")]
 const AGY_FIRST: &str = concat!(
     r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"FIRST-A\n"}}"#,
     "\n",
     r#"{"event":"result","result":{"status":"SUCCESS","response":"FIRST-A\n"}}"#,
 );
+#[cfg(feature = "agy")]
 const AGY_SECOND: &str = concat!(
     r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"FIRST-B\n"}}"#,
     "\n",
     r#"{"event":"result","result":{"status":"SUCCESS","response":"FIRST-B\n"}}"#,
 );
+#[cfg(feature = "agy")]
 const AGY_THIRD: &str = concat!(
     r#"{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"SECOND-TOOL\n"}}"#,
     "\n",
@@ -730,11 +737,15 @@ const AGY_THIRD: &str = concat!(
 );
 
 // Captured: agy 1.5.28, 2026-12-10. Fields not read by the dialect are omitted.
+#[cfg(feature = "agy")]
 const AGY_TOOL_ACTIVE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#;
+#[cfg(feature = "agy")]
 const AGY_TOOL_DONE: &str = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\nhello.txt  other.txt\r\n"}}}"#;
+#[cfg(feature = "agy")]
 const AGY_TOOL_TEXT: &str = r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Two files.\n"}}"#;
 
 /// Each step the trace shows: its number, its turn and what it is.
+#[cfg(feature = "agy")]
 fn trace_steps(w: &Worker) -> Vec<(u64, u64, StepKind)> {
     let lines = w.trace.lock().trace.lines(0, usize::MAX, 100);
     lines
@@ -747,8 +758,10 @@ fn trace_steps(w: &Worker) -> Vec<(u64, u64, StepKind)> {
 }
 
 /// agy's dialect as it was before it reported steps: it yields none, and saves three values.
+#[cfg(feature = "agy")]
 struct AgyBeforeSteps(atm_agy_adapter::Agy);
 
+#[cfg(feature = "agy")]
 impl Dialect for AgyBeforeSteps {
     fn ack_mode(&mut self) -> atm_core::harness::AckMode<'_> {
         self.0.ack_mode()
@@ -774,6 +787,7 @@ impl Dialect for AgyBeforeSteps {
     }
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_seat_first_read_by_an_older_atmd_shows_only_the_steps_read_since() {
     let mut fifo = Fifo::new();
@@ -868,6 +882,7 @@ fn agy_seat_first_read_by_an_older_atmd_shows_only_the_steps_read_since() {
     );
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_steps_show_while_the_turn_runs_and_after_a_restart() {
     let mut fifo = Fifo::new();
@@ -904,6 +919,7 @@ fn agy_steps_show_while_the_turn_runs_and_after_a_restart() {
     assert!(w.state.tracker.open());
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_restart_never_rewrites_a_confirmed_whole_write() {
     let mut fifo = Fifo::new();
@@ -1028,6 +1044,7 @@ fn pending_firing_is_visible_after_restart_and_clears_on_refusal() {
     assert_eq!(resumed.trace.lock().firing, None);
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn old_delivery_snapshot_resumes_pending_agy_input_and_upgrades_on_save() {
     let fifo = Fifo::new();
@@ -1055,6 +1072,7 @@ fn old_delivery_snapshot_resumes_pending_agy_input_and_upgrades_on_save() {
     assert!(upgraded["dialect"].is_array());
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_uncertain_write_is_not_replayed_and_holds_later_lines() {
     for was_written in [false, true] {
@@ -1104,6 +1122,7 @@ fn agy_uncertain_write_is_not_replayed_and_holds_later_lines() {
     }
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_refuses_a_line_that_cannot_fit_without_poisoning_the_next_marker() {
     let mut fifo = Fifo::new();
@@ -1265,6 +1284,7 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
     assert_eq!(replies[0].body, "done");
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
     let mut fifo = Fifo::new();
@@ -1400,6 +1420,7 @@ fn a_short_legacy_uncertain_line_is_replayed_with_a_separator() {
     assert_eq!(out, format!("{line}\n{line}").as_bytes());
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn interrupt_withdraws_an_unsent_pi_slip_from_the_dialect_fifo() {
     let mut fifo = Fifo::new();
@@ -1423,6 +1444,7 @@ fn interrupt_withdraws_an_unsent_pi_slip_from_the_dialect_fifo() {
     );
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn unsupported_interrupt_preserves_an_unsent_frame_and_its_marker() {
     let mut fifo = Fifo::new();
@@ -1445,6 +1467,7 @@ fn unsupported_interrupt_preserves_an_unsent_frame_and_its_marker() {
         .contains(&Event::Taken { marker }));
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn a_paused_firing_is_withdrawn_before_the_first_byte_and_resumes_once() {
     use crate::daemon::schedule::Scheduler;
@@ -1809,6 +1832,7 @@ fn a_slip_not_yet_sent_waits_behind_an_interrupt() {
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn a_question_owed_at_a_restart_is_asked_once_pi_settles() {
     let fifo = Fifo::new();
@@ -1854,6 +1878,7 @@ fn a_question_owed_at_a_restart_is_asked_once_pi_settles() {
 }
 
 /// pi takes "first" and settles, its output missing one line, `missing`: the next plain send is still written.
+#[cfg(feature = "pi")]
 fn pi_missing(missing: &str) {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker_with(Box::new(atm_pi_adapter::Pi::default()), true);
@@ -1885,6 +1910,7 @@ fn pi_missing(missing: &str) {
     assert!(fifo.read_pipe().contains("second"), "missing {missing}");
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_missing_one_event_still_takes_the_next_send() {
     for missing in [
@@ -2115,6 +2141,7 @@ fn claude_turn(fifo: &mut Fifo, w: &mut Worker, before: &[&str], result: &str) {
 }
 
 /// The bodies of the messages stored after `after`.
+#[cfg(feature = "agy")]
 fn bodies_after(w: &Worker, after: u64) -> Vec<String> {
     w.ctx
         .store
@@ -2196,6 +2223,7 @@ fn a_model_or_effort_claude_changes_is_what_the_record_says() {
     assert_eq!(w.record.model.as_deref(), Some("claude-sonnet-5-5"));
 }
 
+#[cfg(feature = "agy")]
 #[test]
 fn agy_runs_only_a_bare_compact_and_is_never_given_another_command() {
     let mut fifo = Fifo::new();
@@ -2227,6 +2255,7 @@ fn agy_runs_only_a_bare_compact_and_is_never_given_another_command() {
     );
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_is_given_no_command_yet() {
     let fifo = Fifo::new();

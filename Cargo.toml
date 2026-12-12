@@ -30,6 +30,14 @@ unimplemented = "deny"
 [lints]
 workspace = true
 
+[features]
+default = ["claude", "pi", "codex", "agy", "freehand"]
+claude = ["atmd/claude"]
+pi = ["atmd/pi"]
+codex = ["atmd/codex"]
+agy = ["atmd/agy"]
+freehand = ["atmd/freehand"]
+
 [[bin]]
 name = "atm"
 path = "src/bin/atm.rs"
@@ -81,7 +89,7 @@ toml = "0.8"
 atm-core = { path = "crates/atm-core", version = "0.9.0" }
 atm-protocol = { path = "crates/atm-protocol", version = "0.9.0" }
 atm-cli = { path = "crates/atm", version = "0.9.0" }
-atmd = { path = "crates/atmd", version = "0.9.0" }
+atmd = { path = "crates/atmd", version = "0.9.0", default-features = false }
 atm-claude-adapter = { path = "crates/atm-claude-adapter", version = "0.9.0" }
 atm-pi-adapter = { path = "crates/atm-pi-adapter", version = "0.9.0" }
 atm-codex-adapter = { path = "crates/atm-codex-adapter", version = "0.9.0" }

@@ -6,11 +6,13 @@ use atm_core::harness::Harness;
 use atm_core::seat::{McpServer, ResolvedMcp, ResolvedSkill};
 use serde_json::{json, Map, Value};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
+#[cfg(feature = "codex")]
+use std::io::Read;
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// Inputs dispatched through `atmd::harness::seat_args` to each adapter's `seat_args`.
+/// Inputs dispatched through `atmd::harness` to each adapter's `seat_args`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeatLaunch {
     pub skill_dirs: Vec<PathBuf>,
@@ -18,7 +20,6 @@ pub struct SeatLaunch {
     pub mcp_config_path: Option<PathBuf>,
     pub mcps: Vec<ResolvedMcp>,
     pub disabled_mcps: Vec<String>,
-    pub strict_isolation: bool,
 }
 
 /// Per-run seat files, mounts, overlays and flags generated under `agents/<id>/seat-runtime/`.
@@ -41,10 +42,32 @@ pub fn prepare_runtime(
     skills: &[ResolvedSkill],
     mcps: &[ResolvedMcp],
 ) -> Result<PreparedSeatRuntime, String> {
+    let adapter = harness::adapter(harness)?;
     reject_if_symlink(runtime_dir)?;
     clean_runtime(runtime_dir).map_err(|e| format!("{}: {e}", runtime_dir.display()))?;
     ensure_dir_0700(runtime_dir)?;
-    build_runtime(runtime_dir, host_home, auth_dir, harness, skills, mcps).inspect_err(|_| {
+    let mut runtime = PreparedSeatRuntime {
+        ro_mounts: vec![runtime_dir.to_path_buf()],
+        ..PreparedSeatRuntime::default()
+    };
+    build_runtime(
+        runtime_dir,
+        host_home,
+        auth_dir,
+        harness,
+        skills,
+        mcps,
+        &mut runtime,
+    )
+    .and_then(|launch| {
+        runtime.extra_args = (adapter.seat_args)(&launch)?;
+        #[cfg(feature = "pi")]
+        if harness == Harness::Pi {
+            runtime.pi_memory = pi_extensions(host_home, auth_dir, &mut runtime.extra_args);
+        }
+        Ok(runtime)
+    })
+    .inspect_err(|_| {
         let _ = clean_runtime(runtime_dir);
     })
 }
@@ -52,18 +75,20 @@ pub fn prepare_runtime(
 /// The flags of a seat with no skills and no MCPs, writing nothing: what an agent without a seat gets, so its box
 /// mounts nothing from the state folder (sandbox design, Done when 1; chief m696814).
 pub fn bare_args(
-    host_home: &Path,
-    auth_dir: Option<&Path>,
+    _host_home: &Path,
+    _auth_dir: Option<&Path>,
     harness: Harness,
 ) -> Result<Vec<String>, String> {
+    let adapter = harness::adapter(harness)?;
     let disabled = match harness {
+        #[cfg(feature = "codex")]
         Harness::Codex => codex_disabled_mcps(
-            &resolve_codex_home(host_home, auth_dir)?.join("config.toml"),
+            &resolve_codex_home(_host_home, _auth_dir)?.join("config.toml"),
             &[],
         )?,
-        Harness::Claude | Harness::Pi | Harness::Agy | Harness::Freehand => Vec::new(),
+        _ => Vec::new(),
     };
-    harness::bare_args(harness, &disabled)
+    (adapter.bare_args)(&disabled)
 }
 
 /// An unboxed run needs no skill/MCP files; create runtime state only for a first-message soul.
@@ -98,11 +123,12 @@ pub fn clean_runtime(runtime_dir: &Path) -> io::Result<()> {
 fn build_runtime(
     runtime_dir: &Path,
     host_home: &Path,
-    auth_dir: Option<&Path>,
+    _auth_dir: Option<&Path>,
     harness: Harness,
     skills: &[ResolvedSkill],
     mcps: &[ResolvedMcp],
-) -> Result<PreparedSeatRuntime, String> {
+    _runtime: &mut PreparedSeatRuntime,
+) -> Result<SeatLaunch, String> {
     validate_utf8_path(runtime_dir)?;
     validate_utf8_path(host_home)?;
     for skill in skills {
@@ -112,12 +138,8 @@ fn build_runtime(
     let mut launch = SeatLaunch {
         skill_dirs: skills.iter().map(|s| s.dir.clone()).collect(),
         mcps: mcps.to_vec(),
-        strict_isolation: true,
         ..SeatLaunch::default()
     };
-    let mut overlays = Vec::new();
-    let mut settings_allow = Vec::new();
-
     match harness {
         Harness::Claude => {
             // Captured: claude 2.1.335, 2026-12-03. `--strict-mcp-config --mcp-config <file>` needs
@@ -132,6 +154,7 @@ fn build_runtime(
                 launch.skill_bundle_dir = Some(plugin_dir);
             }
         }
+        #[cfg(feature = "pi")]
         Harness::Pi => {
             // Captured: pi 1.6.1, 2026-12-03. pi reads MCP servers from `~/.pi/agent/mcp.json`
             // (`exposure = "direct"`). When `mcps` is empty, `-e builtin:mcp` is omitted and the
@@ -140,22 +163,26 @@ fn build_runtime(
                 let mcp_file = runtime_dir.join("mcp.json");
                 write_json_0600(&mcp_file, &mcp_servers_json(Harness::Pi, mcps)?)?;
                 launch.mcp_config_path = Some(mcp_file.clone());
-                overlays.push((mcp_file, host_home.join(".pi/agent/mcp.json")));
+                _runtime
+                    .overlays
+                    .push((mcp_file, host_home.join(".pi/agent/mcp.json")));
             }
         }
+        #[cfg(feature = "codex")]
         Harness::Codex => {
             // Captured: codex codex-cli 0.167.0, 2026-12-03. Skills have no CLI flag and load from
             // `$CODEX_HOME/skills/<skill>`; personal MCP servers in `$CODEX_HOME/config.toml` are
             // switched off by name; a seat server with a personal server's name is refused.
-            let codex_home = resolve_codex_home(host_home, auth_dir)?;
+            let codex_home = resolve_codex_home(host_home, _auth_dir)?;
             launch.disabled_mcps = codex_disabled_mcps(&codex_home.join("config.toml"), mcps)?;
             for skill in skills {
-                overlays.push((
+                _runtime.overlays.push((
                     skill.dir.clone(),
                     codex_home.join("skills").join(&skill.name),
                 ));
             }
         }
+        #[cfg(feature = "agy")]
         Harness::Agy => {
             // Captured: agy 1.5.22, 2026-12-03 (`antigravity.google/docs/permissions.md`, embedded
             // `mcp(<server>/*)` presets in the binary, and `agy --settings` validation in a fake
@@ -179,10 +206,12 @@ fn build_runtime(
                 let mcp_file = runtime_dir.join("mcp_config.json");
                 write_json_0600(&mcp_file, &mcp_servers_json(Harness::Agy, mcps)?)?;
                 launch.mcp_config_path = Some(mcp_file.clone());
-                overlays.push((mcp_file, agy_mcp));
-                settings_allow = mcps.iter().map(|m| format!("mcp({}/*)", m.name)).collect();
+                _runtime.overlays.push((mcp_file, agy_mcp));
+                _runtime.settings_allow =
+                    mcps.iter().map(|m| format!("mcp({}/*)", m.name)).collect();
             }
         }
+        #[cfg(feature = "freehand")]
         Harness::Freehand => {
             // Not yet: a seat's skills are not given to Freehand, and a seat with MCPs is refused rather than
             // started without them. (freehand 0.1.5 reads skills from `$FREEHAND_HOME/skills/<skill>` and takes
@@ -194,21 +223,20 @@ fn build_runtime(
                 ));
             }
         }
+        #[cfg(not(all(
+            feature = "pi",
+            feature = "codex",
+            feature = "agy",
+            feature = "freehand"
+        )))]
+        _ => {} // A disabled harness was already refused by `adapter`.
     }
-
-    let mut extra_args = harness::seat_args(harness, &launch)?;
-    let pi_memory = harness == Harness::Pi && pi_extensions(host_home, auth_dir, &mut extra_args);
-    Ok(PreparedSeatRuntime {
-        pi_memory,
-        extra_args,
-        ro_mounts: vec![runtime_dir.to_path_buf()],
-        overlays,
-        settings_allow,
-    })
+    Ok(launch)
 }
 
 /// Opt two installed entry files into `--no-extensions`, never a package source that Pi could fetch.
 /// Only inspect the chosen login; in the box that login always appears at ~/.pi, including for --auth-dir.
+#[cfg(feature = "pi")]
 fn pi_extensions(home: &Path, auth_dir: Option<&Path>, args: &mut Vec<String>) -> bool {
     const MEMORY: &str = "agent/git/github.com/rnavarro/pi-claude-memory/src/index.ts";
     const COMPACTION: &str = "agent/npm/node_modules/pi-async-compaction/src/index.ts";
@@ -242,15 +270,18 @@ fn mcp_servers_json(harness: Harness, mcps: &[ResolvedMcp]) -> Result<Value, Str
             }
             McpServer::Http { url, headers } => match harness {
                 Harness::Claude => json!({ "type": "http", "url": url, "headers": headers }),
+                #[cfg(feature = "pi")]
                 Harness::Pi => json!({ "url": url, "headers": headers }),
+                #[cfg(feature = "agy")]
                 Harness::Agy if headers.is_empty() => json!({ "url": url }),
+                #[cfg(feature = "agy")]
                 Harness::Agy => {
                     return Err(format!(
                         "harness 'agy' does not support HTTP MCP headers yet (MCP '{}')",
                         mcp.name
                     ));
                 }
-                Harness::Codex | Harness::Freehand => {
+                _ => {
                     return Err(format!(
                         "harness '{}' does not support HTTP seat MCPs yet (MCP '{}')",
                         harness.id(),
@@ -259,22 +290,23 @@ fn mcp_servers_json(harness: Harness, mcps: &[ResolvedMcp]) -> Result<Value, Str
                 }
             },
         };
-        if let Some(map) = entry.as_object_mut() {
-            match harness {
-                Harness::Pi => {
-                    map.insert("exposure".into(), Value::String("direct".into()));
-                }
-                Harness::Agy => {
-                    map.insert("disabled".into(), Value::Bool(false));
-                }
-                Harness::Claude | Harness::Codex | Harness::Freehand => {}
+        match (harness, entry.as_object_mut()) {
+            #[cfg(feature = "pi")]
+            (Harness::Pi, Some(map)) => {
+                map.insert("exposure".into(), Value::String("direct".into()));
             }
+            #[cfg(feature = "agy")]
+            (Harness::Agy, Some(map)) => {
+                map.insert("disabled".into(), Value::Bool(false));
+            }
+            _ => {}
         }
         servers.insert(mcp.name.to_string(), entry);
     }
     Ok(json!({ "mcpServers": servers }))
 }
 
+#[cfg(feature = "codex")]
 fn resolve_codex_home(host_home: &Path, auth_dir: Option<&Path>) -> Result<PathBuf, String> {
     let raw = match auth_dir {
         Some(dir) => atm_core::paths::expand_tilde(dir, host_home),
@@ -286,6 +318,7 @@ fn resolve_codex_home(host_home: &Path, auth_dir: Option<&Path>) -> Result<PathB
 }
 
 /// Parses `[mcp_servers.<name>]` keys from `$CODEX_HOME/config.toml` without ever echoing file contents or names in errors.
+#[cfg(feature = "codex")]
 fn codex_disabled_mcps(
     config_path: &Path,
     seat_mcps: &[ResolvedMcp],
@@ -527,6 +560,7 @@ mod tests {
         assert_eq!(empty_json, json!({"mcpServers": {}}));
     }
 
+    #[cfg(feature = "pi")]
     #[test]
     fn pi_seat_argv_uses_no_skills_and_skill_paths_and_refuses_mcps_if_unsupported() {
         let tmp = tempfile::tempdir().unwrap();
@@ -616,6 +650,7 @@ mod tests {
         assert!(no_mcp.overlays.is_empty());
     }
 
+    #[cfg(feature = "pi")]
     #[test]
     fn pi_seat_selects_only_installed_memory_and_compaction_from_its_login() {
         let tmp = tempfile::tempdir().unwrap();
@@ -658,6 +693,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "codex", feature = "agy"))]
     #[test]
     fn codex_and_agy_seat_argv_wire_skills_and_mcps_per_captured_flags() {
         let tmp = tempfile::tempdir().unwrap();
@@ -830,6 +866,7 @@ command = "/usr/bin/personal-gh"
         assert!(!runtime_dir.exists());
     }
 
+    #[cfg(feature = "freehand")]
     #[test]
     fn a_freehand_seat_starts_without_its_skills_and_is_refused_with_mcps() {
         let tmp = tempfile::tempdir().unwrap();
@@ -854,8 +891,9 @@ command = "/usr/bin/personal-gh"
     #[test]
     fn throwaway_argv_for_every_harness() {
         let extra = vec!["--flag".to_string(), "val".to_string()];
+        let argv = |h, model, effort| (harness::adapter(h).unwrap().argv)(model, effort, &extra);
         assert_eq!(
-            harness::argv(Harness::Claude, Some("opus"), None, &extra),
+            argv(Harness::Claude, Some("opus"), None),
             [
                 "claude",
                 "-p",
@@ -873,16 +911,19 @@ command = "/usr/bin/personal-gh"
                 "val",
             ]
         );
+        #[cfg(feature = "pi")]
         assert_eq!(
-            harness::argv(Harness::Pi, Some("m"), None, &extra),
+            argv(Harness::Pi, Some("m"), None),
             ["pi", "--mode", "rpc", "--model", "m", "--flag", "val"]
         );
+        #[cfg(feature = "codex")]
         assert_eq!(
-            harness::argv(Harness::Codex, Some("m"), None, &extra),
+            argv(Harness::Codex, Some("m"), None),
             ["codex", "app-server", "-c", "model=\"m\"", "--flag", "val"]
         );
+        #[cfg(feature = "agy")]
         assert_eq!(
-            harness::argv(Harness::Agy, Some("m"), None, &extra),
+            argv(Harness::Agy, Some("m"), None),
             [
                 "agy",
                 "--input-format",
@@ -897,21 +938,11 @@ command = "/usr/bin/personal-gh"
             ]
         );
         // Freehand's own options go before its `acp` command, the caller's among them.
+        #[cfg(feature = "freehand")]
         assert_eq!(
-            harness::argv(Harness::Freehand, Some("m"), Some("high"), &extra),
+            argv(Harness::Freehand, Some("m"), Some("high")),
             ["freehand", "--model", "m", "--effort", "high", "--flag", "val", "acp"]
         );
-        for h in [
-            Harness::Claude,
-            Harness::Pi,
-            Harness::Codex,
-            Harness::Agy,
-            Harness::Freehand,
-        ] {
-            assert!(harness::seat_args(h, &SeatLaunch::default())
-                .unwrap()
-                .is_empty());
-        }
     }
 
     #[test]
@@ -932,6 +963,7 @@ command = "/usr/bin/personal-gh"
                 "--strict-mcp-config"
             ]
         );
+        #[cfg(feature = "pi")]
         assert_eq!(
             bare_args(&home, None, Harness::Pi).unwrap(),
             [
@@ -941,6 +973,7 @@ command = "/usr/bin/personal-gh"
                 "--no-context-files",
             ]
         );
+        #[cfg(feature = "codex")]
         assert_eq!(
             bare_args(&home, None, Harness::Codex).unwrap(),
             [
@@ -952,7 +985,9 @@ command = "/usr/bin/personal-gh"
                 "mcp_servers.personal_db.enabled=false",
             ]
         );
+        #[cfg(feature = "agy")]
         assert!(bare_args(&home, None, Harness::Agy).unwrap().is_empty());
+        #[cfg(feature = "freehand")]
         assert!(bare_args(&home, None, Harness::Freehand)
             .unwrap()
             .is_empty());
@@ -985,12 +1020,11 @@ command = "/usr/bin/personal-gh"
         // Stale files inside runtime_dir are wiped on recreate.
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::write(runtime_dir.join("stale.txt"), "old").unwrap();
-        let agy_empty = prepare_runtime(&runtime_dir, &home, None, Harness::Agy, &[], &[]).unwrap();
+        let empty = prepare_runtime(&runtime_dir, &home, None, Harness::Claude, &[], &[]).unwrap();
         assert!(!runtime_dir.join("stale.txt").exists());
-        assert!(agy_empty.extra_args.is_empty());
-        assert!(agy_empty.overlays.is_empty());
-        assert!(agy_empty.settings_allow.is_empty());
-        assert_eq!(agy_empty.ro_mounts, std::slice::from_ref(&runtime_dir));
+        assert!(empty.overlays.is_empty());
+        assert!(empty.settings_allow.is_empty());
+        assert_eq!(empty.ro_mounts, std::slice::from_ref(&runtime_dir));
 
         // A symlink at runtime_dir is refused without touching its target.
         clean_runtime(&runtime_dir).unwrap();
@@ -1002,14 +1036,18 @@ command = "/usr/bin/personal-gh"
         assert!(target.join("secret.txt").exists());
         fs::remove_file(&runtime_dir).unwrap();
 
-        // Malformed codex config.toml never echoes its contents in the error string.
-        fs::write(
-            codex_home.join("config.toml"),
-            "[mcp_servers.secret_personal_server\nbroken =",
-        )
-        .unwrap();
-        let err = prepare_runtime(&runtime_dir, &home, None, Harness::Codex, &[], &[]).unwrap_err();
-        assert!(!err.contains("secret_personal_server"), "{err}");
-        assert!(!runtime_dir.exists());
+        #[cfg(feature = "codex")]
+        {
+            // Malformed codex config.toml never echoes its contents in the error string.
+            fs::write(
+                codex_home.join("config.toml"),
+                "[mcp_servers.secret_personal_server\nbroken =",
+            )
+            .unwrap();
+            let err =
+                prepare_runtime(&runtime_dir, &home, None, Harness::Codex, &[], &[]).unwrap_err();
+            assert!(!err.contains("secret_personal_server"), "{err}");
+            assert!(!runtime_dir.exists());
+        }
     }
 }

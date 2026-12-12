@@ -448,6 +448,12 @@ fn to_value<T: Serialize>(result: Result<T, WireError>) -> Result<Value, WireErr
     serde_json::to_value(result?).map_err(internal)
 }
 
+fn available_harness(name: &str) -> Result<Harness, WireError> {
+    let harness = Harness::parse(name).map_err(invalid_params)?;
+    crate::harness::adapter(harness).map_err(refused)?;
+    Ok(harness)
+}
+
 pub(crate) fn harness_kind(harness: Harness) -> HarnessKind {
     match harness {
         Harness::Claude => HarnessKind::Claude,

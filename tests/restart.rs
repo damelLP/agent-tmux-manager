@@ -20,6 +20,7 @@ use support::{agent_id, Sandbox};
 
 const WAIT: Duration = Duration::from_secs(10);
 const FRESH: &str = "Fresh start: read your handover and carry on.";
+#[cfg(feature = "codex")]
 const NO_CODEX: &str =
     "restart is not available for codex seats yet; use atm stop and atm start --seat";
 
@@ -88,7 +89,12 @@ fn fresh_notice(sb: &Sandbox, id: &str) -> Message {
 
 #[test]
 fn self_restart_finishes_the_turn_and_honors_the_current_seat_toml() {
-    for harness in ["claude", "pi"] {
+    let harnesses = [
+        "claude",
+        #[cfg(feature = "pi")]
+        "pi",
+    ];
+    for harness in harnesses {
         let sb = Sandbox::scripted();
         let _daemon = sb.atmd(&[]);
         sb.call(
@@ -215,6 +221,7 @@ fn named_restart_of_an_idle_seat_is_scoped_to_its_leads_and_people() {
     });
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn restart_refuses_an_unfollowed_current_or_configured_harness_without_stopping() {
     let sb = Sandbox::new();
@@ -234,6 +241,7 @@ fn restart_refuses_an_unfollowed_current_or_configured_harness_without_stopping(
     }
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn a_change_to_an_unfollowed_harness_while_waiting_cancels_restart() {
     for exits in [false, true] {

@@ -1,7 +1,9 @@
 //! On-demand subscription reads. Only the harness sees the login's credentials.
 
+#[cfg(feature = "agy")]
 mod agy;
 mod claude;
+#[cfg(feature = "codex")]
 mod codex;
 mod probe;
 
@@ -34,6 +36,7 @@ type Entry<W> = Arc<Mutex<Option<(Instant, Snapshot<W>)>>>;
 #[derive(Default)]
 pub(super) struct Cache {
     claude: LoginCache<subscription::Window>,
+    #[cfg(any(feature = "agy", feature = "codex"))]
     other: LoginCache<Window>,
     #[cfg(test)]
     pub(super) claude_program: Option<PathBuf>,
@@ -154,7 +157,9 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
         .collect();
     let providers = [
         (Harness::Claude, "claude"),
+        #[cfg(feature = "codex")]
         (Harness::Codex, "openai"),
+        #[cfg(feature = "agy")]
         (Harness::Agy, "gemini"),
     ];
     let cwd = config.paths.run();
@@ -188,13 +193,15 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                                 })
                                 .collect()
                         }),
+                        #[cfg(feature = "codex")]
                         Harness::Codex => cache
                             .other
                             .read(provider, &login, None, || codex::read(&login, cwd)),
+                        #[cfg(feature = "agy")]
                         Harness::Agy => cache
                             .other
                             .read(provider, &login, None, || agy::read(&login, cwd)),
-                        Harness::Pi | Harness::Freehand => Ok(Vec::new()),
+                        _ => Ok(Vec::new()),
                     }
                 });
                 (provider, display, job)
@@ -216,6 +223,7 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
 }
 
 fn logins(harness: Harness, seats: &[SeatConfig], home: &Path, paths: &Paths) -> BTreeSet<PathBuf> {
+    #[cfg(feature = "agy")]
     if harness == Harness::Agy {
         // `agy usage` can only read the default login under atmd's HOME.
         return BTreeSet::from([home.join(".gemini/antigravity-cli")]);

@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::{Atmd, Sandbox};
 
+#[cfg(feature = "pi")]
 const FAKE_WRAPPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-wrapper");
 
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -130,6 +131,7 @@ fn setsid_child(sb: &Sandbox) -> ProcId {
     child
 }
 
+#[cfg(feature = "pi")]
 fn start_pi(sb: &Sandbox, dir: &Path, wrapper: &[&str]) -> Record {
     let mut options = vec![
         "reviewer",
@@ -171,21 +173,27 @@ fn done_1_defaults_and_every_option() {
     );
     stop(&sb, &default, &[]);
 
-    let pi = start_pi(&sb, &dir, &[FAKE_WRAPPER]);
-    assert_eq!(
-        sb.logged("wrapped"),
-        ["pi --mode rpc --model provider/fast --no-extensions --no-skills --no-prompt-templates --no-context-files --extra value"]
-    );
-    stop(&sb, &pi, &[]);
+    #[cfg(feature = "pi")]
+    {
+        let pi = start_pi(&sb, &dir, &[FAKE_WRAPPER]);
+        assert_eq!(
+            sb.logged("wrapped"),
+            ["pi --mode rpc --model provider/fast --no-extensions --no-skills --no-prompt-templates --no-context-files --extra value"]
+        );
+        stop(&sb, &pi, &[]);
+    }
 
-    let codex = start(&sb, "codex-1", &["--harness", "codex"]);
-    assert_eq!(codex.dir, sb.dir.path());
-    // Captured: codex-cli 0.167.0, 2 Dec 2026.
-    assert_eq!(
-        sb.logged("argv").last().unwrap(),
-        "app-server --disable apps --disable plugins"
-    );
-    stop(&sb, &codex, &[]);
+    #[cfg(feature = "codex")]
+    {
+        let codex = start(&sb, "codex-1", &["--harness", "codex"]);
+        assert_eq!(codex.dir, sb.dir.path());
+        // Captured: codex-cli 0.167.0, 2 Dec 2026.
+        assert_eq!(
+            sb.logged("argv").last().unwrap(),
+            "app-server --disable apps --disable plugins"
+        );
+        stop(&sb, &codex, &[]);
+    }
 }
 
 #[test]
@@ -223,6 +231,7 @@ fn done_4_self_exit_leaves_registry() {
     assert!(!alive(record.launcher));
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn done_5_wrapped() {
     for (wrapper, forks) in [

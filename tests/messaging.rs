@@ -30,7 +30,12 @@ struct Desk {
 
 impl Desk {
     fn each(env: &[(&str, &str)], test: impl Fn(Self)) {
-        for harness in ["claude", "pi"] {
+        let harnesses = [
+            "claude",
+            #[cfg(feature = "pi")]
+            "pi",
+        ];
+        for harness in harnesses {
             let sb = Sandbox::scripted();
             let daemon = Some(sb.atmd(env));
             test(Self {

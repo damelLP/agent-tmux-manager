@@ -186,6 +186,11 @@ With Rust 1.99 or newer, use `cargo install atm --locked`, or run `cargo install
 this checkout to build from source. All three methods install `atm`, `atmd`, and `atm-launcher`.
 Install Bubblewrap and tmux for any method; see [Quickstart](#quickstart) step 1.
 
+Default builds include every harness. For a Claude-only build from source, use
+`cargo install --path . --locked --no-default-features --features claude`. Add `pi`, `codex`,
+`agy`, or `freehand` to `--features` to include those adapters. Existing seats on an omitted
+harness still appear in `atm seat list`, but will not start on that harness.
+
 `nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
 0.9) leave the plain box.
 

@@ -5,7 +5,7 @@ use crate::step::StepKind;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// A harness atm can start.
+/// A known harness. Stored IDs remain valid even when its adapter isn't built in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Harness {
     Claude,

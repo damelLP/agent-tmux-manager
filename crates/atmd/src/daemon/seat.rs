@@ -1,6 +1,8 @@
 //! `me` and `seat.{new,update,show,rm}`, plus the `manage` and non-escalation checks shared with `start --seat`.
 
-use super::{harness_kind, internal, invalid_params, sandbox_error, Caller, Claim, Daemon};
+use super::{
+    available_harness, harness_kind, internal, invalid_params, sandbox_error, Caller, Claim, Daemon,
+};
 use crate::seats::{merge_update, SeatError, SeatStore};
 use atm_core::harness::Harness;
 use atm_core::id::{AgentId, SeatName, ValidId};
@@ -134,8 +136,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
         params.lead = caller.map(|record| record.id.clone());
     }
     super::start::validate_model_effort(params.model.as_deref(), params.effort.as_deref())?;
-    let harness =
-        Harness::parse(params.harness.as_deref().unwrap_or("claude")).map_err(invalid_params)?;
+    let harness = available_harness(params.harness.as_deref().unwrap_or("claude"))?;
     if d.config().isolation.confines() {
         super::start::inherit_login(
             caller,
@@ -257,7 +258,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         params.effort.as_deref(),
     )?;
     if let Some(Some(harness)) = &params.harness {
-        Harness::parse(harness).map_err(invalid_params)?;
+        available_harness(harness)?;
     }
     if let Some(sandbox) = &params.sandbox {
         refuse_personal(sandbox)?;

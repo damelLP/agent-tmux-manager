@@ -7,6 +7,7 @@
     clippy::panic,
     clippy::unwrap_used
 )]
+#![cfg(feature = "freehand")]
 
 mod support;
 

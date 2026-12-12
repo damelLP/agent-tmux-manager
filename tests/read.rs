@@ -381,7 +381,10 @@ fn follow_gets_new_messages() {
     seed(&sb, &[(&me, "a", "old"), ("a", "b", "other conversation")]);
     let _daemon = sb.atmd(&[]);
     start(&sb, "a", "claude");
+    #[cfg(feature = "pi")]
     start(&sb, "b", "pi");
+    #[cfg(not(feature = "pi"))]
+    start(&sb, "b", "claude");
     let mut lines = history(&sb, json!({"with": ["a"], "follow": true}));
     assert_eq!(next_message(&mut lines).id, "m1".parse().unwrap());
 
@@ -506,8 +509,20 @@ fn list_gives_running_ids_sorted() {
     let sb = Sandbox::new();
     let _daemon = sb.atmd(&[]);
     start(&sb, "zebra", "claude");
-    start(&sb, "aardvark", "codex");
-    start(&sb, "mouse", "pi");
+    start(
+        &sb,
+        "aardvark",
+        if cfg!(feature = "codex") {
+            "codex"
+        } else {
+            "claude"
+        },
+    );
+    start(
+        &sb,
+        "mouse",
+        if cfg!(feature = "pi") { "pi" } else { "claude" },
+    );
     sb.call("stop", json!({"id": "mouse"})).unwrap();
 
     let mut lines = client::open(&sb.paths.socket(), "list", json!({}), SECOND).unwrap();

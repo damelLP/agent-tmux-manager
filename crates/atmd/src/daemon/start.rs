@@ -1,7 +1,7 @@
 //! Start an agent and register it once the launcher reports its identity.
 
 use super::{
-    harness_kind, internal,
+    available_harness, harness_kind, internal,
     isolation::{self, Job, Ready},
     route, sandbox_error, seat, stop, watch, Caller, Claim, Daemon,
 };
@@ -116,12 +116,7 @@ fn start_while(
             )));
         }
     }
-    let explicit_harness = p
-        .harness
-        .as_deref()
-        .map(Harness::parse)
-        .transpose()
-        .map_err(super::invalid_params)?;
+    let explicit_harness = p.harness.as_deref().map(available_harness).transpose()?;
     let id = name
         .as_ref()
         .map(ToString::to_string)
@@ -254,6 +249,7 @@ fn launch_claimed(
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness =
         Harness::parse(p.harness.as_deref().unwrap_or("claude")).map_err(super::invalid_params)?;
+    let adapter = harness::adapter(harness).map_err(super::refused)?;
     if !p.dir.is_absolute() || !p.dir.is_dir() {
         return Err(super::invalid_params(format!(
             "no such folder: {}",
@@ -279,9 +275,7 @@ fn launch_claimed(
     } else {
         None
     };
-    let soul_delivery = soul
-        .as_deref()
-        .and_then(|text| harness::soul_delivery(harness, text));
+    let soul_delivery = soul.as_deref().and_then(adapter.soul_delivery);
     // A direct launch has no mount capability. Don't resolve logins, build overlays, or add the flags
     // that depend on them, regardless of which adapter supplies the command.
     let box_config = d
@@ -319,9 +313,8 @@ fn launch_claimed(
         SeatSettings::Bare(args) => (&args[..], &[][..]),
         SeatSettings::Owner => (&[][..], &[][..]),
     };
-    let mut args = harness::launch_args(
-        harness,
-        &d.config().atm_exe,
+    let mut args = (adapter.launch_args)(
+        d.config().atm_exe.parent(),
         &paths.run(),
         seat_args,
         allow,
@@ -332,7 +325,7 @@ fn launch_claimed(
     if let Some(SoulDelivery::Args(soul)) = soul_delivery {
         args.splice(..0, soul);
     }
-    let argv = harness::argv(harness, p.model.as_deref(), p.effort.as_deref(), &args);
+    let argv = (adapter.argv)(p.model.as_deref(), p.effort.as_deref(), &args);
     let mounts = box_config
         .map(
             |BoxConfig {
@@ -827,6 +820,12 @@ fn with_seat_config(
     p: &mut StartParams,
     cfg: SeatConfig,
 ) -> Result<Seat, WireError> {
+    available_harness(
+        p.harness
+            .as_deref()
+            .or(cfg.harness.as_deref())
+            .unwrap_or("claude"),
+    )?;
     let (skills, mcps) = if !d.config().isolation.confines() {
         (Vec::new(), Vec::new())
     } else {

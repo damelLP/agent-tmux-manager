@@ -556,6 +556,7 @@ fn blocked_and_unseen_until_answered_and_shown() {
     assert_eq!(refused, code::INVALID_PARAMS);
 }
 
+#[cfg(feature = "codex")]
 #[test]
 fn interrupt_is_refused_plainly() {
     let desk = Desk::new(&[]);
@@ -601,7 +602,11 @@ fn an_agent_sees_its_peers_as_atm_list_does_and_a_manager_controls_only_its_bran
         .unwrap();
     desk.start("a", &["--harness", "claude"]);
     desk.start("chief", &["--seat", "chief"]);
-    desk.ask("chief", "run $ATM start p --harness pi ; say ok");
+    let harness = if cfg!(feature = "pi") { "pi" } else { "claude" };
+    desk.ask(
+        "chief",
+        &format!("run $ATM start p --harness {harness} ; say ok"),
+    );
     assert_eq!(desk.agent("p").lead.as_deref(), Some("chief"));
     assert!(desk.agent("a").lead.is_none());
     fs::write(
@@ -675,6 +680,7 @@ fn an_agent_sees_its_peers_as_atm_list_does_and_a_manager_controls_only_its_bran
     for refusal in [
         "atm: a manage agent reads a trace without following it: it would fill your own context",
         "atm: you cannot read sub's trace: it sits in seat sub, whose own files and MCPs a trace can show",
+        #[cfg(feature = "pi")]
         "atm: you cannot read p's trace: it signs in with another harness login than yours, whose files a trace can show",
         "atm: sub is idle: no turn to interrupt",
         "atm: p is idle: no turn to interrupt",
@@ -798,7 +804,12 @@ fn step_shape(lines: &[TraceLine]) -> Vec<String> {
 
 #[test]
 fn steps_show_in_the_trace_and_status_and_survive_a_restart() {
-    for (harness, tool) in [("claude", "Read"), ("pi", "read")] {
+    let harnesses = [
+        ("claude", "Read"),
+        #[cfg(feature = "pi")]
+        ("pi", "read"),
+    ];
+    for (harness, tool) in harnesses {
         let mut desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         desk.post(
@@ -846,7 +857,7 @@ fn steps_show_in_the_trace_and_status_and_survive_a_restart() {
 
 #[test]
 fn an_interrupt_ends_the_turn_tells_its_sender_and_the_interrupter_speaks_next() {
-    for (harness, bash) in [("claude", "Bash"), ("pi", "bash")] {
+    for (harness, bash) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         let me = person();
         desk.start("a", &["--harness", harness]);
@@ -943,6 +954,7 @@ fn claude_reports_context_tokens_in_status_list_and_me() {
         .any(|line| line == "context: 152k of 1M (15%)"));
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_is_asked_its_context_once_a_turn_ends_and_never_ahead_of_a_message() {
     let mut desk = Desk::new(&[]);
@@ -981,7 +993,7 @@ fn pi_is_asked_its_context_once_a_turn_ends_and_never_ahead_of_a_message() {
 
 #[test]
 fn what_the_harness_holds_at_an_interrupt_waits_for_the_interrupter() {
-    for (harness, bash) in [("claude", "Bash"), ("pi", "bash")] {
+    for (harness, bash) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         let me = person();
         desk.start("a", &["--harness", harness]);
@@ -1073,7 +1085,7 @@ fn a_hold_is_not_shown_while_a_turn_runs() {
 
 #[test]
 fn my_messages_an_agent_has_not_taken_are_listed_until_it_takes_them() {
-    for (harness, bash) in [("claude", "Bash"), ("pi", "bash")] {
+    for (harness, bash) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         desk.start("b", &["--harness", harness]);
@@ -1109,6 +1121,7 @@ fn my_messages_an_agent_has_not_taken_are_listed_until_it_takes_them() {
     }
 }
 
+#[cfg(feature = "pi")]
 #[test]
 fn pi_is_asked_its_context_only_once_it_has_settled() {
     let desk = Desk::new(&[]);
@@ -1237,9 +1250,15 @@ fn ends(desk: &Desk) -> Vec<(u64, Ended)> {
         .collect()
 }
 
+const HARNESS_BASH: [(&str, &str); 1 + cfg!(feature = "pi") as usize] = [
+    ("claude", "Bash"),
+    #[cfg(feature = "pi")]
+    ("pi", "bash"),
+];
+
 #[test]
 fn a_slip_the_harness_starts_before_it_reads_the_interrupt_is_ended_and_held() {
-    for harness in ["claude", "pi"] {
+    for (harness, _) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         let me = person();
         desk.start("a", &["--harness", harness]);
@@ -1298,7 +1317,7 @@ fn a_slip_the_harness_starts_before_it_reads_the_interrupt_is_ended_and_held() {
 
 #[test]
 fn an_interrupt_the_harness_never_answers_gives_up_and_delivery_goes_on() {
-    for harness in ["claude", "pi"] {
+    for (harness, _) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         let socket = desk.sb.paths.socket();
@@ -1330,7 +1349,7 @@ fn an_interrupt_the_harness_never_answers_gives_up_and_delivery_goes_on() {
 
 #[test]
 fn what_the_harness_would_not_drop_at_an_interrupt_is_not_promised_to_the_hold() {
-    for harness in ["claude", "pi"] {
+    for (harness, _) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         let socket = desk.sb.paths.socket();
@@ -1376,7 +1395,7 @@ fn what_the_harness_would_not_drop_at_an_interrupt_is_not_promised_to_the_hold()
 
 #[test]
 fn a_slip_dropped_at_an_interrupt_whose_word_of_it_is_lost_waits_again() {
-    for harness in ["claude", "pi"] {
+    for (harness, _) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         let socket = desk.sb.paths.socket();
@@ -1419,7 +1438,7 @@ fn a_slip_dropped_at_an_interrupt_whose_word_of_it_is_lost_waits_again() {
 
 #[test]
 fn an_interrupt_the_harness_refuses_says_why_and_holds_nothing() {
-    for harness in ["claude", "pi"] {
+    for (harness, _) in HARNESS_BASH {
         let desk = Desk::new(&[]);
         desk.start("a", &["--harness", harness]);
         let socket = desk.sb.paths.socket();

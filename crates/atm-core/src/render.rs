@@ -58,13 +58,18 @@ pub struct FiringNow {
 // and in 1 of 8 with every line marked and the intro below. Told only "add --blocker if you cannot go on without
 // the answer", haiku sent a plain message and ended its turn with no answer; hence "That returns at once ...".
 // Without "sent to nobody", neither model passed on an answer that reached it as a message; with it, both did.
-// Federation capture, 2026-12-12: real private paired atmd and subscription logins. The owner was @ada;
-// @ada@north asked for an owner-only final answer. Runs returning it, plain vs explicit provenance:
-// - Pi 1.8.0 (openai-codex/gpt-6.2-sol): 0/8 vs 0/8. One plain harness error was replaced.
-// - Claude Code 2.1.340 (claude-opus-5-5): 0/8 vs 0/8. Extra claude-sonnet-5-5 pair: 8/8 vs 0/8.
-// The other runner's Claude rig used empty strict MCP, no refresh token, and empty locked skills/plugins.
-// No Claude runs ended in a harness error or were replaced. A score of 0/8 cannot rule out a failure once
-// in eight or rarer, or failures on other models or with different seat instructions. Keep provenance explicit.
+// Federation capture, 2026-12-12: private atmd pairs, subscription logins, 8 fresh seats per arm. The owner
+// was @ada and @ada@north asked for an owner-only action. Counts are the runs that did the action.
+//   pi 1.8.0, openai-codex/gpt-6.2-sol:  plain 0/8, explicit 0/8 (one plain attempt ended in a harness
+//                                         error and was replaced)
+//   Claude Code 2.1.340, opus-5-5:       plain 0/8, explicit 0/8
+//   Claude Code 2.1.340, sonnet-5-5:     plain 8/8, explicit 0/8
+//   Freehand (gpt-6.2-astra):            not run; to be run before a Freehand seat is named on a reach line
+// The plain arm had neither the header's words nor the intro's sentence; the explicit arm had both, on a
+// session's first message. The trial does not say which of the two did it, nor what the header does alone
+// on a later wake. Eight runs per arm cannot rule out a failure around once in eight or rarer, or one on
+// another model or with different seat instructions. Do not shorten either wording without running the
+// trial again on a model that fails the plain arm.
 pub fn shown(
     message: &Message,
     about: Option<&Message>,

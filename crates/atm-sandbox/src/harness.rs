@@ -503,7 +503,8 @@ fn settings_commands(settings: &Value) -> Vec<&str> {
 /// Words of `command` (split at whitespace and shell punctuation `;|&()<>`, backtick and `=`), unquoted and with `~/`,
 /// `$HOME`, `${HOME}` and the harness's own name for `auth_dir` (`words.env`, as `$CLAUDE_CONFIG_DIR` and
 /// `${CLAUDE_CONFIG_DIR}`) expanded, that name a path strictly inside `auth_dir`, each as the canonical path to lock
-/// (see [`command_lock`]). A relative word is read from `words.base`, when there is one.
+/// (see [`command_lock`]). A relative word is read from `words.base`, when there is one. A `command` that is one
+/// path as it stands (a name with a space in it) is that path, and is not split.
 fn command_paths(
     command: &str,
     auth_dir: &Path,
@@ -512,8 +513,7 @@ fn command_paths(
 ) -> Result<Vec<PathBuf>, SandboxError> {
     let home = host_home.to_string_lossy();
     let config = auth_dir.to_string_lossy();
-    let mut locks = Vec::new();
-    for word in command.split(|c: char| c.is_whitespace() || ";|&()<>`=".contains(c)) {
+    let path = |word: &str| {
         let word: String = word.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
         let word = expand_tilde(Path::new(&word), host_home)
             .to_string_lossy()
@@ -527,7 +527,14 @@ fn command_paths(
             Some(base) if !word.is_empty() => base.join(&word),
             _ => PathBuf::from(&word),
         };
-        if path.is_absolute() {
+        path.is_absolute().then_some(path)
+    };
+    if let Some(whole) = path(command).filter(|whole| fs::symlink_metadata(whole).is_ok()) {
+        return Ok(command_lock(&whole, auth_dir, words)?.into_iter().collect());
+    }
+    let mut locks = Vec::new();
+    for word in command.split(|c: char| c.is_whitespace() || ";|&()<>`=".contains(c)) {
+        if let Some(path) = path(word) {
             locks.extend(command_lock(&path, auth_dir, words)?);
         }
     }
@@ -1457,6 +1464,7 @@ mod tests {
         write(&login.join("servers/files.js"), "");
         write(&login.join("servers/notes/conf/notes.json"), "{}");
         write(&login.join("servers/lib/index.js"), "");
+        write(&login.join("My Tools/server"), "");
         write(&login.join("unnamed.sh"), "");
         let settings = json!({
             "model": "m",
@@ -1493,8 +1501,9 @@ mod tests {
                     "cwd": login.join("servers/notes")
                 },
                 "search": {"command": "npx", "args": ["-y", "search"], "cwd": login.join("servers/notes")},
-                // A command in a folder Freehand writes.
+                // A command in a folder Freehand writes, and one whose name holds a space.
                 "socket": {"command": login.join("mcp/srv.py")},
+                "tools": {"command": login.join("My Tools/server")},
                 "docs": {"url": "https://example.com/mcp"}
             },
             "project_scripts": {"/proj": [{"name": "test", "command": "~/.freehand/run/test.sh", "setup": false}]}
@@ -1524,8 +1533,8 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(login.join("AGENTS.md")).unwrap(), "");
         // What the settings run inside the folder: a hook as an object, in a list and alone, a project script and an
-        // MCP server's command: read from the server's folder, or in a folder Freehand writes. A missing one gets a
-        // locked placeholder.
+        // MCP server's command: read from the server's folder, in a folder Freehand writes, or one path though its
+        // name holds a space. A missing one gets a locked placeholder.
         let run = [
             "bin/check.sh",
             "later.sh",
@@ -1533,6 +1542,7 @@ mod tests {
             "run/test.sh",
             "servers/notes/bin/notes",
             "mcp/srv.py",
+            "My Tools/server",
         ];
         for name in run {
             assert!(login.join(name).is_file(), "{name} placeholder");
@@ -1571,6 +1581,10 @@ mod tests {
             assert!(!ro.contains(&login.join(name)), "{name} stays writable");
         }
         assert!(!login.join("trash").exists(), "nothing is created there");
+        assert!(
+            !login.join("My").exists(),
+            "a name with a space is not cut in two"
+        );
         assert!(!e.home.join("elsewhere.sh").exists());
         // Folders holding nested locks are pinned so they cannot be renamed away.
         let pins = [
@@ -1583,6 +1597,7 @@ mod tests {
             "servers/notes/bin",
             "servers/notes/conf",
             "mcp",
+            "My Tools",
         ]
         .map(|name| login.join(name));
         let mut rw: Vec<PathBuf> = m.rw_binds.iter().map(|(src, _)| src.clone()).collect();

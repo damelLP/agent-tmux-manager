@@ -11,13 +11,50 @@ use std::path::{Component, Path, PathBuf};
 /// Claude rewrites these during token refresh and normal use; they stay writable. Known limit: MCP servers a box plants
 /// in `.claude.json` reach a host session only when it uses that same folder as `CLAUDE_CONFIG_DIR` (e.g. `~/.claude-b`).
 const CLAUDE_NEVER_LOCK: [&str; 3] = [".credentials.json", ".claude.json", ".oauth_refresh.lock"];
+const CLAUDE_WORDS: Words = Words {
+    env: "CLAUDE_CONFIG_DIR",
+    never_lock: &CLAUDE_NEVER_LOCK,
+    create: true,
+    base: None,
+};
 
 /// The only folder (under `host_home`) that pi's `agent/auth.json` may link into: the owner's one shared box login.
 /// Captured: `atm-sandbox-seat` v10–v11 and owner, 2026-12-01 ("one shared box login"); chief m689621, 2026-12-02.
 const SHARED_PI_LOGIN: &str = ".local/share/atm-sandbox/shared/pi-auth";
-/// Freehand replaces these in normal use (the sign-in at each token refresh, the model list, the lock it takes to
-/// save a setting); they stay writable whatever names them.
-const FREEHAND_NEVER_LOCK: [&str; 3] = ["auth.json", "models.json", "config.lock"];
+/// Freehand writes these in normal use (the sign-in at each token refresh and its lock, the model list, the lock it
+/// takes to save a setting, its sessions and their undo snapshots and traces, its MCP servers' sockets, its local
+/// server's and its workbench's state); they stay writable whatever names them.
+const FREEHAND_NEVER_LOCK: [&str; 14] = [
+    "auth.json",
+    "auth.lock",
+    "host_id",
+    "models.json",
+    "config.lock",
+    "web.json",
+    "copilot-status.json",
+    "workbench.sqlite3",
+    "history",
+    "sessions",
+    "snapshots",
+    "trace",
+    "mcp",
+    "trash",
+];
+
+/// How the words of one harness's commands are locked (see [`command_paths`]).
+#[derive(Clone, Copy)]
+struct Words<'a> {
+    /// The harness's own name for its login folder in a command.
+    env: &'a str,
+    /// Names in the login folder that stay writable, with all inside them, whatever names them.
+    never_lock: &'a [&'a str],
+    /// Whether a missing path gets a locked empty placeholder, so the box cannot create it: for words that are run.
+    /// Otherwise only what is there is locked: a placeholder would put an empty file where a program expects to
+    /// make its own folder.
+    create: bool,
+    /// The folder a relative word is read from, when that is known.
+    base: Option<&'a Path>,
+}
 
 #[derive(Debug)]
 pub(crate) struct HarnessMounts {
@@ -364,13 +401,7 @@ fn claude(
             continue;
         };
         for command in settings_commands(&settings) {
-            scripts.extend(command_paths(
-                command,
-                auth_dir,
-                host_home,
-                "CLAUDE_CONFIG_DIR",
-                &CLAUDE_NEVER_LOCK,
-            )?);
+            scripts.extend(command_paths(command, auth_dir, host_home, CLAUDE_WORDS)?);
         }
     }
     m.ro_binds
@@ -468,15 +499,14 @@ fn settings_commands(settings: &Value) -> Vec<&str> {
 }
 
 /// Words of `command` (split at whitespace and shell punctuation `;|&()<>`, backtick and `=`), unquoted and with `~/`,
-/// `$HOME`, `${HOME}` and the harness's own name for `auth_dir` (`env`, as `$CLAUDE_CONFIG_DIR` and
+/// `$HOME`, `${HOME}` and the harness's own name for `auth_dir` (`words.env`, as `$CLAUDE_CONFIG_DIR` and
 /// `${CLAUDE_CONFIG_DIR}`) expanded, that name a path strictly inside `auth_dir`, each as the canonical path to lock
-/// (see [`command_lock`]).
+/// (see [`command_lock`]). A relative word is read from `words.base`, when there is one.
 fn command_paths(
     command: &str,
     auth_dir: &Path,
     host_home: &Path,
-    env: &str,
-    never_lock: &[&str],
+    words: Words,
 ) -> Result<Vec<PathBuf>, SandboxError> {
     let home = host_home.to_string_lossy();
     let config = auth_dir.to_string_lossy();
@@ -489,24 +519,29 @@ fn command_paths(
         let word = word
             .replace("${HOME}", &home)
             .replace("$HOME", &home)
-            .replace(&format!("${{{env}}}"), &config)
-            .replace(&format!("${env}"), &config);
-        if Path::new(&word).is_absolute() {
-            locks.extend(command_lock(Path::new(&word), auth_dir, never_lock)?);
+            .replace(&format!("${{{}}}", words.env), &config)
+            .replace(&format!("${}", words.env), &config);
+        let path = match words.base {
+            Some(base) if !word.is_empty() => base.join(&word),
+            _ => PathBuf::from(&word),
+        };
+        if path.is_absolute() {
+            locks.extend(command_lock(&path, auth_dir, words)?);
         }
     }
     Ok(locks)
 }
 
-/// The path to lock for one command word, or `None` when the word does not reach into `auth_dir` (or names a file
-/// that must stay writable: one of `never_lock`). Below the point where the word as written enters `auth_dir`, no component may be a link
-/// and the word may hold no `..`: the box can repoint any link there after the start, and an unlockable link would
-/// let it aim an owner's hook at a file it writes. Such words refuse the start. A path missing at start gets an empty
-/// placeholder file, plus any missing folders above it, so the box cannot create it either (chief m689865).
+/// The path to lock for one command word, or `None` when the word does not reach into `auth_dir`, names what must
+/// stay writable (one of `words.never_lock`, or inside one), or is missing and gets no placeholder. Below the point
+/// where the word as written enters `auth_dir`, no component may be a link and the word may hold no `..`: the box can
+/// repoint any link there after the start, and an unlockable link would let it aim an owner's hook at a file it
+/// writes. Such words refuse the start. With `words.create`, a path missing at start gets an empty placeholder file,
+/// plus any missing folders above it, so the box cannot create it either (chief m689865).
 fn command_lock(
     path: &Path,
     auth_dir: &Path,
-    never_lock: &[&str],
+    words: Words,
 ) -> Result<Option<PathBuf>, SandboxError> {
     let refuse = |why: &str| {
         Err(SandboxError::ForbiddenPath {
@@ -531,7 +566,7 @@ fn command_lock(
         }
         return match fs::canonicalize(path) {
             Ok(full) if full.starts_with(auth_dir) && full != auth_dir => {
-                command_lock(&full, auth_dir, never_lock)
+                command_lock(&full, auth_dir, words)
             }
             _ => Ok(None),
         };
@@ -552,7 +587,8 @@ fn command_lock(
             Err(_) => missing = true,
         }
     }
-    if full == auth_dir || never_lock.iter().any(|n| full == auth_dir.join(n)) {
+    let kept = |name: &&str| full.starts_with(auth_dir.join(name));
+    if full == auth_dir || words.never_lock.iter().any(kept) || (missing && !words.create) {
         return Ok(None);
     }
     if missing {
@@ -593,7 +629,7 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 /// 2026-12-12; UNVERIFIED against a real login:
 /// - `config.json`: the commands of `hooks`, `mcp_servers` and `project_scripts`, the folders trusted to add skills
 ///   and commands (`projects`), and where model requests go (`gateway`, `api_base`);
-/// - what those commands name inside the folder (see [`freehand_commands`]), as for Claude's hooks;
+/// - what those commands name inside the folder (see [`freehand_locks`]), as for Claude's hooks;
 /// - `hooks/`: where its docs keep hook scripts;
 /// - `AGENTS.md`: instructions for every session;
 /// - `skills/` and `commands/`: skills and slash commands for every session.
@@ -619,25 +655,27 @@ fn freehand(m: &mut HarnessMounts, auth_dir: &Path, host_home: &Path) -> Result<
     let settings = fs::read_to_string(auth_dir.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let mut scripts = Vec::new();
-    for command in settings.iter().flat_map(freehand_commands) {
-        scripts.extend(command_paths(
-            command,
-            auth_dir,
-            host_home,
-            "FREEHAND_HOME",
-            &FREEHAND_NEVER_LOCK,
-        )?);
+    if let Some(settings) = settings {
+        let scripts = freehand_locks(&settings, auth_dir, host_home)?;
+        m.ro_binds
+            .extend(scripts.into_iter().map(|p| (p.clone(), p)));
     }
-    m.ro_binds
-        .extend(scripts.into_iter().map(|p| (p.clone(), p)));
     m.envs.push(("FREEHAND_HOME".into(), path_env(auth_dir)));
     Ok(())
 }
 
-/// What `config.json` has Freehand run: each `hooks` event's command lines (a string or an object with `command`,
-/// alone or in a list), each `mcp_servers` entry's `command` and `args`, and each `project_scripts` command.
-fn freehand_commands(settings: &Value) -> Vec<&str> {
+/// The paths inside `auth_dir` that `config.json` has Freehand run or hand to what it runs.
+/// Run, so locked even when missing: each word of a `hooks` event's command lines (a string or an object with
+/// `command`, alone or in a list) and of a `project_scripts` command, and an `mcp_servers` entry's `command`.
+/// Handed to a server, so locked where they exist: its `args`, its `env` values (each part of a `:` list) and its
+/// `cwd`. A server is started in its `cwd`, so its relative arguments, and a relative command holding a `/`, are
+/// read from there.
+/// From freehand 0.1.5's `hooks.py`, `workbench.py` and `mcp.py` (`Popen(argv, env=, cwd=)`), 2026-12-12.
+fn freehand_locks(
+    settings: &Value,
+    auth_dir: &Path,
+    host_home: &Path,
+) -> Result<Vec<PathBuf>, SandboxError> {
     fn command(entry: &Value) -> Option<&str> {
         entry.as_str().or_else(|| entry.get("command")?.as_str())
     }
@@ -645,23 +683,58 @@ fn freehand_commands(settings: &Value) -> Vec<&str> {
         let entries = settings.get(key).and_then(Value::as_object);
         entries.into_iter().flat_map(|e| e.values()).collect()
     }
-    let mut commands = Vec::new();
+    let handed = Words {
+        env: "FREEHAND_HOME",
+        never_lock: &FREEHAND_NEVER_LOCK,
+        create: false,
+        base: None,
+    };
+    let run = Words {
+        create: true,
+        ..handed
+    };
+    let mut lines = Vec::new();
     for event in each(settings, "hooks") {
         match event.as_array() {
-            Some(entries) => commands.extend(entries.iter().filter_map(command)),
-            None => commands.extend(command(event)),
+            Some(entries) => lines.extend(entries.iter().filter_map(command)),
+            None => lines.extend(command(event)),
         }
-    }
-    for server in each(settings, "mcp_servers") {
-        commands.extend(server.get("command").and_then(Value::as_str));
-        let args = server.get("args").and_then(Value::as_array);
-        commands.extend(args.into_iter().flatten().filter_map(Value::as_str));
     }
     for scripts in each(settings, "project_scripts") {
         let scripts = scripts.as_array().into_iter().flatten();
-        commands.extend(scripts.filter_map(|script| script.get("command")?.as_str()));
+        lines.extend(scripts.filter_map(|script| script.get("command")?.as_str()));
     }
-    commands
+    let mut locks = Vec::new();
+    for line in lines {
+        locks.extend(command_paths(line, auth_dir, host_home, run)?);
+    }
+    for server in each(settings, "mcp_servers") {
+        let text = |key: &str| server.get(key).and_then(Value::as_str);
+        let cwd = text("cwd").map(Path::new).filter(|cwd| cwd.is_absolute());
+        if let Some(command) = text("command") {
+            // Without a `/` it is looked for on `PATH`, not in `cwd`.
+            let base = cwd.filter(|_| command.contains('/'));
+            let words = Words { base, ..run };
+            locks.extend(command_paths(command, auth_dir, host_home, words)?);
+        }
+        let args = server.get("args").and_then(Value::as_array);
+        for arg in args.into_iter().flatten().filter_map(Value::as_str) {
+            let words = Words {
+                base: cwd,
+                ..handed
+            };
+            locks.extend(command_paths(arg, auth_dir, host_home, words)?);
+        }
+        let env = server.get("env").and_then(Value::as_object);
+        let env = env.into_iter().flat_map(|env| env.values());
+        let env = env
+            .filter_map(Value::as_str)
+            .flat_map(|value| value.split(':'));
+        for word in env.chain(text("cwd")) {
+            locks.extend(command_paths(word, auth_dir, host_home, handed)?);
+        }
+    }
+    Ok(locks)
 }
 
 /// Captured: pi 1.6.1, 2026-12-02 (`atm-sandbox-seat` v10–v11); lists checked against the names in this host's
@@ -1365,17 +1438,37 @@ mod tests {
         write(&login.join("sessions/s1/config.json"), "{}");
         write(&login.join("bin/check.sh"), "#!/bin/sh\n");
         write(&login.join("servers/files.js"), "");
+        write(&login.join("servers/notes/conf/notes.json"), "{}");
+        write(&login.join("servers/lib/index.js"), "");
         write(&login.join("unnamed.sh"), "");
         let settings = json!({
             "model": "m",
             "hooks": {
                 "pre_bash": [{"command": "~/.freehand/bin/check.sh --strict /etc/passwd", "timeout_s": 10}],
-                "post_bash": ["sh $FREEHAND_HOME/later.sh; cat ${FREEHAND_HOME}/auth.json"],
+                "post_bash": [
+                    "sh $FREEHAND_HOME/later.sh; cat ${FREEHAND_HOME}/auth.json",
+                    "ls ~/.freehand/sessions ~/.freehand/sessions/s1/config.json ~/.freehand/trash/s0"
+                ],
                 "post_turn": "$HOME/.freehand/notify/done.py",
                 "on_session_start": {"command": "~/elsewhere.sh"}
             },
             "mcp_servers": {
-                "files": {"command": "node", "args": [login.join("servers/files.js"), "--root", "/srv"]},
+                "files": {
+                    "command": "node",
+                    "args": [login.join("servers/files.js"), "--root", "/srv", login.join("servers/data")],
+                    "env": {
+                        "NODE_PATH": format!("/usr/lib/node:{}", login.join("servers/lib").display()),
+                        "CACHE": login.join("servers/cache"),
+                        "LEVEL": 3
+                    }
+                },
+                // Started in its folder: its command and its arguments are read from there.
+                "notes": {
+                    "command": "./bin/notes",
+                    "args": ["--config=conf/notes.json", "state"],
+                    "cwd": login.join("servers/notes")
+                },
+                "search": {"command": "npx", "args": ["-y", "search"], "cwd": login.join("servers/notes")},
                 "docs": {"url": "https://example.com/mcp"}
             },
             "project_scripts": {"/proj": [{"name": "test", "command": "~/.freehand/run/test.sh", "setup": false}]}
@@ -1404,21 +1497,42 @@ mod tests {
             "the settings there are locked as they are"
         );
         assert_eq!(fs::read_to_string(login.join("AGENTS.md")).unwrap(), "");
-        // What the settings run inside the folder: a hook as an object, in a list and alone, an MCP server's
-        // argument and a project script. A missing one gets a locked placeholder.
-        let named = [
+        // What the settings run inside the folder: a hook as an object, in a list and alone, a project script and an
+        // MCP server's command, read from the server's folder. A missing one gets a locked placeholder.
+        let run = [
             "bin/check.sh",
             "later.sh",
             "notify/done.py",
-            "servers/files.js",
             "run/test.sh",
+            "servers/notes/bin/notes",
         ];
-        for name in named {
+        for name in run {
             assert!(login.join(name).is_file(), "{name} placeholder");
             assert!(ro.contains(&login.join(name)), "{name}: {ro:?}");
         }
-        assert_eq!(ro.len(), 5 + named.len(), "{ro:?}");
+        // What a server is handed and is there: an argument, one read from its folder, a part of a `:` list in its
+        // environment, and its folder.
+        let handed = [
+            "servers/files.js",
+            "servers/notes/conf/notes.json",
+            "servers/lib",
+            "servers/notes",
+        ];
+        for name in handed {
+            assert!(ro.contains(&login.join(name)), "{name}: {ro:?}");
+        }
+        assert_eq!(ro.len(), 5 + run.len() + handed.len(), "{ro:?}");
         assert!(m.ro_binds.iter().all(|(src, dst)| src == dst));
+        // What a server is handed and is not there yet is left for it to make.
+        for name in ["servers/data", "servers/cache", "servers/notes/state"] {
+            assert!(!login.join(name).exists(), "{name} is not created");
+        }
+        let on_path = login.join("servers/notes/npx");
+        assert!(
+            !on_path.exists(),
+            "a command found on PATH is not in the server's folder"
+        );
+        // What Freehand itself writes stays writable, with all inside it, whatever names it.
         let kept = [
             "auth.json",
             "sessions",
@@ -1428,9 +1542,20 @@ mod tests {
         for name in kept {
             assert!(!ro.contains(&login.join(name)), "{name} stays writable");
         }
+        assert!(!login.join("trash").exists(), "nothing is created there");
         assert!(!e.home.join("elsewhere.sh").exists());
         // Folders holding nested locks are pinned so they cannot be renamed away.
-        let pins = ["", "bin", "notify", "servers", "run"].map(|name| login.join(name));
+        let pins = [
+            "",
+            "bin",
+            "notify",
+            "run",
+            "servers",
+            "servers/notes",
+            "servers/notes/bin",
+            "servers/notes/conf",
+        ]
+        .map(|name| login.join(name));
         let mut rw: Vec<PathBuf> = m.rw_binds.iter().map(|(src, _)| src.clone()).collect();
         rw.sort();
         let mut pins = pins.to_vec();

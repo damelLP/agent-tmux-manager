@@ -346,6 +346,9 @@ fn dispatch(
         "update.status" => to_value(update::status(daemon, &caller, &via)),
         "usage" => to_value(usage::list(daemon, &caller)),
         "peer.list" => to_value(peer::list(daemon, &caller)),
+        "peer.off" | "peer.on" => {
+            to_value(peer::switch(daemon, &caller, params, method == "peer.off"))
+        }
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.
         "version" => to_value(Ok(VersionResult {
             version: atm_core::build::VERSION.to_owned(),

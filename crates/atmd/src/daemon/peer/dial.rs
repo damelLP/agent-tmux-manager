@@ -42,6 +42,8 @@ pub(super) enum Why {
     Wire(#[from] Stop),
     #[error("it does not understand the peer list request")]
     UnknownMethod,
+    #[error("it has switched this link off")]
+    Off,
     #[error("its reply opened and was an error")]
     Error,
     #[error("its reply opened and was not a list")]
@@ -60,6 +62,7 @@ pub(super) fn ask(own: &str, peer: &Peer, limit: Duration) -> Outcome {
         Ok(Answer::Error(error)) if error.code == code::UNKNOWN_METHOD => {
             Outcome::Refused(Why::UnknownMethod)
         }
+        Ok(Answer::Error(error)) if error.code == code::PEER_OFF => Outcome::Refused(Why::Off),
         Ok(Answer::Error(_)) => Outcome::Refused(Why::Error),
         Err(Why::Unreachable) => Outcome::Unreachable,
         Err(why) => Outcome::Refused(why),

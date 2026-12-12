@@ -369,18 +369,26 @@ fn serve(
 ) -> Result<(), Shut> {
     let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = answer(
-        d,
-        &live.federation.name,
-        peer,
-        &live.refusals,
-        &request,
-        || {
-            if let Some(shipper) = live.shippers.get(&peer.name) {
-                shipper.peer_is_here();
-            }
-        },
-    );
+    let reply = d.router().synchronized(|| {
+        if live.is_off(&peer.name) {
+            return encode(&Answer::Error(WireError::new(
+                code::PEER_OFF,
+                "this link is switched off",
+            )));
+        }
+        answer(
+            d,
+            &live.federation.name,
+            peer,
+            &live.refusals,
+            &request,
+            || {
+                if let Some(shipper) = live.shippers.get(&peer.name) {
+                    shipper.peer_is_here();
+                }
+            },
+        )
+    });
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -434,7 +442,11 @@ fn answer(
         },
         Err(_) => Answer::Error(WireError::new(code::INVALID_PARAMS, "not a request")),
     };
-    serde_json::to_vec(&answer).unwrap_or_else(|_| NO_ANSWER.to_vec())
+    encode(&answer)
+}
+
+fn encode(answer: &Answer) -> Vec<u8> {
+    serde_json::to_vec(answer).unwrap_or_else(|_| NO_ANSWER.to_vec())
 }
 
 /// The requests of a peer: a table of its own. A method that is not named here is unknown and does nothing,
@@ -461,9 +473,7 @@ fn table(
             serde_json::to_value(list(d, peer)).map_err(|_| internal())
         }
         "deliver" => {
-            let taken = d
-                .router()
-                .synchronized(|| deliver(d, own, peer, refusals, params))?;
+            let taken = deliver(d, own, peer, refusals, params)?;
             serde_json::to_value(Delivered { taken }).map_err(|_| internal())
         }
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),

@@ -57,6 +57,8 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     pub const CONFLICT: &str = "conflict";
     pub const REFUSED: &str = "refused";
+    /// A paired install's sealed reply when its owner has switched the link off.
+    pub const PEER_OFF: &str = "off";
     pub const ALREADY_TAKEN: &str = "already_taken";
     pub const TIMEOUT: &str = "timeout";
     pub const INTERNAL: &str = "internal";
@@ -691,6 +693,12 @@ pub struct ListResult {
     pub entries: Vec<ListEntry>,
 }
 
+/// The name of the link the owner is switching off or on.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PeerSwitchParams {
+    pub name: ValidId,
+}
+
 /// The result of `peer.list`: this daemon's own door, and what each paired daemon the caller may see said.
 /// With no `[federation]` in the daemon's settings, both are empty.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -725,7 +733,7 @@ pub struct PeerEntry {
     pub queue: Option<PeerQueue>,
 }
 
-/// All messages addressed to this peer after its outbound checkpoint.
+/// Owner-only details of the unsettled outbound queue for a peer.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PeerQueue {
     pub waiting: usize,

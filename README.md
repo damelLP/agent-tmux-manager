@@ -160,11 +160,15 @@ install that does not use federation is unchanged.
 
 With paired installs, use `atm send reviewer@south "text"` and read the conversation with
 `atm history reviewer@south`. `--reply-to` and `--blocker` work across the pair. If the peer is down, send
-without `--blocker`: the message waits in your store, and `atm list` shows the queue. A pairing lets the
+without `--blocker`: the message waits in your store, and the owner's `atm list` shows the queue. A pairing lets the
 other install reach your owner address directly (`@owner@south`), even if its reach line names no agents.
 Listed people, pictures, files, edits and schedules do not cross installs. The owner's `atm status`
 shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
+
+Only the owner can run `atm peer off south` to stop traffic both ways without removing the pairing.
+The switch survives a restart, and waiting sends end with a notice (on the other install, when it next calls).
+`atm peer on south` resumes the link without resending anything already settled.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry
@@ -177,7 +181,7 @@ and in every peer's settings.
 
 A held message holds up every later message to that peer until it clears. This can happen when a recipient
 is starting, the peer returns an internal error, or a large message hits the exchange deadline on a slow
-link. The owner's `atm status` shows the hold; `atm list` also shows how many messages are waiting.
+link. The owner's `atm status` shows the hold, and the owner's `atm list` also shows how many messages are waiting.
 
 ## Install
 

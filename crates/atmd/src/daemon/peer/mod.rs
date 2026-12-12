@@ -25,21 +25,26 @@ mod shipper;
 mod wire;
 
 use super::agent::now_ms;
-use super::{watch::Recovery, Caller, Daemon, Limits};
+use super::{
+    internal, invalid_params, not_found, refused, route, watch::Recovery, Caller, Daemon, Limits,
+};
 use crate::store::Store;
 use atm_core::id::ValidId;
 use atm_core::paths::Paths;
 use atm_protocol::{
-    PeerAgent, PeerDoor, PeerEntry, PeerHold, PeerListResult, PeerState, WireError,
+    PeerAgent, PeerDoor, PeerEntry, PeerHold, PeerListResult, PeerState, PeerSwitchParams,
+    WireError,
 };
 use config::{Federation, Peer};
 use dial::{Outcome, Why};
 use door::{Door, Quiet, Refusals};
+use serde_json::Value;
 use shipper::Shipper;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 /// How long one exchange may take, from the first byte to the last.
 pub const EXCHANGE: Duration = Duration::from_secs(10);
@@ -52,6 +57,8 @@ pub const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 /// Time between attempts to ship the same outbound message.
 pub const SHIP_AGAIN: Duration = Duration::from_secs(15);
+
+const SWITCHED_OFF: &str = "it was switched off by the owner";
 
 /// This daemon's federation, if its settings ask for one.
 pub(super) enum Peers {
@@ -82,6 +89,7 @@ pub(super) struct Live {
     hold_notes: Mutex<Quiet>,
     peer_errors: Mutex<Quiet>,
     shippers: HashMap<ValidId, Shipper>,
+    switched_off: Mutex<HashSet<ValidId>>,
     /// The peers that did not answer when they were last asked, by name.
     missed: Mutex<HashMap<String, Missed>>,
 }
@@ -106,6 +114,7 @@ enum Miss {
     Unreachable,
     Refused,
     UnknownMethod,
+    Off,
 }
 
 impl Missed {
@@ -120,6 +129,10 @@ impl Missed {
             Miss::UnknownMethod => PeerState::Refused {
                 since,
                 reason: Some(Why::UnknownMethod.to_string()),
+            },
+            Miss::Off => PeerState::Refused {
+                since,
+                reason: Some(Why::Off.to_string()),
             },
         }
     }
@@ -160,9 +173,18 @@ impl Peers {
                 )
             })
             .collect();
+        let switched_off = federation
+            .peers
+            .iter()
+            .map(|p| &p.name)
+            .chain(federation.off.iter().map(|p| &p.name))
+            .filter(|name| marker_present(paths, name))
+            .cloned()
+            .collect();
         Self::On(Arc::new(Live {
             federation,
             shippers,
+            switched_off: Mutex::new(switched_off),
             shipping_notes: Mutex::new(Quiet::shipping()),
             hold_notes: Mutex::new(Quiet::shipping_holds()),
             peer_errors: Mutex::new(Quiet::peer_errors()),
@@ -182,17 +204,17 @@ impl Peers {
 
     /// Whether the owner can still address this peer, independent of its current connection or hold.
     pub(super) fn enabled(&self, name: &str) -> bool {
-        matches!(self, Self::On(live) if live.federation.peers.iter().any(|p| p.name.as_str() == name))
+        matches!(self, Self::On(live) if live.federation.peers.iter().any(|p| p.name.as_str() == name && !live.is_off(&p.name)))
     }
 
     /// Whether the enabled peer's reach line names this local agent.
     pub(super) fn reaches(&self, peer: &str, agent: &str) -> bool {
         match self {
-            Self::On(live) => live
-                .federation
-                .peers
-                .iter()
-                .any(|paired| paired.name.as_str() == peer && paired.reach.names(agent)),
+            Self::On(live) => live.federation.peers.iter().any(|paired| {
+                paired.name.as_str() == peer
+                    && paired.reach.names(agent)
+                    && !live.is_off(&paired.name)
+            }),
             Self::None | Self::Refused(_) => false,
         }
     }
@@ -209,13 +231,19 @@ impl Peers {
             .iter()
             .find(|p| p.name.as_str() == name && sees(&p.reach))
         {
-            return Outbound::Ready(live.shippers.get(&peer.name).and_then(Shipper::held));
+            return if live.is_off(&peer.name) {
+                Outbound::Off(SWITCHED_OFF.to_owned())
+            } else {
+                Outbound::Ready(live.shippers.get(&peer.name).and_then(Shipper::held))
+            };
         }
         live.federation
             .off
             .iter()
             .find(|p| p.name.as_str() == name && sees(&p.reach))
-            .map_or(Outbound::Hidden, |peer| Outbound::Off(peer.reason.clone()))
+            .map_or(Outbound::Hidden, |peer| {
+                Outbound::Off(live.off_reason(&peer.name, &peer.reason).to_owned())
+            })
     }
 
     /// Only for owner status. This copies current holds, without scanning the log or asking peers.
@@ -223,8 +251,10 @@ impl Peers {
         let Self::On(live) = self else {
             return BTreeMap::new();
         };
+        let off = live.switches();
         live.shippers
             .iter()
+            .filter(|(name, _)| !off.contains(*name))
             .filter_map(|(name, shipper)| Some((name.to_string(), shipper.held()?)))
             .collect()
     }
@@ -263,6 +293,75 @@ impl Peers {
     }
 }
 
+fn marker_present(paths: &Paths, name: &ValidId) -> bool {
+    match fs::symlink_metadata(paths.peer_off(name)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            eprintln!("atmd: could not read the switch for peer '{name}': {error}");
+            true
+        }
+    }
+}
+
+pub(super) fn switch_refused() -> WireError {
+    refused("only the owner can switch a peer off or on")
+}
+
+pub(super) fn switch(
+    d: &Daemon,
+    caller: &Caller,
+    params: Value,
+    off: bool,
+) -> Result<(), WireError> {
+    if !matches!(caller, Caller::Person(name) if d.people().is_owner(name)) {
+        return Err(switch_refused());
+    }
+    let PeerSwitchParams { name } = serde_json::from_value(params).map_err(invalid_params)?;
+    let unknown = || not_found(format!("no peer '{name}' is configured"));
+    let Peers::On(live) = d.peers() else {
+        return Err(unknown());
+    };
+    if !live.federation.peers.iter().any(|p| p.name == name)
+        && !live.federation.off.iter().any(|p| p.name == name)
+    {
+        return Err(unknown());
+    }
+    let path = d.config().paths.peer_off(&name);
+    d.router().synchronized(|| {
+        if off {
+            crate::fs_atomic::write_private(&path, b"").map_err(internal)?;
+            live.switches().insert(name.clone());
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        fs::File::open(parent)
+                            .and_then(|dir| dir.sync_all())
+                            .map_err(internal)?;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(internal(error)),
+            }
+            live.switches().remove(&name);
+        }
+        live.missed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name.as_str());
+        if let Some(shipper) = live.shippers.get(&name) {
+            shipper.peer_is_here();
+        }
+        d.changed().bump();
+        if off {
+            route::end_peer_waits(d, &name, &format!("{name} was switched off"))
+                .map_err(internal)?;
+        }
+        Ok(())
+    })
+}
+
 /// `peer.list`: for each paired daemon the caller may see, whether it answered and its agents; and for the
 /// owner, this install's door. The owner sees every peer. An agent sees the peers whose `reach` line names
 /// it: what a peer may reach here is what may see that peer. A peer nobody may see is not asked.
@@ -293,7 +392,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             name: peer.name.to_string(),
             queue: None,
             state: PeerState::Off {
-                reason: peer.reason.clone(),
+                reason: live.off_reason(&peer.name, &peer.reason).to_owned(),
             },
         })
         .collect();
@@ -304,7 +403,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             .map(|peer| {
                 thread::Builder::new()
                     .name("peer-ask".into())
-                    .spawn_scoped(scope, || live.ask(peer))
+                    .spawn_scoped(scope, || live.ask(d, peer))
             })
             .collect();
         asking
@@ -314,7 +413,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
                 |(asking, peer)| match asking.map(thread::ScopedJoinHandle::join) {
                     Ok(Ok(state)) => state,
                     // No thread could be started, or it did not come back: ask here.
-                    _ => live.ask(peer),
+                    _ => live.ask(d, peer),
                 },
             )
             .collect()
@@ -351,13 +450,51 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
 }
 
 impl Live {
+    fn switches(&self) -> std::sync::MutexGuard<'_, HashSet<ValidId>> {
+        self.switched_off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_off(&self, name: &ValidId) -> bool {
+        self.switches().contains(name)
+    }
+
+    fn off_reason<'a>(&self, name: &ValidId, otherwise: &'a str) -> &'a str {
+        if self.is_off(name) {
+            SWITCHED_OFF
+        } else {
+            otherwise
+        }
+    }
+
+    fn peer_switched_off(&self, d: &Daemon, name: &ValidId) -> String {
+        let reason = format!("{name} has switched this link off");
+        if let Err(error) = d
+            .router()
+            .synchronized(|| route::end_peer_waits(d, name, &reason))
+        {
+            note(&self.shipping_notes, || {
+                format!("could not end waits for peer '{name}': {error}")
+            });
+        }
+        reason
+    }
+
     /// Asks `peer` for its agents, unless it did not answer a moment ago: then it is not asked again yet.
-    fn ask(&self, peer: &Peer) -> PeerState {
+    fn ask(&self, d: &Daemon, peer: &Peer) -> PeerState {
+        if self.is_off(&peer.name) {
+            return PeerState::Off {
+                reason: SWITCHED_OFF.to_owned(),
+            };
+        }
         let name = peer.name.as_str();
         let remembered = |missed: &HashMap<String, Missed>| {
             missed
                 .get(name)
-                .filter(|missed| missed.asked.elapsed() < self.limits.ask_again)
+                .filter(|missed| {
+                    missed.why != Miss::Off && missed.asked.elapsed() < self.limits.ask_again
+                })
                 .map(Missed::state)
         };
         if let Some(state) = remembered(&self.missed.lock().unwrap_or_else(PoisonError::into_inner))
@@ -384,6 +521,10 @@ impl Live {
                 });
                 match why {
                     Why::UnknownMethod => Miss::UnknownMethod,
+                    Why::Off => {
+                        self.peer_switched_off(d, &peer.name);
+                        Miss::Off
+                    }
                     _ => Miss::Refused,
                 }
             }

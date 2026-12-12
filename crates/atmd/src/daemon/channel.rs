@@ -493,6 +493,7 @@ pub(super) fn dispatch(
         "history" => with_params(params, out, |p, out| {
             read::channel_history(d, channel, p, out)
         }),
+        "peer.off" | "peer.on" => out.error(super::peer::switch_refused()),
         "send" | "send.fyi" => out.error(refused(format!(
             "channel '{}' may not use '{method}': it sends only with --as one of its people",
             channel.name

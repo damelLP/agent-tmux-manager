@@ -16,11 +16,11 @@ use atm_core::step::StepKind;
 use atm_protocol::{
     AgentStatus, Answer, ContextUsage, Ended, HistoryLine, HistoryParams, InterruptParams,
     Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState,
-    PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams, PersonTzParams,
-    QuietParams, QuietResult, RestartParams, RestartResult, SeatNewParams, SeatRmParams,
-    SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
-    StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult,
-    TraceLine, TraceParams, Work,
+    PeerSwitchParams, PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams,
+    PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult, SeatNewParams,
+    SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult,
+    SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams,
+    StopResult, TraceLine, TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
@@ -174,6 +174,17 @@ enum Command {
     /// List, inspect, start or stop the owner's chat bridges
     #[command(subcommand)]
     Channel(ChannelCommand),
+    /// Switch a paired install off or on (owner only)
+    #[command(subcommand)]
+    Peer(PeerCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum PeerCommand {
+    /// Stop crossing messages and requests without removing the pair
+    Off { name: ValidId },
+    /// Resume the link without replaying settled messages
+    On { name: ValidId },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1096,6 +1107,20 @@ fn run(
         }
         Command::Schedule(command) => schedule(paths, command, out, tty)?,
         Command::Channel(command) => channel(paths, command, out)?,
+        Command::Peer(command) => {
+            let (name, off) = match command {
+                PeerCommand::Off { name } => (name, true),
+                PeerCommand::On { name } => (name, false),
+            };
+            let method = if off { "peer.off" } else { "peer.on" };
+            let line = if off {
+                format!("{name} is off: nothing crosses until `atm peer on {name}`")
+            } else {
+                format!("{name} is on")
+            };
+            let _: () = call(paths, method, &PeerSwitchParams { name }, FIRST_LINE_WAIT)?;
+            say(out, line)?;
+        }
         Command::Seat(SeatCommand::Rm { name }) => {
             let r: SeatRmResult = call(paths, "seat.rm", &SeatRmParams { name }, FIRST_LINE_WAIT)?;
             if r.removed {
@@ -1461,7 +1486,16 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 "messages"
             };
             let waiting = format!("{} {noun} waiting", queue.waiting);
-            Some(match &queue.held {
+            // An explicit list refusal can be newer than a hold on the shipper's last delivery.
+            let state_explains = matches!(
+                peer.state,
+                PeerState::Off { .. }
+                    | PeerState::Refused {
+                        reason: Some(_),
+                        ..
+                    }
+            );
+            Some(match queue.held.as_ref().filter(|_| !state_explains) {
                 Some(PeerHold::Unreachable { since }) => {
                     format!("unreachable since {}, {waiting}", clock(*since))
                 }
@@ -2906,6 +2940,45 @@ mod tests {
         );
         assert!(peer_lines(&PeerListResult::default(), &jiff::tz::TimeZone::UTC, true).is_empty());
         assert!(peer_json(&PeerListResult::default()).is_empty());
+    }
+
+    #[test]
+    fn a_switched_off_link_is_shown_even_with_an_older_delivery_hold() {
+        let peers = PeerListResult {
+            peers: [
+                (
+                    "south",
+                    PeerState::Off {
+                        reason: "it was switched off by the owner".into(),
+                    },
+                ),
+                (
+                    "east",
+                    PeerState::Refused {
+                        since: 0,
+                        reason: Some("it has switched this link off".into()),
+                    },
+                ),
+            ]
+            .into_iter()
+            .map(|(name, state)| atm_protocol::PeerEntry {
+                name: name.into(),
+                state,
+                queue: Some(atm_protocol::PeerQueue {
+                    waiting: 1,
+                    held: Some(PeerHold::Unreachable { since: 0 }),
+                }),
+            })
+            .collect(),
+            ..PeerListResult::default()
+        };
+        assert_eq!(
+            peer_lines(&peers, &jiff::tz::TimeZone::UTC, false),
+            [
+                "south: off (it was switched off by the owner), 1 message waiting",
+                "east: refused (it has switched this link off), 1 message waiting",
+            ]
+        );
     }
 
     #[test]

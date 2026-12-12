@@ -298,6 +298,10 @@ fn attempt(
     store_id: &StoreId,
     number: NonZeroU64,
 ) -> Attempt {
+    let off = || Attempt::Notice(format!("{} is switched off", peer.name));
+    if live.is_off(&peer.name) {
+        return off();
+    }
     let Address::Remote(remote) = &message.to else {
         return Attempt::Settled;
     };
@@ -313,7 +317,11 @@ fn attempt(
     if (message.wants_answer() || message.fyi)
         && route::authorize_pair(d, &message.from, &message.to).is_err()
     {
-        return refused("the sender is no longer allowed to reach this peer");
+        return if live.is_off(&peer.name) {
+            off()
+        } else {
+            refused("the sender is no longer allowed to reach this peer")
+        };
     }
     let reference =
         message
@@ -345,6 +353,9 @@ fn attempt(
         sent_at: message.sent_at.unwrap_or(message.at),
         reply_to: reference,
     };
+    if live.is_off(&peer.name) {
+        return off();
+    }
     match dial::exchange(
         live.federation.name.as_str(),
         peer,
@@ -375,6 +386,7 @@ fn attempt(
                     format!("no agent '{}' is running", message.to)
                 }),
                 code::REFUSED => refused("the other install refused the message"),
+                code::PEER_OFF => Attempt::Notice(live.peer_switched_off(d, &peer.name)),
                 code::INVALID_PARAMS => {
                     refused("the other install did not accept the message format")
                 }

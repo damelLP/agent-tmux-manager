@@ -9,7 +9,7 @@ use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
 use crate::{harness, images, store::Store};
 use atm_core::address::{Address, AddressKind};
-use atm_core::id::{AgentId, MessageId};
+use atm_core::id::{AgentId, MessageId, ValidId};
 use atm_core::limits::MAX_BODY;
 use atm_core::message::{Draft, Message};
 use atm_core::registry::Record;
@@ -562,28 +562,55 @@ pub(super) fn hand_on(d: &Daemon, message: &Message) -> io::Result<()> {
 /// A failed peer delivery has the same answer path as a recipient's stop notice. Never answer a notice or
 /// a final text, and never let a refusal overtake an answer already here.
 pub(super) fn peer_notice(d: &Daemon, asked: &Message, body: String) -> io::Result<()> {
+    d.router()
+        .synchronized(|| peer_notice_under_gate(d, asked, body))
+}
+
+fn peer_notice_under_gate(d: &Daemon, asked: &Message, body: String) -> io::Result<()> {
     if !(asked.wants_answer() || asked.fyi) {
         return Ok(());
     }
-    d.router().synchronized(|| {
-        if let Some(notice) = d.store().append_unless_answered(Draft {
-            // The peer address keeps the answer in its conversation and settles the waiter.
-            // No origin is attached: rendering identifies this as a notice from this atm.
-            from: asked.to.clone(),
-            to: asked.from.clone(),
-            body,
-            reply_to: Some(asked.id),
-            firing: None,
-            blocker: false,
-            fyi: false,
-            notice: true,
-            final_text: false,
-            sent_at: None,
-        })? {
-            route(d, &notice);
+    if let Some(notice) = d.store().append_unless_answered(Draft {
+        // The peer address keeps the answer in its conversation and settles the waiter.
+        // No origin is attached: rendering identifies this as a notice from this atm.
+        from: asked.to.clone(),
+        to: asked.from.clone(),
+        body,
+        reply_to: Some(asked.id),
+        firing: None,
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        sent_at: None,
+    })? {
+        route(d, &notice);
+    }
+    Ok(())
+}
+
+/// End the waits for a switched-off link. The caller holds the routing gate, so no new waiter or answer
+/// overtakes these notices. Drop the waiter map lock before routing notices back through it.
+pub(super) fn end_peer_waits(d: &Daemon, peer: &ValidId, body: &str) -> io::Result<()> {
+    let mut ids: Vec<_> = d
+        .router()
+        .waiters
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .copied()
+        .collect();
+    ids.sort_unstable();
+    let mut result = Ok(());
+    for message in ids.into_iter().filter_map(|id| d.store().get(&id)) {
+        if !matches!(&message.to, Address::Remote(to) if to.peer() == peer.as_str()) {
+            continue;
         }
-        Ok(())
-    })
+        if let Err(error) = peer_notice_under_gate(d, &message, body.to_owned()) {
+            result = Err(error);
+        }
+    }
+    result
 }
 
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.

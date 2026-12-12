@@ -39,6 +39,14 @@ const WAIT: Duration = Duration::from_secs(30);
 const NORTH_SOUTH: [u8; 32] = [1; 32];
 const NORTH_EAST: [u8; 32] = [2; 32];
 
+const RAW_REQUEST: &str = r#"import os, socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect(os.environ["ATM_CORE_HOME"] + "/run/atmd.sock")
+    params = sys.argv[2] if len(sys.argv) > 2 else "{}"
+    sock.sendall(('{"id":"1","method":"%s","params":%s}\n' % (sys.argv[1], params)).encode())
+    print(sock.makefile().readline().strip())
+"#;
+
 /// A loopback port nothing listens on now, and one this test binary has not given out before: its tests run
 /// side by side, and a port given to one must not be given to another while the first has yet to bind it.
 fn free_port() -> u16 {
@@ -266,6 +274,10 @@ fn readable(file: &fs::File, deadline: Instant) {
 
 /// Wait for a fixture's file creation or atomic rename, without polling the filesystem.
 fn wait_file(path: &Path) {
+    wait_file_until(path, || path.exists());
+}
+
+fn wait_file_until(path: &Path, ready: impl Fn() -> bool) {
     let parent = std::ffi::CString::new(path.parent().unwrap().as_os_str().as_bytes()).unwrap();
     // SAFETY: `parent` is a valid C string and `watch` owns the watch descriptor.
     let mut watch = unsafe {
@@ -278,7 +290,7 @@ fn wait_file(path: &Path) {
         watch
     };
     let deadline = Instant::now() + WAIT;
-    while !path.exists() {
+    while !ready() {
         readable(&watch, deadline);
         assert!(watch.read(&mut [0; 4096]).unwrap() > 0);
     }
@@ -949,8 +961,16 @@ fn next_final(history: &mut client::Lines, body: &str) -> Message {
 }
 
 fn scripted_pair(north_reach: &str, south_reach: &str) -> Pair {
+    scripted_pair_at(north_reach, south_reach, free_port(), free_port())
+}
+
+fn scripted_pair_at(
+    north_reach: &str,
+    south_reach: &str,
+    north_port: u16,
+    south_port: u16,
+) -> Pair {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
-    let (north_port, south_port) = (free_port(), free_port());
     federate(
         &north,
         "north",
@@ -1346,17 +1366,7 @@ fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
     let owner = peer_state(&north, "south");
     assert_eq!(owner["queue"]["waiting"], 3, "{owner}");
     assert_eq!(owner["queue"]["held"]["kind"], "unreachable", "{owner}");
-    fs::write(
-        north.dir.path().join("request.py"),
-        r#"import os, socket, sys
-with socket.socket(socket.AF_UNIX) as sock:
-    sock.connect(os.environ["ATM_CORE_HOME"] + "/run/atmd.sock")
-    params = sys.argv[2] if len(sys.argv) > 2 else "{}"
-    sock.sendall(('{"id":"1","method":"%s","params":%s}\n' % (sys.argv[1], params)).encode())
-    print(sock.makefile().readline().strip())
-"#,
-    )
-    .unwrap();
+    fs::write(north.dir.path().join("request.py"), RAW_REQUEST).unwrap();
     ok_atm(
         &north,
         &[
@@ -1396,6 +1406,268 @@ with socket.socket(socket.AF_UNIX) as sock:
             (3, "say third".into())
         ]
     );
+}
+
+#[test]
+fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
+    let (north_port, south_port) = (free_port(), free_port());
+    let Pair { north, south } = scripted_pair_at("\"all\"", "\"all\"", north_port, south_port);
+    let daemon = start(&north, &[]);
+    ok_atm(&north, &["send", "reviewer@south", "say first"]);
+    wait_held(&daemon, &north, "south", "unreachable");
+    ok_atm(&north, &["send", "reviewer@south", "say second"]);
+    let mut history = follow(&north);
+    let mut remote = incoming("reviewer", "coder", 1);
+    remote["body"] = json!("say queued final");
+    assert_eq!(deliver(north_port, &remote)["result"]["taken"], "stored");
+    let final_text = next_final(&mut history, "queued final");
+    assert_eq!(final_text.to.to_string(), "reviewer@south");
+    let uncalled = TcpListener::bind((Ipv4Addr::LOCALHOST, south_port)).unwrap();
+    uncalled.set_nonblocking(true).unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(
+            ok_atm(&north, &["peer", "off", "south"]),
+            "south is off: nothing crosses until `atm peer on south`\n"
+        );
+    }
+    let name = "south".parse().unwrap();
+    let marker = north.paths.peer_off(&name);
+    assert_eq!(
+        fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let cursor = north.paths.peer_cursor(&name);
+    let drained = || {
+        fs::read(&cursor)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|cut| cut["number"] == final_text.number())
+    };
+    wait_file_until(&cursor, drained);
+    assert_eq!(
+        peer_rows(&north, 1),
+        ["south: off (it was switched off by the owner)"]
+    );
+    assert!(peer_state(&north, "south").get("queue").is_none());
+    let no_calls = || {
+        assert_eq!(
+            uncalled.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        )
+    };
+    no_calls();
+    let messages = stored(&north);
+    let failures: Vec<_> = messages
+        .iter()
+        .filter(|m| m.notice)
+        .map(|m| (m.reply_to.unwrap().number(), m.body.as_str()))
+        .collect();
+    assert_eq!(
+        failures,
+        [(1, "south is switched off"), (2, "south is switched off")]
+    );
+
+    let assert_off = || {
+        let denied = bounded_atm(&north, &["send", "reviewer@south", "never sent"]);
+        assert!(!denied.status.success(), "{denied:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&denied.stderr).trim(),
+            "atm: south is off: it was switched off by the owner"
+        );
+        let off = json!({"error": {"code": "off", "message": "this link is switched off"}});
+        for request in [
+            LIST,
+            r#"{"method":"deliver","params":false}"#,
+            r#"{"method":"unknown","params":{}}"#,
+        ] {
+            assert_eq!(
+                ask(north_port, "south", "north", NORTH_SOUTH, request).unwrap(),
+                off
+            );
+        }
+        assert_eq!(stored(&north).len(), messages.len());
+    };
+    assert_off();
+    drop(daemon);
+    // Reopen with a lost checkpoint so the booted shipper has an unsettled final to look at.
+    fs::remove_file(&cursor).unwrap();
+    let _north = start(&north, &[]);
+    assert_off();
+    assert_eq!(peer_state(&north, "south")["state"], "off");
+    wait_file_until(&cursor, drained);
+    no_calls();
+    drop(uncalled);
+
+    let _south = start(&south, &[]);
+    for _ in 0..2 {
+        assert_eq!(ok_atm(&north, &["peer", "on", "south"]), "south is on\n");
+    }
+    assert!(!marker.exists());
+    assert_eq!(peer_state(&north, "south")["state"], "answered");
+    let mut history = follow(&south);
+    ok_atm(&north, &["send", "reviewer@south", "say after on"]);
+    next_final(&mut history, "after on");
+    let crossed: Vec<_> = stored(&south)
+        .into_iter()
+        .filter(|m| m.origin.is_some())
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(crossed, ["say after on"]);
+}
+
+#[test]
+fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
+    let north_port = free_port();
+    let Pair { north, south } = scripted_pair_at("\"all\"", "\"all\"", north_port, free_port());
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let waiting = |sb: &Sandbox, to: String, body: &str| {
+        let mut reply = client::open(
+            &sb.paths.socket(),
+            "send",
+            json!({"to": to, "body": body, "blocker": true, "wait": true}),
+            WAIT,
+        )
+        .unwrap();
+        assert_eq!(reply.next(Some(WAIT)).unwrap().unwrap()["waiting"], true);
+        reply
+    };
+    let mut north_log = follow(&north);
+    let mut south_log = follow(&south);
+    let mut here = waiting(&north, format!("{owner}@south"), "north waits");
+    assert!(next_matching(&mut south_log, |m| m.body == "north waits")
+        .origin
+        .is_some());
+    let mut there = waiting(&south, format!("{owner}@north"), "south waits");
+    assert!(next_matching(&mut north_log, |m| m.body == "south waits")
+        .origin
+        .is_some());
+
+    let mut blocker = incoming("reviewer", &owner, 1);
+    blocker["store"] = json!("0123456789abcdef0123456789abcdef");
+    blocker["blocker"] = json!(true);
+    assert_eq!(deliver(north_port, &blocker)["result"]["taken"], "stored");
+    let blocked = || {
+        north.call("status", json!({})).unwrap()["peer_owed"]["reviewer@south"]["blocked"].clone()
+    };
+    let before = blocked();
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    ok_atm(&north, &["peer", "off", "south"]);
+    assert_eq!(blocked(), json!([]));
+    assert_eq!(
+        here.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "south was switched off"
+    );
+    assert!(!stored(&south).iter().any(|m| m.notice));
+    assert_eq!(
+        peer_rows(&south, 1),
+        ["north: refused (it has switched this link off)"]
+    );
+    assert_eq!(
+        there.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "north has switched this link off"
+    );
+
+    let sent = ok_atm(&south, &["send", "coder@north", "off at the door"]);
+    assert!(sent.starts_with('m'), "{sent}");
+    let notice = next_matching(&mut south_log, |m| {
+        m.notice && m.from.to_string() == "coder@north"
+    });
+    assert_eq!(notice.body, "north has switched this link off");
+    assert!(!stored(&north).iter().any(|m| m.body == "off at the door"));
+    ok_atm(&north, &["peer", "on", "south"]);
+    assert_eq!(blocked(), before);
+
+    // This time the next call is a deliver, not a list; it also ends the already delivered wait.
+    let mut again = waiting(&south, format!("{owner}@north"), "south waits again");
+    assert!(
+        next_matching(&mut north_log, |m| m.body == "south waits again")
+            .origin
+            .is_some()
+    );
+    ok_atm(&north, &["peer", "off", "south"]);
+    ok_atm(&south, &["send", "coder@north", "another off at the door"]);
+    assert_eq!(
+        again.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "north has switched this link off"
+    );
+}
+
+#[test]
+fn a_peer_switch_is_owner_only_even_when_the_peer_has_no_key() {
+    let sb = Sandbox::scripted();
+    let mut south = Peer::at("south", free_port(), NORTH_SOUTH);
+    south.key = None;
+    federate(&sb, "north", free_port(), &[south]);
+    launch_scripted(&sb, "coder", "claude");
+    let _north = start(&sb, &[]);
+    ok_atm(&sb, &["person", "add", "lee", "--reach", "coder"]);
+    let dir = sb.dir.path();
+    let raw = dir.join("request.py");
+    fs::write(&raw, RAW_REQUEST).unwrap();
+    let script = dir.join("try.sh");
+    fs::write(
+        &script,
+        r#"set -e
+for method in peer.off peer.on; do
+    for name in south absent; do
+        python3 "$1" "$method" "{\"name\":\"$name\"}"
+    done
+done > "$2.tmp"
+mv "$2.tmp" "$2"
+"#,
+    )
+    .unwrap();
+    ok_atm(
+        &sb,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            "run sh try.sh request.py agent.json ; say checked",
+        ],
+    );
+    let channel = dir.join("channel.json");
+    fs::write(
+        sb.paths.root.join("channels.toml"),
+        format!(
+            "[[channel]]\nname = 'desk'\ncommand = '/bin/sh'\nargs = {}\npeople = ['lee']\n",
+            json!([script, raw, channel]),
+        ),
+    )
+    .unwrap();
+    sb.call("channel.start", json!({"name":"desk"})).unwrap();
+    wait_file(&channel);
+    for path in [dir.join("agent.json"), channel] {
+        let result = fs::read_to_string(path).unwrap();
+        let replies: Vec<Value> = result
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4, "{result}");
+        for reply in replies {
+            assert_eq!(
+                reply["error"],
+                json!({"code":"refused","message":"only the owner can switch a peer off or on"})
+            );
+        }
+    }
+    sb.call("channel.stop", json!({"name":"desk"})).unwrap();
+    for method in ["peer.off", "peer.on"] {
+        let Err(client::CallError::Daemon(error)) = sb.call(method, json!({"name":"absent"}))
+        else {
+            panic!("the owner tried to switch a peer that was not configured");
+        };
+        assert_eq!(error.code, "not_found");
+    }
+    let reason = || peer_state(&sb, "south")["reason"].clone();
+    assert_eq!(reason(), "its key file is missing");
+    ok_atm(&sb, &["peer", "off", "south"]);
+    assert_eq!(reason(), "it was switched off by the owner");
+    ok_atm(&sb, &["peer", "on", "south"]);
+    assert_eq!(reason(), "its key file is missing");
 }
 
 /// Gate the real launcher before it reports a replacement run. No hook in the daemon.

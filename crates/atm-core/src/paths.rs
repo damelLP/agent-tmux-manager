@@ -218,6 +218,11 @@ impl Paths {
         self.root.join("peers").join(format!("{peer}.sent"))
     }
 
+    /// Present while the owner has switched this paired daemon off.
+    pub fn peer_off(&self, peer: &ValidId) -> PathBuf {
+        self.root.join("peers").join(format!("{peer}.off"))
+    }
+
     /// The key this daemon shares with the paired daemon `peer`: 32 random bytes in base64, mode 0600.
     pub fn peer_key(&self, peer: &ValidId) -> PathBuf {
         self.root.join("peers").join(format!("{peer}.key"))

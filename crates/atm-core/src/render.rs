@@ -242,6 +242,21 @@ pub fn check_command(command: &str) -> String {
     out
 }
 
+/// Text from elsewhere as one line that cannot add a row or change how its neighbours read: control
+/// characters (a newline, an escape), the Unicode line and paragraph separators and the marks that turn text
+/// round are written as escapes. Everything else is as it came.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' || bidi(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn bidi(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -493,6 +508,20 @@ fn quoted(path: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_escapes_what_could_add_a_row_or_turn_text_round_and_nothing_else() {
+        assert_eq!(
+            one_line("Builds the door: 100% of it, \\ and all"),
+            "Builds the door: 100% of it, \\ and all"
+        );
+        assert_eq!(
+            one_line("a\nb\rc\td\u{1b}[2Je\u{2028}f\u{2029}g\u{202e}h\u{200f}i\u{0}"),
+            "a\\nb\\rc\\td\\u{1b}[2Je\\u{2028}f\\u{2029}g\\u{202e}h\\u{200f}i\\u{0}"
+        );
+        assert_eq!(one_line("naïve 設計 🙂"), "naïve 設計 🙂");
+        assert!(!one_line("x\ny").contains('\n'));
+    }
     use crate::address::Address;
 
     const ATM: &str = "/home/ada/src/atm/target/debug/atm";

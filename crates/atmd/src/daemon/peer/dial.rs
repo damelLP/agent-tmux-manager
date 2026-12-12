@@ -11,6 +11,7 @@ use super::door::{Answer, Asked, Listed, Row};
 use super::handshake::{strict, Calling, Failed, LINE};
 use super::wire::{Stop, Wire};
 use atm_core::registry::valid_id;
+use atm_core::render::one_line;
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -70,18 +71,28 @@ fn list(own: &str, peer: &Peer, mut wire: Wire) -> Result<Vec<Row>, Why> {
     }
 }
 
-/// The rows of a `list` result, read strictly: objects with exactly their fields, and ids that are names.
-/// The peer holds the pair's key, and is still another machine: what it says is checked before it is shown.
+/// The rows of a `list` result, checked here, before any local caller sees them: the peer holds the pair's
+/// key, and is still another machine. They are read strictly, as objects with exactly their fields, and
+/// every name must be a name; a result that is anything else is no list. A summary is made one line: an
+/// agent reads `atm list` through a pipe, where nothing else would stop a newline in a remote summary from
+/// adding a row.
 fn rows(result: Value) -> Option<Vec<Row>> {
     let agents = result.as_object()?.get("agents")?.as_array()?;
     if !agents.iter().all(Value::is_object) {
         return None;
     }
     let Listed { agents } = serde_json::from_value(result).ok()?;
-    agents
-        .iter()
-        .all(|row| valid_id(&row.name))
-        .then_some(agents)
+    if !agents.iter().all(|row| valid_id(&row.name)) {
+        return None;
+    }
+    Some(
+        (agents.into_iter())
+            .map(|row| Row {
+                summary: one_line(&row.summary),
+                name: row.name,
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -100,6 +111,16 @@ mod tests {
                 json!({"agents": [{"name": "builder", "summary": "Builds"}, {"name": "a.b", "summary": ""}]})
             ),
             Some(vec!["builder".to_owned(), "a.b".to_owned()])
+        );
+        // A summary is made one line, whatever it carries.
+        let listed = rows(json!({"agents": [{
+            "name": "builder",
+            "summary": "Builds\nfake@south  running\u{1b}[2J\u{2028}x\u{202e}y\ttab",
+        }]}))
+        .unwrap();
+        assert_eq!(
+            listed[0].summary,
+            "Builds\\nfake@south  running\\u{1b}[2J\\u{2028}x\\u{202e}y\\ttab"
         );
         for result in [
             json!({}),

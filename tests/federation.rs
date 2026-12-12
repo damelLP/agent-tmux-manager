@@ -11,7 +11,7 @@
 mod support;
 
 use atm_core::registry::Record;
-use atmd::daemon::peer::handshake::{Calling, PairKey};
+use atmd::daemon::peer::handshake::{Calling, Hello, PairKey};
 use atmd::launcher::{Report, Spec};
 use atmd::registry::Registry;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1201,6 +1201,106 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
     };
     Registry::new(sb.paths.clone()).put(&record).unwrap();
     record
+}
+
+/// Not a daemon: a listener that holds `key` as `south` and answers every request of `north` with `result`,
+/// as a paired daemon would whose machine is no longer its owner's.
+fn answering(key: [u8; 32], result: Value) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = || {
+                let mut line = Vec::new();
+                reader.read_until(b'\n', &mut line).unwrap();
+                assert_eq!(line.pop(), Some(b'\n'));
+                line
+            };
+            let hello = Hello::read(&line()).unwrap();
+            let (second, keys) = hello.answer(&PairKey::new(key), "north", "south").unwrap();
+            stream
+                .write_all(&[second.as_slice(), b"\n"].concat())
+                .unwrap();
+            let (request, sealer) = keys.open(&line()).unwrap();
+            let request: Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request, json!({"method": "list", "params": {}}));
+            let reply = serde_json::to_vec(&json!({"result": result})).unwrap();
+            let fourth = sealer.seal(&reply).unwrap();
+            stream
+                .write_all(&[fourth.as_slice(), b"\n"].concat())
+                .unwrap();
+        }
+    });
+    port
+}
+
+/// `north`, paired with whatever listens on `port` as `south`.
+fn north_of(port: u16) -> Sandbox {
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        free_port(),
+        &[Peer::at("south", port, NORTH_SOUTH)],
+    );
+    sb
+}
+
+#[test]
+fn a_summary_from_a_peer_stays_one_row_whatever_it_carries() {
+    // The key opens, and what comes back is still another machine's: a newline with a row made up after
+    // it, and an escape sequence.
+    let summary = "Plans\nroot@south  running  Owns it all\u{1b}[2J";
+    let port = answering(
+        NORTH_SOUTH,
+        json!({"agents": [{"name": "planner", "summary": summary}]}),
+    );
+    let sb = north_of(port);
+    let _daemon = start(&sb, &[]);
+    // Made one line in the daemon, before any local caller has it.
+    let shown = "Plans\\nroot@south  running  Owns it all\\u{1b}[2J";
+    assert_eq!(
+        peer_state(&sb, "south")["agents"],
+        json!([{"id": "planner", "summary": shown}])
+    );
+    // Through a pipe, as an agent reads it: one row.
+    assert_eq!(
+        peer_rows(&sb, 0),
+        [format!("planner@south  running  {shown}")]
+    );
+    let json = atm_list(&sb, &["--json"]);
+    let [line] = json.as_slice() else {
+        panic!("{json:?}");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(line).unwrap(),
+        json!({"peer": "south", "id": "planner", "running": true, "summary": shown})
+    );
+}
+
+#[test]
+fn a_reply_that_opens_and_names_what_is_not_an_agent_counts_as_refused() {
+    for name in ["x@y", "planner\nroot", ""] {
+        let port = answering(
+            NORTH_SOUTH,
+            json!({"agents": [
+                {"name": "planner", "summary": "Plans the work"},
+                {"name": name, "summary": ""},
+            ]}),
+        );
+        let sb = north_of(port);
+        let _daemon = start(&sb, &[]);
+        let state = peer_state(&sb, "south");
+        assert_eq!(state["state"], "refused", "{name:?}: {state}");
+        assert_eq!(
+            peer_rows(&sb, 0),
+            ["south: refused (check the key, the names and the address on both sides)"],
+            "{name:?}"
+        );
+    }
 }
 
 /// An agent that, once the test opens its gate, runs `atm list --json` as itself and leaves what it printed.

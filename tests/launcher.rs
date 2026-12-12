@@ -7,9 +7,9 @@
     clippy::unwrap_used
 )]
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
@@ -874,22 +874,99 @@ fn real_bwrap_refuses_start_when_lock_replaced_before_mounts_finish() {
     );
 }
 
-/// Stops `launcher` with `SIGSTOP`, asserts it reached state `T`, runs `while_stopped`, and
-/// resumes it with `SIGCONT`.
+/// Opens a pidfd for `id` and confirms `ProcId::of(id.pid) == Some(id)` so polling it cannot
+/// accidentally watch a reused pid.
+fn open_verified_pidfd(id: ProcId) -> OwnedFd {
+    // SAFETY: `pidfd_open` takes two integer arguments.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, id.pid as libc::pid_t, 0u32) };
+    assert!(
+        raw >= 0,
+        "pidfd_open({}) failed: {}",
+        id.pid,
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `raw` is a fresh fd returned by `pidfd_open`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    assert_eq!(
+        ProcId::of(id.pid),
+        Some(id),
+        "launcher pid {} changed identity",
+        id.pid
+    );
+    fd
+}
+
+/// Waits with `poll(2)` on both the box's ready FIFO and the launcher's pidfd so an unexpected
+/// launcher kill fails immediately instead of hanging on the O_RDWR FIFO.
+fn read_line_or_launcher_exit(
+    ready: &mut BufReader<File>,
+    launcher_pidfd: &OwnedFd,
+    report_path: &Path,
+    what: &str,
+) -> String {
+    if ready.buffer().contains(&b'\n') {
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        return line;
+    }
+    let mut pfds = [
+        libc::pollfd {
+            fd: ready.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: launcher_pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `pfds` holds two valid `pollfd` entries for the duration of the call.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 60_000) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll waiting for {what}: {err}");
+        }
+        assert!(rc > 0, "timed out waiting for {what}");
+        if pfds[1].revents & libc::POLLIN != 0 {
+            let report = fs::read_to_string(report_path).unwrap_or_else(|_| "<none>".into());
+            panic!("launcher exited while waiting for {what} (report: {report})");
+        }
+        if pfds[0].revents & libc::POLLIN != 0 {
+            let mut line = String::new();
+            ready.read_line(&mut line).unwrap();
+            return line;
+        }
+    }
+}
+
+/// Stops `launcher` with `SIGSTOP`, waits for state `T` (Linux has no `waitid(WSTOPPED)` event
+/// for a detached non-child, so yield while checking `/proc/<pid>/stat` and launcher liveness),
+/// runs `while_stopped`, and resumes it with `SIGCONT`.
 fn while_launcher_stopped(held_launcher: &Held, pid: u32, while_stopped: impl FnOnce()) {
     held_launcher.signal(libc::SIGSTOP).unwrap();
     let stat_path = format!("/proc/{pid}/stat");
-    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut stopped = false;
-    while Instant::now() < stop_deadline {
-        let content = fs::read_to_string(&stat_path).unwrap();
-        if let Some(after) = content.rsplit_once(") ").map(|(_, rest)| rest) {
-            if after.starts_with('T') {
+    while Instant::now() < deadline {
+        assert!(
+            !held_launcher.exited(Duration::ZERO).unwrap(),
+            "launcher pid {pid} exited before entering stopped (T) state"
+        );
+        if let Ok(content) = fs::read_to_string(&stat_path) {
+            if content
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('T'))
+            {
                 stopped = true;
                 break;
             }
         }
-        std::hint::spin_loop();
+        std::thread::yield_now();
     }
     assert!(
         stopped,
@@ -897,6 +974,33 @@ fn while_launcher_stopped(held_launcher: &Held, pid: u32, while_stopped: impl Fn
     );
     while_stopped();
     held_launcher.signal(libc::SIGCONT).unwrap();
+}
+
+/// Waits until `launcher` has drained its queued `inotify` events, verified `mountinfo`, and
+/// returned to sleeping in `poll(2)`, failing immediately if it exited instead.
+fn wait_launcher_back_in_poll(held_launcher: &Held, pid: u32, report_path: &Path) {
+    let stat_path = format!("/proc/{pid}/stat");
+    let wchan_path = format!("/proc/{pid}/wchan");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if held_launcher.exited(Duration::ZERO).unwrap() {
+            let report = fs::read_to_string(report_path).unwrap_or_else(|_| "<none>".into());
+            panic!("launcher exited while draining overflow (report: {report})");
+        }
+        let sleeping = fs::read_to_string(&stat_path)
+            .ok()
+            .and_then(|c| c.rsplit_once(") ").map(|(_, rest)| rest.starts_with('S')))
+            .unwrap_or(false);
+        if sleeping {
+            let wchan = fs::read_to_string(&wchan_path).unwrap_or_default();
+            let wchan = wchan.trim();
+            if wchan.contains("poll") || wchan == "0" {
+                return;
+            }
+        }
+        std::thread::yield_now();
+    }
+    panic!("launcher pid {pid} did not return to poll() after overflow");
 }
 
 fn flood_sibling_renames(dir: &Path) {
@@ -1139,9 +1243,10 @@ done
         };
         let guard_launcher = Guarded::hold(launcher);
         let guard_agent = Guarded::hold(agent);
+        let launcher_pidfd = open_verified_pidfd(launcher);
+        let report_path = spec.lock_kill_report.as_ref().unwrap();
 
-        let mut line = String::new();
-        ready.read_line(&mut line).unwrap();
+        let line = read_line_or_launcher_exit(&mut ready, &launcher_pidfd, report_path, "READY");
         assert_eq!(line.trim(), "READY");
 
         let held_launcher = guard_launcher.0.as_ref().unwrap();
@@ -1170,7 +1275,6 @@ done
                     .unwrap(),
                 "boxed agent did not die promptly on detach hidden by IN_Q_OVERFLOW"
             );
-            let report_path = spec.lock_kill_report.as_ref().unwrap();
             let kill_report: LockKillReport =
                 serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
             assert_eq!(kill_report.launcher, launcher);
@@ -1188,7 +1292,10 @@ done
                 "unexpected mountinfo detach reason: {kill_report:?}"
             );
         } else {
-            // Sibling flood caused IN_Q_OVERFLOW, but mountinfo confirmed all real mounts stayed intact.
+            // Wait until the launcher has finished draining IN_Q_OVERFLOW and verifying mountinfo
+            // (and returned to poll(2)) so the ping/PONG check and subsequent direct detach cannot
+            // race ahead of overflow processing.
+            wait_launcher_back_in_poll(held_launcher, launcher.pid, report_path);
             {
                 let mut pipe = fs::OpenOptions::new()
                     .write(true)
@@ -1196,19 +1303,19 @@ done
                     .unwrap();
                 writeln!(pipe, "ping").unwrap();
             }
-            line.clear();
-            ready.read_line(&mut line).unwrap();
+            let pong = read_line_or_launcher_exit(&mut ready, &launcher_pidfd, report_path, "PONG");
             assert_eq!(
-                line.trim(),
+                pong.trim(),
                 "PONG",
                 "sibling overflow flood killed intact box"
             );
             assert!(
-                !spec.lock_kill_report.as_ref().unwrap().exists(),
+                !report_path.exists(),
                 "no lock-kill report should exist while box is intact"
             );
 
-            // A real host rename afterwards still kills the box immediately.
+            // A real host rename afterwards still kills the box immediately via a direct inotify
+            // detach ("replaced by rename"), proving overflow was already handled while intact.
             setup.post_survive_detach.unwrap()();
             assert!(held_launcher.exited(Duration::from_secs(10)).unwrap());
             assert!(guard_agent
@@ -1217,6 +1324,15 @@ done
                 .unwrap()
                 .exited(Duration::from_secs(10))
                 .unwrap());
+            let kill_report: LockKillReport =
+                serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+            assert_eq!(kill_report.launcher, launcher);
+            assert!(
+                kill_report.reason.contains("replaced by rename")
+                    && !kill_report.reason.contains("mount detached")
+                    && !kill_report.reason.contains("overflow"),
+                "expected direct inotify detach after surviving overflow, got: {kill_report:?}"
+            );
         }
     }
 }

@@ -2557,6 +2557,25 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
 
     let assert_watched =
         |prepared: &PreparedSandbox, expected: &[PathBuf], excluded: &[PathBuf]| {
+            if !prepared.watch_locks.is_empty() {
+                assert!(
+                    prepared.watch_locks.iter().any(|w| w.box_path.is_some()),
+                    "watch_locks has no real mount point (box_path: Some): {:?}",
+                    prepared.watch_locks
+                );
+                for inter in prepared.watch_locks.iter().filter(|w| w.box_path.is_none()) {
+                    assert!(
+                        prepared.watch_locks.iter().any(|leaf| {
+                            leaf.box_path.is_some()
+                                && leaf.path != inter.path
+                                && leaf.path.starts_with(&inter.path)
+                        }),
+                        "watched intermediate {} has no real leaf mount under it: {:?}",
+                        inter.path.display(),
+                        prepared.watch_locks
+                    );
+                }
+            }
             for path in expected {
                 let found = prepared
                     .watch_locks
@@ -2814,5 +2833,32 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
             &agy_cfg.join("mcp_config.json"),
             Some(&agy_cfg.join("mcp_config.json")),
         );
+    }
+
+    // 6. Prepare-time invariant across every (harness, plain/seat) layout: any non-empty
+    //    `watch_locks` must keep at least one real protected mount point (`box_path: Some(_)`) so
+    //    `verify_mountinfo` never fails closed with `checked_any == false` on a sibling overflow.
+    fs::create_dir_all(host.home.join(".pi/agent")).unwrap();
+    for harness in [
+        HarnessKind::Claude,
+        HarnessKind::Pi,
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+        HarnessKind::Freehand,
+    ] {
+        for mask_personal in [false, true] {
+            let mut spec = host.spec(&dir, "true", SandboxConfig::default());
+            spec.harness = harness;
+            spec.seat = mask_personal.then(|| SeatMounts {
+                mask_harness_personal: true,
+                ..Default::default()
+            });
+            let prepared = prepare(&spec).unwrap();
+            assert!(
+                !prepared.watch_locks.is_empty(),
+                "{harness:?} (seat={mask_personal}) unexpectedly had empty watch_locks"
+            );
+            assert_watched(&prepared, &[], &[]);
+        }
     }
 }

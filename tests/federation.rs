@@ -1375,8 +1375,8 @@ exec sleep 1000"#;
         Self { gate, answer }
     }
 
-    /// Opens the gate and gives the lines the agent's `atm list --json` printed.
-    fn ask(&self) -> Vec<Value> {
+    /// Opens the gate and gives what the agent's `atm list --json` printed, on both streams.
+    fn said(&self) -> String {
         // Opening the gate for writing waits for the agent to be at it; closing it lets the agent go on.
         drop(fs::OpenOptions::new().write(true).open(&self.gate).unwrap());
         let deadline = Instant::now() + WAIT;
@@ -1387,8 +1387,13 @@ exec sleep 1000"#;
         let text = fs::read_to_string(&self.answer).unwrap();
         let (lines, exit) = text.trim_end().rsplit_once("exit: ").expect(&text);
         assert_eq!(exit, "0", "{text}");
-        lines
-            .lines()
+        lines.to_owned()
+    }
+
+    /// The same, when every line of it is a JSON line: the rows, and nothing said beside them.
+    fn ask(&self) -> Vec<Value> {
+        let text = self.said();
+        text.lines()
             .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{text}")))
             .collect()
     }
@@ -1429,4 +1434,42 @@ fn an_agent_sees_a_peers_rows_only_if_that_peers_reach_line_names_it() {
     let seen = reviewer.ask();
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert_eq!(of_peers(seen), [json!(null); 0]);
+}
+
+#[test]
+fn an_agent_that_no_reach_line_names_is_told_nothing_of_the_door() {
+    // The door cannot have its address for as long as the test runs, which `atm list` says in a line with
+    // that address. `south` may reach `builder` here, and nobody else.
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[\"builder\"]")],
+    );
+    let builder = Asker::start(&sb, "builder");
+    let reviewer = Asker::start(&sb, "reviewer");
+    let _daemon = start(&sb, &[]);
+    let door = format!("the peer door is not listening on 127.0.0.1:{port}: ");
+    let has_door_line = |said: &str| said.lines().any(|line| line.starts_with(&door));
+
+    // The owner is told, and so is the agent a reach line names, which sees that peer too.
+    let owner = sb.atm(&["list", "--json"]);
+    assert!(
+        has_door_line(&String::from_utf8_lossy(&owner.stderr)),
+        "{owner:?}"
+    );
+    let said = builder.said();
+    assert!(has_door_line(&said), "{said}");
+    assert!(said.contains(r#""peer":"south""#), "{said}");
+    // The agent no reach line names gets what it would with no federation: the two local rows as JSON,
+    // and no other line on either stream.
+    let seen = reviewer.ask();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen.iter().all(|line| line.get("peer").is_none()),
+        "{seen:?}"
+    );
 }

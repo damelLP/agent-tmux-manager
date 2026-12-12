@@ -126,7 +126,8 @@ impl Peers {
 
 /// `peer.list`: this install's door, and for each paired daemon the caller may see, whether it answered and
 /// its agents. The owner sees every peer. An agent sees the peers whose `reach` line names it: what a peer
-/// may reach here is what may see that peer. A peer nobody may see is not asked.
+/// may reach here is what may see that peer. A peer nobody may see is not asked, and an agent that sees no
+/// peer is not told of the door.
 pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireError> {
     let owner = matches!(caller, Caller::Person(_));
     let live = match d.peers() {
@@ -147,6 +148,21 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
     let visible: Vec<&Peer> = (live.federation.peers.iter())
         .filter(|peer| sees(&peer.reach))
         .collect();
+    // After the peers that are asked, the ones that are off: in the settings, and nobody to the door.
+    let off: Vec<PeerEntry> = (live.federation.off.iter())
+        .filter(|peer| sees(&peer.reach))
+        .map(|peer| PeerEntry {
+            name: peer.name.to_string(),
+            state: PeerState::Off {
+                reason: peer.reason.clone(),
+            },
+        })
+        .collect();
+    // An agent that no peer's reach line names has no part in federation. It is told what it would be told
+    // with no section at all: no peer, and nothing of the door either, whose address is the owner's.
+    if !owner && visible.is_empty() && off.is_empty() {
+        return Ok(PeerListResult::default());
+    }
     // All at once: one that does not answer costs its own time, not the others'.
     let states: Vec<PeerState> = thread::scope(|scope| {
         let asking: Vec<_> = visible
@@ -170,15 +186,6 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             .collect()
     });
     let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
-    // After the peers that were asked, the ones that are off: in the settings, and nobody to the door.
-    let off = (live.federation.off.iter())
-        .filter(|peer| sees(&peer.reach))
-        .map(|peer| PeerEntry {
-            name: peer.name.to_string(),
-            state: PeerState::Off {
-                reason: peer.reason.clone(),
-            },
-        });
     Ok(PeerListResult {
         off: None,
         door: Some(PeerDoor {

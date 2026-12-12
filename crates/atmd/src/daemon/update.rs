@@ -189,7 +189,8 @@ fn not_started(
 fn told(name: &str) -> Result<Address, WireError> {
     match name.parse::<Address>().map_err(invalid_params)? {
         Address::Group(_) => Err(invalid_params("--notify takes an agent or a person")),
-        address => Ok(address),
+        address @ (Address::Agent(_) | Address::Person(_)) => Ok(address),
+        Address::Remote(_) => Err(invalid_params("--notify takes an agent or a person here")),
     }
 }
 

@@ -671,6 +671,9 @@ impl Scheduler {
             }
             Address::Person(name) => d.people().schedule_zone(name, &seat)?,
             Address::Agent(_) => None,
+            Address::Remote(_) => {
+                return Err(refused("a schedule is for a person or an agent here"))
+            }
         };
         if for_ == Address::Agent(seat.clone()) {
             return Err(refused(format!(

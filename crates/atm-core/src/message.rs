@@ -312,6 +312,26 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_person_is_a_conversation_side_but_not_a_command_sender() {
+        let local = Address::Person("ada".into());
+        let remote = Address::parse_wire("@ada@south").unwrap();
+        let recipient = agent("reviewer");
+        let mut m = message("m1", local.clone(), recipient.clone());
+        m.body = "/clear".into();
+        assert_eq!(m.command(), Some("/clear"));
+
+        m.from = remote.clone();
+        assert_eq!(m.command(), None);
+        assert!(m.between(&remote, &recipient) && m.between(&recipient, &remote));
+        assert!(!m.between(&local, &recipient));
+        assert!(m.involves(&remote) && m.involves(&recipient));
+        assert!(!m.involves(&local));
+        assert_eq!(m.other_side(&recipient), &remote);
+        assert_eq!(m.other_side(&remote), &recipient);
+        assert_eq!(m.answer_to(), &remote);
+    }
+
+    #[test]
     fn urgent_is_the_senders_blocker_or_an_answer_to_one() {
         let person = Address::Person("ada".into());
         // reviewer asks Ada m1; Ada's m2 points at it.

@@ -228,6 +228,35 @@ fn send_stores_and_answers() {
 }
 
 #[test]
+fn remote_names_are_still_refused_by_local_commands() {
+    let desk = Desk::new(&[]);
+    let commit = "a".repeat(40);
+    for (args, bad) in [
+        (&["send", "x@south", "hi"][..], "x@south"),
+        (
+            &["send", "--as", "@ada@south", "reviewer", "hi"][..],
+            "@ada@south",
+        ),
+        (
+            &[
+                "schedule", "add", "reviewer", "--for", "x@south", "--in", "1h", "hi",
+            ][..],
+            "x@south",
+        ),
+        (&["update", &commit, "--notify", "x@south"][..], "x@south"),
+    ] {
+        let output = desk.sb.atm(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            output.stderr,
+            format!("atm: bad address '{bad}'\n").as_bytes()
+        );
+    }
+    assert!(desk.stored().is_empty());
+}
+
+#[test]
 fn idle_fyis_wait_and_arrive_in_order_with_one_waking_message() {
     let desk = Desk::new(&[]);
     desk.start("a");

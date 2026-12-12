@@ -230,7 +230,7 @@ fn route(d: &Daemon, message: &Message) -> bool {
             .agent(id)
             .is_some_and(|handle| handle.offer(message)),
         // Stored, and nothing more: people read theirs with history.
-        Address::Person(_) | Address::Group(_) => true,
+        Address::Person(_) | Address::Group(_) | Address::Remote(_) => true,
     }
 }
 
@@ -582,6 +582,7 @@ fn recipient(
                 )));
             }
         }
+        Address::Remote(_) => return Err(refused("messages to another install are not built yet")),
     }
     if &to == from {
         return Err(refused("that is you"));
@@ -776,7 +777,7 @@ pub fn quiet(
             .router()
             .agent(id)
             .is_some_and(|handle| handle.quiet(until)),
-        Address::Person(_) | Address::Group(_) => false,
+        Address::Person(_) | Address::Group(_) | Address::Remote(_) => false,
     };
     if asked {
         out.result(&QuietResult { until })

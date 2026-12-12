@@ -18,7 +18,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    On Arch:
 
    ```sh
-   sudo pacman -S --needed bubblewrap tmux curl ca-certificates
+   sudo pacman -Syu --needed bubblewrap tmux curl ca-certificates
    ```
 
    Check the Bubblewrap binary the daemon uses by default, and tmux:
@@ -31,12 +31,15 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    Look for both `--bind-fd` and `--ro-bind-fd`, then a tmux version. The flags first appeared upstream in
    [Bubblewrap 0.10](https://github.com/containers/bubblewrap/releases/tag/v0.10.0), but updated Ubuntu 22.04 and
    24.04 packages have them too. If either flag is missing on Ubuntu, check that your distro's security updates
-   are enabled and install the updated `bubblewrap` package before continuing.
+   are enabled and install the updated `bubblewrap` package before continuing. The chat steps below were
+   tested on tmux 3.2a, 3.4 and 3.8.
 
-   Ubuntu 22.04's updated package can start seats, but it lacks `--size`, which boxed scheduled checks need.
+   On Ubuntu 22.04, the updated package works for seats. Scheduled `--check` commands can't run in the
+   default sandbox there: they need a newer Bubblewrap with `--size`.
 
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
-   For other install methods, see [Install](#install).
+   The `export` below handles its PATH warning. Ignore its `Start the daemon` hint until after you install
+   Claude Code; start `atmd` in step 4. For other install methods, see [Install](#install).
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | bash
@@ -89,7 +92,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    atm list
    ```
 
-   Look for `seat hello created`, then `hello started`, and a `hello` row in the list.
+   Look for `seat hello created at ...`, then `hello started`, and a `hello` row in the list.
 
 6. **Talk to it.** In the same tmux shell, run `atm chat`. With `hello` selected in the agents list, press `i`,
    type `Say hello in one sentence.`, and press Enter. Your message and the reply appear in the conversation.
@@ -112,7 +115,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   Flatpak terminal or a container. On Ubuntu, confirm the distro Bubblewrap package is current and see
   [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
 
-## More chat keys
+## Using atm chat
 
 A red number counts unseen messages from an agent and clears after two seconds at the end of its conversation;
 the red `new` line marks where those messages began.
@@ -151,6 +154,7 @@ The [Quickstart](#quickstart) installer puts the latest x86_64 Linux (glibc) rel
 set `ATM_INSTALL_DIR` to install somewhere else and put that folder on `PATH`.
 With Rust 1.99 or newer, use `cargo install atm --locked`, or run `cargo install --path . --locked` from
 this checkout to build from source. All three methods install `atm`, `atmd`, and `atm-launcher`.
+Install Bubblewrap and tmux for any method; see [Quickstart](#quickstart) step 1.
 
 `nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
 0.9) leave the plain box.

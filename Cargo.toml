@@ -71,6 +71,8 @@ tiny_http = "0.12"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 emojis = { version = "0.9.1", default-features = false }
 sha2 = "0.11"
+hmac = "0.13"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
 ratatui = "0.29"
 unicode-width = "0.2"

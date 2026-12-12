@@ -6,6 +6,8 @@ pub mod agent;
 mod channel;
 mod file;
 mod isolation;
+#[doc(hidden)]
+pub mod peer;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};

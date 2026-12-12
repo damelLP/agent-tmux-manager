@@ -24,6 +24,9 @@ pub(super) enum Stop {
     Io(io::ErrorKind),
 }
 
+/// What a limit too long for the clock is cut to.
+const FAR: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub(super) struct Wire {
     stream: TcpStream,
     deadline: Instant,
@@ -34,7 +37,7 @@ pub(super) struct Wire {
 impl Wire {
     /// The exchange on `stream` must end within `limit` from now.
     pub(super) fn new(stream: TcpStream, limit: Duration) -> Self {
-        Self::until(stream, Instant::now() + limit)
+        Self::until(stream, after(limit))
     }
 
     /// The exchange on `stream` must end by `deadline`, which may have started before the connection.
@@ -107,6 +110,15 @@ impl Wire {
         }
         Ok(())
     }
+}
+
+/// The moment `limit` from now. A limit the clock cannot hold (it is a setting, and can be any number) is
+/// cut to a day, which no exchange lasts: adding it must not be what stops the daemon.
+pub(super) fn after(limit: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(limit)
+        .or_else(|| now.checked_add(FAR))
+        .unwrap_or(now)
 }
 
 fn stop(error: io::Error) -> Stop {
@@ -205,5 +217,15 @@ mod tests {
         far.write_all(b"two\n").unwrap();
         assert_eq!(wire.read_line(16), Err(Stop::Deadline));
         assert_eq!(wire.write_line(b"late"), Err(Stop::Deadline));
+    }
+
+    #[test]
+    fn a_limit_the_clock_cannot_hold_is_a_long_one_and_not_a_panic() {
+        for limit in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            let before = Instant::now();
+            assert!(after(limit) >= before + Duration::from_secs(60 * 60));
+        }
+        let before = Instant::now();
+        assert!(after(Duration::from_secs(10)) >= before + Duration::from_secs(10));
     }
 }

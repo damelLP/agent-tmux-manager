@@ -1436,8 +1436,8 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             .collect();
         StatusLine {
             agents,
-            unboxed: false,
             section_names,
+            ..StatusLine::default()
         }
     }
 

@@ -14,14 +14,15 @@ use crate::harness;
 use crate::seats::SeatStore;
 use crate::store::Store;
 use crate::turns::Open;
-use atm_core::address::Address;
+use atm_core::address::{Address, AddressKind};
 use atm_core::harness::Harness;
 use atm_core::registry::{Record, Starter};
 use atm_protocol::{
-    code, AgentStatus, ContextUsage, Hold, InterruptParams, Interrupted, SeenParams, SeenResult,
-    StatusLine, StatusParams, StepBody, StepBodyParams, TraceLine, TraceParams, WireError, Work,
+    code, AgentStatus, ContextUsage, Hold, InterruptParams, Interrupted, PeerOwed, SeenParams,
+    SeenResult, StatusLine, StatusParams, StepBody, StepBodyParams, TraceLine, TraceParams,
+    WireError, Work,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::mpsc::RecvTimeoutError;
@@ -249,6 +250,7 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
         .collect();
     StatusLine {
         agents,
+        peer_owed: owed.peer_owed.clone(),
         unboxed,
         section_names,
     }
@@ -260,6 +262,7 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
 struct Owed {
     blocked: HashMap<String, Vec<String>>,
     unseen: HashMap<String, u64>,
+    peer_owed: BTreeMap<String, PeerOwed>,
 }
 
 fn owed(d: &Daemon, me: &Address) -> Owed {
@@ -267,14 +270,15 @@ fn owed(d: &Daemon, me: &Address) -> Owed {
         Address::Person(login) => Some(login.as_str()),
         _ => None,
     };
-    owed_in(d.store(), me, |with| {
+    let owner = login.is_some_and(|login| d.people().is_owner(login));
+    owed_in(d.store(), me, owner, |with| {
         login.map(|login| d.seen().at(login, with))
     })
 }
 
 /// `Owed` from `store`, with `seen` giving how far `me` has been shown a conversation (`None`: nothing is
-/// counted as unseen).
-fn owed_in(store: &Store, me: &Address, seen: impl Fn(&str) -> Option<u64>) -> Owed {
+/// counted as unseen). Only the authenticated owner gets remote conversations in this view.
+fn owed_in(store: &Store, me: &Address, owner: bool, seen: impl Fn(&str) -> Option<u64>) -> Owed {
     let mut answered = HashSet::new();
     let mut asked = Vec::new();
     let mut owed = Owed::default();
@@ -283,22 +287,31 @@ fn owed_in(store: &Store, me: &Address, seen: impl Fn(&str) -> Option<u64>) -> O
         if &m.from == me && !m.withdrawn {
             answered.extend(m.answer_ids().copied());
         }
-        // Peer conversations belong to history only; don't count them in local status or chat yet.
-        if &m.to != me || !m.from.is_local() {
+        let local = m.from.is_local();
+        if &m.to != me || (!local && !owner) {
             return;
         }
         let with = m.from.to_string();
-        if let (Address::Agent(agent), true) = (&m.from, m.blocker) {
-            asked.push((agent.clone(), m.id));
+        if m.blocker && m.from.kind() == AddressKind::Agent {
+            asked.push((with.clone(), local, m.id));
         }
         let at = *positions.entry(with.clone()).or_insert_with(|| seen(&with));
         if at.is_some_and(|at| m.number() > at) {
-            *owed.unseen.entry(with).or_default() += 1;
+            if local {
+                *owed.unseen.entry(with).or_default() += 1;
+            } else {
+                owed.peer_owed.entry(with).or_default().unseen += 1;
+            }
         }
     });
-    for (agent, id) in asked {
+    for (agent, local, id) in asked {
         if !answered.contains(&id) {
-            owed.blocked.entry(agent).or_default().push(id.to_string());
+            let blocked = if local {
+                owed.blocked.entry(agent).or_default()
+            } else {
+                &mut owed.peer_owed.entry(agent).or_default().blocked
+            };
+            blocked.push(id.to_string());
         }
     }
     owed
@@ -502,23 +515,43 @@ pub fn seen(d: &Daemon, from: &Address, params: SeenParams) -> Result<SeenResult
     let Address::Person(login) = from else {
         return Err(refused("only a person keeps a place in a conversation"));
     };
-    let with: Address = params.with.parse().map_err(invalid_params)?;
     let up_to = &params.up_to;
-    let message = up_to
+    let message = up_to.parse().ok().and_then(|id| d.store().get(&id));
+    // Plain local names still use the local parse. For the owner, accept a remote name only
+    // by matching the other side of this stored message, never by constructing an address.
+    let with: Address = params
+        .with
         .parse()
-        .ok()
-        .and_then(|id| d.store().get(&id))
-        .ok_or_else(|| not_found(format!("no message {up_to}")))?;
+        .or_else(|error| {
+            message
+                .as_ref()
+                .map(|m| m.other_side(from))
+                .filter(|side| {
+                    d.people().is_owner(login)
+                        && !side.is_local()
+                        && side.to_string() == params.with
+                })
+                .cloned()
+                .ok_or(error)
+        })
+        .map_err(invalid_params)?;
+    let message = message.ok_or_else(|| not_found(format!("no message {up_to}")))?;
     if !message.between(from, &with) {
         return Err(invalid_params(format!(
             "{up_to} is not in your conversation with {with}"
         )));
     }
+    let local = with.is_local();
     let with = with.to_string();
     if d.seen().mark(login, &with, message.id).map_err(internal)? {
         d.changed().bump();
     }
-    let unseen = owed(d, from).unseen.get(&with).copied().unwrap_or(0);
+    let owed = owed(d, from);
+    let unseen = if local {
+        owed.unseen.get(&with).copied().unwrap_or(0)
+    } else {
+        owed.peer_owed.get(&with).map_or(0, |peer| peer.unseen)
+    };
     Ok(SeenResult { unseen })
 }
 
@@ -558,7 +591,7 @@ mod tests {
             store.append(d).unwrap();
         }
         let me: Address = "@ada".parse().unwrap();
-        let owed = owed_in(&store, &me, |with| {
+        let owed = owed_in(&store, &me, true, |with| {
             Some(if with == "chief" { 2 } else { 0 })
         });
         assert_eq!(owed.blocked["chief"], ["m1"]);
@@ -570,12 +603,12 @@ mod tests {
 
         // An agent keeps no positions: nothing is unseen, but its blockers are still owed.
         let chief: Address = "chief".parse().unwrap();
-        let owed = owed_in(&store, &chief, |_| None);
+        let owed = owed_in(&store, &chief, false, |_| None);
         assert!(owed.unseen.is_empty() && owed.blocked.is_empty());
     }
 
     #[test]
-    fn remote_senders_do_not_count_in_status() {
+    fn remote_senders_count_only_for_the_owner_and_keep_their_qualified_name() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         for sender in ["chief@south", "@ada@south"] {
@@ -587,8 +620,15 @@ mod tests {
                 .unwrap();
         }
         let me: Address = "@ada".parse().unwrap();
-        let owed = owed_in(&store, &me, |_| Some(0));
+        let owed = owed_in(&store, &me, true, |_| Some(0));
         assert!(owed.blocked.is_empty() && owed.unseen.is_empty());
+        assert_eq!(owed.peer_owed["chief@south"].unseen, 1);
+        assert_eq!(owed.peer_owed["chief@south"].blocked, ["m1"]);
+        assert_eq!(owed.peer_owed["@ada@south"].unseen, 1);
+        assert!(owed.peer_owed["@ada@south"].blocked.is_empty());
+        assert!(owed_in(&store, &me, false, |_| Some(0))
+            .peer_owed
+            .is_empty());
     }
 
     #[test]
@@ -607,7 +647,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            owed_in(&store, &stopped, |_| None).blocked["chief"],
+            owed_in(&store, &stopped, false, |_| None).blocked["chief"],
             [remaining.id.to_string()]
         );
     }

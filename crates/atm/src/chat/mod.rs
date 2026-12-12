@@ -50,8 +50,21 @@ pub fn status_line(status: &StatusLine) -> String {
         .agents
         .iter()
         .filter(|a| !a.blocked.is_empty())
-        .count();
-    format!("◐ {working} working  ● {blocked} blocked on you")
+        .count()
+        + status
+            .peer_owed
+            .values()
+            .filter(|peer| !peer.blocked.is_empty())
+            .count();
+    let mut line = format!("◐ {working} working  ● {blocked} blocked on you");
+    for (from, owed) in &status.peer_owed {
+        if owed.unseen > 0 {
+            line.push_str(&format!("  {from}: {} unseen", owed.unseen));
+        } else if !owed.blocked.is_empty() {
+            line.push_str(&format!("  {from}: waiting on you"));
+        }
+    }
+    line
 }
 
 #[cfg(test)]

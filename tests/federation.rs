@@ -664,6 +664,81 @@ fn a_peer_can_send_to_the_owner_but_not_to_other_local_people() {
 }
 
 #[test]
+fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
+    let port = free_port();
+    let remote = answering_with(NORTH_SOUTH, |request| {
+        if request["method"] == "list" {
+            json!({"result":{"agents":[]}})
+        } else {
+            json!({"error":{"code":"not_found","message":"no such recipient"}})
+        }
+    });
+    let sb = Sandbox::scripted();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", remote, NORTH_SOUTH)],
+    );
+    launch_scripted(&sb, "builder", "claude");
+    let _daemon = start(&sb, &[]);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut params = incoming("coder", &owner, 1);
+    params["blocker"] = json!(true);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let status = || sb.call("status", json!({})).unwrap();
+    assert_eq!(
+        status()["peer_owed"],
+        json!({"coder@south":{"unseen":1,"blocked":["m1"]}})
+    );
+    let line = ok_atm(&sb, &["status"]);
+    assert!(
+        line.contains("1 blocked on you") && line.contains("coder@south: 1 unseen"),
+        "{line}"
+    );
+    assert!(sb
+        .call("seen", json!({"with": "other@south", "up_to": "m1"}))
+        .is_err());
+    assert_eq!(
+        sb.call("seen", json!({"with": "coder@south", "up_to": "m1"}))
+            .unwrap()["unseen"],
+        0
+    );
+    assert_eq!(
+        status()["peer_owed"]["coder@south"]["blocked"],
+        json!(["m1"])
+    );
+
+    let mut history = follow(&sb);
+    sb.call("send", json!({"reply_to": "m1", "body": "owner reply"}))
+        .unwrap();
+    let failure = next_matching(&mut history, |m| m.notice);
+    assert!(failure.origin.is_none());
+    assert_eq!(failure.from.to_string(), "coder@south");
+    assert_eq!(
+        status()["peer_owed"],
+        json!({"coder@south":{"unseen":1,"blocked":[]}})
+    );
+
+    // A local agent, even on the peer's reach line, does not see the owner's remote activity.
+    ok_atm(
+        &sb,
+        &[
+            "send",
+            "builder",
+            "--blocker",
+            "run $ATM status --json ; say checked",
+        ],
+    );
+    let ran = sb.logged("ran");
+    let own: Value = serde_json::from_str(ran[0].split_once(" -> 0: ").unwrap().1).unwrap();
+    assert!(
+        !own["agents"].is_null() && own.get("peer_owed").is_none(),
+        "{own}"
+    );
+}
+
+#[test]
 fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
     let port = free_port();
     let sb = north(port);

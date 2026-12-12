@@ -161,7 +161,9 @@ With paired installs, use `atm send reviewer@south "text"` and read the conversa
 `atm history reviewer@south`. `--reply-to` and `--blocker` work across the pair. If the peer is down, send
 without `--blocker`: the message waits in your store, and `atm list` shows the queue. A pairing lets the
 other install reach your owner address directly (`@owner@south`), even if its reach line names no agents.
-Listed people, pictures, files, edits and schedules do not cross installs.
+Listed people, pictures, files, edits and schedules do not cross installs. The owner's `atm status`
+shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
+Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry

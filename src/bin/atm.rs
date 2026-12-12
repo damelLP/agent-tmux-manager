@@ -117,7 +117,7 @@ enum Command {
     },
     /// Say you have been shown your conversation with ADDRESS up to message ID; print how much is still unseen
     Seen {
-        /// An agent's id, or @login
+        /// The name as shown in the conversation, including the peer suffix for a remote sender
         with: String,
         /// The newest message shown
         #[arg(value_name = "ID")]

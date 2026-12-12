@@ -973,12 +973,23 @@ pub struct StatusParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusLine {
     pub agents: Vec<AgentStatus>,
+    /// Owner only: unread messages and open blockers, keyed by full remote sender address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_owed: BTreeMap<String, PeerOwed>,
     /// The machine starts agents unboxed, or an unboxed run is still alive after reconfiguration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unboxed: bool,
     /// Custom section headings by seat ID, including seats that are not running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub section_names: BTreeMap<String, String>,
+}
+
+/// What a remote sender is owed, separate from the local agent rows.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeerOwed {
+    pub unseen: u64,
+    /// Open blockers from this remote agent, by local message id, oldest first.
+    pub blocked: Vec<String>,
 }
 
 /// What the daemon knows about one running agent, as the caller may see it.

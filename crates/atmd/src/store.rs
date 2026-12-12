@@ -245,6 +245,7 @@ impl Store {
             firing: draft.firing,
             at,
             sent_at: draft.sent_at.map(|sent_at| sent_at.min(at)),
+            origin: None,
         };
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
@@ -653,6 +654,97 @@ mod tests {
         assert!(error.to_string().contains(path.to_str().unwrap()));
         assert!(error.to_string().contains("line 2"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    fn log_line(message: &Message) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(message).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn local_log_lines_keep_mains_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        drop(Store::open(tmp.path()).unwrap());
+        // Captured from main's Message serializer before the origin field was added.
+        let bytes = br#"{"id":"m1","from":"@ada","to":"reviewer","body":"first","reply_to":null,"blocker":false,"notice":false,"final_text":false,"at":5}
+{"id":"m2","from":"@ada","to":"reviewer","body":"corrected","reply_to":null,"edits":"m1","blocker":false,"notice":false,"final_text":false,"at":6}
+{"id":"m3","from":"@ada","to":"reviewer","body":"[Image #1]","reply_to":null,"blocker":false,"notice":false,"final_text":false,"images":[{"number":1,"media_type":"image/png","bytes":42}],"at":8,"sent_at":7}
+{"id":"m4","from":"@ada","to":"reviewer","body":"check in","reply_to":null,"blocker":false,"notice":false,"final_text":false,"firing":{"schedule":"s3","for":"@ada","due":9,"try":1},"at":10}
+"#;
+        let mut expected: Vec<Message> = bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| {
+                let message: Message = serde_json::from_slice(line).unwrap();
+                assert!(message.origin.is_none());
+                assert_eq!(log_line(&message), line);
+                message
+            })
+            .collect();
+        fs::write(&path, bytes).unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        // Applying the edit marks its original withdrawn in memory, not in its log line.
+        expected.first_mut().unwrap().withdrawn = true;
+        assert_eq!(store.after(0), expected);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        let appended = store.append(draft()).unwrap();
+        assert!(appended.origin.is_none());
+        let saved = fs::read(path).unwrap();
+        let line = saved.strip_prefix(bytes).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(line).unwrap();
+        assert!(json.get("origin").is_none());
+    }
+
+    const PEER_LINE: &str = r#"{"id":"m1","from":"@ada@north","to":"reviewer","body":"hi","reply_to":null,"blocker":false,"notice":false,"final_text":false,"at":5,"origin":{"peer":"north","store":"0123456789abcdef0123456789abcdef","number":17}}
+"#;
+
+    #[test]
+    fn a_log_line_with_an_origin_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        drop(Store::open(tmp.path()).unwrap());
+        fs::write(path, PEER_LINE).unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let message = store.get(&"m1".parse().unwrap()).unwrap();
+        assert_eq!(message.from.to_string(), "@ada@north");
+        assert!(!message.from.is_local());
+        let origin = message.origin.as_ref().unwrap();
+        assert_eq!(origin.peer().as_str(), "north");
+        assert_eq!(origin.store().as_str(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(origin.number().get(), 17);
+        assert_eq!(log_line(&message), PEER_LINE.as_bytes());
+    }
+
+    #[test]
+    fn a_bad_origin_in_a_middle_line_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = Paths::at(tmp.path()).log();
+        drop(Store::open(tmp.path()).unwrap());
+        let second = PEER_LINE.replacen("\"m1\"", "\"m2\"", 1);
+        let third = PEER_LINE.replacen("\"m1\"", "\"m3\"", 1);
+        for (valid, invalid) in [
+            (
+                "0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcde",
+            ),
+            (
+                "0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdeF",
+            ),
+            ("\"number\":17", "\"number\":0"),
+            ("\"north\"", "\"no/rth\""),
+        ] {
+            let bad = second.replacen(valid, invalid, 1);
+            let bytes = format!("{PEER_LINE}{bad}{third}");
+            fs::write(&path, &bytes).unwrap();
+            let error = Store::open(tmp.path()).err().expect("bad origin");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{bad}");
+            assert!(error.to_string().contains(path.to_str().unwrap()));
+            assert!(error.to_string().contains("line 2"));
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
     }
 
     #[test]

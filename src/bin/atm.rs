@@ -2478,6 +2478,7 @@ mod tests {
 
     fn evil(notice: bool) -> Message {
         Message {
+            origin: None,
             firing: None,
             id: "m20".parse().unwrap(),
             from: "reviewer".parse().unwrap(),

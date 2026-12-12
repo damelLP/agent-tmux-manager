@@ -91,6 +91,32 @@ text_id!(ValidId);
 text_id!(AgentId);
 text_id!(SeatName);
 
+/// An id for one incarnation of a message store: 32 lowercase hex characters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct StoreId(String);
+
+impl TryFrom<String> for StoreId {
+    type Error = BadId;
+
+    fn try_from(text: String) -> Result<Self, BadId> {
+        if text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(text))
+        } else {
+            Err(BadId {
+                kind: "store id",
+                text,
+            })
+        }
+    }
+}
+
+impl StoreId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<SeatName> for AgentId {
     fn from(name: SeatName) -> Self {
         Self(name.0)

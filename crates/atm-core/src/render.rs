@@ -540,6 +540,7 @@ mod tests {
 
     fn message(id: &str, from: Address) -> Message {
         Message {
+            origin: None,
             firing: None,
             id: id.parse().unwrap(),
             from,

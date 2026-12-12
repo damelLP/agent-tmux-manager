@@ -1,8 +1,9 @@
 //! A stored message, and the draft a sender hands the store.
 
 use crate::address::Address;
-use crate::id::MessageId;
+use crate::id::{MessageId, StoreId, ValidId};
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -45,6 +46,37 @@ pub struct Message {
     /// When the person says it was sent, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// Only a message that came in through the peer door has an origin: the install where it was first stored,
+/// that store's id, and the message's number there. This lets a retry be stored once and a reply point across
+/// installs. An install starts numbering at 1 again if its store is made anew; without the store id, a receiver
+/// would mistake the new store's first messages for ones it already has and drop them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Origin(Box<OriginFields>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct OriginFields {
+    peer: ValidId,
+    store: StoreId,
+    number: NonZeroU64,
+}
+
+impl Origin {
+    pub fn peer(&self) -> &ValidId {
+        &self.0.peer
+    }
+
+    pub fn store(&self) -> &StoreId {
+        &self.0.store
+    }
+
+    pub fn number(&self) -> NonZeroU64 {
+        self.0.number
+    }
 }
 
 /// A picture sent with a message: which label in the body it is, what kind of file, and how large.
@@ -257,6 +289,7 @@ mod tests {
             images: Vec::new(),
             at: 1,
             sent_at: None,
+            origin: None,
         }
     }
 

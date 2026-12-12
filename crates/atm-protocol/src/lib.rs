@@ -1381,6 +1381,7 @@ mod tests {
         );
 
         let m = Message {
+            origin: None,
             firing: None,
             id: "m3".parse().unwrap(),
             from: "@ada".parse().unwrap(),

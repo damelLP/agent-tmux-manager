@@ -1344,6 +1344,7 @@ mod tests {
                 .unwrap();
         }
         let message = Message {
+            origin: None,
             id: "m9".parse().unwrap(),
             from: Address::Person("ada".into()),
             to: Address::Agent("assistant".into()),

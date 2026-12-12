@@ -1113,6 +1113,7 @@ mod tests {
 
     fn plain(number: u64) -> Message {
         Message {
+            origin: None,
             firing: None,
             id: MessageId::new(number).unwrap(),
             from: Address::Person("ada".into()),

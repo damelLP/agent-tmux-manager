@@ -499,16 +499,15 @@ fn post<'a>(
         .unwrap_or_else(PoisonError::into_inner);
     // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
     // either the message is stored and offered first, or the change is in force and the send is refused.
-    let hold = authorize_pair(d, &draft.from, &draft.to)?.filter(|hold| match hold {
-        PeerHold::Starting { recipient } => *recipient == draft.to.to_string(),
-        PeerHold::Unreachable { .. } | PeerHold::Unsupported | PeerHold::LocalFailure => true,
-    });
+    let hold = authorize_pair(d, &draft.from, &draft.to)?;
+    // A live peer asked us to retry while a seat starts. Waiting sends can queue behind it.
+    let starting = matches!(hold, Some(PeerHold::Starting { .. }));
     let queued = match (&draft.to, hold) {
         (Address::Remote(remote), Some(hold)) => Some(hold_reason(remote.peer(), hold)),
         (Address::Agent(_) | Address::Person(_) | Address::Group(_), _)
         | (Address::Remote(_), None) => None,
     };
-    if let Some(why) = queued.as_deref().filter(|_| waiting) {
+    if let Some(why) = queued.as_deref().filter(|_| waiting && !starting) {
         return Err(refused(format!(
             "{why}; send without --blocker to queue it"
         )));

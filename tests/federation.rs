@@ -1353,12 +1353,17 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         .join("\n")
         .contains("reviewer@south is being started"));
     assert!(stored(&south).iter().all(|m| m.origin.is_none()));
-    let denied = bounded_atm(
-        &north,
-        &["send", "reviewer@south", "--blocker", "say never"],
-    );
-    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("reviewer@south is being started"));
+    let mut reviewer = client::open(
+        &north.paths.socket(),
+        "send",
+        json!({"to": "reviewer@south", "body": "say waiting answered", "wait": true}),
+        WAIT,
+    )
+    .unwrap();
+    let sent = reviewer.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(sent["to"], "reviewer@south", "{sent}");
+    assert_eq!(sent["waiting"], true, "{sent}");
+    assert_eq!(sent["queued"], "reviewer@south is being started", "{sent}");
     let mut other = client::open(
         &north.paths.socket(),
         "send",
@@ -1373,10 +1378,12 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     assert_eq!(sent["waiting"], true, "{sent}");
     gate.release();
     // The daemon reports completion only after releasing the name claim. One keyed list
-    // now releases the shipper, and the same ordered queue carries both messages.
+    // now releases the shipper, and the same ordered queue carries all three messages.
     south_daemon.line("atmd: restarted reviewer");
     peer_list(&south);
     next_final(&mut history, "after restart");
+    let reply = reviewer.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(reply["reply"]["body"], "waiting answered", "{reply}");
     let reply = other.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(reply["reply"]["body"], "other answered", "{reply}");
     let incoming: Vec<_> = stored(&south)
@@ -1384,7 +1391,14 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         .filter(|m| m.origin.is_some())
         .map(|m| m.body)
         .collect();
-    assert_eq!(incoming, ["say after restart", "say other answered"]);
+    assert_eq!(
+        incoming,
+        [
+            "say after restart",
+            "say waiting answered",
+            "say other answered"
+        ]
+    );
     assert!(stored(&north).iter().all(|m| !m.notice));
 }
 

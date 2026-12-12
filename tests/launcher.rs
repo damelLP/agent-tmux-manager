@@ -893,3 +893,156 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
         "boxed agent did not die promptly on IN_Q_OVERFLOW"
     );
 }
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Real `bwrap` + real `atm-launcher` + real `git`: boxed `git add` / `git commit` (which renames
+/// `.git/index.lock -> .git/index` and `HEAD.lock -> HEAD`) and boxed `git config --local` (which
+/// fails on the read-only lock) keep the box alive, while a host `git config --local` (which
+/// atomically replaces `.git/config`) immediately `SIGKILL`s the box in both a normal repo and a
+/// linked worktree.
+#[test]
+fn real_bwrap_kills_box_when_host_git_config_replaces_dot_git_config() {
+    for linked_worktree in [false, true] {
+        let host = RealBoxHost::new();
+        let main_repo = host.home.join("repo");
+        fs::create_dir_all(&main_repo).unwrap();
+        run_git(&main_repo, &["init", "-b", "main"]);
+        fs::write(main_repo.join("README.md"), "init\n").unwrap();
+        run_git(&main_repo, &["add", "README.md"]);
+        run_git(&main_repo, &["commit", "-m", "initial"]);
+
+        let box_dir = if linked_worktree {
+            let wt = host.home.join("wt");
+            run_git(
+                &main_repo,
+                &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+            );
+            wt
+        } else {
+            main_repo.clone()
+        };
+
+        let ready_fifo = box_dir.join("ready.fifo");
+        make_fifo(&ready_fifo);
+        let ready_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready_fifo)
+            .unwrap();
+        let mut ready = BufReader::new(ready_file);
+
+        let script = format!(
+            r#"trap '' TERM
+printf 'READY\n' > '{ready}'
+while IFS= read -r cmd; do
+  case "$cmd" in
+    commit)
+      printf 'change\n' > note.txt
+      git add note.txt && git commit -q -m "boxed commit" || {{ printf 'COMMIT_FAIL\n' > '{ready}'; exit 20; }}
+      if git config --local user.name Box 2>/dev/null; then printf 'CONFIG_WROTE\n' > '{ready}'; exit 21; fi
+      printf 'COMMIT_OK\n' > '{ready}'
+      ;;
+  esac
+done
+"#,
+            ready = ready_fifo.display(),
+        );
+        let mut sspec = host.sandbox_spec(
+            HarnessKind::Claude,
+            &script,
+            SandboxConfig {
+                git: Some("Boxed <boxed@example.com>".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        sspec.dir = box_dir.clone();
+        let prepared = atm_sandbox::prepare(&sspec).unwrap();
+        assert!(
+            prepared
+                .watch_locks
+                .iter()
+                .any(|w| w.path == main_repo.join(".git/config")),
+            "expected .git/config in watch_locks: {:?}",
+            prepared.watch_locks
+        );
+        if linked_worktree {
+            assert!(
+                prepared
+                    .watch_locks
+                    .iter()
+                    .any(|w| w.path == box_dir.join(".git")),
+                "expected linked worktree .git file in watch_locks: {:?}",
+                prepared.watch_locks
+            );
+        }
+
+        let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+        let (launcher, agent) = match report {
+            Report::Started { launcher, agent } => (launcher, agent),
+            Report::Failed { error } => panic!("launch failed: {error}"),
+        };
+        let guard_launcher = Guarded::hold(launcher);
+        let guard_agent = Guarded::hold(agent);
+
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        // Boxed git add + commit + refused git config --local must all keep the box alive.
+        {
+            let mut pipe = fs::OpenOptions::new()
+                .write(true)
+                .open(&spec.input)
+                .unwrap();
+            writeln!(pipe, "commit").unwrap();
+        }
+        line.clear();
+        ready.read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim(),
+            "COMMIT_OK",
+            "linked_worktree={linked_worktree}"
+        );
+
+        // Host `git config --local` atomically replaces `.git/config` -> immediate SIGKILL.
+        let started_kill = Instant::now();
+        run_git(&main_repo, &["config", "--local", "user.name", "Host"]);
+        assert!(
+            guard_launcher
+                .0
+                .as_ref()
+                .unwrap()
+                .exited(Duration::from_secs(10))
+                .unwrap(),
+            "launcher did not exit promptly after host git config (linked_worktree={linked_worktree})"
+        );
+        assert!(
+            guard_agent
+                .0
+                .as_ref()
+                .unwrap()
+                .exited(Duration::from_secs(10))
+                .unwrap(),
+            "boxed agent did not die promptly after host git config (linked_worktree={linked_worktree})"
+        );
+        assert!(started_kill.elapsed() < Duration::from_secs(10));
+    }
+}

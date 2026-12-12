@@ -2699,7 +2699,7 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
         };
 
     // 1. Claude: settings, nested hook script + its intermediate dir, shell-snapshots, projects,
-    //    and projects/<own>/memory; git locks are not yet watched in this commit.
+    //    projects/<own>/memory, and git locks + `.git` intermediate dir.
     let claude = host.home.join(".claude");
     fs::create_dir_all(claude.join("bin")).unwrap();
     fs::write(claude.join("bin/guard"), "#!/bin/sh\n").unwrap();
@@ -2726,12 +2726,13 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
             claude.join("session-env"),
             claude.join("projects"),
             claude.join("projects").join(&encoded).join("memory"),
-        ],
-        &[
-            claude.clone(),
-            claude.join(".credentials.json"),
+            dir.join(".git"),
             dir.join(".git/config"),
+            dir.join(".git/hooks"),
+            dir.join(".git/commondir"),
+            dir.join(".git/config.worktree"),
         ],
+        &[claude.clone(), claude.join(".credentials.json")],
     );
 
     // 2. Pi with relocated auth_dir + seat personal masks + seat mcp.json overlay:

@@ -25,7 +25,7 @@ use crate::{
     SandboxSpec, WatchLock,
 };
 use atm_core::paths::Paths;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -785,7 +785,6 @@ pub(crate) fn prepare(
     {
         push_unique(&mut writable, (path.clone(), path.clone()));
     }
-    let git_lock_dsts: HashSet<PathBuf> = git_locks.iter().map(|(_, dst)| dst.clone()).collect();
     let locks: Vec<(PathBuf, PathBuf)> = harness
         .iter()
         .flat_map(|h| h.ro_binds.iter().cloned())
@@ -922,7 +921,7 @@ pub(crate) fn prepare(
             "a required mount could not be prepared for the check"
         })?;
     }
-    let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts), &git_lock_dsts);
+    let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts));
     let mut watch_locks = Vec::with_capacity(watch_paths.len());
     for path in watch_paths {
         let (dev, ino) = match pinned.get(&path) {
@@ -1075,13 +1074,10 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 }
 
 /// Walks the mounts in exact `bwrap` order, modeling the visible mount tree so covered mounts drop out, and returns
-/// the canonical host path of every protected mount (read-only lock, mask, private tmpfs, empty-form data file, or
-/// seat overlay) whose parent in the box is a host-writable bind (`Kind::BindFd`), together with every intermediate
-/// directory between that writable bind and the protected target.
-fn collect_watch_paths<'a>(
-    mounts: impl IntoIterator<Item = &'a Mount>,
-    skip_dsts: &HashSet<PathBuf>,
-) -> Vec<PathBuf> {
+/// the canonical host path of every protected mount (read-only lock, git lock, mask, private tmpfs, empty-form data
+/// file, or seat overlay) whose parent in the box is a host-writable bind (`Kind::BindFd`), together with every
+/// intermediate directory between that writable bind and the protected target.
+fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<PathBuf> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<PathBuf> = Vec::new();
     for mount in mounts {
@@ -1091,7 +1087,7 @@ fn collect_watch_paths<'a>(
         let is_protected = matches!(
             mount.kind,
             Kind::RoBindFd | Kind::Tmpfs | Kind::SizedTmpfs(_) | Kind::RoBindData(_)
-        ) && !skip_dsts.contains(&mount.dst);
+        );
         if is_protected {
             let mut cursor = mount.dst.clone();
             while let Some((kind, root_src, root_dst)) = active

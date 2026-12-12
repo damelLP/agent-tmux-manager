@@ -151,9 +151,9 @@ the waking message goes through on its own and the FYIs stay queued.
 
 ## Release notes
 
-**atmd 0.9.0 and older cannot open a store that holds a message from another install.** Once a message
-with a remote name is in the log, do not downgrade to those releases. The log of an install that does not
-use federation is unchanged.
+**atmd 0.9.0 and older cannot open a store that holds a message to or from another install.** Once a
+message with a remote name is in the log, do not downgrade to those releases. The log of an install that
+does not use federation is unchanged.
 
 ## Paired installs
 

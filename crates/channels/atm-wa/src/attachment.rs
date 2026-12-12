@@ -19,6 +19,7 @@ use whatsapp_rust::{
 
 use crate::atm;
 
+mod opus_duration;
 pub mod outbound;
 
 pub struct Attachment<'m> {

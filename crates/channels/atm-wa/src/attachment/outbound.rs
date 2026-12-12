@@ -20,7 +20,7 @@ use whatsapp_rust::{
     },
 };
 
-use super::{expand_seat_dir, fd_path, home_dir};
+use super::{expand_seat_dir, fd_path, home_dir, opus_duration};
 use crate::{atm::MessageId, poll};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -254,14 +254,22 @@ impl Attachment {
             mime,
             media_type,
         } = self;
-        let (encrypted, info) = tokio::task::spawn_blocking(move || encrypt(file, media_type))
-            .await
-            .context("could not prepare file")??;
+        let (encrypted, info, seconds) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let seconds = if media_type == MediaType::Ptt {
+                opus_duration::seconds(&file)
+            } else {
+                None
+            };
+            let (encrypted, info) = encrypt(file, media_type)?;
+            Ok((encrypted, info, seconds))
+        })
+        .await
+        .context("could not prepare file")??;
         let receipt = client
             .upload_stream(encrypted, info, media_type)
             .await
             .map_err(|error| upload_error(error, media_type))?;
-        Ok(UploadedMedia::from(receipt).into_message(media_type, name, mime))
+        Ok(UploadedMedia::from(receipt).into_message(media_type, name, mime, seconds))
     }
 }
 
@@ -290,9 +298,15 @@ impl From<UploadResponse> for UploadedMedia {
 }
 
 impl UploadedMedia {
-    fn into_message(self, media_type: MediaType, name: String, mime: &str) -> Message {
+    fn into_message(
+        self,
+        media_type: MediaType,
+        name: String,
+        mime: &str,
+        seconds: Option<u32>,
+    ) -> Message {
         let mut message = Message::default();
-        if media_type == MediaType::Audio {
+        if matches!(media_type, MediaType::Audio | MediaType::Ptt) {
             let mut audio = AudioMessage::default()
                 .with_mimetype(mime)
                 .with_url(self.url)
@@ -302,7 +316,8 @@ impl UploadedMedia {
                 .with_file_enc_sha256(self.info.file_enc_sha256)
                 .with_file_length(self.info.file_length)
                 .with_media_key_timestamp(self.media_key_timestamp)
-                .with_ptt(false);
+                .with_ptt(media_type == MediaType::Ptt);
+            audio.seconds = seconds;
             audio.streaming_sidecar = self.info.streaming_sidecar;
             message.audio_message = audio.into();
         } else {
@@ -396,7 +411,7 @@ fn media_type_for_path(file: &Path) -> (MediaType, &'static str) {
         "mp3" => return (MediaType::Audio, "audio/mpeg"),
         "m4a" => return (MediaType::Audio, "audio/mp4"),
         "aac" => return (MediaType::Audio, "audio/aac"),
-        "ogg" | "opus" => return (MediaType::Audio, "audio/ogg; codecs=opus"),
+        "ogg" | "opus" => return (MediaType::Ptt, "audio/ogg; codecs=opus"),
         "pdf" => "application/pdf",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -549,8 +564,8 @@ mod tests {
             ("drill.MP3", MediaType::Audio, "audio/mpeg"),
             ("track.m4a", MediaType::Audio, "audio/mp4"),
             ("track.aac", MediaType::Audio, "audio/aac"),
-            ("track.ogg", MediaType::Audio, "audio/ogg; codecs=opus"),
-            ("track.opus", MediaType::Audio, "audio/ogg; codecs=opus"),
+            ("track.ogg", MediaType::Ptt, "audio/ogg; codecs=opus"),
+            ("track.OPUS", MediaType::Ptt, "audio/ogg; codecs=opus"),
             ("track.wav", MediaType::Document, "audio/wav"),
             ("track.flac", MediaType::Document, "audio/flac"),
             ("track.mp4", MediaType::Document, "video/mp4"),
@@ -564,33 +579,40 @@ mod tests {
     }
 
     #[test]
-    fn uploaded_audio_builds_a_non_ptt_message_with_streaming_metadata() {
-        let file = tempfile::tempfile().unwrap();
-        let length = 70 * 1024;
-        file.set_len(length).unwrap();
-        let (media_type, mime) = media_type_for_path(Path::new("track.ogg"));
-        let (_, info) = encrypt(file, media_type).unwrap();
-        let sidecar = info.streaming_sidecar.clone().unwrap();
-        assert!(!sidecar.is_empty());
-        let media_key = info.media_key;
-        let message = UploadedMedia {
-            url: "synthetic-url".into(),
-            direct_path: "/audio/upload".into(),
-            media_key_timestamp: 123,
-            info,
+    fn uploaded_audio_builds_the_requested_ptt_mode_with_streaming_metadata() {
+        for (name, expected_mime, ptt, seconds) in [
+            ("track.mp3", "audio/mpeg", false, None),
+            ("track.ogg", "audio/ogg; codecs=opus", true, Some(2)),
+            ("track.opus", "audio/ogg; codecs=opus", true, None),
+        ] {
+            let file = tempfile::tempfile().unwrap();
+            let length = 70 * 1024;
+            file.set_len(length).unwrap();
+            let (media_type, mime) = media_type_for_path(Path::new(name));
+            let (_, info) = encrypt(file, media_type).unwrap();
+            let sidecar = info.streaming_sidecar.clone().unwrap();
+            assert!(!sidecar.is_empty());
+            let media_key = info.media_key;
+            let message = UploadedMedia {
+                url: "synthetic-url".into(),
+                direct_path: "/audio/upload".into(),
+                media_key_timestamp: 123,
+                info,
+            }
+            .into_message(media_type, name.into(), mime, seconds);
+            assert!(message.document_message.as_option().is_none());
+            let audio = message.audio_message.unwrap();
+            assert_eq!(audio.mimetype.as_deref(), Some(expected_mime));
+            assert_eq!(audio.ptt, Some(ptt), "{name}");
+            assert_eq!(audio.seconds, seconds);
+            assert_eq!(audio.waveform, None);
+            assert_eq!(audio.url.as_deref(), Some("synthetic-url"));
+            assert_eq!(audio.direct_path.as_deref(), Some("/audio/upload"));
+            assert_eq!(audio.media_key.as_deref(), Some(media_key.as_slice()));
+            assert_eq!(audio.media_key_timestamp, Some(123));
+            assert_eq!(audio.file_length, Some(length));
+            assert_eq!(audio.streaming_sidecar, Some(sidecar));
         }
-        .into_message(media_type, "track.ogg".into(), mime);
-        assert!(message.document_message.as_option().is_none());
-        let audio = message.audio_message.unwrap();
-        assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
-        assert_eq!(audio.ptt, Some(false));
-        assert_eq!(audio.seconds, None);
-        assert_eq!(audio.url.as_deref(), Some("synthetic-url"));
-        assert_eq!(audio.direct_path.as_deref(), Some("/audio/upload"));
-        assert_eq!(audio.media_key.as_deref(), Some(media_key.as_slice()));
-        assert_eq!(audio.media_key_timestamp, Some(123));
-        assert_eq!(audio.file_length, Some(length));
-        assert_eq!(audio.streaming_sidecar, Some(sidecar));
     }
 
     #[test]

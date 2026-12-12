@@ -77,7 +77,7 @@ Agents see `[voice note 0:11] Transcript text`, or `[voice note 0:11, could not 
 
 Direct documents and images from mapped senders are saved in `inbox/` under the receiving agent’s seat `dir` (set in ATM). The agent gets a `[file]` notice with the path and any caption, or a failure notice if the file could not be saved. The bridge saves the bytes without opening the attachment in an app. View-once images are ignored.
 
-To attach a file to a WhatsApp reply, the agent can put `[file] ~/work/report.pdf` on its own line. Each path must be absolute or start with `~/` and resolve to a regular file inside that agent’s seat folder, with no dotfiles or dot-folders in the resolved path below the seat. MP3, M4A, AAC, Ogg Opus (`.ogg` or `.opus`) play inline; other files, including WAV and FLAC, arrive as documents. WhatsApp gets the remaining text first, then the attachments in order, with a brief notice for any file that fails. A live call speaks only the text; eligible files still go to the chat.
+To attach a file to a WhatsApp reply, the agent can put `[file] ~/work/report.pdf` on its own line. Each path must be absolute or start with `~/` and resolve to a regular file inside that agent’s seat folder, with no dotfiles or dot-folders in the resolved path below the seat. MP3, M4A, and AAC play inline as ordinary audio; Ogg Opus (`.ogg` or `.opus`) arrives as a voice note. The bridge does not convert audio: use Opus inside the Ogg container for voice notes. Other files, including WAV and FLAC, arrive as documents. WhatsApp gets the remaining text first, then the attachments in order, with a brief notice for any file that fails. A live call speaks only the text; eligible files still go to the chat.
 
 ## Polls
 

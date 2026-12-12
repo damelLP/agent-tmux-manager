@@ -1,5 +1,8 @@
 //! Daemon configuration, state stores and exclusive per-name claims.
-use super::{channel::Channels, people::People, route::Router, schedule::Scheduler, Limits, Pulse};
+use super::{
+    channel::Channels, peer::Peers, people::People, route::Router, schedule::Scheduler, Limits,
+    Pulse,
+};
 use crate::{registry::Registry, seen::Seen, store::Store};
 use atm_core::paths::Paths;
 use std::{
@@ -27,6 +30,7 @@ pub struct Daemon {
     people: People,
     schedules: Arc<Scheduler>,
     channels: Arc<Channels>,
+    peers: Peers,
     pub(super) logins: super::rollover::Logins,
     pub(super) usage: super::usage::Cache,
     busy: Mutex<HashSet<String>>,
@@ -51,6 +55,7 @@ impl Daemon {
         channel_paths.root = std::fs::canonicalize(&paths.root)?;
         Ok(Self {
             channels: Arc::new(Channels::new(channel_paths, config.host_home.clone())),
+            peers: Peers::open(paths, limits),
             registry: Registry::new(paths.clone()),
             logins: super::rollover::Logins::open(paths.root.join("login-limits.json"))?,
             people: People::open(paths.root.join("people.json"), crate::procid::own_login())?,
@@ -79,6 +84,7 @@ impl Daemon {
             store,
             schedules: Arc::new(schedules),
             channels: Arc::new(Channels::new(paths.clone(), home.to_path_buf())),
+            peers: Peers::off(),
             busy: Mutex::default(),
             seat_tree: Mutex::default(),
             router: Router::default(),
@@ -96,6 +102,8 @@ impl Daemon {
                     follow_write: super::FOLLOW_WRITE,
                     repeat_floor: atm_core::limits::REPEAT_FLOOR,
                     retry_gap: atm_core::limits::RETRY_GAP,
+                    peer_exchange: super::peer::EXCHANGE,
+                    peer_bind_again: super::peer::BIND_AGAIN,
                 },
             },
         }
@@ -122,6 +130,9 @@ impl Daemon {
     }
     pub(super) fn channels(&self) -> &Arc<Channels> {
         &self.channels
+    }
+    pub(super) fn peers(&self) -> &Peers {
+        &self.peers
     }
     pub(super) fn router(&self) -> &Router {
         &self.router

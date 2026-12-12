@@ -2,6 +2,7 @@
 
 use crate::id::AgentId;
 use crate::id::SeatName;
+use crate::id::ValidId;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -192,6 +193,11 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.messages().join("log.jsonl")
     }
+
+    /// The key this daemon shares with the paired daemon `peer`: 32 random bytes in base64, mode 0600.
+    pub fn peer_key(&self, peer: &ValidId) -> PathBuf {
+        self.root.join("peers").join(format!("{peer}.key"))
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +260,10 @@ mod tests {
         );
         assert_eq!(p.messages(), Path::new("/r/messages"));
         assert_eq!(p.log(), Path::new("/r/messages/log.jsonl"));
+        assert_eq!(
+            p.peer_key(&"south".parse().unwrap()),
+            Path::new("/r/peers/south.key")
+        );
         assert_eq!(
             p.delivery(&"x".parse().unwrap()),
             Path::new("/r/agents/x/delivery.json")

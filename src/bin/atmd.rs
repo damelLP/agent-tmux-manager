@@ -55,12 +55,18 @@ fn main() -> ExitCode {
     // Test seams: the shortest repeat a schedule may have, and the time between a firing's tries.
     let repeat_floor = duration("ATM_CORE_REPEAT_FLOOR_MS", REPEAT_FLOOR);
     let retry_gap = duration("ATM_CORE_RETRY_GAP_MS", RETRY_GAP);
+    // Test seams: how long an exchange with a paired daemon may take, and how soon the peer door tries again
+    // to bind its address.
+    let peer_exchange = duration("ATM_CORE_PEER_EXCHANGE_MS", daemon::peer::EXCHANGE);
+    let peer_bind_again = duration("ATM_CORE_PEER_BIND_AGAIN_MS", daemon::peer::BIND_AGAIN);
     let limits = daemon::Limits {
         timeout,
         wait_limit,
         follow_write,
         repeat_floor,
         retry_gap,
+        peer_exchange,
+        peer_bind_again,
     };
     match daemon::run(paths, bwrap_exe, host_home, limits) {
         Ok(()) => ExitCode::SUCCESS,

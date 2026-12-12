@@ -1,0 +1,437 @@
+//! The peer door: the TCP listener a paired daemon calls, one request per connection.
+//!
+//! A peer is a caller of its own kind. It is never a `Caller` and never reaches the owner's and the agents'
+//! table in `daemon/mod.rs` or a channel's in `daemon/channel.rs`: its requests are the ones in [`table`],
+//! and a request added elsewhere stays closed here until it is added here on purpose.
+//!
+//! What a reader should be able to check from this file:
+//!
+//! - [`admit`] is everything that happens before a request has opened under the pair's key. It writes one
+//!   thing, the listener's nonce, and only once the first line named this install and a peer of its config
+//!   calling from that peer's address. Every failure in it returns, and the connection closes with nothing
+//!   more written.
+//! - The source address is checked before a byte is read.
+//! - Once a request has opened there is one path to a reply: [`serve`] builds the answer, which cannot fail
+//!   (an error is an answer), seals it with the [`ReplySealer`] that opening gave, and writes it. The sealer
+//!   is consumed; a failed write ends the exchange.
+
+use super::config::{Federation, Peer};
+use super::handshake::{strict, Failed, Hello, ReplySealer, FIRST_LINE, LINE};
+use super::wire::{Stop, Wire};
+use super::Live;
+use crate::daemon::{read, Daemon};
+use atm_protocol::{code, WireError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long the door waits after an accept that failed for a reason of this machine (no descriptors left).
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+
+/// How many refused calls are logged in one minute. The rest are counted.
+const LOGGED_A_MINUTE: u32 = 5;
+
+/// Whether the door listens, for `peer.list` and the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Door {
+    Listening,
+    /// Not listening, and why.
+    Closed(String),
+}
+
+/// A request as a peer sends it, inside the request box.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Asked {
+    pub method: String,
+    pub params: Value,
+}
+
+/// What a peer gets back, inside the reply box.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Answer {
+    Result(Value),
+    Error(WireError),
+}
+
+/// The result of `list`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Listed {
+    pub agents: Vec<Row>,
+}
+
+/// One running agent a peer may reach.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Row {
+    pub id: String,
+    pub summary: String,
+}
+
+/// What is sent if an answer cannot be written as JSON, so that the one path to a reply never fails.
+const NO_ANSWER: &[u8] =
+    br#"{"error":{"code":"internal","message":"the answer could not be written"}}"#;
+
+/// Why a connection was closed.
+#[derive(Debug, thiserror::Error)]
+enum Shut {
+    #[error("its address is not a peer's")]
+    Source,
+    #[error("it asked for '{0}', which is not this install's name")]
+    NotThisInstall(String),
+    #[error("it named itself '{0}', which is no peer here")]
+    UnknownPeer(String),
+    #[error("it named itself '{0}', which does not call from that address")]
+    PeerAddress(String),
+    #[error("{0}")]
+    Handshake(#[from] Failed),
+    #[error("{0}")]
+    Wire(#[from] Stop),
+}
+
+/// Starts the door's thread. The door keeps trying to bind its address for as long as the daemon runs.
+pub(super) fn start(d: Arc<Daemon>, live: Arc<Live>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("peer-door".into())
+        .spawn(move || listen(&d, &live))
+        .map(|_| ())
+}
+
+fn listen(d: &Arc<Daemon>, live: &Arc<Live>) {
+    let address = live.federation.listen;
+    loop {
+        // The standard library never sets SO_REUSEPORT: an address another process listens on is refused.
+        match TcpListener::bind(address) {
+            Ok(listener) => {
+                live.set_door(Door::Listening);
+                let why = accept(d, live, &listener);
+                live.set_door(Door::Closed(why));
+            }
+            Err(error) => live.set_door(Door::Closed(error.to_string())),
+        }
+        thread::sleep(live.limits.bind_again);
+    }
+}
+
+/// Takes calls until the listener itself fails, and says why it did.
+fn accept(d: &Arc<Daemon>, live: &Arc<Live>, listener: &TcpListener) -> String {
+    loop {
+        let (stream, source) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error) => match error.kind() {
+                // The caller gave up before it was accepted.
+                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => continue,
+                // Not the listener's fault and not lasting: no descriptor or no memory for this one call.
+                _ if temporary(&error) => {
+                    live.note_refused(|| format!("the peer door could not take a call: {error}"));
+                    thread::sleep(ACCEPT_PAUSE);
+                    continue;
+                }
+                _ => return error.to_string(),
+            },
+        };
+        let (daemon, federation) = (Arc::clone(d), Arc::clone(live));
+        let spawned = thread::Builder::new()
+            .name("peer-call".into())
+            .spawn(move || call(&daemon, &federation, stream, source));
+        if let Err(error) = spawned {
+            live.note_refused(|| format!("the peer door could not take a call: {error}"));
+        }
+    }
+}
+
+fn temporary(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+/// One connection, from accept to close.
+fn call(d: &Daemon, live: &Live, stream: TcpStream, source: SocketAddr) {
+    if let Err(shut) = serve(d, &live.federation, stream, source, live.limits.exchange) {
+        // The names in `shut` passed the name check when the first line was read: at most 64 characters of
+        // letters, digits, '.', '_' and '-'. Nothing else of what the caller sent is said.
+        live.note_refused(|| format!("the peer door closed a call from {}: {shut}", source.ip()));
+    }
+}
+
+fn serve(
+    d: &Daemon,
+    federation: &Federation,
+    stream: TcpStream,
+    source: SocketAddr,
+    limit: Duration,
+) -> Result<(), Shut> {
+    let (mut wire, peer, request, sealer) = admit(federation, stream, source.ip(), limit)?;
+    // The request opened under this peer's key. From here on: one answer, one seal, one write.
+    let reply = answer(d, peer, &request);
+    let fourth = sealer.seal(&reply)?;
+    wire.write_line(&fourth)?;
+    Ok(())
+}
+
+/// The exchange up to the opened request: who is calling, by the key that opened it. On any failure nothing
+/// more is written, and the caller closes the connection by dropping it.
+fn admit(
+    federation: &Federation,
+    stream: TcpStream,
+    source: IpAddr,
+    limit: Duration,
+) -> Result<(Wire, &Peer, Vec<u8>, ReplySealer), Shut> {
+    // Before a byte is read: only a peer's address may speak at all.
+    let calls_from_here = |peer: &Peer| peer.address.ip().to_canonical() == source.to_canonical();
+    if !federation.peers.iter().any(calls_from_here) {
+        return Err(Shut::Source);
+    }
+    let mut wire = Wire::new(stream, limit);
+    let hello = Hello::read(&wire.read_line(FIRST_LINE)?)?;
+    if hello.to() != federation.name.as_str() {
+        return Err(Shut::NotThisInstall(hello.to().to_owned()));
+    }
+    // `Hello::read` refused a caller that names itself as it names us, and the config has no such peer.
+    let peer = (federation.peers.iter())
+        .find(|peer| peer.name.as_str() == hello.from())
+        .ok_or_else(|| Shut::UnknownPeer(hello.from().to_owned()))?;
+    if !calls_from_here(peer) {
+        return Err(Shut::PeerAddress(hello.from().to_owned()));
+    }
+    // The handshake's check of the peer's tailnet login belongs here. It is not built yet.
+    let (second, keys) = hello.answer(&peer.key)?;
+    // The one thing written before a request opens: a nonce, which proves nothing and tells nothing.
+    wire.write_line(&second)?;
+    let (request, sealer) = keys.open(&wire.read_line(LINE)?)?;
+    Ok((wire, peer, request, sealer))
+}
+
+/// The reply to an opened request, as the bytes to seal. It never fails: what cannot be done is an error
+/// inside the reply.
+fn answer(d: &Daemon, peer: &Peer, request: &[u8]) -> Vec<u8> {
+    let answer = match strict::<Asked>(request) {
+        Ok(asked) => match table(d, peer, &asked.method, asked.params) {
+            Ok(result) => Answer::Result(result),
+            Err(error) => Answer::Error(error),
+        },
+        Err(_) => Answer::Error(WireError::new(code::INVALID_PARAMS, "not a request")),
+    };
+    serde_json::to_vec(&answer).unwrap_or_else(|_| NO_ANSWER.to_vec())
+}
+
+/// The requests of a peer: a table of its own. A method that is not named here is unknown and does nothing,
+/// whatever the local table knows by that name.
+fn table(d: &Daemon, peer: &Peer, method: &str, params: Value) -> Result<Value, WireError> {
+    match method {
+        "list" => {
+            if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(WireError::new(
+                    code::INVALID_PARAMS,
+                    "list takes no parameters",
+                ));
+            }
+            serde_json::to_value(list(d, peer))
+                .map_err(|error| WireError::new(code::INTERNAL, error.to_string()))
+        }
+        _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
+    }
+}
+
+/// The running agents this peer's `reach` names: what a local caller's `list` gives of them.
+fn list(d: &Daemon, peer: &Peer) -> Listed {
+    let agents = read::entries(d, false)
+        .into_iter()
+        .filter(|entry| entry.running && peer.reach.names(&entry.id))
+        .map(|entry| Row {
+            id: entry.id,
+            summary: entry.summary,
+        })
+        .collect();
+    Listed { agents }
+}
+
+/// Keeps the log to a few lines a minute, whatever calls the door: a refused call costs its caller nothing.
+pub(super) struct Quiet {
+    since: Instant,
+    logged: u32,
+    dropped: u64,
+}
+
+impl Quiet {
+    pub(super) fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            logged: 0,
+            dropped: 0,
+        }
+    }
+
+    /// The lines to log now for one more refused call: none once this minute's are used up, and first the
+    /// count of what the last minute left out.
+    pub(super) fn lines(&mut self, now: Instant, line: impl FnOnce() -> String) -> Vec<String> {
+        let mut lines = Vec::new();
+        if now.saturating_duration_since(self.since) >= Duration::from_secs(60) {
+            if self.dropped > 0 {
+                lines.push(format!(
+                    "the peer door closed {} more calls that are not logged",
+                    self.dropped
+                ));
+            }
+            *self = Self {
+                since: now,
+                logged: 0,
+                dropped: 0,
+            };
+        }
+        if self.logged < LOGGED_A_MINUTE {
+            self.logged += 1;
+            lines.push(line());
+        } else {
+            self.dropped += 1;
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::Reach;
+    use super::super::handshake::PairKey;
+    use super::*;
+    use crate::daemon::schedule::Scheduler;
+    use serde_json::json;
+
+    fn daemon(home: &std::path::Path) -> Daemon {
+        let schedules = Scheduler::open(
+            home.join("schedules.json"),
+            atm_core::limits::REPEAT_FLOOR,
+            atm_core::limits::RETRY_GAP,
+            atm_core::limits::BLOCKER_TIMEOUT,
+        )
+        .unwrap();
+        Daemon::for_test(home, schedules)
+    }
+
+    fn south() -> Peer {
+        Peer {
+            name: "south".parse().unwrap(),
+            address: "127.0.0.1:7412".parse().unwrap(),
+            reach: Reach::All,
+            key: PairKey::new([1; 32]),
+        }
+    }
+
+    fn answered(d: &Daemon, request: &str) -> Value {
+        serde_json::from_slice(&answer(d, &south(), request.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn list_is_the_one_request_of_the_table() {
+        let home = tempfile::tempdir().unwrap();
+        let d = daemon(home.path());
+        assert_eq!(
+            answered(&d, r#"{"method":"list","params":{}}"#),
+            json!({"result": {"agents": []}})
+        );
+        // Every method the local table has, and a few it does not.
+        for method in [
+            "start",
+            "stop",
+            "restart",
+            "send",
+            "send.as",
+            "send.fyi",
+            "history",
+            "history.image",
+            "history.file",
+            "status",
+            "me",
+            "seat.new",
+            "seat.rm",
+            "person.add",
+            "schedule.add",
+            "channel.start",
+            "update.install",
+            "usage",
+            "version",
+            "trace",
+            "interrupt",
+            "seen",
+            "quiet",
+            "peer.list",
+            "deliver",
+            "LIST",
+            "list ",
+            "",
+        ] {
+            let request = json!({"method": method, "params": {}}).to_string();
+            assert_eq!(
+                answered(&d, &request),
+                json!({"error": {"code": "unknown_method", "message": "unknown method"}}),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_is_read_strictly_and_what_is_wrong_with_it_is_an_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let d = daemon(home.path());
+        for request in [
+            "",
+            "{}",
+            "not json",
+            r#"{"method":"list"}"#,
+            r#"{"method":"list","params":{},"x":1}"#,
+            r#"{"method":"list","params":{}} {}"#,
+            r#"["list",{}]"#,
+        ] {
+            assert_eq!(
+                answered(&d, request),
+                json!({"error": {"code": "invalid_params", "message": "not a request"}}),
+                "{request}"
+            );
+        }
+        for params in ["{\"all\":true}", "[]", "null", "1"] {
+            let request = format!(r#"{{"method":"list","params":{params}}}"#);
+            assert_eq!(
+                answered(&d, &request),
+                json!({"error": {"code": "invalid_params", "message": "list takes no parameters"}}),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_that_stands_in_for_one_that_cannot_be_written_is_an_answer() {
+        let answer: Answer = serde_json::from_slice(NO_ANSWER).unwrap();
+        assert!(matches!(answer, Answer::Error(error) if error.code == code::INTERNAL));
+    }
+
+    #[test]
+    fn a_few_refused_calls_a_minute_are_logged_and_the_rest_counted() {
+        let start = Instant::now();
+        let mut quiet = Quiet::new();
+        quiet.since = start;
+        let mut logged = 0;
+        for _ in 0..100 {
+            logged += quiet.lines(start, || "closed".to_owned()).len();
+        }
+        assert_eq!(logged, LOGGED_A_MINUTE as usize);
+        let later = start + Duration::from_secs(60);
+        assert_eq!(
+            quiet.lines(later, || "closed".to_owned()),
+            [
+                "the peer door closed 95 more calls that are not logged",
+                "closed"
+            ]
+        );
+        // A quiet minute leaves nothing to count.
+        let much_later = later + Duration::from_secs(60);
+        assert_eq!(quiet.lines(much_later, || "closed".to_owned()), ["closed"]);
+    }
+}

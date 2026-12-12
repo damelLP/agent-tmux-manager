@@ -68,6 +68,10 @@ pub struct Limits {
     pub repeat_floor: Duration,
     /// The time between a firing's tries.
     pub retry_gap: Duration,
+    /// How long one exchange with a paired daemon may take.
+    pub peer_exchange: Duration,
+    /// How long the peer door waits before it tries again to bind its address.
+    pub peer_bind_again: Duration,
 }
 
 /// Writes a request's reply lines.
@@ -199,6 +203,7 @@ pub fn run(
     // After the runs are back, so a firing is handed to the run that holds it.
     schedule::run(&daemon);
     daemon.channels().run()?;
+    daemon.peers().start(&daemon);
     // An update that ended, or died, while no daemon was there to say so.
     if let Err(error) = update::tell(&daemon) {
         eprintln!("atmd: cannot say how the last update ended: {error}");

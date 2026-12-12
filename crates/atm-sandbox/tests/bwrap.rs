@@ -2409,8 +2409,20 @@ done
             );
             assert!(tmpfs[0] < ro[0], "{kind:?} {name}");
             if kind == HarnessKind::Agy {
-                let config_lock = pos(argv, mount("--ro-bind-fd", &config))[0];
-                assert!(config_lock < tmpfs[0], "{name} masked under config/'s lock");
+                let config_tmpfs = pos(argv, mount_dst("--tmpfs", &config));
+                let config_ro = pos(argv, mount_dst("--remount-ro", &config));
+                assert!(
+                    config_tmpfs.len() == 1 && config_ro.len() == 1,
+                    "agy seat config/ uses a private read-only tmpfs: {argv:?}"
+                );
+                assert!(
+                    config_tmpfs[0] < tmpfs[0],
+                    "{name} masked inside config/'s private tmpfs"
+                );
+                assert!(
+                    tmpfs[0] < config_ro[0],
+                    "{name} mounted before config/ is remounted read-only"
+                );
             }
         }
         if kind == HarnessKind::Claude {
@@ -2537,5 +2549,106 @@ if mkdir new 2>/dev/null; then exit 15; fi"#,
             src.display(),
             dst.display()
         );
+    }
+}
+
+/// Mounting a seat's `~/.gemini/config/` as a private read-only tmpfs keeps its per-file masks and
+/// MCP overlays attached even when a host process (such as `agy mcp add`) atomically replaces
+/// `mcp_config.json` or non-personal files by rename.
+#[test]
+fn real_bwrap_agy_seat_config_tmpfs_survives_host_rename() {
+    use std::io::Write;
+
+    let host = Host::new();
+    let dir = host.work("proj");
+    let agy_cli = host.home.join(".gemini/antigravity-cli");
+    let config = host.home.join(".gemini/config");
+    let runtime = host.state.join("agents/a/seat-runtime");
+    fs::create_dir_all(&agy_cli).unwrap();
+    fs::create_dir_all(config.join("projects")).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(config.join("projects/p1"), "proj").unwrap();
+    fs::write(config.join("config.json"), r#"{"v":1}"#).unwrap();
+    symlink("config.json", config.join("current.json")).unwrap();
+    let seat_mcp = runtime.join("mcp_config.json");
+    let seat_mcp_body = r#"{"mcpServers":{"seat":{"command":"/bin/true"}}}"#;
+    fs::write(&seat_mcp, seat_mcp_body).unwrap();
+
+    for (label, overlays, expected_mcp) in [
+        ("masked", vec![], r#"{"mcpServers":{}}"#),
+        (
+            "overlaid",
+            vec![(seat_mcp.clone(), config.join("mcp_config.json"))],
+            seat_mcp_body,
+        ),
+    ] {
+        fs::write(
+            config.join("mcp_config.json"),
+            r#"{"mcpServers":{"owner1":{"command":"/bin/false"}}}"#,
+        )
+        .unwrap();
+        fs::write(config.join("config.json"), r#"{"v":1}"#).unwrap();
+
+        let script = format!(
+            r#"set -u
+cd '{config}' || exit 10
+[ "$(cat mcp_config.json)" = '{expected_mcp}' ] || exit 11
+[ "$(cat config.json)" = '{{"v":1}}' ] || exit 12
+[ "$(readlink current.json)" = 'config.json' ] || exit 121
+[ "$(cat current.json)" = '{{"v":1}}' ] || exit 122
+[ "$(cat projects/p1)" = 'proj' ] || exit 13
+echo READY
+read _ || exit 14
+[ "$(cat mcp_config.json)" = '{expected_mcp}' ] || exit 15
+[ "$(cat config.json)" = '{{"v":1}}' ] || exit 16
+if {{ echo x > mcp_config.json; }} 2>/dev/null; then exit 17; fi
+if {{ echo x > config.json; }} 2>/dev/null; then exit 18; fi
+if {{ echo x > new_file; }} 2>/dev/null; then exit 19; fi
+[ ! -e created_later.json ] || exit 20
+"#,
+            config = config.display(),
+        );
+        let mut spec = host.spec(&dir, &script, SandboxConfig::default());
+        spec.harness = HarnessKind::Agy;
+        spec.seat = Some(SeatMounts {
+            mask_harness_personal: true,
+            overlays,
+            ..SeatMounts::default()
+        });
+        let prepared = prepare(&spec).unwrap();
+
+        let mut command = Command::new(&prepared.argv[0]);
+        command
+            .args(&prepared.argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        keep_fds(&mut command, &prepared);
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY", "{label}: box did not reach READY");
+
+        // Host atomically replaces mcp_config.json and config.json and creates a new file.
+        let mcp_tmp = config.join(".mcp_config.json.tmp");
+        fs::write(
+            &mcp_tmp,
+            r#"{"mcpServers":{"owner2":{"command":"/bin/false"}}}"#,
+        )
+        .unwrap();
+        fs::rename(&mcp_tmp, config.join("mcp_config.json")).unwrap();
+
+        let cfg_tmp = config.join(".config.json.tmp");
+        fs::write(&cfg_tmp, r#"{"v":2}"#).unwrap();
+        fs::rename(&cfg_tmp, config.join("config.json")).unwrap();
+        fs::write(config.join("created_later.json"), "new").unwrap();
+
+        writeln!(stdin, "GO").unwrap();
+        drop(stdin);
+        assert_ok(&child.wait_with_output().unwrap());
+        fs::remove_file(config.join("created_later.json")).unwrap();
     }
 }

@@ -694,6 +694,7 @@ pub(crate) fn prepare(
             || h.tmpfs_dirs
                 .iter()
                 .chain(&h.masks)
+                .chain(h.symlinks.iter().map(|(_, dst)| dst))
                 .chain(h.ro_data.iter().map(|(dst, _)| dst))
                 .any(|dst| overlaps(dst, state))
         {
@@ -839,23 +840,37 @@ pub(crate) fn prepare(
             .map(|path| Mount::same(Kind::Tmpfs, path)),
     );
     let mut read_only: Vec<Mount> = binds(locks, Kind::RoBindFd).collect();
+    if let Some(h) = &harness {
+        read_only.extend(binds(h.symlinks.clone(), Kind::Symlink));
+    }
     if !masks.is_empty() {
-        // A seat's masks join the locks shallowest first (plain boxes keep their order), so each lands on top of a
-        // lock above it (agy's `config/`) and a lock inside it (a hook script in `skills/`) still gets its mount point
-        // while the tmpfs is writable; then each is made read-only, so the harness cannot refill it.
+        // A seat's masks join the locks and symlinks shallowest first (plain boxes keep their order), so a private
+        // tmpfs mask (such as agy's `config/`) lands before the entries mounted inside it, and a lock inside a mask
+        // (a hook script in `skills/`) still gets its mount point while the tmpfs is writable.
         read_only.extend(masks.iter().map(|path| Mount::same(Kind::Tmpfs, path)));
         read_only.sort_by_key(|mount| mount.dst.components().count());
     }
     mounts.extend(read_only);
-    // A seat's overlays win over its masks and empty-form files. One inside a mask gets its mount point while that
-    // tmpfs is still writable; the others come last, each in place of the empty-form file at its destination.
+    // A seat's overlays win over its masks and empty-form files. Overlays and `--ro-bind-data` files inside a
+    // mask get their mount points while that tmpfs is still writable; then each mask is remounted read-only so
+    // the harness cannot refill it.
     // Captured: bubblewrap 0.13.1, 2026-12-03 — a bind onto a `--ro-bind-data` file fails (`Unable to mount source on
     // destination: No such file or directory`).
     let overlaid: Vec<PathBuf> = seat_overlays.iter().map(|(_, dst)| dst.clone()).collect();
-    let (in_masks, last): (Vec<_>, Vec<_>) = seat_overlays
-        .into_iter()
-        .partition(|(_, dst)| masks.iter().any(|mask| dst.starts_with(mask)));
+    let in_mask = |dst: &Path| masks.iter().any(|mask| dst.starts_with(mask));
+    let (in_masks, last): (Vec<_>, Vec<_>) =
+        seat_overlays.into_iter().partition(|(_, dst)| in_mask(dst));
+    let (data_in_masks, data_last): (Vec<_>, Vec<_>) = harness
+        .iter()
+        .flat_map(|h| h.ro_data.iter())
+        .filter(|(dst, _)| !overlaid.contains(dst))
+        .partition(|(dst, _)| in_mask(dst));
     mounts.extend(binds(in_masks, Kind::RoBindFd));
+    mounts.extend(
+        data_in_masks
+            .into_iter()
+            .map(|(dst, text)| Mount::same(Kind::RoBindData(text), dst)),
+    );
     mounts.extend(masks.iter().map(|path| Mount::same(Kind::RemountRo, path)));
     if let Some(h) = &harness {
         let reopened = pinned_shallowest_first(h.rw_after_ro.clone(), &h.ro_last);
@@ -892,13 +907,11 @@ pub(crate) fn prepare(
             }
         })?;
     }
-    for (dst, text) in harness.iter().flat_map(|h| &h.ro_data) {
-        if !overlaid.contains(dst) {
-            a.data(dst, text, &mut fds)?;
-        }
-    }
     for mount in binds(last, Kind::RoBindFd) {
         a.mount(&mount, &mut fds)?;
+    }
+    for (dst, text) in data_last {
+        a.mount(&Mount::same(Kind::RoBindData(text), dst), &mut fds)?;
     }
     if let Some(inbox) = agent.and_then(|agent| agent.image_inbox.as_deref()) {
         let inbox = prepare_image_inbox(state, inbox)?;
@@ -1381,6 +1394,8 @@ enum Kind {
     RoBindFd,
     /// A writable bind of the object `src` names when the command line is built (see [`pin`]).
     BindFd,
+    /// A read-only file at `dst` holding the given text, copied from a pipe (`--ro-bind-data`).
+    RoBindData(&'static str),
     /// A link at `dst` whose text is `src`.
     Symlink,
     Tmpfs,
@@ -1401,6 +1416,7 @@ impl Kind {
             Kind::Bind => "--bind",
             Kind::RoBindFd => "--ro-bind-fd",
             Kind::BindFd => "--bind-fd",
+            Kind::RoBindData(_) => "--ro-bind-data",
             Kind::Symlink => "--symlink",
             Kind::Tmpfs | Kind::SizedTmpfs(_) => "--tmpfs",
             Kind::Dir => "--dir",
@@ -1434,6 +1450,9 @@ impl Args {
 
     /// Adds `mount`; for a mount by descriptor, opens the descriptor and keeps it in `fds`.
     fn mount(&mut self, mount: &Mount, fds: &mut Vec<OwnedFd>) -> Result<(), SandboxError> {
+        if let Kind::RoBindData(text) = mount.kind {
+            return self.data(&mount.dst, text, fds);
+        }
         if let Kind::SizedTmpfs(bytes) = mount.kind {
             self.0.extend(["--size".to_owned(), bytes.to_string()]);
         }
@@ -1446,6 +1465,7 @@ impl Args {
                 self.0.push(fd.as_raw_fd().to_string());
                 fds.push(fd);
             }
+            Kind::RoBindData(_) => {}
             Kind::Tmpfs
             | Kind::SizedTmpfs(_)
             | Kind::Dir

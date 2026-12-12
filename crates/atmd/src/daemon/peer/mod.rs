@@ -25,8 +25,6 @@ mod wire;
 
 use super::agent::now_ms;
 use super::{Caller, Daemon, Limits};
-use crate::store::Store;
-use atm_core::id::StoreId;
 use atm_core::paths::Paths;
 use atm_protocol::{PeerAgent, PeerDoor, PeerEntry, PeerListResult, PeerState, WireError};
 use config::{Federation, Peer};
@@ -58,7 +56,6 @@ pub(super) enum Peers {
 /// A federation that is on.
 pub(super) struct Live {
     federation: Federation,
-    store_id: StoreId,
     limits: Times,
     door: Mutex<Door>,
     /// The log's few lines a minute for calls the door closed, which anyone who reaches the door can cause.
@@ -116,7 +113,7 @@ impl Peers {
 
     /// Reads `[federation]` and the key files. Whatever is wrong with them is said in the log and turns
     /// federation off, or the one peer: it never stops the daemon.
-    pub(super) fn open(paths: &Paths, limits: &Limits, store: &Store) -> Self {
+    pub(super) fn open(paths: &Paths, limits: &Limits) -> Self {
         let federation = match config::read(paths, |note| eprintln!("atmd: federation: {note}")) {
             Ok(Some(federation)) => federation,
             Ok(None) => return Self::None,
@@ -125,16 +122,8 @@ impl Peers {
                 return Self::Refused(refused.shown);
             }
         };
-        let store_id = match store.federation_id(&paths.store_id()) {
-            Ok(id) => id,
-            Err(error) => {
-                eprintln!("atmd: federation is off: store-id: {error}");
-                return Self::Refused("the message store id could not be opened");
-            }
-        };
         Self::On(Arc::new(Live {
             federation,
-            store_id,
             limits: Times {
                 exchange: limits.peer_exchange,
                 bind_again: limits.peer_bind_again,
@@ -376,10 +365,9 @@ mod tests {
         for config in ["", "[[channel]]\nname = 'relay'\ncommand = '/bin/true'\n"] {
             let (dir, paths) = config::tests::home(config);
             let d = daemon(dir.path());
-            let peers = Peers::open(&paths, &limits(), d.store());
+            let peers = Peers::open(&paths, &limits());
             assert!(matches!(peers, Peers::None));
             assert!(!peers.start(&d));
-            assert!(!paths.store_id().exists());
         }
     }
 
@@ -388,13 +376,12 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"north.example:7411\"\n";
         let (dir, paths) = config::tests::home(config);
         let d = daemon(dir.path());
-        let peers = Peers::open(&paths, &limits(), d.store());
+        let peers = Peers::open(&paths, &limits());
         assert!(matches!(
             peers,
             Peers::Refused("listen and address must each be an IP address and a port")
         ));
         assert!(!peers.start(&d));
-        assert!(!paths.store_id().exists());
     }
 
     #[test]
@@ -402,10 +389,9 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"127.0.0.1:7411\"\n\n\
                       [[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\nreach = \"all\"\n\n\
                       [[federation.peer]]\nname = \"east\"\naddress = \"127.0.0.1:7413\"\nreach = []\n";
-        let (dir, paths) = config::tests::home(config);
+        let (_dir, paths) = config::tests::home(config);
         config::tests::key(&paths, "south", 1);
-        let d = daemon(dir.path());
-        let Peers::On(live) = Peers::open(&paths, &limits(), d.store()) else {
+        let Peers::On(live) = Peers::open(&paths, &limits()) else {
             panic!("federation is not on");
         };
         assert_eq!(live.federation.name, "north");

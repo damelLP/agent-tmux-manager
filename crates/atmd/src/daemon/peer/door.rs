@@ -267,7 +267,7 @@ fn serve(
 ) -> Result<(), Shut> {
     let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = answer(d, &live.federation.name, &live.store_id, peer, &request);
+    let reply = answer(d, &live.federation.name, peer, &request);
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -306,9 +306,9 @@ fn admit(
 
 /// The reply to an opened request, as the bytes to seal. It never fails: what cannot be done is an error
 /// inside the reply.
-fn answer(d: &Daemon, own: &ValidId, store_id: &StoreId, peer: &Peer, request: &[u8]) -> Vec<u8> {
+fn answer(d: &Daemon, own: &ValidId, peer: &Peer, request: &[u8]) -> Vec<u8> {
     let answer = match strict::<Asked>(request) {
-        Ok(asked) => match table(d, own, store_id, peer, &asked.method, asked.params) {
+        Ok(asked) => match table(d, own, peer, &asked.method, asked.params) {
             Ok(result) => Answer::Result(result),
             Err(error) => Answer::Error(error),
         },
@@ -322,7 +322,6 @@ fn answer(d: &Daemon, own: &ValidId, store_id: &StoreId, peer: &Peer, request: &
 fn table(
     d: &Daemon,
     own: &ValidId,
-    store_id: &StoreId,
     peer: &Peer,
     method: &str,
     params: Value,
@@ -338,9 +337,7 @@ fn table(
             serde_json::to_value(list(d, peer)).map_err(|_| internal())
         }
         "deliver" => {
-            let taken = d
-                .router()
-                .synchronized(|| deliver(d, own, store_id, peer, params))?;
+            let taken = d.router().synchronized(|| deliver(d, own, peer, params))?;
             serde_json::to_value(Delivered { taken }).map_err(|_| internal())
         }
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
@@ -363,13 +360,7 @@ fn internal() -> WireError {
 }
 
 /// Read, authorize, append, and offer under one routing cut. No network I/O here.
-fn deliver(
-    d: &Daemon,
-    own: &ValidId,
-    store_id: &StoreId,
-    peer: &Peer,
-    params: Value,
-) -> Result<Taken, WireError> {
+fn deliver(d: &Daemon, own: &ValidId, peer: &Peer, params: Value) -> Result<Taken, WireError> {
     let invalid = |why| WireError::new(code::INVALID_PARAMS, why);
     let local = |text: &str| match text.parse().ok() {
         Some(address @ (Address::Agent(_) | Address::Person(_))) => Ok(address),
@@ -412,7 +403,7 @@ fn deliver(
 
     let resolve = || {
         let r = p.reply_to.as_ref()?;
-        let message = if &r.install == own && &r.store == store_id {
+        let message = if &r.install == own && d.store().identity().as_ref() == Some(&r.store) {
             d.store().get(&MessageId::new(r.number.get())?)
         } else if r.install == peer.name {
             d.store()
@@ -570,8 +561,7 @@ mod tests {
 
     fn answered(d: &Daemon, request: &str) -> Value {
         let own = "north".parse().unwrap();
-        let store_id = StoreId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap();
-        serde_json::from_slice(&answer(d, &own, &store_id, &south(), request.as_bytes())).unwrap()
+        serde_json::from_slice(&answer(d, &own, &south(), request.as_bytes())).unwrap()
     }
 
     #[test]

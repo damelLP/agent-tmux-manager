@@ -6,11 +6,12 @@ use atm_core::address::Address;
 use atm_core::id::{MessageId, StoreId, ValidId};
 use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +31,8 @@ struct State {
     /// Replacement IDs, in log order. Recovery can replay edits without cloning the whole log.
     edits: Vec<MessageId>,
     origins: Origins,
+    /// Fingerprint of the first complete log line; an empty store has no identity.
+    identity: Option<StoreId>,
 }
 
 #[derive(Default)]
@@ -112,7 +115,7 @@ impl Store {
             .mode(0o600)
             .open(&path)?;
         log.set_permissions(Permissions::from_mode(0o600))?;
-        let (messages, good_len, origins) = load(&log, &path)?;
+        let (messages, good_len, origins, identity) = load(&log, &path)?;
         let edits = messages
             .iter()
             .filter(|m| m.edits.is_some())
@@ -129,27 +132,19 @@ impl Store {
                 messages,
                 edits,
                 origins,
+                identity,
             }),
             images,
             changed: Arc::default(),
         })
     }
 
-    /// Called at startup only, and only with federation configured. Refuse an unusable id, but rotate a
-    /// valid id if the recovered log is empty: the next message will be numbered 1 again.
-    pub(crate) fn federation_id(&self, path: &Path) -> io::Result<StoreId> {
-        match read_store_id(path) {
-            Ok(id) if self.last_number() != 0 => return Ok(id),
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-        let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let id = StoreId::try_from(text).map_err(io::Error::other)?;
-        crate::fs_atomic::write_private(path, id.as_str().as_bytes())?;
-        Ok(id)
+    pub(crate) fn identity(&self) -> Option<StoreId> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .identity
+            .clone()
     }
 
     /// Moved on by every message stored.
@@ -354,6 +349,11 @@ impl Store {
         };
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
+        let identity = state
+            .messages
+            .is_empty()
+            .then(|| fingerprint(&line))
+            .transpose()?;
         // Make the files durable before their metadata reaches history or the worker. A crash before
         // the append may leave unreferenced files; the next append with this id can replace them.
         if let Err(error) = images::save(&self.images, message.id, images) {
@@ -378,6 +378,9 @@ impl Store {
             return Err(error);
         }
         state.good_len = Some(good_len + line.len() as u64);
+        if let Some(identity) = identity {
+            state.identity = Some(identity);
+        }
         state.messages.push(message.clone());
         Ok(message)
     }
@@ -521,29 +524,27 @@ fn answered_by(
     })
 }
 
-fn read_store_id(path: &Path) -> io::Result<StoreId> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    // SAFETY: getuid has no arguments and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600 {
-        return Err(io::Error::other(
-            "store-id must be a regular 0600 file owned by the daemon's login",
-        ));
-    }
-    let mut text = String::new();
-    file.take(33).read_to_string(&mut text)?;
-    StoreId::try_from(text).map_err(|_| io::Error::other("invalid store-id"))
+/// Hash the bytes as stored, including the newline. Re-serializing an older log line could change its id.
+fn fingerprint(line: &[u8]) -> io::Result<StoreId> {
+    const LABEL: &[u8] = b"atm-federation-store-v1\0";
+    let digest = Sha256::new()
+        .chain_update(LABEL)
+        .chain_update(line)
+        .finalize();
+    let text: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    StoreId::try_from(text).map_err(io::Error::other)
 }
 
-fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins)> {
+fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Option<StoreId>)> {
     let len = log.metadata()?.len();
     let mut reader = BufReader::new(log);
     let mut messages: Vec<Message> = Vec::new();
     let mut origins = Origins::default();
+    let mut identity = None;
     let mut good_len = 0;
     let mut line = Vec::new();
     loop {
@@ -585,11 +586,14 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins)> {
                 .ok_or_else(|| bad_line(&format!("invalid edit of {id}")))?;
             original.withdrawn = true;
         }
+        if number == 1 {
+            identity = Some(fingerprint(&line)?);
+        }
         origins.record(&message);
         messages.push(message);
         good_len = end;
     }
-    Ok((messages, good_len, origins))
+    Ok((messages, good_len, origins, identity))
 }
 
 #[cfg(test)]
@@ -618,6 +622,38 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn the_first_complete_log_line_identifies_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.identity(), None);
+        store.append(draft()).unwrap();
+        let id = store.identity().unwrap();
+        store.append(draft()).unwrap();
+        assert_eq!(store.identity().as_ref(), Some(&id));
+        drop(store);
+        assert_eq!(
+            Store::open(tmp.path()).unwrap().identity().as_ref(),
+            Some(&id)
+        );
+        fs::write(paths.log(), b"{torn").unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        assert_eq!(store.identity(), None);
+        assert_eq!(
+            store
+                .append(Draft {
+                    body: "new first line".into(),
+                    ..draft()
+                })
+                .unwrap()
+                .number(),
+            1
+        );
+        assert_ne!(store.identity().as_ref(), Some(&id));
+        assert!(!paths.messages().join("store-id").exists());
     }
 
     #[test]

@@ -194,11 +194,6 @@ impl Paths {
         self.messages().join("log.jsonl")
     }
 
-    /// The message store's identity, used only with federation on.
-    pub fn store_id(&self) -> PathBuf {
-        self.messages().join("store-id")
-    }
-
     /// The key this daemon shares with the paired daemon `peer`: 32 random bytes in base64, mode 0600.
     pub fn peer_key(&self, peer: &ValidId) -> PathBuf {
         self.root.join("peers").join(format!("{peer}.key"))

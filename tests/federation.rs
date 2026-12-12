@@ -20,6 +20,7 @@ use atmd::registry::Registry;
 use atmd::store::Store;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -364,14 +365,20 @@ fn stored(sb: &Sandbox) -> Vec<Message> {
 }
 
 fn store_id(sb: &Sandbox) -> String {
-    let path = sb.paths.store_id();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let id = fs::read_to_string(path).unwrap();
-    assert!(atm_core::id::StoreId::try_from(id.clone()).is_ok(), "{id}");
-    id
+    assert!(!sb.paths.messages().join("store-id").exists());
+    let mut first = Vec::new();
+    BufReader::new(fs::File::open(sb.paths.log()).unwrap())
+        .read_until(b'\n', &mut first)
+        .unwrap();
+    assert!(first.ends_with(b"\n"));
+    Sha256::new()
+        .chain_update(b"atm-federation-store-v1\0")
+        .chain_update(first)
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[test]
@@ -551,14 +558,14 @@ fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link()
     launch(&sender, "worker", &[]);
     let receiver_daemon = start(&receiver, &[]);
     let sender_daemon = start(&sender, &[]);
-    let old_receiver = store_id(&receiver);
-    let old_sender = store_id(&sender);
     sender
         .call("send", json!({"to": "worker", "body": "before the reset"}))
         .unwrap();
+    let old_sender = store_id(&sender);
     let mut params = incoming("coder", "builder", 7);
     params["store"] = json!(old_sender);
     assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let old_receiver = store_id(&receiver);
     // Restart with nonempty logs: both store ids and the peer's mark persist.
     drop(sender_daemon);
     drop(receiver_daemon);
@@ -574,14 +581,14 @@ fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link()
 
     fs::remove_file(sender.paths.log()).unwrap();
     let _sender_daemon = start(&sender, &[]);
-    let new_sender = store_id(&sender);
-    assert_ne!(new_sender, old_sender);
     assert_eq!(
         sender
             .call("send", json!({"to": "worker", "body": "new m1"}))
             .unwrap()["id"],
         "m1"
     );
+    let new_sender = store_id(&sender);
+    assert_ne!(new_sender, old_sender);
     params["to"] = json!("builder");
     params["store"] = json!(new_sender);
     params["number"] = json!(1);
@@ -595,12 +602,12 @@ fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link()
     drop(receiver_daemon);
     fs::remove_file(receiver.paths.log()).unwrap();
     let _receiver_daemon = start(&receiver, &[]);
-    let new_receiver = store_id(&receiver);
-    assert_ne!(new_receiver, old_receiver);
     // A new m1 is between the same addresses. Its old store id is still not a valid anchor.
     params["number"] = json!(3);
     params["reply_to"] = Value::Null;
     assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let new_receiver = store_id(&receiver);
+    assert_ne!(new_receiver, old_receiver);
     params["number"] = json!(4);
     params["reply_to"] = json!({"install": "north", "store": old_receiver, "number": 1});
     assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
@@ -1304,7 +1311,7 @@ fn with_no_federation_section_nothing_listens_or_changes_in_the_message_store() 
     assert_eq!(peer_list(&sb), json!({"peers": []}));
     sb.call("send", json!({"to": "builder", "body": "local"}))
         .unwrap();
-    assert!(!sb.paths.store_id().exists());
+    assert!(!sb.paths.messages().join("store-id").exists());
     assert!(!sb.paths.root.join("peers").exists());
     let actual = fs::read_to_string(sb.paths.log()).unwrap();
     let message: Message = serde_json::from_str(&actual).unwrap();
@@ -1314,45 +1321,6 @@ fn with_no_federation_section_nothing_listens_or_changes_in_the_message_store() 
         "{{\"id\":\"m1\",\"from\":{from},\"to\":\"builder\",\"body\":\"local\",\"reply_to\":null,\"blocker\":false,\"notice\":false,\"final_text\":false,\"at\":{at}}}\n"
     );
     assert_eq!(actual, before_federation);
-}
-
-#[test]
-fn an_unusable_store_id_keeps_federation_off_without_stopping_local_sends() {
-    for (text, mode, symlink) in [
-        ("not a store id", 0o600, false),
-        (SENDER_STORE, 0o640, false),
-        (SENDER_STORE, 0o600, true),
-    ] {
-        let port = free_port();
-        let sb = north(port);
-        fs::create_dir_all(sb.paths.messages()).unwrap();
-        let id = sb.paths.store_id();
-        let file = if symlink {
-            let file = sb.paths.messages().join("other-id");
-            std::os::unix::fs::symlink(&file, &id).unwrap();
-            file
-        } else {
-            id.clone()
-        };
-        fs::write(&file, text).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-        let _daemon = start(&sb, &[]);
-        assert_eq!(
-            peer_list(&sb),
-            json!({"peers": [], "off": "the message store id could not be opened"})
-        );
-        assert_eq!(
-            sb.call("send", json!({"to": "builder", "body": "still works"}))
-                .unwrap()["id"],
-            "m1"
-        );
-        assert_eq!(fs::read_to_string(&file).unwrap(), text);
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            mode
-        );
-        assert_eq!(fs::symlink_metadata(&id).unwrap().is_symlink(), symlink);
-    }
 }
 
 /// Stops `daemon` and gives its log.

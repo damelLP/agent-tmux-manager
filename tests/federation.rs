@@ -23,6 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{agent_id, launch, Atmd, Sandbox};
@@ -33,10 +34,19 @@ const WAIT: Duration = Duration::from_secs(30);
 const NORTH_SOUTH: [u8; 32] = [1; 32];
 const NORTH_EAST: [u8; 32] = [2; 32];
 
-/// A loopback port nothing listens on now.
+/// A loopback port nothing listens on now, and one this test binary has not given out before: its tests run
+/// side by side, and a port given to one must not be given to another while the first has yet to bind it.
 fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// A peer as one install's config names it.

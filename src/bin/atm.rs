@@ -832,7 +832,9 @@ fn run(
                     say(out, rows)?;
                 }
             }
-            // After this daemon's own rows, which are as they always were: the paired daemons'.
+            // After this daemon's own rows, which are as they always were: the paired daemons'. The rows are
+            // out before they are asked, so a peer that is slow to answer never holds the local list back.
+            out.flush().map_err(|e| format!("cannot print: {e}"))?;
             let peers = peer_list(paths);
             for line in federation_lines(&peers) {
                 if json {

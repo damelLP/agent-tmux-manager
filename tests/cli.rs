@@ -898,6 +898,55 @@ fn list_says_in_one_line_each_what_is_off_and_why() {
 }
 
 #[test]
+fn list_prints_its_own_rows_before_the_paired_daemons_have_answered() {
+    let e = env();
+    let paths = Paths::at(&e.root);
+    std::fs::create_dir_all(paths.run()).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let (rows_read, wait) = std::sync::mpsc::channel::<()>();
+    // The daemon answers `status` at once and holds its answer to `peer.list` until the test has read the
+    // local rows from atm, as a daemon does whose peer is slow.
+    let server = std::thread::spawn(move || {
+        let answer = |reply: Value, hold: bool| {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let held = !hold || wait.recv_timeout(Duration::from_secs(60)).is_ok();
+            let mut out = serde_json::to_vec(&reply).unwrap();
+            out.push(b'\n');
+            conn.write_all(&out).unwrap();
+            held
+        };
+        answer(result(two_agents()), false);
+        answer(result(three_peers()), true)
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_atm"))
+        .arg("list")
+        .current_dir(&e.work)
+        .env("ATM_CORE_HOME", &e.root)
+        .env("TZ", "UTC")
+        .env_remove("ATM_SOCKET")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut rows = vec![0; two_agent_rows().len()];
+    stdout.read_exact(&mut rows).unwrap();
+    assert_eq!(text(&rows), two_agent_rows());
+    rows_read.send(()).unwrap();
+    assert!(
+        server.join().unwrap(),
+        "the local rows came only after the paired daemons had answered"
+    );
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert!(rest.starts_with("builder@south  running"), "{rest}");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn list_without_federation_prints_byte_for_byte_what_it_did_before_there_were_peers() {
     // A daemon with no [federation] section, and a daemon from before the request existed.
     let unknown =

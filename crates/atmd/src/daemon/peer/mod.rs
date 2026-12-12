@@ -22,6 +22,7 @@ mod dial;
 mod door;
 pub mod handshake;
 mod shipper;
+mod whois;
 mod wire;
 
 use super::agent::now_ms;
@@ -85,6 +86,8 @@ pub(super) struct Live {
     refusals: Refusals,
     /// The log's few lines a minute for calls the door closed, which anyone who reaches the door can cause.
     calls: Mutex<Quiet>,
+    /// Authenticated lookup failures have their own budget, apart from unauthenticated callers.
+    login_checks: Mutex<Quiet>,
     /// The same for peers that gave no list: its own, so that the door's callers cannot use these up.
     asks: Mutex<Quiet>,
     shipping_notes: Mutex<Quiet>,
@@ -160,6 +163,14 @@ impl Peers {
                 return Self::Refused(refused.shown);
             }
         };
+        for peer in &federation.peers {
+            if peer.login.is_none() {
+                eprintln!(
+                    "atmd: federation: peer '{}': login is not checked (no login configured)",
+                    peer.name
+                );
+            }
+        }
         let store_id = store.identity();
         let last = store.last_number();
         let shippers = federation
@@ -202,6 +213,7 @@ impl Peers {
             door: Mutex::new(Door::Closed("it has not started".to_owned())),
             refusals: Refusals::default(),
             calls: Mutex::new(Quiet::calls()),
+            login_checks: Mutex::new(Quiet::login_checks()),
             asks: Mutex::new(Quiet::asks()),
             missed: Mutex::default(),
         }))
@@ -655,6 +667,10 @@ impl Live {
     /// Says in the log that the door closed a call, unless this minute's lines for that are used up.
     fn note_refused(&self, line: impl FnOnce() -> String) {
         note(&self.calls, line);
+    }
+
+    fn note_login_check(&self, line: impl FnOnce() -> String) {
+        note(&self.login_checks, line);
     }
 }
 

@@ -490,6 +490,314 @@ fn stored(sb: &Sandbox) -> Vec<Message> {
         .collect()
 }
 
+const WHOIS_REFUSAL: &str =
+    "the calling device is not owned by the tailnet login this install expects";
+const LOGIN_REACH: &str = "\"all\"\nlogin = \"ada@example.org\"";
+
+fn whois_stub(sb: &Sandbox, body: &str) -> PathBuf {
+    let bin = sb.dir.path().join("bin");
+    let stub = bin.join("tailscale");
+    // Install by rename so another concurrently forked test process cannot inherit a writer to the executable.
+    let temp = bin.join("tailscale.new");
+    fs::write(&temp, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(temp, stub).unwrap();
+    bin
+}
+
+fn refused_login() -> Value {
+    json!({"error":{"code":"refused","message":WHOIS_REFUSAL}})
+}
+
+fn retry_login() -> Value {
+    json!({"error":{"code":"internal","message":"could not check the calling device's tailnet login"}})
+}
+
+#[test]
+fn a_peer_login_is_checked_on_every_authenticated_call_and_only_for_an_enabled_link() {
+    let sb = Sandbox::new();
+    let port = free_port();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    let bin = whois_stub(
+        &sb,
+        r#"
+printf '%s\n' "$*" >> "$WHOIS_MARK"
+[ "$#" = 3 ] && [ "$1" = whois ] && [ "$2" = --json ] && [ "$3" = 127.0.0.1 ] || exit 90
+IFS= read -r reply < "$WHOIS_INPUT" || exit 91
+[ "$reply" != fail ] || { printf '%s\n' 'peer not found' >&2; exit 1; }
+printf '%s\n' "$reply"
+"#,
+    );
+    let mark = sb.dir.path().join("whois.mark");
+    let input = sb.dir.path().join("whois.input");
+    let daemon = start(
+        &sb,
+        &[
+            ("PATH", bin.to_str().unwrap()),
+            ("WHOIS_MARK", mark.to_str().unwrap()),
+            ("WHOIS_INPUT", input.to_str().unwrap()),
+        ],
+    );
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let attempt = |n| deliver(port, &incoming("reviewer", &owner, n));
+    let next = |reply| fs::write(&input, format!("{reply}\n")).unwrap();
+
+    // Unauthenticated callers can fill their own log budget, but not the lookup failure budget.
+    for _ in 0..12 {
+        let nonce_only = ask(port, "south", "north", NORTH_EAST, LIST).unwrap_err();
+        assert_eq!(nonce_only.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    }
+    assert!(!mark.exists());
+    ok_atm(&sb, &["peer", "off", "south"]);
+    assert_eq!(
+        ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["error"]["code"],
+        "off"
+    );
+    assert!(!mark.exists());
+    ok_atm(&sb, &["peer", "on", "south"]);
+
+    next(r#"{"Node":{"Tags":[]},"UserProfile":{"LoginName":"ADA@Example.org"},"CapMap":null}"#);
+    assert_eq!(attempt(1)["result"]["taken"], "stored");
+    assert_eq!(stored(&sb).len(), 1);
+    for (i, (reply, expected)) in [
+        (
+            r#"{"Node":{},"UserProfile":{"LoginName":"wrong@example.org"}}"#,
+            refused_login(),
+        ),
+        (
+            r#"{"Node":{"Tags":["tag:worker"]},"UserProfile":{"LoginName":"ada@example.org"}}"#,
+            refused_login(),
+        ),
+        (
+            r#"{"UserProfile":{"LoginName":"ada@example.org"}}"#,
+            retry_login(),
+        ),
+        ("fail", retry_login()),
+        ("stray private output", retry_login()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        next(reply);
+        assert_eq!(attempt(2 + i as u64), expected);
+        assert_eq!(stored(&sb).len(), 1);
+    }
+    let log = daemon.wait_log(
+        "authenticated login mismatch despite wrong-key calls",
+        |log| log.text.contains("the peer door refused tailnet login for 'south': the calling device's login did not match"),
+    );
+    assert!(
+        !log.contains("wrong@example.org")
+            && !log.contains("peer not found")
+            && !log.contains("stray private output")
+    );
+    assert_eq!(
+        fs::read_to_string(mark).unwrap(),
+        "whois --json 127.0.0.1\n".repeat(6)
+    );
+}
+
+#[test]
+fn a_peer_without_a_login_never_runs_whois_but_a_configured_login_requires_it() {
+    let sb = Sandbox::new();
+    let port = free_port();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH)],
+    );
+    let mark = sb.dir.path().join("whois.mark");
+    let bin = whois_stub(&sb, r#"printf 'called\n' >> "$WHOIS_MARK"; exit 1"#);
+    let env = [
+        ("PATH", bin.to_str().unwrap()),
+        ("WHOIS_MARK", mark.to_str().unwrap()),
+    ];
+    let daemon = start(&sb, &env);
+    daemon.listening();
+    assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
+    assert!(!mark.exists());
+    drop(daemon);
+
+    fs::remove_file(bin.join("tailscale")).unwrap();
+    // The second daemon need not rebind the port of the prior authenticated connection.
+    let port = free_port();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    let daemon = start(&sb, &env);
+    daemon.listening();
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    assert_eq!(
+        deliver(port, &incoming("reviewer", &owner, 1)),
+        retry_login()
+    );
+    assert!(stored(&sb).is_empty());
+    daemon.wait_log("missing whois command", |log| {
+        log.text.contains("could not run tailscale whois")
+    });
+}
+
+#[test]
+fn a_slow_tailnet_lookup_is_reaped_and_keeps_delivery_retryable() {
+    let sb = Sandbox::new();
+    let port = free_port();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    let gate = sb.dir.path().join("lookup.gate");
+    let name = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a C string valid for the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mark = sb.dir.path().join("lookup.pid");
+    let bin = whois_stub(
+        &sb,
+        r#"
+printf 'pid: %s\n' "$$" >> "$FAKE_LOG"
+printf '%s\n' "$$" > "$WHOIS_MARK"
+IFS= read -r pending < "$WHOIS_GATE"
+"#,
+    );
+    let daemon = start(
+        &sb,
+        &[
+            ("PATH", bin.to_str().unwrap()),
+            ("WHOIS_MARK", mark.to_str().unwrap()),
+            ("WHOIS_GATE", gate.to_str().unwrap()),
+        ],
+    );
+    thread::scope(|scope| {
+        let owner = format!("@{}", atmd::procid::own_login().unwrap());
+        let calling = scope.spawn(move || deliver(port, &incoming("reviewer", &owner, 1)));
+        let pid = |buf: &[u8]| std::str::from_utf8(buf).ok()?.trim().parse::<u32>().ok();
+        wait_file_until(&mark, || {
+            fs::read(&mark).is_ok_and(|buf| pid(&buf).is_some())
+        });
+        let child = pid(&fs::read(mark).unwrap()).unwrap();
+        assert_eq!(calling.join().unwrap(), retry_login());
+        assert!(
+            !PathBuf::from(format!("/proc/{child}")).exists(),
+            "whois child was not reaped"
+        );
+    });
+    assert!(stored(&sb).is_empty());
+    daemon.wait_log("whois deadline", |log| {
+        log.text.contains("the peer door could not check tailnet login for 'south': tailscale whois exceeded its lookup deadline")
+    });
+}
+
+#[test]
+fn a_temporary_whois_failure_holds_the_same_delivery_until_the_lookup_recovers() {
+    let (north, south) = (Sandbox::new(), Sandbox::new());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    let ready = south.dir.path().join("lookup-ready");
+    let bin = whois_stub(
+        &south,
+        r#"
+if [ -f "$WHOIS_READY" ]; then
+    printf '%s\n' '{"Node":{},"UserProfile":{"LoginName":"ada@example.org"}}'
+else
+    printf '%s\n' '{"UserProfile":{"LoginName":"ada@example.org"}}'
+fi
+"#,
+    );
+    let _south = start(
+        &south,
+        &[
+            ("PATH", bin.to_str().unwrap()),
+            ("WHOIS_READY", ready.to_str().unwrap()),
+        ],
+    );
+    let north_daemon = start(&north, &[]);
+    let mut there = follow(&south);
+    let to = format!("@{}@south", atmd::procid::own_login().unwrap());
+    ok_atm(&north, &["send", &to, "wait for lookup to recover"]);
+    assert_eq!(
+        wait_held(&north_daemon, &north, "south", "at_peer")["queue"]["waiting"],
+        1
+    );
+    assert!(stored(&south).is_empty());
+    assert!(!stored(&north).iter().any(|m| m.notice));
+    fs::write(ready, "").unwrap();
+    assert!(ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
+    assert!(
+        next_matching(&mut there, |m| m.body == "wait for lookup to recover")
+            .origin
+            .is_some()
+    );
+    assert_eq!(stored(&south).len(), 1);
+    assert!(!stored(&north).iter().any(|m| m.notice));
+}
+
+#[test]
+fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
+    let (north, south) = (Sandbox::new(), Sandbox::new());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH).reach(LOGIN_REACH)],
+    );
+    let mark = north.dir.path().join("outbound-lookup");
+    let north_bin = whois_stub(&north, r#"printf 'called\n' >> "$WHOIS_MARK"; exit 1"#);
+    let south_bin = whois_stub(
+        &south,
+        r#"printf '%s\n' '{"Node":{},"UserProfile":{"LoginName":"wrong@example.org"}}'"#,
+    );
+    let _north = start(
+        &north,
+        &[
+            ("PATH", north_bin.to_str().unwrap()),
+            ("WHOIS_MARK", mark.to_str().unwrap()),
+        ],
+    );
+    let south_daemon = start(&south, &[("PATH", south_bin.to_str().unwrap())]);
+    let to = format!("@{}@south", atmd::procid::own_login().unwrap());
+    let reply = bounded_atm(&north, &["send", &to, "--blocker", "must be refused"]);
+    assert_eq!(reply.status.code(), Some(1), "{reply:?}");
+    assert!(String::from_utf8(reply.stdout)
+        .unwrap()
+        .contains("the other install refused the message"));
+    assert!(stored(&north)
+        .iter()
+        .any(|m| m.notice && m.origin.is_none()));
+    assert!(stored(&south).is_empty());
+    assert!(!mark.exists());
+    south_daemon.wait_log("whois refusal", |log| {
+        log.text.contains("login did not match")
+    });
+}
+
 fn store_id(sb: &Sandbox) -> String {
     assert!(!sb.paths.messages().join("store-id").exists());
     let mut first = Vec::new();
@@ -3844,8 +4152,7 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         &[
             missing,
             Peer::at("east", free_port(), NORTH_EAST),
-            // A login line, which a later step checks: this one reads it and says that nothing does.
-            Peer::at("west", free_port(), [3; 32]).reach("\"all\"\nlogin = \"ada@example.org\""),
+            Peer::at("west", free_port(), [3; 32]),
         ],
     );
     write_key(&sb, "east", &STANDARD.encode(NORTH_EAST), 0o644);
@@ -3909,13 +4216,12 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         "{log}"
     );
     assert!(!log.contains(&STANDARD.encode(NORTH_EAST)), "{log}");
-    let unchecked = "atmd: federation: peer 'west': login is not checked yet";
+    let unchecked = "atmd: federation: peer 'west': login is not checked (no login configured)";
     assert_eq!(
         log.lines().filter(|line| *line == unchecked).count(),
         1,
         "{log}"
     );
-    assert!(!log.contains("ada@example.org"), "{log}");
 }
 
 /// The lines `atm list` prints for `sb`'s owner.

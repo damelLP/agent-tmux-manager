@@ -165,6 +165,25 @@ Listed people, pictures, files, edits and schedules do not cross installs. The o
 shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
 
+For Tailscale pairings, use tailnet addresses for `listen` and the peer's `address`. On Linux, check on
+both machines that [Tailscale's netfilter mode](https://tailscale.com/docs/reference/netfilter-modes) is `on`
+(the default) and its [CGNAT drop rule](https://tailscale.com/docs/reference/cgnat-interoperability) is active.
+According to Tailscale's docs and source (not tested live here), that rule drops traffic from assigned
+`100.64.0.0/10` addresses that arrives outside the Tailscale interface (`tailscale0` by default). With tailnet
+IPv4 on both sides, ATM's exact peer source-address check then admits calls only through Tailscale.
+Binding to a tailnet address alone does not enforce this.
+If that rule is inactive or you use an IPv6 peer address, enforce Tailscale-interface-only access to the
+federation port with a firewall or equivalent policy; the default CGNAT rule does not cover IPv6.
+The pair key is the main protection.
+
+Set `login = "name@example.com"` in the peer's `[[federation.peer]]` table on both installs. Without it,
+only the address and pair key are checked. After the key opens an incoming request, `atmd` runs
+`tailscale whois --json` using its own `PATH` to check that the source IP belongs to an untagged device
+of that login in this machine's tailnet map. It does not verify how the connection arrived. A different
+login or a tagged device is refused. An address Tailscale does not know counts as a failed lookup, as does
+an unreadable or incomplete reply. The delivery stays queued without a notice and normally retries after
+15 seconds. This does not check outbound connections.
+
 Only the owner can run `atm peer off south` to stop traffic both ways without removing the pairing.
 `off` waits for already-started exchanges before returning. It cannot recall traffic already sent or committed.
 The switch survives a restart, and waiting sends end with a notice (on the other install, when it next calls).
@@ -180,6 +199,8 @@ seats' traces, see full status, change schedules, or send to a third install. A 
 owner or lead can start a normal turn again. This is not a sandbox: an unboxed process that runs a command
 outside its launcher tree can be identified as the owner instead. Reading peer text on purpose, for example
 through `atm history` or `atm history --follow`, does not fence a turn; that text is data, like a file read.
+If a message-capable harness loses its adapter after switching builds, its surviving runs stay fenced until
+restarted with the adapter available. Even a non-managing seat in that state cannot send to a peer.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry

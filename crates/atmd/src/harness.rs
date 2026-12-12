@@ -197,3 +197,14 @@ pub fn dialect(harness: Harness) -> Option<Box<dyn Dialect>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_has_no_delivery_dialect() {
+        // The received-turn fence exempts Codex even when no live worker exists.
+        assert!(dialect(Harness::Codex).is_none());
+    }
+}

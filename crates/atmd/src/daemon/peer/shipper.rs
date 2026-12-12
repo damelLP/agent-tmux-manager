@@ -509,6 +509,7 @@ mod tests {
             address: "127.0.0.1:7412".parse().unwrap(),
             reach: super::super::config::Reach::All,
             key: super::super::handshake::PairKey::new([1; 32]),
+            login: None,
         };
         let path = dir.path().join("south.cursor");
         let shipper = Shipper::open(path.clone(), &peer.name, None, 0);

@@ -466,15 +466,15 @@ fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
     let sent = wait.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(sent["id"], "m1");
     let missing = deliver(port, &incoming("coder", "absent", 1));
-    let out_of_reach = deliver(port, &incoming("coder", "coder", 1));
+    let out_of_reach = deliver(port, &incoming("coder", "coder", 2));
     assert_eq!(missing["error"]["code"], "not_found");
     assert_eq!(missing, out_of_reach);
     let about = json!({"install": "north", "store": store_id(&sb), "number": 1});
     let owner = stored(&sb)[0].from.to_string();
-    let mut impersonation = incoming("coder", &owner, 1);
+    let mut impersonation = incoming("coder", &owner, 3);
     impersonation["reply_to"] = about.clone();
     assert_eq!(deliver(port, &impersonation), missing);
-    let mut params = incoming("coder", "builder", 1);
+    let mut params = incoming("coder", "builder", 4);
     params["reply_to"] = about;
     params["final_text"] = json!(true);
     params["sent_at"] = json!(u64::MAX);
@@ -519,13 +519,13 @@ fn only_a_conversation_the_owner_began_can_reach_a_local_person() {
     let about = json!({"install": "north", "store": store_id(&sb), "number": 1, "extra": 1});
     let missing = deliver(port, &incoming("coder", &owner, 1));
     assert_eq!(missing["error"]["code"], "not_found");
-    for (from, to) in [("coder", "@guest"), ("other", owner.as_str())] {
-        let mut params = incoming(from, to, 1);
+    for (number, from, to) in [(2, "coder", "@guest"), (3, "other", owner.as_str())] {
+        let mut params = incoming(from, to, number);
         params["reply_to"] = about.clone();
         assert_eq!(deliver(port, &params), missing);
     }
     assert_eq!(stored(&sb).len(), 1);
-    let mut params = incoming("coder", &owner, 1);
+    let mut params = incoming("coder", &owner, 4);
     params["reply_to"] = about;
     assert_eq!(
         deliver(port, &params),
@@ -535,6 +535,65 @@ fn only_a_conversation_the_owner_began_can_reach_a_local_person() {
     assert_eq!(answer.from.to_string(), "coder@south");
     assert_eq!(answer.to.to_string(), owner);
     assert_eq!(answer.reply_to.unwrap().to_string(), "m1");
+}
+
+#[test]
+fn permanent_refusals_advance_the_mark_but_startup_conflicts_do_not() {
+    let port = free_port();
+    let sb = north(port);
+    let daemon = start(&sb, &[]);
+    // A record filed since startup has no delivery thread yet.
+    launch(&sb, "starting", &[]);
+    let conflict = deliver(port, &incoming("coder", "starting", 20));
+    assert_eq!(conflict["error"]["code"], "conflict");
+    let denied = deliver(port, &incoming("coder", "absent", 9));
+    assert_eq!(denied["error"]["code"], "not_found");
+    assert_eq!(deliver(port, &incoming("coder", "builder", 9)), denied);
+    assert_eq!(
+        deliver(port, &incoming("coder", "builder", 8))["error"]["code"],
+        "refused"
+    );
+    assert!(stored(&sb).is_empty());
+    assert_eq!(
+        deliver(port, &incoming("coder", "builder", 10))["result"]["taken"],
+        "stored"
+    );
+    assert_eq!(deliver(port, &incoming("coder", "builder", 9)), denied);
+    drop(daemon);
+    let _daemon = start(&sb, &[]);
+    assert_eq!(
+        deliver(port, &incoming("coder", "builder", 9))["error"]["code"],
+        "refused"
+    );
+    assert_eq!(stored(&sb).len(), 1);
+}
+
+#[test]
+fn reusing_a_stored_number_with_other_content_is_not_a_retry() {
+    let port = free_port();
+    let sb = north(port);
+    let daemon = start(&sb, &[]);
+    let mut params = incoming("coder", "builder", 1);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    params["sent_at"] = json!(u64::MAX);
+    params["reply_to"] = json!({"install": "north", "store": SENDER_STORE, "number": 9});
+    assert_eq!(deliver(port, &params)["result"]["taken"], "had");
+    params["body"] = json!("different content");
+    let refused = deliver(port, &params);
+    assert_eq!(refused["error"]["code"], "refused");
+    assert_eq!(
+        refused["error"]["message"],
+        "the message number already has different content"
+    );
+    assert_eq!(stored(&sb).len(), 1);
+    let log = log_of(daemon);
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("peer 'south' store has gone back"))
+            .count(),
+        1,
+        "{log}"
+    );
 }
 
 #[test]
@@ -573,8 +632,8 @@ fn a_new_store_can_start_at_one_and_a_reference_to_an_old_store_loses_its_link()
     let receiver_daemon = start(&receiver, &[]);
     assert_eq!(store_id(&sender), old_sender);
     assert_eq!(store_id(&receiver), old_receiver);
-    params["to"] = json!("now-absent");
     assert_eq!(deliver(port, &params)["result"]["taken"], "had");
+    params["to"] = json!("now-absent");
     params["number"] = json!(6);
     assert_eq!(deliver(port, &params)["error"]["code"], "refused");
     assert_eq!(stored(&receiver).len(), 1);

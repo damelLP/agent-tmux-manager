@@ -91,7 +91,8 @@ fn clean_exit(
     }
 }
 
-pub fn reload(d: &Arc<Daemon>) {
+/// Restore live delivery immediately, and return the separate boot-recovery work for the peer door.
+pub fn reload(d: &Arc<Daemon>) -> Option<thread::JoinHandle<()>> {
     let mut dead = Vec::new();
     for entry in d.registry().all() {
         match entry {
@@ -117,10 +118,15 @@ pub fn reload(d: &Arc<Daemon>) {
             }
         }
     }
-    if !dead.is_empty() {
-        let d = Arc::clone(d);
-        if let Err(error) = thread::Builder::new().spawn(move || restore_dead(&d, dead)) {
+    if dead.is_empty() {
+        return None;
+    }
+    let d = Arc::clone(d);
+    match thread::Builder::new().spawn(move || restore_dead(&d, dead)) {
+        Ok(recovery) => Some(recovery),
+        Err(error) => {
             eprintln!("atmd: cannot start boot recovery: {error}");
+            None
         }
     }
 }

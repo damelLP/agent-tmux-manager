@@ -45,20 +45,40 @@ struct Origins {
 pub(crate) enum OriginStatus {
     New,
     Had,
+    OtherContent,
     BelowMark,
 }
 
 pub(crate) enum PeerAppend {
     Stored(Box<Message>),
     Had,
+    OtherContent,
     BelowMark,
 }
 
-impl Origins {
-    fn status(&self, origin: &Origin) -> OriginStatus {
-        if self.ids.contains_key(origin) {
-            OriginStatus::Had
+impl State {
+    fn origin_status(&self, origin: &Origin, draft: &Draft) -> OriginStatus {
+        if let Some(id) = self.origins.ids.get(origin) {
+            // Check only what crosses unchanged. Arrival can clamp sent_at, and a reply link
+            // may not resolve the same way on a retry.
+            let same = index(*id)
+                .and_then(|i| self.messages.get(i))
+                .is_some_and(|m| {
+                    m.from == draft.from
+                        && m.to == draft.to
+                        && m.body == draft.body
+                        && m.blocker == draft.blocker
+                        && m.fyi == draft.fyi
+                        && m.notice == draft.notice
+                        && m.final_text == draft.final_text
+                });
+            if same {
+                OriginStatus::Had
+            } else {
+                OriginStatus::OtherContent
+            }
         } else if self
+            .origins
             .high
             .get(origin.peer())
             .and_then(|stores| stores.get(origin.store()))
@@ -69,7 +89,9 @@ impl Origins {
             OriginStatus::New
         }
     }
+}
 
+impl Origins {
     fn record(&mut self, message: &Message) {
         if let Some(origin) = &message.origin {
             self.ids.entry(origin.clone()).or_insert(message.id);
@@ -170,12 +192,11 @@ impl Store {
     }
 
     /// Lets the door answer a retry before consulting today's reach or running agents.
-    pub(crate) fn origin_status(&self, origin: &Origin) -> OriginStatus {
+    pub(crate) fn origin_status(&self, origin: &Origin, draft: &Draft) -> OriginStatus {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .origins
-            .status(origin)
+            .origin_status(origin, draft)
     }
 
     pub(crate) fn by_origin(&self, origin: &Origin) -> Option<Message> {
@@ -187,8 +208,9 @@ impl Store {
     /// One durable append per peer origin, including when two calls race.
     pub(crate) fn append_peer(&self, draft: Draft, origin: Origin) -> io::Result<PeerAppend> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.origins.status(&origin) {
+        match state.origin_status(&origin, &draft) {
             OriginStatus::Had => return Ok(PeerAppend::Had),
+            OriginStatus::OtherContent => return Ok(PeerAppend::OtherContent),
             OriginStatus::BelowMark => return Ok(PeerAppend::BelowMark),
             OriginStatus::New => (),
         }
@@ -692,6 +714,14 @@ mod tests {
         assert!(matches!(
             store.append_peer(draft(), origin(4)).unwrap(),
             PeerAppend::Had
+        ));
+        let changed = Draft {
+            body: "different".into(),
+            ..draft()
+        };
+        assert!(matches!(
+            store.append_peer(changed, origin(4)).unwrap(),
+            PeerAppend::OtherContent
         ));
         assert!(matches!(
             store.append_peer(draft(), origin(3)).unwrap(),

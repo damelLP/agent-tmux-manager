@@ -201,11 +201,11 @@ pub fn run(
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    watch::reload(&daemon);
-    // After the runs are back, so a firing is handed to the run that holds it.
+    let recovery = watch::reload(&daemon);
+    // After the live runs are back, so a firing is handed to the run that holds it.
     schedule::run(&daemon);
     daemon.channels().run()?;
-    daemon.peers().start(&daemon);
+    daemon.peers().start(&daemon, recovery);
     // An update that ended, or died, while no daemon was there to say so.
     if let Err(error) = update::tell(&daemon) {
         eprintln!("atmd: cannot say how the last update ended: {error}");
@@ -591,10 +591,13 @@ mod tests {
         )
         .unwrap();
         let daemon = Daemon::for_test(home.path(), schedules);
+        assert!(!daemon.is_busy("x"));
         let first = daemon.claim("x").unwrap();
+        assert!(daemon.is_busy("x"));
         assert!(daemon.claim("x").is_none());
         assert!(daemon.claim("y").is_some());
         drop(first);
+        assert!(!daemon.is_busy("x"));
         assert!(daemon.claim("x").is_some());
     }
 }

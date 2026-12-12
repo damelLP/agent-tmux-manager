@@ -31,10 +31,11 @@ use atm_core::message::{Draft, Message, Origin};
 use atm_protocol::{code, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,80 @@ pub(super) enum Taken {
     Had,
 }
 
+/// A permanent refusal has no log line. Remember the latest one in each peer store until this
+/// daemon stops. The store itself separately remembers the high-water mark of accepted numbers.
+pub(super) struct Refusals {
+    marks: Mutex<HashMap<(ValidId, StoreId), Rejected>>,
+    rewinds: Mutex<Quiet>,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Self {
+            marks: Mutex::default(),
+            rewinds: Mutex::new(Quiet::new(|n| {
+                format!("{n} more peer store rewind warnings omitted")
+            })),
+        }
+    }
+}
+
+struct Rejected {
+    number: NonZeroU64,
+    error: WireError,
+}
+
+impl Refusals {
+    fn key(origin: &Origin) -> (ValidId, StoreId) {
+        (origin.peer().clone(), origin.store().clone())
+    }
+
+    fn previous(&self, origin: &Origin) -> Option<WireError> {
+        let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let refused = marks.get(&Self::key(origin))?;
+        match origin.number().cmp(&refused.number) {
+            std::cmp::Ordering::Less => Some(below_mark()),
+            std::cmp::Ordering::Equal => Some(refused.error.clone()),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+
+    /// Only a number above both marks reaches this point, under the routing gate.
+    fn remember(&self, origin: &Origin, error: WireError) {
+        self.marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                Self::key(origin),
+                Rejected {
+                    number: origin.number(),
+                    error,
+                },
+            );
+    }
+
+    fn other_content(&self, origin: &Origin) -> WireError {
+        let lines = self
+            .rewinds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lines(Instant::now(), || {
+                format!(
+                    "peer '{}' store has gone back: number {} has other content",
+                    origin.peer(),
+                    origin.number()
+                )
+            });
+        for line in lines {
+            eprintln!("atmd: {line}");
+        }
+        WireError::new(
+            code::REFUSED,
+            "the message number already has different content",
+        )
+    }
+}
+
 /// What is sent if an answer cannot be written as JSON, so that the one path to a reply never fails.
 const NO_ANSWER: &[u8] =
     br#"{"error":{"code":"internal","message":"the answer could not be written"}}"#;
@@ -145,10 +220,22 @@ enum Shut {
 }
 
 /// Starts the door's thread. The door keeps trying to bind its address for as long as the daemon runs.
-pub(super) fn start(d: Arc<Daemon>, live: Arc<Live>) -> io::Result<()> {
+pub(super) fn start(
+    d: Arc<Daemon>,
+    live: Arc<Live>,
+    recovery: Option<thread::JoinHandle<()>>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("peer-door".into())
-        .spawn(move || listen(&d, &live))
+        .spawn(move || {
+            if let Some(recovery) = recovery {
+                live.set_door(Door::Closed("waiting for boot recovery".to_owned()));
+                if recovery.join().is_err() {
+                    eprintln!("atmd: boot recovery ended unexpectedly");
+                }
+            }
+            listen(&d, &live);
+        })
         .map(|_| ())
 }
 
@@ -267,7 +354,7 @@ fn serve(
 ) -> Result<(), Shut> {
     let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = answer(d, &live.federation.name, peer, &request);
+    let reply = answer(d, &live.federation.name, peer, &live.refusals, &request);
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -306,9 +393,9 @@ fn admit(
 
 /// The reply to an opened request, as the bytes to seal. It never fails: what cannot be done is an error
 /// inside the reply.
-fn answer(d: &Daemon, own: &ValidId, peer: &Peer, request: &[u8]) -> Vec<u8> {
+fn answer(d: &Daemon, own: &ValidId, peer: &Peer, refusals: &Refusals, request: &[u8]) -> Vec<u8> {
     let answer = match strict::<Asked>(request) {
-        Ok(asked) => match table(d, own, peer, &asked.method, asked.params) {
+        Ok(asked) => match table(d, own, peer, refusals, &asked.method, asked.params) {
             Ok(result) => Answer::Result(result),
             Err(error) => Answer::Error(error),
         },
@@ -323,6 +410,7 @@ fn table(
     d: &Daemon,
     own: &ValidId,
     peer: &Peer,
+    refusals: &Refusals,
     method: &str,
     params: Value,
 ) -> Result<Value, WireError> {
@@ -337,7 +425,9 @@ fn table(
             serde_json::to_value(list(d, peer)).map_err(|_| internal())
         }
         "deliver" => {
-            let taken = d.router().synchronized(|| deliver(d, own, peer, params))?;
+            let taken = d
+                .router()
+                .synchronized(|| deliver(d, own, peer, refusals, params))?;
             serde_json::to_value(Delivered { taken }).map_err(|_| internal())
         }
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
@@ -360,7 +450,13 @@ fn internal() -> WireError {
 }
 
 /// Read, authorize, append, and offer under one routing cut. No network I/O here.
-fn deliver(d: &Daemon, own: &ValidId, peer: &Peer, params: Value) -> Result<Taken, WireError> {
+fn deliver(
+    d: &Daemon,
+    own: &ValidId,
+    peer: &Peer,
+    refusals: &Refusals,
+    params: Value,
+) -> Result<Taken, WireError> {
     let invalid = |why| WireError::new(code::INVALID_PARAMS, why);
     let local = |text: &str| match text.parse().ok() {
         Some(address @ (Address::Agent(_) | Address::Person(_))) => Ok(address),
@@ -395,52 +491,11 @@ fn deliver(d: &Daemon, own: &ValidId, peer: &Peer, params: Value) -> Result<Take
     let from = Address::remote(&name, &peer.name, from.kind())
         .ok_or_else(|| invalid("from must be a local agent or person name"))?;
     let origin = Origin::new(peer.name.clone(), p.store, p.number);
-    match d.store().origin_status(&origin) {
-        OriginStatus::Had => return Ok(Taken::Had),
-        OriginStatus::BelowMark => return Err(below_mark()),
-        OriginStatus::New => (),
-    }
-
-    let resolve = || {
-        let r = p.reply_to.as_ref()?;
-        let message = if &r.install == own && d.store().identity().as_ref() == Some(&r.store) {
-            d.store().get(&MessageId::new(r.number.get())?)
-        } else if r.install == peer.name {
-            d.store()
-                .by_origin(&Origin::new(peer.name.clone(), r.store.clone(), r.number))
-        } else {
-            None
-        }?;
-        message.between(&from, &to).then_some(message)
-    };
-    let about: Option<Message> = match &to {
-        Address::Agent(name) => {
-            route::authorize_pair(d, &from, &to, None).map_err(|_| no_recipient())?;
-            let id = name.parse().map_err(|_| invalid("invalid recipient"))?;
-            route::agent_recipient(d, &id).map_err(|error| match error {
-                route::AgentRecipient::Missing => no_recipient(),
-                route::AgentRecipient::Starting => {
-                    WireError::new(code::REFUSED, "the recipient is still starting")
-                }
-                route::AgentRecipient::Unmessageable(_) => {
-                    WireError::new(code::REFUSED, "the recipient's harness cannot be messaged")
-                }
-                route::AgentRecipient::Internal(_) => internal(),
-            })?;
-            resolve()
-        }
-        Address::Person(_) => {
-            let about = resolve();
-            route::authorize_pair(d, &from, &to, about.as_ref()).map_err(|_| no_recipient())?;
-            about
-        }
-        Address::Remote(_) | Address::Group(_) => return Err(no_recipient()),
-    };
     let draft = Draft {
         from,
         to,
         body: p.body,
-        reply_to: about.map(|m| m.id),
+        reply_to: None,
         blocker: p.blocker,
         fyi: p.fyi,
         notice: p.notice,
@@ -448,16 +503,102 @@ fn deliver(d: &Daemon, own: &ValidId, peer: &Peer, params: Value) -> Result<Take
         firing: None,
         sent_at: Some(p.sent_at),
     };
+    let below_stored = match d.store().origin_status(&origin, &draft) {
+        OriginStatus::Had => return Ok(Taken::Had),
+        OriginStatus::OtherContent => return Err(refusals.other_content(&origin)),
+        OriginStatus::BelowMark => true,
+        OriginStatus::New => false,
+    };
+    if let Some(previous) = refusals.previous(&origin) {
+        return Err(previous);
+    }
+    if below_stored {
+        return Err(below_mark());
+    }
+    let result = receive(d, own, refusals, p.reply_to.as_ref(), draft, &origin);
+    if let Err(error) = &result {
+        if matches!(error.code.as_str(), code::NOT_FOUND | code::REFUSED) {
+            refusals.remember(&origin, error.clone());
+        }
+    }
+    result
+}
+
+fn starting() -> WireError {
+    WireError::new(code::CONFLICT, "the recipient is being started or stopped")
+}
+
+fn agent_target(d: &Daemon, name: &str) -> Result<(), WireError> {
+    // A claim would itself keep a local start or stop from going ahead. Only observe its state.
+    if d.is_busy(name) {
+        return Err(starting());
+    }
+    let id = name
+        .parse()
+        .map_err(|_| WireError::new(code::INVALID_PARAMS, "invalid recipient"))?;
+    route::agent_recipient(d, &id)
+        .map(|_| ())
+        .map_err(|error| match error {
+            route::AgentRecipient::Missing => no_recipient(),
+            route::AgentRecipient::Starting => starting(),
+            route::AgentRecipient::Unmessageable(_) => {
+                WireError::new(code::REFUSED, "the recipient's harness cannot be messaged")
+            }
+            route::AgentRecipient::Internal(_) => internal(),
+        })
+}
+
+fn receive(
+    d: &Daemon,
+    own: &ValidId,
+    refusals: &Refusals,
+    reference: Option<&Reference>,
+    mut draft: Draft,
+    origin: &Origin,
+) -> Result<Taken, WireError> {
+    let resolve = || {
+        let r = reference?;
+        let message = if &r.install == own && d.store().identity().as_ref() == Some(&r.store) {
+            d.store().get(&MessageId::new(r.number.get())?)
+        } else if &r.install == origin.peer() {
+            d.store().by_origin(&Origin::new(
+                origin.peer().clone(),
+                r.store.clone(),
+                r.number,
+            ))
+        } else {
+            None
+        }?;
+        message.between(&draft.from, &draft.to).then_some(message)
+    };
+    let about: Option<Message> = match &draft.to {
+        Address::Agent(name) => {
+            route::authorize_pair(d, &draft.from, &draft.to, None).map_err(|_| no_recipient())?;
+            agent_target(d, name)?;
+            resolve()
+        }
+        Address::Person(_) => {
+            let about = resolve();
+            route::authorize_pair(d, &draft.from, &draft.to, about.as_ref())
+                .map_err(|_| no_recipient())?;
+            about
+        }
+        Address::Remote(_) | Address::Group(_) => return Err(no_recipient()),
+    };
+    draft.reply_to = about.map(|m| m.id);
     match d
         .store()
-        .append_peer(draft, origin)
+        .append_peer(draft, origin.clone())
         .map_err(|_| internal())?
     {
         PeerAppend::Stored(message) => {
+            // A failed stop-notice append is not retried on `had`: replaying hand-on could
+            // turn an old, successfully delivered FYI into a false stop notice.
             route::hand_on(d, &message).map_err(|_| internal())?;
             Ok(Taken::Stored)
         }
         PeerAppend::Had => Ok(Taken::Had),
+        PeerAppend::OtherContent => Err(refusals.other_content(origin)),
         PeerAppend::BelowMark => Err(below_mark()),
     }
 }
@@ -561,7 +702,77 @@ mod tests {
 
     fn answered(d: &Daemon, request: &str) -> Value {
         let own = "north".parse().unwrap();
-        serde_json::from_slice(&answer(d, &own, &south(), request.as_bytes())).unwrap()
+        serde_json::from_slice(&answer(
+            d,
+            &own,
+            &south(),
+            &Refusals::default(),
+            request.as_bytes(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_busy_name_is_a_conflict_without_taking_its_claim() {
+        let home = tempfile::tempdir().unwrap();
+        let d = daemon(home.path());
+        let hold = d.claim("builder").unwrap();
+        assert_eq!(
+            agent_target(&d, "builder").unwrap_err().code,
+            code::CONFLICT
+        );
+        assert!(d.claim("builder").is_none());
+        drop(hold);
+        assert_eq!(
+            agent_target(&d, "builder").unwrap_err().code,
+            code::NOT_FOUND
+        );
+        assert!(d.claim("builder").is_some());
+    }
+
+    #[test]
+    fn the_door_waits_for_boot_recovery_before_binding() {
+        use super::super::Peers;
+        use std::sync::mpsc;
+        let home = tempfile::tempdir().unwrap();
+        let d = Arc::new(daemon(home.path()));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let paths = &d.config().paths;
+        std::fs::write(
+            paths.config(),
+            format!("[federation]\nname = 'north'\nlisten = '{port}'\n"),
+        )
+        .unwrap();
+        let peers = Peers::open(paths, &d.config().limits);
+        let Peers::On(live) = &peers else {
+            panic!("federation is off");
+        };
+        let (release, wait) = mpsc::channel();
+        let recovery = thread::spawn(move || wait.recv().unwrap());
+        assert!(peers.start(&d, Some(recovery)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = live.door.lock().unwrap().clone();
+            assert_ne!(state, Door::Listening);
+            if state == Door::Closed("waiting for boot recovery".to_owned()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{state:?}");
+            thread::yield_now();
+        }
+        assert!(TcpStream::connect(port).is_err());
+        release.send(()).unwrap();
+        while *live.door.lock().unwrap() != Door::Listening {
+            assert!(
+                Instant::now() < deadline,
+                "door did not bind after boot recovery"
+            );
+            thread::yield_now();
+        }
+        assert!(TcpStream::connect(port).is_ok());
     }
 
     #[test]

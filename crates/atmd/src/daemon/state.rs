@@ -158,6 +158,14 @@ pub struct Claim<'a> {
 }
 
 impl Daemon {
+    /// A startup or stop may be in progress even when no record or worker is visible yet.
+    pub(super) fn is_busy(&self, id: &str) -> bool {
+        self.busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+
     /// Holds `id` busy, unless it already is. A panic elsewhere while the set was held cannot leave it half-changed
     /// (one insert or remove), so a poisoned lock is used as it is.
     pub fn claim(&self, id: &str) -> Option<Claim<'_>> {

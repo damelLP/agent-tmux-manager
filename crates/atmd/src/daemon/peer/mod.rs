@@ -29,7 +29,7 @@ use atm_core::paths::Paths;
 use atm_protocol::{PeerAgent, PeerDoor, PeerEntry, PeerListResult, PeerState, WireError};
 use config::{Federation, Peer};
 use dial::{Outcome, Why};
-use door::{Door, Quiet};
+use door::{Door, Quiet, Refusals};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -58,6 +58,7 @@ pub(super) struct Live {
     federation: Federation,
     limits: Times,
     door: Mutex<Door>,
+    refusals: Refusals,
     /// The log's few lines a minute for calls the door closed, which anyone who reaches the door can cause.
     calls: Mutex<Quiet>,
     /// The same for peers that gave no list: its own, so that the door's callers cannot use these up.
@@ -130,6 +131,7 @@ impl Peers {
                 ask_again: limits.peer_ask_again,
             },
             door: Mutex::new(Door::Closed("it has not started".to_owned())),
+            refusals: Refusals::default(),
             calls: Mutex::new(Quiet::calls()),
             asks: Mutex::new(Quiet::asks()),
             missed: Mutex::default(),
@@ -148,13 +150,12 @@ impl Peers {
         }
     }
 
-    /// Starts the door when federation is on, and says whether it did. A door that cannot be started is
-    /// said in the log.
-    pub(super) fn start(&self, d: &Arc<Daemon>) -> bool {
+    /// Starts the door thread when federation is on. It binds only after boot recovery finishes.
+    pub(super) fn start(&self, d: &Arc<Daemon>, recovery: Option<thread::JoinHandle<()>>) -> bool {
         let Self::On(live) = self else {
             return false;
         };
-        match door::start(Arc::clone(d), Arc::clone(live)) {
+        match door::start(Arc::clone(d), Arc::clone(live), recovery) {
             Ok(()) => true,
             Err(error) => {
                 live.set_door(Door::Closed(format!("its thread did not start ({error})")));
@@ -367,7 +368,7 @@ mod tests {
             let d = daemon(dir.path());
             let peers = Peers::open(&paths, &limits());
             assert!(matches!(peers, Peers::None));
-            assert!(!peers.start(&d));
+            assert!(!peers.start(&d, None));
         }
     }
 
@@ -381,7 +382,7 @@ mod tests {
             peers,
             Peers::Refused("listen and address must each be an IP address and a port")
         ));
-        assert!(!peers.start(&d));
+        assert!(!peers.start(&d, None));
     }
 
     #[test]

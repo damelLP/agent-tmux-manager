@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_sandbox::{HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
-use atmd::launcher::{Report, Spec, WatchLock};
+use atmd::launcher::{LockKillReport, Report, Spec, WatchLock};
 use atmd::procid::{stat, Held, ProcIdExt};
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-harness");
@@ -54,6 +54,7 @@ fn launch_holding(env: &[(&str, &str)], held: &[RawFd], edit: impl FnOnce(&mut S
         fds: Vec::new(),
         watch_locks: Vec::new(),
         bwrap_mount_sync: false,
+        lock_kill_report: None,
     };
     edit(&mut spec);
     let json = serde_json::to_string(&spec).unwrap();
@@ -519,6 +520,7 @@ fn launch_real_box(
         fds: fds.clone(),
         watch_locks,
         bwrap_mount_sync: true,
+        lock_kill_report: Some(run_dir.join("lock-kill.json")),
     };
     let json = serde_json::to_string(&spec).unwrap();
     let (report, ran, report_pipe) = run_launcher(&json, &run_dir.join("log"), &[], fds);
@@ -763,6 +765,14 @@ done
             started_kill.elapsed() < Duration::from_secs(10),
             "kill waited for grace period instead of immediate SIGKILL"
         );
+        let report_path = spec.lock_kill_report.as_ref().unwrap();
+        let kill_report: LockKillReport =
+            serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+        assert_eq!(kill_report.launcher, launcher);
+        assert!(
+            kill_report.path.is_some(),
+            "expected replaced path in lock kill report: {kill_report:?}"
+        );
     }
 }
 
@@ -840,7 +850,7 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
         None,
     ))
     .unwrap();
-    let (_spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+    let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
     let (launcher, agent) = match report {
         Report::Started { launcher, agent } => (launcher, agent),
         Report::Failed { error } => panic!("launch failed: {error}"),
@@ -891,6 +901,15 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
             .exited(Duration::from_secs(10))
             .unwrap(),
         "boxed agent did not die promptly on IN_Q_OVERFLOW"
+    );
+    let report_path = spec.lock_kill_report.as_ref().unwrap();
+    let kill_report: LockKillReport =
+        serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+    assert_eq!(kill_report.launcher, launcher);
+    assert_eq!(kill_report.path, None);
+    assert!(
+        kill_report.reason.contains("overflow"),
+        "unexpected overflow reason: {kill_report:?}"
     );
 }
 

@@ -54,6 +54,24 @@ pub struct Spec {
     /// so the launcher can re-verify `watch_locks` after mounts finish and before the boxed command runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bwrap_mount_sync: bool,
+    /// Where the launcher writes a [`LockKillReport`] (mode `0600`) after `SIGKILL`ing the box for
+    /// a detached lock or `inotify` overflow, before exiting so `atmd`'s exit watcher can read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_kill_report: Option<PathBuf>,
+}
+
+/// Written atomically by `atm-launcher` after killing a box whose watched read-only lock detached
+/// (or whose `inotify` queue overflowed), so `atmd` can notify the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockKillReport {
+    /// The launcher process that killed the box, verified against the agent record so a stale
+    /// report from an earlier run is never attributed to a new run.
+    pub launcher: ProcId,
+    /// The host file or directory that was replaced or lost, when a specific path triggered the kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Human-readable description of what tripped the lock watch.
+    pub reason: String,
 }
 
 /// The launcher's one line of reply on its stdout.
@@ -138,13 +156,28 @@ pub fn run() -> i32 {
         serde_json::to_string(&started).unwrap_or_default()
     );
     drop(report);
-    let _end = wait_for_end(
+    let end = wait_for_end(
         &sig_fd,
         watch_active.then_some(watch.as_ref()).flatten(),
         agent.pid as libc::pid_t,
         Duration::from_millis(spec.grace_ms),
     );
-    sweep()
+    let code = sweep();
+    // Write after `sweep()` and before exit: `atmd` wakes on this launcher's pidfd, so the report
+    // is guaranteed to be atomically in place by the time `atmd` cleans up the dead run.
+    if let EndReason::LockDetach(detach) = end {
+        if let Some(report_path) = &spec.lock_kill_report {
+            write_lock_kill_report(
+                report_path,
+                &LockKillReport {
+                    launcher: me,
+                    path: detach.path().map(Path::to_path_buf),
+                    reason: detach.to_string(),
+                },
+            );
+        }
+    }
+    code
 }
 
 fn read_spec() -> Result<Spec, String> {
@@ -446,7 +479,32 @@ fn open_pipe(path: &Path) -> Result<File, String> {
     }
 }
 
-#[allow(dead_code)]
+fn write_lock_kill_report(path: &Path, report: &LockKillReport) {
+    let Ok(bytes) = serde_json::to_vec(report) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)
+    else {
+        return;
+    };
+    if file.write_all(&bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    drop(file);
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 enum EndReason {
     Normal,
     LockDetach(watch::Detach),

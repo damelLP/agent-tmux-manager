@@ -415,6 +415,21 @@ With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME`
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be
 visible through the read-only host root.
 
+When a process outside a running box atomically replaces a read-only locked file inside a host-writable login or
+repository folder by rename (for example Claude saving `settings.json`, Freehand saving `config.json`, or host
+`git config --local` rewriting `.git/config`), Linux detaches the box's bind mount on that file. To cover this:
+
+- Agy seats mount `~/.gemini/config/` as a private read-only `tmpfs`, so host renames there cannot detach seat masks
+  or MCP overlays.
+- For locks inside host-writable login and Git folders, `atm-launcher` watches their parent folders with `inotify`,
+  verifies every lock's inode after `bwrap` finishes mounting and before the agent starts, and immediately `SIGKILL`s
+  the box on any detach or event-queue overflow. `atmd` then sends you a notice naming the stopped seat or agent and
+  the replaced file so you can check it before running unboxed.
+- **Residual race:** `inotify` is asynchronous, so a brief scheduling window (typically microseconds, longer under
+  heavy load) remains between the host rename and `SIGKILL` landing in which a box racing that path could write to
+  the replacement file. Always inspect the file named in the notice before running your harness or `git` unboxed, and
+  avoid editing shared login settings or `.git/config` while untrusted boxes run against them.
+
 ## Agent profiles in chat
 
 The profile sits at the bottom of the agents column, in up to 20 rows, and follows the selected agent. It
@@ -489,8 +504,10 @@ outside atm, run a command or overwrite a file:
 - A bug in Freehand 0.1.5: it writes your sign-in through a temporary file in that folder and follows a link put
   at that name, so a link an agent plants there makes your own Freehand overwrite the file the link names, anywhere
   you can write (`~/.bashrc`, say), at its next token refresh.
-- A lock on a file stops holding once Freehand outside the box saves that file again (`config.json`, when you
-  change a setting), until the agent is restarted.
+- If Freehand outside the box atomically replaces a locked file (`config.json`, when you change a setting),
+  `atm-launcher` immediately `SIGKILL`s the running box and `atmd` sends you a notice naming the box and file. A
+  brief (typically microsecond) race window remains between the rename and `SIGKILL`, so check that file before
+  running Freehand unboxed.
 
 Until these are closed, give a Freehand agent only work you would trust with your own account.
 

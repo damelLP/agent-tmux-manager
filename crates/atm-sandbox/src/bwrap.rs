@@ -1076,7 +1076,11 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 /// Walks the mounts in exact `bwrap` order, modeling the visible mount tree so covered mounts drop out, and returns
 /// the canonical host path of every protected mount (read-only lock, git lock, mask, private tmpfs, empty-form data
 /// file, or seat overlay) whose parent in the box is a host-writable bind (`Kind::BindFd`), together with every
-/// intermediate directory between that writable bind and the protected target.
+/// intermediate directory between that writable bind and the protected target. `atm-launcher` arms `inotify` watches
+/// on their parent directories before starting `bwrap`, re-checks `(dev, ino)` after mounts finish (via `--info-fd`
+/// and `--block-fd`), and `SIGKILL`s the box on any detach or queue overflow. Residual race: `inotify` is
+/// asynchronous, leaving a brief (typically microsecond) scheduling window between a host rename and `SIGKILL`
+/// landing; `atmd` therefore notifies the owner to inspect the replaced file before running unboxed.
 fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<PathBuf> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<PathBuf> = Vec::new();

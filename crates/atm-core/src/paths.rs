@@ -123,6 +123,11 @@ impl Paths {
         self.agent(id).join("seat-runtime")
     }
 
+    /// Report written atomically by `atm-launcher` after killing a box whose watched lock detached.
+    pub fn lock_kill(&self, id: &AgentId) -> PathBuf {
+        self.agent(id).join("lock-kill.json")
+    }
+
     /// Every seat's folder.
     pub fn seats(&self) -> PathBuf {
         self.root.join("seats")

@@ -1,6 +1,13 @@
 //! Watches the host parent directories of locked sandbox mount points with `inotify` and
 //! re-verifies `(dev, ino)` after `bwrap` finishes mounting so a host rename over a locked file
 //! cannot silently leave a running box with writable access to the replacement.
+//!
+//! Residual race: `inotify` is delivered asynchronously after the host `rename()` completes.
+//! Between the kernel detaching the child mount on the host rename and `atm-launcher` waking from
+//! `poll()` and delivering `SIGKILL`, there is a brief scheduling window (typically microseconds,
+//! longer under heavy CPU load) in which a box polling that path could write to the replacement
+//! file. `atm-launcher` therefore records the killed run and detached path in `lock-kill.json` so
+//! `atmd` always notifies the owner to inspect the file before running unboxed.
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
@@ -50,7 +57,6 @@ pub(crate) enum Detach {
 }
 
 impl Detach {
-    #[allow(dead_code)]
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
             Self::Replaced { path, .. } | Self::Mismatch { path, .. } => Some(path.as_path()),

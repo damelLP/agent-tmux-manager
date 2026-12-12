@@ -13,10 +13,11 @@ mod support;
 use support::agent_id;
 
 use atm_cli::client::{self, CallError};
+use atm_core::address::Address;
 use atm_core::paths::Paths;
 use atm_core::registry::Record;
-use atm_protocol::{code, Answer, Sent};
-use atmd::procid::{descendants, stat, Held};
+use atm_protocol::{code, Answer, HistoryLine, Sent};
+use atmd::procid::{descendants, own_login, stat, Held};
 use atmd::registry::Registry;
 use atmd::seats::SeatStore;
 use serde_json::{json, Value};
@@ -1016,4 +1017,151 @@ PY
         &connect(true),
         "offline but answering",
     );
+}
+
+/// Real `atmd` + real `atm-launcher` + real `/usr/bin/bwrap`:
+/// 1. When a host process atomically replaces a running seat's locked `~/.claude/settings.json`,
+///    the box is killed immediately and `atmd` sends the owner a notice naming the seat and the
+///    exact replaced file, instructing the owner to check it.
+/// 2. When host `git config --local` atomically replaces `.git/config`, the same kill + owner
+///    notice happens for `.git/config`.
+/// 3. If a lock detaches while `atmd` is down, reloading `atmd` still delivers the owner notice
+///    and does not auto-restart the killed seat.
+#[test]
+fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
+    let mut desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    repo_with_worktree(&repo);
+    let main_repo = repo;
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = main_repo.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+
+    let next_notice = |history: &mut client::Lines| -> atm_core::message::Message {
+        loop {
+            let line: HistoryLine = serde_json::from_value(
+                history
+                    .next(Some(WAIT))
+                    .unwrap()
+                    .expect("history stream closed before owner notice"),
+            )
+            .unwrap();
+            if let HistoryLine::Message(msg) = line {
+                if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
+                    return msg;
+                }
+            }
+        }
+    };
+
+    // 1. Live host atomic rename over ~/.claude/settings.json.
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec1 = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held1 = Held::open(rec1.launcher).unwrap().unwrap();
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    let tmp_settings = settings.with_file_name(".settings.json.replace.tmp");
+    fs::write(&tmp_settings, r#"{"v":2}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+
+    assert!(
+        held1.exited(WAIT).unwrap(),
+        "launcher did not exit on detach"
+    );
+    let notice1 = next_notice(&mut history);
+    assert!(
+        notice1.body.contains("seat reviewer")
+            && notice1.body.contains(&settings.display().to_string())
+            && notice1.body.contains("Check "),
+        "unexpected login-lock kill notice: {}",
+        notice1.body
+    );
+    assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
+    assert!(desk
+        .registry()
+        .get(&agent_id("reviewer"))
+        .unwrap()
+        .is_none());
+
+    // 2. Live host `git config --local` atomically replacing `.git/config`.
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec2 = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held2 = Held::open(rec2.launcher).unwrap().unwrap();
+    let git_config = main_repo.join(".git/config");
+
+    let git_out = Command::new("git")
+        .args(["config", "--local", "user.name", "Host"])
+        .current_dir(&main_repo)
+        .output()
+        .unwrap();
+    assert!(git_out.status.success(), "{git_out:?}");
+
+    assert!(
+        held2.exited(WAIT).unwrap(),
+        "launcher did not exit on git config detach"
+    );
+    let notice2 = next_notice(&mut history);
+    assert!(
+        notice2.body.contains("seat reviewer")
+            && notice2.body.contains(&git_config.display().to_string())
+            && notice2.body.contains("Check "),
+        "unexpected git-lock kill notice: {}",
+        notice2.body
+    );
+    assert!(desk
+        .registry()
+        .get(&agent_id("reviewer"))
+        .unwrap()
+        .is_none());
+    drop(history);
+
+    // 3. Detach while `atmd` is down: reload delivers the owner notice and does not auto-restart.
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec3 = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held3 = Held::open(rec3.launcher).unwrap().unwrap();
+    let seen_before = notice2.id.to_string();
+
+    // Stop atmd while the seat's launcher is still running.
+    desk.daemon = None;
+    fs::write(&tmp_settings, r#"{"v":3}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+    assert!(
+        held3.exited(WAIT).unwrap(),
+        "launcher did not exit while atmd was stopped"
+    );
+    assert!(desk.paths.lock_kill(&agent_id("reviewer")).is_file());
+
+    // Restart atmd; reload cleans up the dead run, sends the owner notice, and skips auto-restart.
+    desk.restart();
+    let mut after_reload = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"after": seen_before, "follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let notice3 = next_notice(&mut after_reload);
+    assert!(
+        notice3.body.contains("seat reviewer")
+            && notice3.body.contains(&settings.display().to_string()),
+        "unexpected reload lock-kill notice: {}",
+        notice3.body
+    );
+    assert!(
+        desk.registry()
+            .get(&agent_id("reviewer"))
+            .unwrap()
+            .is_none(),
+        "seat killed for lock detach must not auto-restart on reload"
+    );
+    assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
 }

@@ -553,6 +553,7 @@ fn launch_prepared(
         internal(error)
     })?;
 
+    let _ = fs::remove_file(paths.lock_kill(&id));
     let boxed = prepared.boxed();
     let watch_locks: Vec<launcher::WatchLock> = prepared
         .watch_locks
@@ -564,6 +565,7 @@ fn launch_prepared(
         })
         .collect();
     let bwrap_mount_sync = boxed && !watch_locks.is_empty();
+    let lock_kill_report = (!watch_locks.is_empty()).then(|| paths.lock_kill(&id));
     let spec = Spec {
         dir: prepared.dir,
         argv: prepared.argv,
@@ -578,6 +580,7 @@ fn launch_prepared(
         fds: prepared.fds.iter().map(|fd| fd.as_raw_fd()).collect(),
         watch_locks,
         bwrap_mount_sync,
+        lock_kill_report,
     };
     let report = launch(&d.config().launcher_exe, &folder, &spec);
     // The launcher has its own copies now, and `bwrap` gets them from it on boxed starts.

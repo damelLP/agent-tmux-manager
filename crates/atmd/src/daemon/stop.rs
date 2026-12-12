@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{route, Caller, Daemon};
+use super::{route, watch, Caller, Daemon};
 use crate::procid::{kill_session, Held, Sweep};
 use crate::seat_runtime;
 use atm_core::limits::{CLEANUP_WAIT, LAUNCHER_WAIT};
@@ -44,12 +44,16 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<bool, Wir
     crate::launcher::Ticket::revoke(&d.config().paths.agent(id), record.launcher)
         .map_err(|e| stop_error(id, e))?;
     let was_running = terminate(record).map_err(|e| stop_error(id, e))?;
+    let lock_kill = watch::take_lock_kill(&d.config().paths, record);
     // Before the entry, so the folder can go with it; the outputs stay, and so does a seat's own folder.
     let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
     let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
     d.registry().remove(id).map_err(|err| stop_error(id, err))?;
     route::detach(d, id, true);
     let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
+    if let Some(report) = lock_kill {
+        watch::notify_lock_kill(d, record, &report);
+    }
     Ok(was_running)
 }
 

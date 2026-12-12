@@ -718,8 +718,11 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 ///   `auth.lock` and `config.lock` for appending, so a link the box plants at one of those names makes the owner's
 ///   own Freehand overwrite, at its next token refresh, the file the link names.
 ///
-/// And a lock on a file is lost when a process outside the box renames another file over it, as Freehand's
-/// `save_setting` does to `config.json`: from then on the box can write the new file.
+/// And when a process outside the box renames another file over a locked file (such as Freehand's `save_setting`
+/// replacing `config.json`), the kernel detaches the single-file read-only bind. `atm-launcher` watches the parent
+/// directory with `inotify`, `SIGKILL`s the box on detach or queue overflow, and `atmd` notifies the owner to check
+/// the replaced file. Residual race: because `inotify` is asynchronous, a microsecond scheduling window remains
+/// between the host rename and `SIGKILL` landing in which a box racing that path could write the replacement.
 /// Captured: bubblewrap 0.13.1 on Linux 7.3, 2026-12-11.
 fn freehand(m: &mut HarnessMounts, auth_dir: &Path, host_home: &Path) -> Result<(), SandboxError> {
     m.rw_binds

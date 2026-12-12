@@ -1,12 +1,18 @@
 //! Exit watcher and reload.
 
 use super::{restart, route, stop::cleanup, Daemon};
-use crate::procid::Held;
+use crate::launcher::LockKillReport;
+use crate::procid::{own_login, Held};
 use crate::seat_runtime;
+use atm_core::address::Address;
 use atm_core::id::AgentId;
+use atm_core::message::Draft;
+use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -77,17 +83,107 @@ fn clean_exit(
         if super::agent::parked(&d.config().paths.delivery(id), launcher).map_err(io_error)? {
             return Ok(None);
         }
+        let lock_kill = take_lock_kill(&d.config().paths, &record);
         cleanup(&record)?;
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
         d.registry().remove(id).map_err(io_error)?;
         route::detach(d, id, false);
         let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
+        if let Some(report) = lock_kill {
+            notify_lock_kill(d, &record, &report);
+            // Never silently auto-restart a seat killed for lock detach: the owner should inspect
+            // the replaced file before starting it again.
+            return Ok(None);
+        }
         return Ok(if restore {
             restart::after_reload(d, &record)
         } else {
             None
         });
+    }
+}
+
+/// Reads and removes `<state>/agents/<id>/lock-kill.json` if it was written by `record.launcher`.
+pub(super) fn take_lock_kill(paths: &Paths, record: &Record) -> Option<LockKillReport> {
+    let path = paths.lock_kill(&record.id);
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            eprintln!("atmd: cannot read {}: {err}", path.display());
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
+    let mut buf = Vec::new();
+    let read = file.take(64 * 1024).read_to_end(&mut buf);
+    let _ = fs::remove_file(&path);
+    match read {
+        Ok(_) => match serde_json::from_slice::<LockKillReport>(&buf) {
+            Ok(report) if report.launcher == record.launcher => Some(report),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("atmd: invalid {}: {err}", path.display());
+                None
+            }
+        },
+        Err(err) => {
+            eprintln!("atmd: cannot read {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+/// Logs the lock-detach kill and sends the owner a notice naming the stopped seat/agent and the
+/// replaced path so the owner can inspect the file before running unboxed (covering the residual
+/// microsecond race between a host rename and `SIGKILL`).
+pub(super) fn notify_lock_kill(d: &Daemon, record: &Record, report: &LockKillReport) {
+    let who = match &record.seat {
+        Some(seat) if seat.as_str() == record.id.as_str() => format!("seat {seat}"),
+        Some(seat) => format!("seat {seat} ({})", record.id),
+        None => format!("agent {}", record.id),
+    };
+    let body = match &report.path {
+        Some(path) => format!(
+            "Stopped {who}: {} (read-only box lock detached). Check {} before running unboxed, as the box had a brief race window before SIGKILL.",
+            report.reason,
+            path.display(),
+        ),
+        None => format!(
+            "Stopped {who}: {} (read-only box lock watch tripped). Check the login and repository config files this box shared before running unboxed.",
+            report.reason,
+        ),
+    };
+    eprintln!("atmd: {body}");
+    let Some(owner) = own_login().map(Address::Person) else {
+        eprintln!(
+            "atmd: cannot notify owner of lock kill for {}: no login name",
+            record.id
+        );
+        return;
+    };
+    let draft = Draft {
+        firing: None,
+        from: Address::Agent(record.id.to_string()),
+        to: owner,
+        body,
+        reply_to: None,
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        sent_at: None,
+    };
+    if let Err(error) = route::tell(d, draft) {
+        eprintln!(
+            "atmd: cannot notify owner of lock kill for {}: {}",
+            record.id, error.message
+        );
     }
 }
 

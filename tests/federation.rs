@@ -941,8 +941,9 @@ fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
         sb.call("list", json!({})).unwrap()["ids"],
         json!(["builder"])
     );
-    // The owner is told that it is off, in a text the daemon picked: what the file holds is in the log.
-    let why = "its settings are not what they must be; the atmd log says which";
+    // The owner is told that it is off and what kind of mistake it is, in a text the daemon picked: what the
+    // file holds is in the log.
+    let why = "it has a line that is not a federation setting";
     assert_eq!(peer_list(&sb), json!({"off": why, "peers": []}));
     assert_eq!(peer_rows(&sb, 1), [format!("federation: off ({why})")]);
     // An agent is told nothing: its own row, and no other line on either stream.

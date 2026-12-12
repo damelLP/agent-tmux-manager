@@ -124,6 +124,35 @@ fn refused(shown: &'static str, detail: impl Into<String>) -> Refused {
     }
 }
 
+/// The kind of mistake in a section that does not read as one, in a text picked here: the owner reads
+/// `atm list`, not the log. The parser's own words, `said`, can quote the file, and stay in the log.
+fn mistake(said: &str) -> &'static str {
+    let kinds = [
+        (
+            "unknown field",
+            "it has a line that is not a federation setting",
+        ),
+        ("missing field `name`", "a name line is missing"),
+        ("missing field `listen`", "the listen line is missing"),
+        (
+            "missing field `address`",
+            "a peer's address line is missing",
+        ),
+        ("missing field `reach`", "a peer's reach line is missing"),
+        (
+            "reach must be",
+            "a reach line must be \"all\" or a list of agent names",
+        ),
+        (
+            "invalid socket address",
+            "listen and address must each be an IP address and a port",
+        ),
+    ];
+    (kinds.iter())
+        .find(|(start, _)| said.starts_with(start))
+        .map_or("a line's value is not what it must be", |(_, kind)| kind)
+}
+
 /// Reads the section and the key files. `Ok(None)`: there is no section. `Err`: the section is refused, and
 /// says why. `note` is told, for the log, of each peer that is off for its key file.
 pub(super) fn read(
@@ -155,12 +184,15 @@ pub(super) fn read(
     let Some(section) = file.get("federation") else {
         return Ok(None);
     };
-    let section: Section = section.clone().try_into().map_err(|error| {
-        refused(
-            "its settings are not what they must be; the atmd log says which",
-            format!("{}: [federation]: {error}", config.display()),
-        )
-    })?;
+    let section: Section = section
+        .clone()
+        .try_into()
+        .map_err(|error: toml::de::Error| {
+            refused(
+                mistake(error.message()),
+                format!("{}: [federation]: {error}", config.display()),
+            )
+        })?;
     // An address is one address: the door listens on exactly it, and a peer is called at exactly it.
     if section.listen.ip().is_unspecified() {
         return Err(refused(
@@ -431,14 +463,61 @@ pub(super) mod tests {
         let east = peer("east", 7413);
         for (config, keys, said) in [
             (
-                format!("{NORTH}secret = \"hunter2\"\n"),
+                format!("{NORTH}hunter2 = \"hunter2\"\n"),
                 vec![],
-                "its settings are not what they must be; the atmd log says which",
+                "it has a line that is not a federation setting",
+            ),
+            (
+                format!("{NORTH}\n{south}hunter2 = 1\n"),
+                vec![("south", 1)],
+                "it has a line that is not a federation setting",
             ),
             (
                 "[federation]\nname = \"hunter2 x\"\nlisten = \"127.0.0.1:7411\"\n".to_owned(),
                 vec![],
-                "its settings are not what they must be; the atmd log says which",
+                "a line's value is not what it must be",
+            ),
+            (
+                "[federation]\nname = 7\nlisten = \"127.0.0.1:7411\"\n".to_owned(),
+                vec![],
+                "a line's value is not what it must be",
+            ),
+            (
+                "[federation]\nlisten = \"127.0.0.1:7411\"\n".to_owned(),
+                vec![],
+                "a name line is missing",
+            ),
+            (
+                "[federation]\nname = \"north\"\n".to_owned(),
+                vec![],
+                "the listen line is missing",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"hunter2.example:7411\"\n".to_owned(),
+                vec![],
+                "listen and address must each be an IP address and a port",
+            ),
+            (
+                format!("{NORTH}\n[[federation.peer]]\nname = \"south\"\nreach = \"all\"\n"),
+                vec![],
+                "a peer's address line is missing",
+            ),
+            (
+                format!(
+                    "{NORTH}\n[[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\n"
+                ),
+                vec![],
+                "a peer's reach line is missing",
+            ),
+            (
+                format!("{NORTH}\n{}", south.replace("\"all\"", "\"hunter2\"")),
+                vec![],
+                "a reach line must be \"all\" or a list of agent names",
+            ),
+            (
+                format!("{NORTH}\n{}", south.replace("\"all\"", "[\"hunter2 x\"]")),
+                vec![],
+                "a reach line must be \"all\" or a list of agent names",
             ),
             (
                 "[federation]\nname = \"hunter2\"\nlisten = \"127.0.0.1:7411\"\n[".to_owned(),

@@ -322,7 +322,7 @@ mod tests {
         let peers = Peers::open(&paths, &limits());
         assert!(matches!(
             peers,
-            Peers::Refused("its settings are not what they must be; the atmd log says which")
+            Peers::Refused("listen and address must each be an IP address and a port")
         ));
         assert!(!peers.start(&daemon(dir.path())));
     }

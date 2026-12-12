@@ -10,7 +10,11 @@
 //!   thing, the listener's nonce, and only once the first line named this install and a peer of its config
 //!   calling from that peer's address. Every failure in it returns, and the connection closes with nothing
 //!   more written.
-//! - The source address is checked before a byte is read.
+//! - The source address is checked in [`accept`], on the door's own thread: before a byte is read, and
+//!   before the call has a thread. A call from an address that is no peer's is closed there.
+//! - A call from a peer's address gets a thread of its own for at most the exchange's limit, and nothing
+//!   caps how many there are. So a peer whose address is 127.0.0.1 lets every process on this machine open
+//!   threads here; a peer on another machine lets that machine.
 //! - Once a request has opened there is one path to a reply: [`serve`] builds the answer, which cannot fail
 //!   (an error is an answer), seals it with the [`ReplySealer`] that opening gave, and writes it. The sealer
 //!   is consumed; a failed write ends the exchange.
@@ -136,6 +140,15 @@ fn accept(d: &Arc<Daemon>, live: &Arc<Live>, listener: &TcpListener) -> String {
                 Failure::Listener => return error.to_string(),
             },
         };
+        // Before a byte is read, and before the call costs a thread: only a peer's address may speak at
+        // all. Any other call is closed here, by dropping it.
+        if !a_peers_address(&live.federation, source.ip()) {
+            let shut = Shut::Source;
+            live.note_refused(|| {
+                format!("the peer door closed a call from {}: {shut}", source.ip())
+            });
+            continue;
+        }
         let (daemon, federation) = (Arc::clone(d), Arc::clone(live));
         let spawned = thread::Builder::new()
             .name("peer-call".into())
@@ -182,6 +195,17 @@ fn failure(error: &io::Error) -> Failure {
     }
 }
 
+/// Whether `source` is the address of a peer of the settings. A peer that is off is not among them.
+fn a_peers_address(federation: &Federation, source: IpAddr) -> bool {
+    (federation.peers.iter()).any(|peer| calls_from(peer, source))
+}
+
+/// Whether `peer` calls from `source`: the address its settings give, by its IP alone, since a call's port
+/// is whatever the caller's machine picked.
+fn calls_from(peer: &Peer, source: IpAddr) -> bool {
+    peer.address.ip().to_canonical() == source.to_canonical()
+}
+
 /// One connection, from accept to close.
 fn call(d: &Daemon, live: &Live, stream: TcpStream, source: SocketAddr) {
     if let Err(shut) = serve(d, &live.federation, stream, source, live.limits.exchange) {
@@ -207,18 +231,14 @@ fn serve(
 }
 
 /// The exchange up to the opened request: who is calling, by the key that opened it. On any failure nothing
-/// more is written, and the caller closes the connection by dropping it.
+/// more is written, and the caller closes the connection by dropping it. `source` is a peer's address:
+/// [`accept`] closed every other call before this.
 fn admit(
     federation: &Federation,
     stream: TcpStream,
     source: IpAddr,
     limit: Duration,
 ) -> Result<(Wire, &Peer, Vec<u8>, ReplySealer), Shut> {
-    // Before a byte is read: only a peer's address may speak at all.
-    let calls_from_here = |peer: &Peer| peer.address.ip().to_canonical() == source.to_canonical();
-    if !federation.peers.iter().any(calls_from_here) {
-        return Err(Shut::Source);
-    }
     let mut wire = Wire::new(stream, limit);
     let hello = Hello::read(&wire.read_line(FIRST_LINE)?)?;
     if hello.to() != federation.name.as_str() {
@@ -228,7 +248,8 @@ fn admit(
     let peer = (federation.peers.iter())
         .find(|peer| peer.name.as_str() == hello.from())
         .ok_or_else(|| Shut::UnknownPeer(hello.from().to_owned()))?;
-    if !calls_from_here(peer) {
+    // The address is some peer's. It must be the one of the peer the caller says it is.
+    if !calls_from(peer, source) {
         return Err(Shut::PeerAddress(hello.from().to_owned()));
     }
     // The handshake's check of the peer's tailnet login belongs here. It is not built yet.
@@ -464,6 +485,31 @@ mod tests {
         }
         let made_up = io::Error::other("no errno");
         assert_eq!(failure(&made_up), Failure::Listener);
+    }
+
+    #[test]
+    fn a_call_is_from_a_peer_by_its_ip_alone() {
+        let east = Peer {
+            name: "east".parse().unwrap(),
+            address: "[::ffff:127.0.0.2]:7413".parse().unwrap(),
+            ..south()
+        };
+        let federation = Federation {
+            name: "north".parse().unwrap(),
+            listen: "127.0.0.1:7411".parse().unwrap(),
+            peers: vec![south(), east],
+            off: Vec::new(),
+        };
+        let from = |ip: &str| a_peers_address(&federation, ip.parse().unwrap());
+        assert!(from("127.0.0.1") && from("::ffff:127.0.0.1"));
+        assert!(from("127.0.0.2") && from("::ffff:127.0.0.2"));
+        assert!(!from("127.0.0.3") && !from("::1") && !from("10.0.0.1"));
+        // Which peer's it is, is asked again once the caller has named itself.
+        let [south, east] = federation.peers.as_slice() else {
+            panic!("not two peers");
+        };
+        let two: IpAddr = "127.0.0.2".parse().unwrap();
+        assert!(calls_from(east, two) && !calls_from(south, two));
     }
 
     #[test]

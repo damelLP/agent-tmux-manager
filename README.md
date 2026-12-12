@@ -103,13 +103,14 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   `PATH` above in each terminal. If `atmd` was already running, press `Ctrl-C` in its terminal and run it again.
 - **`atmd is not running`:** look at the daemon terminal for an error, then run `atmd` there and leave it running.
   `atm version` in the chat terminal should show both versions before you continue.
-- **Claude asks you to log in, or the first turn ends without an answer:** run `claude auth status` as the
-  same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then stop
-  the agent if running (`atm stop hello`) and run `atm start --seat hello`.
+- **Claude asks you to log in, or ATM says `turn ended without an answer (success)`:** run `claude auth status`
+  as the same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then
+  stop the agent if running (`atm stop hello`) and run `atm start --seat hello`.
 - **`bwrap: Unknown option --ro-bind-fd`:** update Bubblewrap. On Ubuntu, run
   `sudo apt update && sudo apt install --only-upgrade bubblewrap`, check the flags in step 1, then retry
   `atm start --seat hello`. For a namespace permission error, make sure you're in a host terminal, not a
-  Flatpak terminal or a container.
+  Flatpak terminal or a container. On Ubuntu, confirm the distro Bubblewrap package is current and see
+  [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
 
 ## More chat keys
 

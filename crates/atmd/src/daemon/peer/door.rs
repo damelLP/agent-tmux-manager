@@ -580,6 +580,7 @@ fn agent_target(d: &Daemon, name: &str) -> Result<(), WireError> {
             route::AgentRecipient::Unmessageable(_) => {
                 WireError::new(code::REFUSED, "the recipient's harness cannot be messaged")
             }
+            route::AgentRecipient::Unavailable(reason) => WireError::new(code::REFUSED, reason),
             route::AgentRecipient::Internal(_) => internal(),
         })
 }

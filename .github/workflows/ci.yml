@@ -23,7 +23,7 @@ jobs:
             job_name: atm (Claude-only)
             # Workspace members are built even if nothing depends on them.
             flags: >-
-              --no-default-features --features claude
+              --no-default-features
               --exclude atm-pi-adapter --exclude atm-codex-adapter
               --exclude atm-agy-adapter --exclude atm-freehand-adapter
     env:
@@ -48,12 +48,12 @@ jobs:
       - run: cargo fmt --all --check
       - name: Build Claude-only binaries
         if: matrix.mode == 'claude'
-        run: cargo build --locked --no-default-features --features claude
-      - name: Check each optional adapter on its own
+        run: cargo build --locked --no-default-features
+      - name: Lint each optional adapter on its own
         if: matrix.mode == 'claude'
         run: |
           for adapter in pi codex agy freehand; do
-            cargo check --locked --no-default-features --features "$adapter" || exit 1
+            cargo clippy --all-targets --locked --no-default-features --features "$adapter" -- -D warnings || exit 1
           done
       - run: cargo clippy --workspace --all-targets --locked $ATM_FEATURE_FLAGS -- -D warnings
       - name: Tests

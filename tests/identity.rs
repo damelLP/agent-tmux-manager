@@ -806,8 +806,9 @@ refused rm spare
 #[test]
 fn subscription_usage_is_per_login_cached_and_restricted() {
     let d = Desk::new();
-    d.new_seat("chief", &["--manage"]);
-    d.new_seat("worker", &[]);
+    let harness = if cfg!(feature = "pi") { "pi" } else { "claude" };
+    d.new_seat("chief", &["--manage", "--harness", harness]);
+    d.new_seat("worker", &["--harness", harness]);
     d.start_seat("chief", &[]);
     d.start_seat("worker", &[]);
 

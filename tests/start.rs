@@ -414,16 +414,7 @@ fn missing_harness_is_refused() {
 fn disabled_harness_cannot_launch_but_its_saved_seat_is_listed() {
     let sb = Sandbox::new();
     let _daemon = sb.atmd(&[]);
-    for harness in [
-        #[cfg(not(feature = "pi"))]
-        "pi",
-        #[cfg(not(feature = "codex"))]
-        "codex",
-        #[cfg(not(feature = "agy"))]
-        "agy",
-        #[cfg(not(feature = "freehand"))]
-        "freehand",
-    ] {
+    for &harness in support::DISABLED_HARNESSES {
         let name = format!("old-{harness}");
         let seat = name.parse().unwrap();
         let refused = |args: &[&str]| {
@@ -440,7 +431,8 @@ fn disabled_harness_cannot_launch_but_its_saved_seat_is_listed() {
         assert!(!sb.paths.seat(&seat).exists());
         refused(&["start", &name, "--harness", harness]);
 
-        fs::create_dir_all(sb.paths.seat(&seat)).unwrap();
+        assert!(sb.atm(&["seat", "new", &name]).status.success());
+        refused(&["seat", "update", &name, "--harness", harness]);
         fs::write(
             sb.paths.seat_config(&seat),
             format!("harness = '{harness}'\n"),

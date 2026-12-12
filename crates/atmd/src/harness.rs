@@ -1,12 +1,99 @@
-//! One dispatch arm per adapter: nothing else in atmd knows a harness's command line or dialect.
+//! Dispatch to adapters: nothing else in atmd knows a harness's command line or dialect.
 
 use crate::seat_runtime::SeatLaunch;
 use atm_core::harness::{Dialect, Harness};
 use std::path::Path;
 
-type Argv = fn(Option<&str>, Option<&str>, &[String]) -> Vec<String>;
-type LaunchArgs =
-    fn(Option<&Path>, &Path, &[String], &[String], &[String]) -> Result<Vec<String>, String>;
+/// Check that a known harness's adapter is compiled into this build.
+pub(crate) fn adapter(harness: Harness) -> Result<(), String> {
+    match harness {
+        Harness::Claude => Ok(()),
+        #[cfg(feature = "pi")]
+        Harness::Pi => Ok(()),
+        #[cfg(feature = "codex")]
+        Harness::Codex => Ok(()),
+        #[cfg(feature = "agy")]
+        Harness::Agy => Ok(()),
+        #[cfg(feature = "freehand")]
+        Harness::Freehand => Ok(()),
+        #[cfg(not(all(
+            feature = "pi",
+            feature = "codex",
+            feature = "agy",
+            feature = "freehand"
+        )))]
+        _ => Err(unavailable(harness)),
+    }
+}
+
+#[cfg(not(all(
+    feature = "pi",
+    feature = "codex",
+    feature = "agy",
+    feature = "freehand"
+)))]
+pub(crate) fn unavailable(harness: Harness) -> String {
+    format!(
+        "harness '{}' is not available in this build (missing Cargo feature '{}')",
+        harness.id(),
+        harness.id()
+    )
+}
+
+/// Unknown IDs in older records have no dialect; a known but disabled adapter has a specific error.
+pub(crate) fn recorded_harness(name: &str) -> Result<Option<Harness>, String> {
+    let harness = Harness::parse(name).ok();
+    if let Some(harness) = harness {
+        adapter(harness)?;
+    }
+    Ok(harness)
+}
+
+/// The long-lived headless command line: program first, `extra` last (before Freehand's closing `acp`).
+/// Empty if the harness was not compiled in. The daemon checks availability before starting a run.
+pub fn argv(
+    harness: Harness,
+    model: Option<&str>,
+    effort: Option<&str>,
+    extra: &[String],
+) -> Vec<String> {
+    match harness {
+        Harness::Claude => atm_claude_adapter::argv(model, effort, extra),
+        #[cfg(feature = "pi")]
+        Harness::Pi => atm_pi_adapter::argv(model, effort, extra),
+        #[cfg(feature = "codex")]
+        Harness::Codex => atm_codex_adapter::argv(model, effort, extra),
+        #[cfg(feature = "agy")]
+        Harness::Agy => atm_agy_adapter::argv(model, effort, extra),
+        #[cfg(feature = "freehand")]
+        Harness::Freehand => atm_freehand_adapter::argv(model, effort, extra),
+        #[cfg(not(all(
+            feature = "pi",
+            feature = "codex",
+            feature = "agy",
+            feature = "freehand"
+        )))]
+        _ => Vec::new(),
+    }
+}
+
+/// Combine seat flags and caller arguments with any adapter setup needed to reach ATM.
+#[cfg_attr(not(feature = "agy"), allow(unused_variables))]
+pub fn launch_args(
+    harness: Harness,
+    atm_exe: &Path,
+    socket_dir: &Path,
+    seat: &[String],
+    allow: &[String],
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    adapter(harness)?;
+    #[cfg(feature = "agy")]
+    if harness == Harness::Agy {
+        return atm_agy_adapter::launch_args(atm_exe.parent(), socket_dir, seat, allow, args);
+    }
+    Ok([seat, args].concat())
+}
 
 /// Where to deliver the loaded soul for this run.
 pub enum SoulDelivery<'a> {
@@ -14,100 +101,99 @@ pub enum SoulDelivery<'a> {
     Brief(&'a str),
 }
 
-pub(crate) struct Adapter {
-    pub argv: Argv,
-    pub soul_delivery: fn(&str) -> Option<SoulDelivery<'_>>,
-    pub launch_args: LaunchArgs,
-    pub seat_args: fn(&SeatLaunch) -> Result<Vec<String>, String>,
-    pub bare_args: fn(&[String]) -> Result<Vec<String>, String>,
-    dialect: fn() -> Option<Box<dyn Dialect>>,
-}
-
-impl Adapter {
-    const fn new(argv: Argv) -> Self {
-        Self {
-            argv,
-            soul_delivery: |_| None,
-            launch_args: |_, _, seat, _, args| Ok([seat, args].concat()),
-            seat_args: |_| Ok(Vec::new()),
-            bare_args: |_| Ok(Vec::new()),
-            dialect: || None,
-        }
+pub fn soul_delivery(harness: Harness, soul: &str) -> Option<SoulDelivery<'_>> {
+    match harness {
+        Harness::Claude => Some(SoulDelivery::Args(atm_claude_adapter::soul_args(soul))),
+        #[cfg(feature = "pi")]
+        Harness::Pi => Some(SoulDelivery::Args(atm_pi_adapter::soul_args(soul))),
+        // No append-system-prompt equivalent was proven for Agy: the captured 1.5.x
+        // stream-json interface has user messages only. Put this at the top of the first brief.
+        #[cfg(feature = "agy")]
+        Harness::Agy => Some(SoulDelivery::Brief(soul)),
+        // freehand 0.1.5 has no flag that adds to its system prompt, and ACP's `session/new` takes none.
+        #[cfg(feature = "freehand")]
+        Harness::Freehand => Some(SoulDelivery::Brief(soul)),
+        // Codex has no messaging dialect in ATM. Leave its launch arguments and prompts unchanged.
+        Harness::Codex => None,
+        #[cfg(not(all(feature = "pi", feature = "agy", feature = "freehand")))]
+        _ => None,
     }
 }
 
-pub(crate) fn adapter(harness: Harness) -> Result<Adapter, String> {
-    let adapter = match harness {
-        Harness::Claude => Adapter {
-            soul_delivery: |soul| Some(SoulDelivery::Args(atm_claude_adapter::soul_args(soul))),
-            seat_args: |seat| {
-                let mcp = seat
-                    .mcp_config_path
-                    .as_deref()
-                    .ok_or_else(|| "claude seat launch requires mcp_config_path".to_owned())?;
-                Ok(atm_claude_adapter::seat_args(
-                    mcp,
-                    seat.skill_bundle_dir.as_deref(),
-                ))
-            },
-            bare_args: |_| Ok(atm_claude_adapter::bare_args()),
-            dialect: || Some(Box::new(atm_claude_adapter::Claude::default())),
-            ..Adapter::new(atm_claude_adapter::argv)
-        },
+/// Per-harness CLI flags for a seat's isolated skills and MCPs (`extra_args` before caller args).
+pub fn seat_args(harness: Harness, seat: &SeatLaunch) -> Result<Vec<String>, String> {
+    if !seat.strict_isolation {
+        return Ok(Vec::new());
+    }
+    match harness {
+        Harness::Claude => {
+            let mcp = seat
+                .mcp_config_path
+                .as_deref()
+                .ok_or_else(|| "claude seat launch requires mcp_config_path".to_owned())?;
+            Ok(atm_claude_adapter::seat_args(
+                mcp,
+                seat.skill_bundle_dir.as_deref(),
+            ))
+        }
         #[cfg(feature = "pi")]
-        Harness::Pi => Adapter {
-            soul_delivery: |soul| Some(SoulDelivery::Args(atm_pi_adapter::soul_args(soul))),
-            seat_args: |seat| {
-                Ok(atm_pi_adapter::seat_args(
-                    &seat.skill_dirs,
-                    !seat.mcps.is_empty(),
-                ))
-            },
-            bare_args: |_| Ok(atm_pi_adapter::seat_args(&[], false)),
-            dialect: || Some(Box::new(atm_pi_adapter::Pi::default())),
-            ..Adapter::new(atm_pi_adapter::argv)
-        },
+        Harness::Pi => Ok(atm_pi_adapter::seat_args(
+            &seat.skill_dirs,
+            !seat.mcps.is_empty(),
+        )),
         #[cfg(feature = "codex")]
-        Harness::Codex => Adapter {
-            seat_args: |seat| atm_codex_adapter::seat_args(&seat.disabled_mcps, &seat.mcps),
-            bare_args: |disabled| atm_codex_adapter::seat_args(disabled, &[]),
-            ..Adapter::new(atm_codex_adapter::argv)
-        },
+        Harness::Codex => atm_codex_adapter::seat_args(&seat.disabled_mcps, &seat.mcps),
         #[cfg(feature = "agy")]
-        Harness::Agy => Adapter {
-            // Agy's stream-json has user messages only; put the soul at the top of the first brief.
-            soul_delivery: |soul| Some(SoulDelivery::Brief(soul)),
-            launch_args: atm_agy_adapter::launch_args,
-            seat_args: |seat| Ok(atm_agy_adapter::seat_args(seat.skill_bundle_dir.as_deref())),
-            bare_args: |_| Ok(atm_agy_adapter::seat_args(None)),
-            dialect: || Some(Box::new(atm_agy_adapter::Agy::default())),
-            ..Adapter::new(atm_agy_adapter::argv)
-        },
+        Harness::Agy => Ok(atm_agy_adapter::seat_args(seat.skill_bundle_dir.as_deref())),
+        // The box hides the owner's instructions, skills and commands; nothing is asked of Freehand itself.
         #[cfg(feature = "freehand")]
-        Harness::Freehand => Adapter {
-            // Freehand has no system-prompt flag, and ACP's session/new does not take one.
-            soul_delivery: |soul| Some(SoulDelivery::Brief(soul)),
-            dialect: || Some(Box::new(atm_freehand_adapter::Freehand::default())),
-            ..Adapter::new(atm_freehand_adapter::argv)
-        },
+        Harness::Freehand => Ok(Vec::new()),
         #[cfg(not(all(
             feature = "pi",
             feature = "codex",
             feature = "agy",
             feature = "freehand"
         )))]
-        _ => {
-            return Err(format!(
-                "harness '{}' is not available in this build (missing Cargo feature '{}')",
-                harness.id(),
-                harness.id()
-            ))
-        }
-    };
-    Ok(adapter)
+        _ => Err(unavailable(harness)),
+    }
+}
+
+/// Per-harness CLI flags for an agent without a seat: a seat's with no skills and no MCPs, naming no file.
+/// `disabled_mcps`: codex's personal MCP servers, switched off by name.
+#[cfg_attr(not(feature = "codex"), allow(unused_variables))]
+pub fn bare_args(harness: Harness, disabled_mcps: &[String]) -> Result<Vec<String>, String> {
+    match harness {
+        Harness::Claude => Ok(atm_claude_adapter::bare_args()),
+        #[cfg(feature = "pi")]
+        Harness::Pi => Ok(atm_pi_adapter::seat_args(&[], false)),
+        #[cfg(feature = "codex")]
+        Harness::Codex => atm_codex_adapter::seat_args(disabled_mcps, &[]),
+        #[cfg(feature = "agy")]
+        Harness::Agy => Ok(atm_agy_adapter::seat_args(None)),
+        #[cfg(feature = "freehand")]
+        Harness::Freehand => Ok(Vec::new()),
+        #[cfg(not(all(
+            feature = "pi",
+            feature = "codex",
+            feature = "agy",
+            feature = "freehand"
+        )))]
+        _ => Err(unavailable(harness)),
+    }
 }
 
 /// How atmd talks to a running agent of this harness. `None`: it cannot be messaged by this build.
 pub fn dialect(harness: Harness) -> Option<Box<dyn Dialect>> {
-    (adapter(harness).ok()?.dialect)()
+    match harness {
+        Harness::Claude => Some(Box::new(atm_claude_adapter::Claude::default())),
+        #[cfg(feature = "pi")]
+        Harness::Pi => Some(Box::new(atm_pi_adapter::Pi::default())),
+        Harness::Codex => None,
+        #[cfg(feature = "agy")]
+        Harness::Agy => Some(Box::new(atm_agy_adapter::Agy::default())),
+        #[cfg(feature = "freehand")]
+        Harness::Freehand => Some(Box::new(atm_freehand_adapter::Freehand::default())),
+        #[cfg(not(all(feature = "pi", feature = "agy", feature = "freehand")))]
+        _ => None,
+    }
 }

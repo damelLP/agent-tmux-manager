@@ -47,6 +47,7 @@ const HOLD: Duration = Duration::from_secs(120);
 fn may_read(d: &Daemon, caller: &Caller, id: &str) -> Result<Record, WireError> {
     let record = running(d, id)?;
     caller.authorize_read(&record)?;
+    harness::recorded_harness(&record.harness).map_err(refused)?;
     Ok(record)
 }
 
@@ -491,6 +492,7 @@ pub fn interrupt(
     }
     let record = running(d, &id)?;
     caller.authorize_interrupt(d, &record)?;
+    harness::recorded_harness(&record.harness).map_err(refused)?;
     let hold = matches!(caller, Caller::Person(_));
     let held_until = hold.then(|| agent::now_ms().saturating_add(agent::millis(HOLD)));
     let answer = {

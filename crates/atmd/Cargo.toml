@@ -13,9 +13,7 @@ publish.workspace = true
 autobins = false
 
 [features]
-default = ["claude", "pi", "codex", "agy", "freehand"]
-# Claude is part of the core even when no features are requested.
-claude = []
+default = ["pi", "codex", "agy", "freehand"]
 pi = ["dep:atm-pi-adapter"]
 codex = ["dep:atm-codex-adapter"]
 agy = ["dep:atm-agy-adapter"]

@@ -21,6 +21,17 @@ use std::time::{Duration, Instant};
 /// Stands in for `bwrap`, so every start runs the whole of `atm_sandbox::prepare` without a user namespace.
 pub const FAKE_BWRAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-bwrap");
 
+pub const DISABLED_HARNESSES: &[&str] = &[
+    #[cfg(not(feature = "pi"))]
+    "pi",
+    #[cfg(not(feature = "codex"))]
+    "codex",
+    #[cfg(not(feature = "agy"))]
+    "agy",
+    #[cfg(not(feature = "freehand"))]
+    "freehand",
+];
+
 pub fn agent_id(text: &str) -> atm_core::id::AgentId {
     text.parse().unwrap()
 }

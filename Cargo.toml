@@ -31,8 +31,7 @@ unimplemented = "deny"
 workspace = true
 
 [features]
-default = ["claude", "pi", "codex", "agy", "freehand"]
-claude = ["atmd/claude"]
+default = ["pi", "codex", "agy", "freehand"]
 pi = ["atmd/pi"]
 codex = ["atmd/codex"]
 agy = ["atmd/agy"]

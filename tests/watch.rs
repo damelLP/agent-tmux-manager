@@ -180,6 +180,73 @@ fn reboot_starts_the_running_seat_but_not_the_one_stopped_with_atm() {
     );
 }
 
+#[cfg(not(all(
+    feature = "pi",
+    feature = "codex",
+    feature = "agy",
+    feature = "freehand"
+)))]
+#[test]
+fn reload_keeps_but_cannot_use_a_run_with_a_disabled_harness() {
+    let harness = support::DISABLED_HARNESSES[0];
+    let sb = Sandbox::new();
+    let mut previous = sb.atmd(&[]);
+    let mut old = start_seat(&sb, "worker", "claude", None);
+    kill_daemon(&mut previous);
+
+    // Simulate records left by a build with more features, without using another binary.
+    old.harness = harness.into();
+    Registry::new(sb.paths.clone()).put(&old).unwrap();
+    let seat = old.seat.as_ref().unwrap();
+    fs::write(
+        sb.paths.seat_config(seat),
+        format!("harness = '{harness}'\n"),
+    )
+    .unwrap();
+    let missing = format!("missing Cargo feature '{harness}'");
+    let refused = |args: &[&str]| {
+        let out = sb.atm(args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && stderr.contains(&missing),
+            "{args:?}: {stderr}"
+        );
+    };
+
+    let mut reloaded = sb.atmd(&[]);
+    refused(&["send", "worker", "hi"]);
+    refused(&["trace", "worker"]);
+    refused(&["interrupt", "worker"]);
+    let Err(CallError::Daemon(error)) = sb.call("trace.step", json!({"id": "worker", "step": 1}))
+    else {
+        panic!("disabled harness has no tool results");
+    };
+    assert_eq!(error.code, code::REFUSED);
+    assert!(error.message.contains(&missing), "{}", error.message);
+    refused(&["restart", "worker"]);
+    assert_eq!(record(&sb, "worker").unwrap().launcher, old.launcher);
+    assert!(alive(old.launcher));
+    kill_daemon(&mut reloaded);
+    assert!(reloaded.stderr().contains(&missing));
+
+    // The old process dies while atmd is down; boot recovery must not start it again.
+    kill_launcher(&old);
+    let mut rebooted = sb.atmd(&[]);
+    wait_stopped(&sb, "worker");
+    assert_eq!(sb.logged("pid").len(), 1);
+    assert!(sb.paths.seat_config(seat).is_file());
+    refused(&["start", "--seat", "worker"]);
+    kill_daemon(&mut rebooted);
+    let log = rebooted.stderr();
+    assert!(
+        log.lines().any(|line| {
+            line.contains("Could not start worker again after atmd restarted")
+                && line.contains(&missing)
+        }),
+        "{log}"
+    );
+}
+
 #[cfg(feature = "codex")]
 #[test]
 fn reboot_can_restart_codex_and_store_the_notice() {

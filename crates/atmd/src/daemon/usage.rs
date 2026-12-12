@@ -201,6 +201,8 @@ pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, Wi
                         Harness::Agy => cache
                             .other
                             .read(provider, &login, None, || agy::read(&login, cwd)),
+                        Harness::Pi | Harness::Freehand => Ok(Vec::new()),
+                        #[cfg(not(all(feature = "agy", feature = "codex")))]
                         _ => Ok(Vec::new()),
                     }
                 });

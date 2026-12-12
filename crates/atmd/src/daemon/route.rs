@@ -9,7 +9,6 @@ use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
 use crate::{harness, images, store::Store};
 use atm_core::address::{Address, AddressKind};
-use atm_core::harness::Harness;
 use atm_core::id::{AgentId, MessageId};
 use atm_core::limits::MAX_BODY;
 use atm_core::message::{Draft, Message};
@@ -152,9 +151,13 @@ pub(super) fn scheduled_message(
 pub(super) fn attach(d: &Arc<Daemon>, record: &Record, fresh: bool) {
     // Status lists every running agent, messaged or not.
     d.changed().bump();
-    let dialect = Harness::parse(&record.harness)
-        .ok()
-        .and_then(harness::dialect);
+    let dialect = match harness::recorded_harness(&record.harness) {
+        Ok(harness) => harness.and_then(harness::dialect),
+        Err(reason) => {
+            eprintln!("atmd: cannot attach {}: {reason}", record.id);
+            return;
+        }
+    };
     let Some(dialect) = dialect else { return };
     // Under the gate no message is stored between the thread taking its place in the store and its handle
     // being here to be offered the next one.
@@ -632,6 +635,7 @@ fn recipient(
                 AgentRecipient::Unmessageable(harness) => refused(format!(
                     "{to} runs on {harness}, which cannot be messaged yet"
                 )),
+                AgentRecipient::Unavailable(reason) => refused(reason),
                 AgentRecipient::Starting => refused(format!("{to} is still starting; try again")),
                 AgentRecipient::Internal(error) => internal(error),
             })?;
@@ -657,6 +661,7 @@ fn recipient(
 pub(super) enum AgentRecipient {
     Missing,
     Unmessageable(String),
+    Unavailable(String),
     Starting,
     Internal(io::Error),
 }
@@ -668,11 +673,9 @@ pub(super) fn agent_recipient(d: &Daemon, id: &AgentId) -> Result<Record, AgentR
         .get(id)
         .map_err(AgentRecipient::Internal)?
         .ok_or(AgentRecipient::Missing)?;
-    if Harness::parse(&record.harness)
-        .ok()
-        .and_then(harness::dialect)
-        .is_none()
-    {
+    let harness =
+        harness::recorded_harness(&record.harness).map_err(AgentRecipient::Unavailable)?;
+    if harness.and_then(harness::dialect).is_none() {
         return Err(AgentRecipient::Unmessageable(record.harness));
     }
     if d.router().agent(id.as_str()).is_none() {

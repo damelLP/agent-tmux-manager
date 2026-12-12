@@ -56,7 +56,8 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
    claude auth status
    ```
 
-   `atm seat new --help` lists the harnesses in your build. See also [Freehand agents](#freehand-agents).
+   The Quickstart install includes all harnesses. To choose which ones to build, see [Install](#install).
+   See also [Freehand agents](#freehand-agents).
 
 4. **Start the daemon.** Use that same terminal so it can find Claude on `PATH`:
 
@@ -187,9 +188,10 @@ this checkout to build from source. All three methods install `atm`, `atmd`, and
 Install Bubblewrap and tmux for any method; see [Quickstart](#quickstart) step 1.
 
 Default builds include every harness. For a Claude-only build from source, use
-`cargo install --path . --locked --no-default-features --features claude`. Add `pi`, `codex`,
-`agy`, or `freehand` to `--features` to include those adapters. Existing seats on an omitted
-harness still appear in `atm seat list`, but will not start on that harness.
+`cargo install --path . --locked --no-default-features`. Claude is always included. Use `--features`
+to add `pi`, `codex`, `agy`, or `freehand`. Existing seats on an omitted harness still appear in
+`atm seat list`, but will not start on that harness. `atm update` builds with the default features;
+reinstall from source with your chosen flags to keep a custom build.
 
 `nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
 0.9) leave the plain box.

@@ -247,9 +247,7 @@ fn launch_claimed(
 ) -> Result<StartResult, WireError> {
     let replacement = startup.replacement();
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
-    let harness =
-        Harness::parse(p.harness.as_deref().unwrap_or("claude")).map_err(super::invalid_params)?;
-    let adapter = harness::adapter(harness).map_err(super::refused)?;
+    let harness = available_harness(p.harness.as_deref().unwrap_or("claude"))?;
     if !p.dir.is_absolute() || !p.dir.is_dir() {
         return Err(super::invalid_params(format!(
             "no such folder: {}",
@@ -275,7 +273,9 @@ fn launch_claimed(
     } else {
         None
     };
-    let soul_delivery = soul.as_deref().and_then(adapter.soul_delivery);
+    let soul_delivery = soul
+        .as_deref()
+        .and_then(|text| harness::soul_delivery(harness, text));
     // A direct launch has no mount capability. Don't resolve logins, build overlays, or add the flags
     // that depend on them, regardless of which adapter supplies the command.
     let box_config = d
@@ -313,8 +313,9 @@ fn launch_claimed(
         SeatSettings::Bare(args) => (&args[..], &[][..]),
         SeatSettings::Owner => (&[][..], &[][..]),
     };
-    let mut args = (adapter.launch_args)(
-        d.config().atm_exe.parent(),
+    let mut args = harness::launch_args(
+        harness,
+        &d.config().atm_exe,
         &paths.run(),
         seat_args,
         allow,
@@ -325,7 +326,7 @@ fn launch_claimed(
     if let Some(SoulDelivery::Args(soul)) = soul_delivery {
         args.splice(..0, soul);
     }
-    let argv = (adapter.argv)(p.model.as_deref(), p.effort.as_deref(), &args);
+    let argv = harness::argv(harness, p.model.as_deref(), p.effort.as_deref(), &args);
     let mounts = box_config
         .map(
             |BoxConfig {

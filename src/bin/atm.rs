@@ -15,11 +15,12 @@ use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
     AgentStatus, Answer, ContextUsage, Ended, HistoryLine, HistoryParams, InterruptParams,
-    Interrupted, ListParams, ListResult, MeResult, PersonAssistantParams, PersonEntry,
-    PersonListEntry, PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams,
-    RestartResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
-    SeenParams, SeenResult, SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody,
-    StepBodyParams, StopParams, StopResult, TraceLine, TraceParams, Work,
+    Interrupted, ListParams, ListResult, MeResult, PeerListResult, PeerState,
+    PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams, PersonTzParams,
+    QuietParams, QuietResult, RestartParams, RestartResult, SeatNewParams, SeatRmParams,
+    SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
+    StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult,
+    TraceLine, TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
@@ -831,6 +832,25 @@ fn run(
                     say(out, rows)?;
                 }
             }
+            // After this daemon's own rows, which are as they always were: the paired daemons'.
+            let peers = peer_list(paths);
+            if let Some(line) = door_line(&peers) {
+                if json {
+                    eprintln!("{line}");
+                } else {
+                    say(out, line)?;
+                }
+            }
+            if json {
+                for line in peer_json(&peers) {
+                    say(out, json_line(&line)?)?;
+                }
+            } else {
+                let zone = jiff::tz::TimeZone::system();
+                for line in peer_lines(&peers, &zone, tty) {
+                    say(out, line)?;
+                }
+            }
         }
         Command::Usage { json } => {
             let rows: Vec<UsageRow> = call(paths, "usage", &(), FIRST_LINE_WAIT)?;
@@ -1337,6 +1357,109 @@ fn list(paths: &Paths, all: bool) -> Result<Vec<ListEntry>, String> {
             summary: String::new(),
         })
         .collect())
+}
+
+/// What the paired daemons said, for `atm list`. A daemon with no federation says nothing, and one from before
+/// federation does not know the request: both read as no peers. The daemon's own rows are printed by now, so
+/// a failure here is said and is not the command's.
+fn peer_list(paths: &Paths) -> PeerListResult {
+    let params = serde_json::json!({});
+    let asked = match client::call(&paths.socket(), "peer.list", params, FIRST_LINE_WAIT) {
+        Ok(value) => serde_json::from_value(value).map_err(|e| e.to_string()),
+        Err(client::CallError::Daemon(error))
+            if error.code == atm_protocol::code::UNKNOWN_METHOD =>
+        {
+            Ok(PeerListResult::default())
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    asked.unwrap_or_else(|error| {
+        eprintln!("atm: the paired daemons were not asked: {error}");
+        PeerListResult::default()
+    })
+}
+
+/// One line when this install's own door is not listening: paired daemons cannot ask it until it is.
+fn door_line(peers: &PeerListResult) -> Option<String> {
+    let door = peers.door.as_ref().filter(|door| !door.listening)?;
+    let reason = door.reason.as_deref().unwrap_or("no reason given");
+    Some(format!(
+        "the peer door is not listening on {}: {reason}",
+        door.address
+    ))
+}
+
+/// Per paired daemon, in the order of the settings: one row per agent, `<id>@<peer>  running  <summary>`, the
+/// names padded to one width over all of them, or one line saying why there are none.
+fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> Vec<String> {
+    let name = |id: &str, peer: &str| format!("{}@{}", line_shown(id, tty), line_shown(peer, tty));
+    let width = peers
+        .peers
+        .iter()
+        .flat_map(|peer| {
+            match &peer.state {
+                PeerState::Answered { agents } => agents.as_slice(),
+                _ => &[],
+            }
+            .iter()
+            .map(|agent| name(&agent.id, &peer.name).chars().count())
+        })
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for peer in &peers.peers {
+        let shown = line_shown(&peer.name, tty);
+        match &peer.state {
+            PeerState::Answered { agents } => {
+                for agent in agents {
+                    let mut line = format!("{:<width$}  running", name(&agent.id, &peer.name));
+                    if !agent.summary.is_empty() {
+                        line.push_str("  ");
+                        line.push_str(&line_shown(&agent.summary, tty));
+                    }
+                    lines.push(line);
+                }
+            }
+            PeerState::Unreachable { since } => {
+                let since = i64::try_from(*since)
+                    .ok()
+                    .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                    .map_or_else(
+                        || "an unknown time".to_owned(),
+                        |at| at.to_zoned(zone.clone()).strftime("%H:%M").to_string(),
+                    );
+                lines.push(format!("{shown}: unreachable since {since}"));
+            }
+            PeerState::Refused { .. } => lines.push(format!(
+                "{shown}: refused (check the key, the names and the address on both sides)"
+            )),
+        }
+    }
+    lines
+}
+
+/// With `--json`: one line per agent of a paired daemon, with a `"peer"` field, and one per paired daemon
+/// that did not answer.
+fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
+    let mut lines = Vec::new();
+    for peer in &peers.peers {
+        match &peer.state {
+            PeerState::Answered { agents } => {
+                lines.extend(agents.iter().map(|agent| {
+                    serde_json::json!({
+                        "peer": peer.name, "id": agent.id, "running": true, "summary": agent.summary,
+                    })
+                }));
+            }
+            PeerState::Unreachable { since } => lines.push(serde_json::json!({
+                "peer": peer.name, "state": "unreachable", "since": since,
+            })),
+            PeerState::Refused { since } => lines.push(serde_json::json!({
+                "peer": peer.name, "state": "refused", "since": since,
+            })),
+        }
+    }
+    lines
 }
 
 /// `<id>  <running|stopped>  <summary>`, one line per entry, ids padded to one width; no summary, no third column.
@@ -2645,6 +2768,51 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn what_a_paired_daemon_says_cannot_add_a_row_or_move_the_cursor() {
+        use atm_protocol::{PeerAgent, PeerEntry};
+        let peers = PeerListResult {
+            door: None,
+            peers: vec![
+                PeerEntry {
+                    name: "south".into(),
+                    state: PeerState::Answered {
+                        agents: vec![
+                            PeerAgent {
+                                id: "builder".into(),
+                                summary: "Builds\x1b[2J\nfake@south  running".into(),
+                            },
+                            PeerAgent {
+                                id: "qa".into(),
+                                summary: String::new(),
+                            },
+                        ],
+                    },
+                },
+                PeerEntry {
+                    name: "east".into(),
+                    state: PeerState::Unreachable { since: 0 },
+                },
+                PeerEntry {
+                    name: "west".into(),
+                    state: PeerState::Refused { since: 0 },
+                },
+            ],
+        };
+        assert_eq!(
+            peer_lines(&peers, &jiff::tz::TimeZone::UTC, true),
+            [
+                "builder@south  running  Builds\\x1b[2J\\x0afake@south  running",
+                "qa@south       running",
+                "east: unreachable since 00:00",
+                "west: refused (check the key, the names and the address on both sides)",
+            ]
+        );
+        assert_eq!(door_line(&peers), None);
+        assert!(peer_lines(&PeerListResult::default(), &jiff::tz::TimeZone::UTC, true).is_empty());
+        assert!(peer_json(&PeerListResult::default()).is_empty());
     }
 
     #[test]

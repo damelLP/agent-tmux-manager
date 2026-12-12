@@ -711,6 +711,165 @@ fn empty_list_prints_nothing() {
     server.join().unwrap();
 }
 
+/// What a daemon paired with three others answers to `peer.list`: one answered, one could not be reached
+/// since 12:03 UTC, one refused.
+fn three_peers() -> Value {
+    let noon = 1_764_849_600_000_u64; // 2025-12-04T12:00:00Z
+    json!({
+        "door": {"address": "127.0.0.1:7411", "listening": true},
+        "peers": [
+            {"name": "south", "state": "answered", "agents": [
+                {"id": "builder", "summary": "Builds the door"},
+                {"id": "qa", "summary": ""},
+            ]},
+            {"name": "east", "state": "unreachable", "since": noon + 180_000},
+            {"name": "west", "state": "refused", "since": noon},
+        ],
+    })
+}
+
+/// What `atm list` prints for `two_agents`, as it did before there were peers.
+fn two_agent_rows() -> String {
+    format!(
+        "chief     working 3m  Edit src/a.rs  opus  Leads\nreviewer  idle{}Reviews PRs\n",
+        " ".repeat(29)
+    )
+}
+
+#[test]
+fn list_prints_the_paired_daemons_agents_after_its_own() {
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(two_agents())], vec![result(three_peers())]],
+    );
+    let out = atm_utc(&e, &["list"]);
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}builder@south  running  Builds the door\n\
+             qa@south       running\n\
+             east: unreachable since 12:03\n\
+             west: refused (check the key, the names and the address on both sides)\n",
+            two_agent_rows()
+        )
+    );
+    assert_eq!(text(&out.stderr), "");
+    assert!(out.status.success());
+    let sent = server.join().unwrap();
+    assert_eq!(sent[0]["method"], "status");
+    assert_eq!(sent[1]["method"], "peer.list");
+    assert_eq!(sent[1]["params"], json!({}));
+}
+
+#[test]
+fn list_json_prints_a_line_per_remote_agent_and_per_peer_that_did_not_answer() {
+    let e = env();
+    let status = two_agents();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(status.clone())], vec![result(three_peers())]],
+    );
+    let out = atm(&e, &["list", "--json"]);
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let noon = 1_764_849_600_000_u64;
+    assert_eq!(
+        lines,
+        [
+            status["agents"][0].clone(),
+            status["agents"][1].clone(),
+            json!({"peer": "south", "id": "builder", "running": true, "summary": "Builds the door"}),
+            json!({"peer": "south", "id": "qa", "running": true, "summary": ""}),
+            json!({"peer": "east", "state": "unreachable", "since": noon + 180_000}),
+            json!({"peer": "west", "state": "refused", "since": noon}),
+        ]
+    );
+    assert_eq!(text(&out.stderr), "");
+    server.join().unwrap();
+}
+
+#[test]
+fn list_says_in_one_line_that_its_own_door_is_not_listening() {
+    let closed = json!({
+        "door": {"address": "127.0.0.1:7411", "listening": false,
+                 "reason": "Address already in use (os error 98)"},
+        "peers": [],
+    });
+    let line =
+        "the peer door is not listening on 127.0.0.1:7411: Address already in use (os error 98)\n";
+
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(two_agents())], vec![result(closed.clone())]],
+    );
+    let out = atm(&e, &["list"]);
+    assert_eq!(text(&out.stdout), format!("{}{line}", two_agent_rows()));
+    assert_eq!(text(&out.stderr), "");
+    server.join().unwrap();
+
+    // With --json the rows stay JSON, and the line goes where a person reads it.
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(json!({"agents": []}))], vec![result(closed)]],
+    );
+    let out = atm(&e, &["list", "--json"]);
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(text(&out.stderr), line);
+    assert!(out.status.success());
+    server.join().unwrap();
+}
+
+#[test]
+fn list_without_federation_prints_byte_for_byte_what_it_did_before_there_were_peers() {
+    // A daemon with no [federation] section, and a daemon from before the request existed.
+    let unknown =
+        json!({"id": "1", "error": {"code": "unknown_method", "message": "unknown method"}});
+    for answer in [result(json!({"peers": []})), unknown] {
+        let e = env();
+        let server = serve_each(
+            &e.root,
+            vec![vec![result(two_agents())], vec![answer.clone()]],
+        );
+        let out = atm(&e, &["list"]);
+        assert_eq!(text(&out.stdout), two_agent_rows(), "{answer}");
+        assert_eq!(text(&out.stderr), "", "{answer}");
+        assert!(out.status.success());
+        server.join().unwrap();
+
+        let e = env();
+        let status = two_agents();
+        let server = serve_each(&e.root, vec![vec![result(status.clone())], vec![answer]]);
+        let out = atm(&e, &["list", "--json"]);
+        let lines: Vec<Value> = text(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines, status["agents"].as_array().unwrap().as_slice());
+        assert_eq!(text(&out.stderr), "");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn list_still_lists_when_the_paired_daemons_cannot_be_asked() {
+    let e = env();
+    let failed = json!({"id": "1", "error": {"code": "internal", "message": "no threads left"}});
+    let server = serve_each(&e.root, vec![vec![result(two_agents())], vec![failed]]);
+    let out = atm(&e, &["list"]);
+    assert_eq!(text(&out.stdout), two_agent_rows());
+    assert_eq!(
+        text(&out.stderr),
+        "atm: the paired daemons were not asked: no threads left\n"
+    );
+    assert!(out.status.success());
+    server.join().unwrap();
+}
+
 /// A turn of chief's: started by Ada's m4 at 12:00 UTC, a read, its result, the answer.
 fn a_turn() -> Vec<Value> {
     let noon = 1_764_849_600_000_u64; // 2025-12-04T12:00:00Z

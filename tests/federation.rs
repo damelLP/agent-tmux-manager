@@ -10,16 +10,22 @@
 
 mod support;
 
+use atm_core::registry::Record;
 use atmd::daemon::peer::handshake::{Calling, PairKey};
+use atmd::launcher::{Report, Spec};
+use atmd::registry::Registry;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{launch, Atmd, Sandbox};
+use support::{agent_id, launch, Atmd, Sandbox};
 
 /// How long a test waits for something that must happen. Generous: it is a bound, never a measure.
 const WAIT: Duration = Duration::from_secs(30);
@@ -908,4 +914,283 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         "{log}"
     );
     assert!(!log.contains(&STANDARD.encode(NORTH_EAST)), "{log}");
+}
+
+/// The lines `atm list` prints for `sb`'s owner.
+fn atm_list(sb: &Sandbox, args: &[&str]) -> Vec<String> {
+    let out = sb.atm(&[&["list"], args].concat());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lines of `atm list` that are about paired daemons: the ones after the `own` rows of this daemon.
+fn peer_rows(sb: &Sandbox, own: usize) -> Vec<String> {
+    let lines = atm_list(sb, &[]);
+    assert!(lines.len() >= own, "{lines:?}");
+    lines[own..].to_vec()
+}
+
+#[test]
+fn atm_list_shows_the_other_daemons_agents_as_name_at_peer() {
+    // `north` shows `south` everything; `south` shows `north` one agent.
+    let pair = pair("\"all\"", "[\"planner\"]", NORTH_SOUTH);
+    let _north = start(&pair.north, &[]);
+    let _south = start(&pair.south, &[]);
+    seated(&pair.north, "builder", "Builds the door");
+    seated(&pair.north, "reviewer", "Reviews it");
+    seated(&pair.south, "planner", "Plans the work");
+    seated(&pair.south, "tester", "Tests it");
+    listening(&pair.north);
+    listening(&pair.south);
+
+    // After its own two rows, exactly the one agent `south` lets it reach.
+    let north = atm_list(&pair.north, &[]);
+    assert_eq!(north.len(), 3, "{north:?}");
+    assert!(north[0].starts_with("builder ") && north[1].starts_with("reviewer "));
+    assert_eq!(north[2], "planner@south  running  Plans the work");
+
+    let south = atm_list(&pair.south, &[]);
+    assert_eq!(south.len(), 4, "{south:?}");
+    assert!(south[0].starts_with("planner ") && south[1].starts_with("tester "));
+    assert_eq!(
+        south[2..],
+        [
+            "builder@north   running  Builds the door",
+            "reviewer@north  running  Reviews it"
+        ]
+    );
+
+    // With --json: a line per remote agent, with the peer it is of.
+    let json: Vec<Value> = atm_list(&pair.north, &["--json"])
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(json.len(), 3);
+    assert!(json[0].get("peer").is_none() && json[1].get("peer").is_none());
+    assert_eq!(
+        json[2],
+        json!({"peer": "south", "id": "planner", "running": true, "summary": "Plans the work"})
+    );
+}
+
+#[test]
+fn atm_list_says_unreachable_for_a_stopped_peer_and_refused_for_a_wrong_key() {
+    let stopped = pair("\"all\"", "\"all\"", NORTH_SOUTH);
+    let _north = start(&stopped.north, &[]);
+    launch(&stopped.north, "builder", &[]);
+    let rows = peer_rows(&stopped.north, 1);
+    let [row] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    let time = row
+        .strip_prefix("south: unreachable since ")
+        .unwrap_or_else(|| panic!("{row}"));
+    let clock: Vec<&str> = time.split(':').collect();
+    assert!(
+        clock.len() == 2
+            && clock
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit())),
+        "{row}"
+    );
+    let json: Vec<Value> = atm_list(&stopped.north, &["--json"])
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(json[1]["peer"], "south");
+    assert_eq!(json[1]["state"], "unreachable");
+    assert!(json[1]["since"].is_u64());
+
+    // The peer back: the next list shows its agents again.
+    let _south = start(&stopped.south, &[]);
+    seated(&stopped.south, "planner", "Plans the work");
+    listening(&stopped.south);
+    assert_eq!(
+        peer_rows(&stopped.north, 1),
+        ["planner@south  running  Plans the work"]
+    );
+
+    let wrong = pair("\"all\"", "\"all\"", [9; 32]);
+    let _north = start(&wrong.north, &[]);
+    let _south = start(&wrong.south, &[]);
+    launch(&wrong.south, "planner", &[]);
+    listening(&wrong.north);
+    listening(&wrong.south);
+    assert_eq!(
+        peer_rows(&wrong.north, 0),
+        ["south: refused (check the key, the names and the address on both sides)"]
+    );
+    assert_eq!(
+        peer_rows(&wrong.south, 1),
+        ["north: refused (check the key, the names and the address on both sides)"]
+    );
+}
+
+#[test]
+fn atm_list_says_that_the_door_is_not_listening_until_its_port_is_free() {
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    let sb = Sandbox::new();
+    federate(&sb, "north", port, &[]);
+    launch(&sb, "builder", &[]);
+    let _daemon = start(&sb, &[]);
+    let rows = peer_rows(&sb, 1);
+    let [row] = rows.as_slice() else {
+        panic!("{rows:?}");
+    };
+    let said = format!("the peer door is not listening on 127.0.0.1:{port}: ");
+    assert!(row.starts_with(&said) && row.contains("in use"), "{row}");
+    drop(holder);
+    listening(&sb);
+    assert_eq!(peer_rows(&sb, 1), [""; 0]);
+}
+
+/// Starts the agent `id` of `sb` as this shell script, with `atm` reaching `sb`'s daemon from below its
+/// launcher. Like `support::launch`, for an agent that is not a stand-in harness.
+fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record {
+    fs::create_dir_all(sb.paths.agent(&agent_id(id))).unwrap();
+    let mut argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+        id.to_owned(),
+    ];
+    argv.extend(args.iter().map(|arg| arg.display().to_string()));
+    let spec = Spec {
+        dir: sb.dir.path().to_path_buf(),
+        argv,
+        atm_core_home: None,
+        input: sb.paths.input(&agent_id(id)),
+        output: sb.paths.output(&agent_id(id)),
+        grace_ms: 300,
+        replacement: None,
+        fds: Vec::new(),
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_atm-launcher"))
+        .env("ATM_CORE_HOME", &sb.paths.root)
+        // `Sandbox` kills on drop only what carries this.
+        .env("FAKE_LOG", &sb.log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let json = serde_json::to_vec(&spec).unwrap();
+    child.stdin.take().unwrap().write_all(&json).unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    child.wait().unwrap();
+    let Ok(Report::Started { launcher, agent }) = serde_json::from_str(&line) else {
+        panic!("launch of {id} failed: {line}");
+    };
+    let record = Record {
+        id: id.parse().unwrap(),
+        harness: "claude".to_owned(),
+        model: None,
+        effort: None,
+        dir: spec.dir,
+        wrapper: Vec::new(),
+        args: Vec::new(),
+        launcher,
+        agent,
+        input: spec.input,
+        output: spec.output,
+        manage: false,
+        sandbox: Default::default(),
+        unboxed: false,
+        grants: Default::default(),
+        seat: None,
+        started_by: None,
+        skills: Vec::new(),
+        mcps: Vec::new(),
+    };
+    Registry::new(sb.paths.clone()).put(&record).unwrap();
+    record
+}
+
+/// An agent that, once the test opens its gate, runs `atm list --json` as itself and leaves what it printed.
+struct Asker {
+    gate: PathBuf,
+    answer: PathBuf,
+}
+
+impl Asker {
+    fn start(sb: &Sandbox, id: &str) -> Self {
+        let gate = sb.dir.path().join(format!("{id}.gate"));
+        let answer = sb.dir.path().join(format!("{id}.answer"));
+        let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // The pid goes to the log so that the sandbox ends this agent when the test is over.
+        let script = r#"echo "pid: $$" >> "$FAKE_LOG"
+cat "$1" > /dev/null
+"$2" list --json > "$3.part" 2>&1
+echo "exit: $?" >> "$3.part"
+mv "$3.part" "$3"
+exec sleep 1000"#;
+        let atm = Path::new(env!("CARGO_BIN_EXE_atm"));
+        launch_script(sb, id, script, &[&gate, atm, &answer]);
+        Self { gate, answer }
+    }
+
+    /// Opens the gate and gives the lines the agent's `atm list --json` printed.
+    fn ask(&self) -> Vec<Value> {
+        // Opening the gate for writing waits for the agent to be at it; closing it lets the agent go on.
+        drop(fs::OpenOptions::new().write(true).open(&self.gate).unwrap());
+        let deadline = Instant::now() + WAIT;
+        while !self.answer.exists() {
+            assert!(Instant::now() < deadline, "the agent did not answer");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let text = fs::read_to_string(&self.answer).unwrap();
+        let (lines, exit) = text.trim_end().rsplit_once("exit: ").expect(&text);
+        assert_eq!(exit, "0", "{text}");
+        lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{text}")))
+            .collect()
+    }
+}
+
+#[test]
+fn an_agent_sees_a_peers_rows_only_if_that_peers_reach_line_names_it() {
+    // `south` may reach `builder` on `north`, and nobody else there.
+    let pair = pair("[\"builder\"]", "\"all\"", NORTH_SOUTH);
+    let _south = start(&pair.south, &[]);
+    seated(&pair.south, "planner", "Plans the work");
+    let builder = Asker::start(&pair.north, "builder");
+    let reviewer = Asker::start(&pair.north, "reviewer");
+    let _north = start(&pair.north, &[]);
+    listening(&pair.north);
+    listening(&pair.south);
+
+    let remote =
+        json!({"peer": "south", "id": "planner", "running": true, "summary": "Plans the work"});
+    let of_peers = |lines: Vec<Value>| -> Vec<Value> {
+        lines
+            .into_iter()
+            .filter(|line| line.get("peer").is_some())
+            .collect()
+    };
+    // The owner sees every peer.
+    let owner: Vec<Value> = atm_list(&pair.north, &["--json"])
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(owner.len(), 3, "{owner:?}");
+    assert_eq!(of_peers(owner), std::slice::from_ref(&remote));
+    // The agent the reach line names sees the peer; both agents see the local two.
+    let seen = builder.ask();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(of_peers(seen), std::slice::from_ref(&remote));
+    // The agent outside it gets no row and no line for that peer.
+    let seen = reviewer.ask();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(of_peers(seen), [json!(null); 0]);
 }

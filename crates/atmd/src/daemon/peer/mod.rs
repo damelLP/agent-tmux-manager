@@ -25,7 +25,7 @@ mod shipper;
 mod wire;
 
 use super::agent::now_ms;
-use super::{Caller, Daemon, Limits};
+use super::{watch::Recovery, Caller, Daemon, Limits};
 use crate::store::Store;
 use atm_core::id::ValidId;
 use atm_core::paths::Paths;
@@ -230,7 +230,7 @@ impl Peers {
     }
 
     /// Starts the shippers and door thread. The door binds only after boot recovery finishes.
-    pub(super) fn start(&self, d: &Arc<Daemon>, recovery: Option<thread::JoinHandle<()>>) -> bool {
+    pub(super) fn start(&self, d: &Arc<Daemon>, recovery: Option<Recovery>) -> bool {
         let Self::On(live) = self else {
             return false;
         };

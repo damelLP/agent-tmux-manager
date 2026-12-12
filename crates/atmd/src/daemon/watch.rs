@@ -7,7 +7,7 @@ use atm_core::id::AgentId;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use std::io;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -91,8 +91,34 @@ fn clean_exit(
     }
 }
 
+/// Boot recovery runs separately. A waiter may warn once without interrupting the work.
+pub(super) struct Recovery {
+    finished: mpsc::Receiver<()>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl Recovery {
+    pub(super) fn start(work: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (done, finished) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("boot-recovery".into())
+            .spawn(move || {
+                work();
+                let _ = done.send(());
+            })?;
+        Ok(Self { finished, worker })
+    }
+
+    pub(super) fn join(self, warn_after: Duration, warn: impl FnOnce()) -> thread::Result<()> {
+        if self.finished.recv_timeout(warn_after) == Err(mpsc::RecvTimeoutError::Timeout) {
+            warn();
+        }
+        self.worker.join()
+    }
+}
+
 /// Restore live delivery immediately, and return the separate boot-recovery work for the peer door.
-pub fn reload(d: &Arc<Daemon>) -> Option<thread::JoinHandle<()>> {
+pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
     let mut dead = Vec::new();
     for entry in d.registry().all() {
         match entry {
@@ -122,7 +148,7 @@ pub fn reload(d: &Arc<Daemon>) -> Option<thread::JoinHandle<()>> {
         return None;
     }
     let d = Arc::clone(d);
-    match thread::Builder::new().spawn(move || restore_dead(&d, dead)) {
+    match Recovery::start(move || restore_dead(&d, dead)) {
         Ok(recovery) => Some(recovery),
         Err(error) => {
             eprintln!("atmd: cannot start boot recovery: {error}");

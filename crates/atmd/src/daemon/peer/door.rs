@@ -23,7 +23,7 @@ use super::config::{Federation, Peer};
 use super::handshake::{strict, Failed, Hello, ReplySealer, FIRST_LINE, LINE};
 use super::wire::{Stop, Wire};
 use super::Live;
-use crate::daemon::{read, route, Daemon};
+use crate::daemon::{read, route, watch::Recovery, Daemon};
 use crate::store::{OriginStatus, PeerAppend};
 use atm_core::address::Address;
 use atm_core::id::{MessageId, StoreId, ValidId};
@@ -41,6 +41,9 @@ use std::time::{Duration, Instant};
 
 /// How long the door waits after an accept that failed for a reason of this machine (no descriptors left).
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+
+/// Say why the door is still closed if boot recovery takes this long. It does not time out recovery.
+const RECOVERY_WARNING: Duration = Duration::from_secs(60);
 
 /// How many lines of one kind are logged in one minute. The rest are counted.
 const LOGGED_A_MINUTE: u32 = 5;
@@ -124,10 +127,10 @@ pub(super) enum Taken {
     Had,
 }
 
-/// A permanent refusal has no log line. Remember the latest one in each peer store until this
-/// daemon stops. The store itself separately remembers the high-water mark of accepted numbers.
+/// A permanent refusal has no log line. Each peer's last refusal covers its store only. A new
+/// store's refusal replaces that entry; the store separately remembers accepted origins and marks.
 pub(super) struct Refusals {
-    marks: Mutex<HashMap<(ValidId, StoreId), Rejected>>,
+    marks: Mutex<HashMap<ValidId, Rejected>>,
     rewinds: Mutex<Quiet>,
 }
 
@@ -143,18 +146,17 @@ impl Default for Refusals {
 }
 
 struct Rejected {
+    store: StoreId,
     number: NonZeroU64,
     error: WireError,
 }
 
 impl Refusals {
-    fn key(origin: &Origin) -> (ValidId, StoreId) {
-        (origin.peer().clone(), origin.store().clone())
-    }
-
     fn previous(&self, origin: &Origin) -> Option<WireError> {
         let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
-        let refused = marks.get(&Self::key(origin))?;
+        let refused = marks
+            .get(origin.peer())
+            .filter(|r| &r.store == origin.store())?;
         match origin.number().cmp(&refused.number) {
             std::cmp::Ordering::Less => Some(below_mark()),
             std::cmp::Ordering::Equal => Some(refused.error.clone()),
@@ -168,8 +170,9 @@ impl Refusals {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
-                Self::key(origin),
+                origin.peer().clone(),
                 Rejected {
+                    store: origin.store().clone(),
                     number: origin.number(),
                     error,
                 },
@@ -220,23 +223,35 @@ enum Shut {
 }
 
 /// Starts the door's thread. The door keeps trying to bind its address for as long as the daemon runs.
-pub(super) fn start(
-    d: Arc<Daemon>,
-    live: Arc<Live>,
-    recovery: Option<thread::JoinHandle<()>>,
-) -> io::Result<()> {
+pub(super) fn start(d: Arc<Daemon>, live: Arc<Live>, recovery: Option<Recovery>) -> io::Result<()> {
     thread::Builder::new()
         .name("peer-door".into())
         .spawn(move || {
-            if let Some(recovery) = recovery {
+            if recovery.is_some() {
                 live.set_door(Door::Closed("waiting for boot recovery".to_owned()));
-                if recovery.join().is_err() {
-                    eprintln!("atmd: boot recovery ended unexpectedly");
-                }
             }
-            listen(&d, &live);
+            after_boot(
+                recovery,
+                RECOVERY_WARNING,
+                || eprintln!("atmd: the peer door is still waiting for boot recovery"),
+                || listen(&d, &live),
+            );
         })
         .map(|_| ())
+}
+
+fn after_boot(
+    recovery: Option<Recovery>,
+    warn_after: Duration,
+    warn: impl FnOnce(),
+    open: impl FnOnce(),
+) {
+    if let Some(recovery) = recovery {
+        if recovery.join(warn_after, warn).is_err() {
+            eprintln!("atmd: boot recovery ended unexpectedly");
+        }
+    }
+    open();
 }
 
 fn listen(d: &Arc<Daemon>, live: &Arc<Live>) {
@@ -763,48 +778,65 @@ mod tests {
     }
 
     #[test]
-    fn the_door_waits_for_boot_recovery_before_binding() {
-        use super::super::Peers;
-        use std::sync::mpsc;
-        let home = tempfile::tempdir().unwrap();
-        let d = Arc::new(daemon(home.path()));
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let paths = &d.config().paths;
-        std::fs::write(
-            paths.config(),
-            format!("[federation]\nname = 'north'\nlisten = '{port}'\n"),
-        )
-        .unwrap();
-        let peers = Peers::open(paths, &d.config().limits, d.store());
-        let Peers::On(live) = &peers else {
-            panic!("federation is off");
+    fn volatile_refusals_keep_only_one_store_per_peer() {
+        let origin = |peer: &str, store: &str, number| {
+            Origin::new(
+                peer.parse().unwrap(),
+                StoreId::try_from(store.to_owned()).unwrap(),
+                NonZeroU64::new(number).unwrap(),
+            )
         };
+        let first = "0123456789abcdef0123456789abcdef";
+        let next = "fedcba9876543210fedcba9876543210";
+        let old = origin("south", first, 9);
+        let new = origin("south", next, 2);
+        let east = origin("east", first, 5);
+        let marks = Refusals::default();
+        marks.remember(&old, no_recipient());
+        marks.remember(&east, no_recipient());
+        assert_eq!(marks.previous(&old).unwrap().code, code::NOT_FOUND);
+        assert!(marks.previous(&new).is_none());
+        marks.remember(&new, no_recipient());
+        assert!(marks.previous(&old).is_none());
+        assert_eq!(
+            marks.previous(&origin("south", next, 1)).unwrap().code,
+            code::REFUSED
+        );
+        assert_eq!(marks.previous(&new).unwrap().code, code::NOT_FOUND);
+        assert_eq!(marks.previous(&east).unwrap().code, code::NOT_FOUND);
+        assert_eq!(marks.marks.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_door_warns_but_does_not_bind_until_boot_recovery_finishes() {
+        use std::sync::mpsc;
+        let bound = Duration::from_secs(30);
         let (release, wait) = mpsc::channel();
-        let recovery = thread::spawn(move || wait.recv().unwrap());
-        assert!(peers.start(&d, Some(recovery)));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let state = live.door.lock().unwrap().clone();
-            assert_ne!(state, Door::Listening);
-            if state == Door::Closed("waiting for boot recovery".to_owned()) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{state:?}");
-            thread::yield_now();
-        }
-        assert!(TcpStream::connect(port).is_err());
-        release.send(()).unwrap();
-        while *live.door.lock().unwrap() != Door::Listening {
-            assert!(
-                Instant::now() < deadline,
-                "door did not bind after boot recovery"
+        let recovery = Recovery::start(move || wait.recv().unwrap()).unwrap();
+        let (warn, warned) = mpsc::channel();
+        let (bind, listening) = mpsc::channel();
+        let door = thread::spawn(move || {
+            // Simulate a warning already due; recovery itself still waits for an explicit event.
+            after_boot(
+                Some(recovery),
+                Duration::ZERO,
+                || warn.send(()).unwrap(),
+                || {
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    bind.send(listener).unwrap();
+                },
             );
-            thread::yield_now();
-        }
-        assert!(TcpStream::connect(port).is_ok());
+        });
+        warned.recv_timeout(bound).unwrap();
+        assert!(matches!(
+            listening.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        let listener = listening.recv_timeout(bound).unwrap();
+        assert!(TcpStream::connect(listener.local_addr().unwrap()).is_ok());
+        door.join().unwrap();
+        assert_eq!(warned.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]

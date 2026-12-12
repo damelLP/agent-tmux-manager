@@ -1030,7 +1030,14 @@ command = "/usr/bin/personal-gh"
         // Stale files inside runtime_dir are wiped on recreate.
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::write(runtime_dir.join("stale.txt"), "old").unwrap();
-        let empty = prepare_runtime(&runtime_dir, &home, None, Harness::Claude, &[], &[]).unwrap();
+        let harness = if cfg!(feature = "agy") {
+            Harness::Agy
+        } else {
+            Harness::Claude
+        };
+        let empty = prepare_runtime(&runtime_dir, &home, None, harness, &[], &[]).unwrap();
+        #[cfg(feature = "agy")]
+        assert!(empty.extra_args.is_empty());
         assert!(!runtime_dir.join("stale.txt").exists());
         assert!(empty.overlays.is_empty());
         assert!(empty.settings_allow.is_empty());

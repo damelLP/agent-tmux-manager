@@ -203,6 +203,9 @@ fn reload_keeps_but_cannot_use_a_run_with_a_disabled_harness() {
         format!("harness = '{harness}'\n"),
     )
     .unwrap();
+    let mut retiring = launch(&sb, "retiring", &[]);
+    retiring.harness = harness.into();
+    Registry::new(sb.paths.clone()).put(&retiring).unwrap();
     let missing = format!("missing Cargo feature '{harness}'");
     let refused = |args: &[&str]| {
         let out = sb.atm(args);
@@ -226,6 +229,11 @@ fn reload_keeps_but_cannot_use_a_run_with_a_disabled_harness() {
     refused(&["restart", "worker"]);
     assert_eq!(record(&sb, "worker").unwrap().launcher, old.launcher);
     assert!(alive(old.launcher));
+    assert!(alive(retiring.launcher));
+    atm(&sb, &["stop", "retiring"]);
+    assert!(record(&sb, "retiring").is_none());
+    assert!(!alive(retiring.launcher));
+    let started = sb.logged("pid");
     kill_daemon(&mut reloaded);
     assert!(reloaded.stderr().contains(&missing));
 
@@ -233,7 +241,7 @@ fn reload_keeps_but_cannot_use_a_run_with_a_disabled_harness() {
     kill_launcher(&old);
     let mut rebooted = sb.atmd(&[]);
     wait_stopped(&sb, "worker");
-    assert_eq!(sb.logged("pid").len(), 1);
+    assert_eq!(sb.logged("pid"), started);
     assert!(sb.paths.seat_config(seat).is_file());
     refused(&["start", "--seat", "worker"]);
     kill_daemon(&mut rebooted);

@@ -56,8 +56,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
    claude auth status
    ```
 
-   The Quickstart install includes all harnesses. To choose which ones to build, see [Install](#install).
-   See also [Freehand agents](#freehand-agents).
+   The installer gets the latest release. To choose which harnesses to build from source, see [Install](#install).
 
 4. **Start the daemon.** Use that same terminal so it can find Claude on `PATH`:
 
@@ -303,7 +302,7 @@ its state folder and works only on that copy:
 
 1. `cargo fetch --locked`, the only step that uses the network;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
-3. `cargo install` into a staging folder;
+3. `cargo install` into a staging folder, rebuilding with the default features;
 4. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
 5. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
 

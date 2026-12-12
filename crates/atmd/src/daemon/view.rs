@@ -277,14 +277,24 @@ fn owed(d: &Daemon, me: &Address) -> Owed {
         _ => None,
     };
     let owner = login.is_some_and(|login| d.people().is_owner(login));
-    owed_in(d.store(), me, owner, |with| {
-        login.map(|login| d.seen().at(login, with))
-    })
+    owed_in(
+        d.store(),
+        me,
+        owner,
+        |peer| d.peers().enabled(peer),
+        |with| login.map(|login| d.seen().at(login, with)),
+    )
 }
 
 /// `Owed` from `store`, with `seen` giving how far `me` has been shown a conversation (`None`: nothing is
-/// counted as unseen). Only the authenticated owner gets remote conversations in this view.
-fn owed_in(store: &Store, me: &Address, owner: bool, seen: impl Fn(&str) -> Option<u64>) -> Owed {
+/// counted as unseen). The owner keeps unread counts for all peers but sees blockers only from enabled peers.
+fn owed_in(
+    store: &Store,
+    me: &Address,
+    owner: bool,
+    peer_enabled: impl Fn(&str) -> bool,
+    seen: impl Fn(&str) -> Option<u64>,
+) -> Owed {
     let mut answered = HashSet::new();
     let mut asked = Vec::new();
     let mut owed = Owed::default();
@@ -299,7 +309,13 @@ fn owed_in(store: &Store, me: &Address, owner: bool, seen: impl Fn(&str) -> Opti
         }
         let with = m.from.to_string();
         if m.blocker && m.from.kind() == AddressKind::Agent {
-            asked.push((with.clone(), local, m.id));
+            let can_answer = match &m.from {
+                Address::Remote(remote) => peer_enabled(remote.peer()),
+                _ => true,
+            };
+            if can_answer {
+                asked.push((with.clone(), local, m.id));
+            }
         }
         let at = *positions.entry(with.clone()).or_insert_with(|| seen(&with));
         if at.is_some_and(|at| m.number() > at) {
@@ -521,34 +537,33 @@ pub fn seen(d: &Daemon, from: &Address, params: SeenParams) -> Result<SeenResult
     let Address::Person(login) = from else {
         return Err(refused("only a person keeps a place in a conversation"));
     };
+    // Validate syntax before looking up a message. For the owner, a valid remote name uses the
+    // stored other side, not an address made from the input.
+    let local: Option<Address> = match params.with.parse() {
+        Ok(with) => Some(with),
+        Err(_)
+            if d.people().is_owner(login)
+                && matches!(Address::parse_wire(&params.with), Ok(Address::Remote(_))) =>
+        {
+            None
+        }
+        Err(error) => return Err(invalid_params(error)),
+    };
     let up_to = &params.up_to;
-    let message = up_to.parse().ok().and_then(|id| d.store().get(&id));
-    // Plain local names still use the local parse. For the owner, accept a remote name only
-    // by matching the other side of this stored message, never by constructing an address.
-    let with: Address = params
-        .with
+    let message = up_to
         .parse()
-        .or_else(|error| {
-            message
-                .as_ref()
-                .map(|m| m.other_side(from))
-                .filter(|side| {
-                    d.people().is_owner(login)
-                        && !side.is_local()
-                        && side.to_string() == params.with
-                })
-                .cloned()
-                .ok_or(error)
-        })
-        .map_err(invalid_params)?;
-    let message = message.ok_or_else(|| not_found(format!("no message {up_to}")))?;
-    if !message.between(from, &with) {
+        .ok()
+        .and_then(|id| d.store().get(&id))
+        .ok_or_else(|| not_found(format!("no message {up_to}")))?;
+    let side = local.as_ref().unwrap_or_else(|| message.other_side(from));
+    let with = side.to_string();
+    if with != params.with || !message.between(from, side) {
         return Err(invalid_params(format!(
-            "{up_to} is not in your conversation with {with}"
+            "{up_to} is not in your conversation with {}",
+            params.with
         )));
     }
-    let local = with.is_local();
-    let with = with.to_string();
+    let local = side.is_local();
     if d.seen().mark(login, &with, message.id).map_err(internal)? {
         d.changed().bump();
     }
@@ -597,9 +612,13 @@ mod tests {
             store.append(d).unwrap();
         }
         let me: Address = "@ada".parse().unwrap();
-        let owed = owed_in(&store, &me, true, |with| {
-            Some(if with == "chief" { 2 } else { 0 })
-        });
+        let owed = owed_in(
+            &store,
+            &me,
+            true,
+            |_| false,
+            |with| Some(if with == "chief" { 2 } else { 0 }),
+        );
         assert_eq!(owed.blocked["chief"], ["m1"]);
         assert_eq!(owed.blocked["u1"], ["m5"]);
         assert_eq!(owed.blocked.len(), 2);
@@ -609,7 +628,7 @@ mod tests {
 
         // An agent keeps no positions: nothing is unseen, but its blockers are still owed.
         let chief: Address = "chief".parse().unwrap();
-        let owed = owed_in(&store, &chief, false, |_| None);
+        let owed = owed_in(&store, &chief, false, |_| false, |_| None);
         assert!(owed.unseen.is_empty() && owed.blocked.is_empty());
     }
 
@@ -617,7 +636,7 @@ mod tests {
     fn remote_senders_count_only_for_the_owner_and_keep_their_qualified_name() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        for sender in ["chief@south", "@ada@south"] {
+        for sender in ["chief@south", "@ada@south", "chief@old-south"] {
             store
                 .append(Draft {
                     from: serde_json::from_value(serde_json::json!(sender)).unwrap(),
@@ -626,13 +645,16 @@ mod tests {
                 .unwrap();
         }
         let me: Address = "@ada".parse().unwrap();
-        let owed = owed_in(&store, &me, true, |_| Some(0));
+        let enabled = |peer: &str| peer == "south";
+        let owed = owed_in(&store, &me, true, enabled, |_| Some(0));
         assert!(owed.blocked.is_empty() && owed.unseen.is_empty());
         assert_eq!(owed.peer_owed["chief@south"].unseen, 1);
         assert_eq!(owed.peer_owed["chief@south"].blocked, ["m1"]);
         assert_eq!(owed.peer_owed["@ada@south"].unseen, 1);
         assert!(owed.peer_owed["@ada@south"].blocked.is_empty());
-        assert!(owed_in(&store, &me, false, |_| Some(0))
+        assert_eq!(owed.peer_owed["chief@old-south"].unseen, 1);
+        assert!(owed.peer_owed["chief@old-south"].blocked.is_empty());
+        assert!(owed_in(&store, &me, false, enabled, |_| Some(0))
             .peer_owed
             .is_empty());
     }
@@ -653,7 +675,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            owed_in(&store, &stopped, false, |_| None).blocked["chief"],
+            owed_in(&store, &stopped, false, |_| false, |_| None).blocked["chief"],
             [remaining.id.to_string()]
         );
     }

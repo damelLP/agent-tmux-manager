@@ -180,6 +180,11 @@ impl Peers {
         }))
     }
 
+    /// Whether the owner can still address this peer, independent of its current connection or hold.
+    pub(super) fn enabled(&self, name: &str) -> bool {
+        matches!(self, Self::On(live) if live.federation.peers.iter().any(|p| p.name.as_str() == name))
+    }
+
     /// Whether the enabled peer's reach line names this local agent.
     pub(super) fn reaches(&self, peer: &str, agent: &str) -> bool {
         match self {

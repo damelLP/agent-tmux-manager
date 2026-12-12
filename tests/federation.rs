@@ -696,9 +696,31 @@ fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
         line.contains("1 blocked on you") && line.contains("coder@south: 1 unseen"),
         "{line}"
     );
-    assert!(sb
-        .call("seen", json!({"with": "other@south", "up_to": "m1"}))
-        .is_err());
+    for (with, up_to, code, message) in [
+        ("coder@south", "m999", "not_found", "no message m999"),
+        (
+            "other@south",
+            "m1",
+            "invalid_params",
+            "m1 is not in your conversation with other@south",
+        ),
+        (
+            "coder@@south",
+            "m999",
+            "invalid_params",
+            "bad address 'coder@@south'",
+        ),
+    ] {
+        let Err(client::CallError::Daemon(error)) =
+            sb.call("seen", json!({"with": with, "up_to": up_to}))
+        else {
+            panic!("expected a daemon error for {with} {up_to}");
+        };
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            (code, message)
+        );
+    }
     assert_eq!(
         sb.call("seen", json!({"with": "coder@south", "up_to": "m1"}))
             .unwrap()["unseen"],
@@ -736,6 +758,35 @@ fn the_owners_status_shows_remote_blockers_and_local_delivery_notices() {
         !own["agents"].is_null() && own.get("peer_owed").is_none(),
         "{own}"
     );
+}
+
+#[test]
+fn a_removed_peer_leaves_unseen_messages_without_an_unanswerable_blocker() {
+    let port = free_port();
+    let sb = north(port);
+    let daemon = start(&sb, &[]);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut params = incoming("coder", &owner, 1);
+    params["blocker"] = json!(true);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let status = || sb.call("status", json!({})).unwrap();
+    assert_eq!(
+        status()["peer_owed"]["coder@south"]["blocked"],
+        json!(["m1"])
+    );
+
+    drop(daemon);
+    federate(&sb, "north", port, &[]);
+    let _daemon = start(&sb, &[]);
+    assert_eq!(
+        status()["peer_owed"],
+        json!({"coder@south":{"unseen":1,"blocked":[]}})
+    );
+    assert_eq!(
+        ok_atm(&sb, &["seen", "coder@south", "m1"]),
+        "0 unseen from coder@south\n"
+    );
+    assert!(status().get("peer_owed").is_none());
 }
 
 #[test]

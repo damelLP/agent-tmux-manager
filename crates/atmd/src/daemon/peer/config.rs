@@ -124,8 +124,9 @@ fn refused(shown: &'static str, detail: impl Into<String>) -> Refused {
     }
 }
 
-/// What `ip` is when it is not the address of one machine: every address, a group's, or a whole network's.
-/// The door listens on one address and a peer is one machine; none of these can be either.
+/// What `ip` is when it is not the address of one machine: every address, a group's, a whole network's, or
+/// one of the ranges no machine is given (0.0.0.0/8 and 240.0.0.0/4). The door listens on one address and a
+/// peer is one machine; none of these can be either.
 fn not_one_machine(ip: IpAddr) -> Option<&'static str> {
     let ip = ip.to_canonical();
     if ip.is_unspecified() {
@@ -134,6 +135,8 @@ fn not_one_machine(ip: IpAddr) -> Option<&'static str> {
         Some("a multicast address")
     } else if matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
         Some("the broadcast address")
+    } else if matches!(ip, IpAddr::V4(v4) if matches!(v4.octets(), [0 | 240..=255, ..])) {
+        Some("an address no machine has")
     } else {
         None
     }
@@ -655,6 +658,26 @@ pub(super) mod tests {
                 "listen is 255.255.255.255:7411, which is the broadcast address; name one",
             ),
             (
+                "[federation]\nname = \"north\"\nlisten = \"0.1.2.3:7411\"\n".to_owned(),
+                "listen is 0.1.2.3:7411, which is an address no machine has; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"240.0.0.1:7411\"\n".to_owned(),
+                "listen is 240.0.0.1:7411, which is an address no machine has; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"[::ffff:255.0.0.1]:7411\"\n".to_owned(),
+                "which is an address no machine has; name one",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "0.0.0.7")),
+                "the address of peer 'south' is 0.0.0.7:7412, which is no address to call",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "254.9.9.9")),
+                "the address of peer 'south' is 254.9.9.9:7412, which is no address to call",
+            ),
+            (
                 format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "239.1.2.3")),
                 "the address of peer 'south' is 239.1.2.3:7412, which is no address to call",
             ),
@@ -786,5 +809,35 @@ pub(super) mod tests {
             assert_eq!(left, ["east"], "{text:?}");
             assert!(notes[0].contains("is not base64"), "{notes:?}");
         }
+    }
+
+    #[test]
+    fn the_addresses_of_one_machine_are_taken_and_the_ranges_no_machine_has_are_not() {
+        let what = |ip: &str| not_one_machine(ip.parse().unwrap());
+        for ip in [
+            "127.0.0.1",
+            "1.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "223.255.255.255",
+            "239.255.255.254",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "::ffff:100.64.0.1",
+        ] {
+            let expected = (ip == "239.255.255.254").then_some("a multicast address");
+            assert_eq!(what(ip), expected, "{ip}");
+        }
+        for ip in [
+            "0.0.0.1",
+            "0.255.255.255",
+            "240.0.0.0",
+            "255.255.255.254",
+            "::ffff:0.0.0.1",
+        ] {
+            assert_eq!(what(ip), Some("an address no machine has"), "{ip}");
+        }
+        assert_eq!(what("0.0.0.0"), Some("every address"));
+        assert_eq!(what("255.255.255.255"), Some("the broadcast address"));
     }
 }

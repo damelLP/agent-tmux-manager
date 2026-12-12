@@ -790,6 +790,46 @@ if mv "$HOME/.claude/hooks" "$HOME/.claude/hooks.old" 2>/dev/null; then exit 14;
     assert!(!claude.join("hooks/x.sh").exists());
 }
 
+/// The default Freehand login is the owner's own `~/.freehand`: a box refreshes the sign-in as Freehand does (a
+/// temporary file renamed over it) and keeps its sessions there, and cannot write, replace or move away the
+/// settings, the hook script they name or the hooks folder.
+#[test]
+fn real_bwrap_locks_freehand_settings_and_hooks_while_allowing_sign_in_refresh() {
+    let host = Host::new();
+    let freehand = host.home.join(".freehand");
+    fs::create_dir_all(freehand.join("bin")).unwrap();
+    fs::write(freehand.join("auth.json"), "old").unwrap();
+    fs::write(freehand.join("bin/check.sh"), "mine").unwrap();
+    let settings = r#"{"hooks":{"pre_bash":["~/.freehand/bin/check.sh"]}}"#;
+    fs::write(freehand.join("config.json"), settings).unwrap();
+    let dir = host.work("proj");
+    let script = r#"[ "$FREEHAND_HOME" = "$HOME/.freehand" ] || exit 10
+cd "$FREEHAND_HOME" || exit 11
+echo new > .auth.json.tmp && mv .auth.json.tmp auth.json || exit 12
+mkdir -p sessions/s1 && echo '{}' > sessions/s1/config.json || exit 13
+for f in config.json AGENTS.md bin/check.sh hooks/x.sh skills/x commands/x.md; do
+  if { echo x > "$f"; } 2>"$TMPDIR/err"; then echo "wrote $f"; exit 14; fi
+  grep -q 'Read-only file system' "$TMPDIR/err" || { cat "$TMPDIR/err"; exit 15; }
+done
+echo '{}' > .config.json.tmp || exit 16
+if mv .config.json.tmp config.json 2>/dev/null; then exit 17; fi
+for d in hooks bin; do
+  if mv "$d" "$d.old" 2>/dev/null; then echo "moved $d"; exit 18; fi
+done"#;
+    let mut spec = host.spec(&dir, script, SandboxConfig::default());
+    spec.harness = HarnessKind::Freehand;
+    let prepared = prepare(&spec).unwrap();
+    assert_ok(&run_boxed(&prepared));
+
+    let read = |name: &str| fs::read_to_string(freehand.join(name)).unwrap();
+    assert_eq!(read("auth.json"), "new\n");
+    assert_eq!(read("config.json"), settings);
+    assert_eq!(read("bin/check.sh"), "mine");
+    assert_eq!(read("AGENTS.md"), "", "the placeholder is as atm made it");
+    assert!(freehand.join("sessions/s1/config.json").exists());
+    assert!(!freehand.join("hooks/x.sh").exists());
+}
+
 /// `/proc/<pid>` entries whose command line is exactly `argv` (zombies have an empty one, so they never match).
 fn pids_running(argv: &[&str]) -> Vec<String> {
     let want: Vec<u8> = argv

@@ -32,7 +32,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    [Bubblewrap 0.10](https://github.com/containers/bubblewrap/releases/tag/v0.10.0), but updated Ubuntu 22.04 and
    24.04 packages have them too. If either flag is missing on Ubuntu, check that your distro's security updates
    are enabled and install the updated `bubblewrap` package before continuing. The chat steps below were
-   tested on tmux 3.2a, 3.4 and 3.8.
+   tested on tmux 3.2a, 3.4, 3.6 and 3.8.
 
    On Ubuntu 22.04, the updated package works for seats. Scheduled `--check` commands can't run in the
    default sandbox there: they need a newer Bubblewrap with `--size`.
@@ -173,16 +173,22 @@ boot-time offset, this fallback requires Linux 5.11 or newer.
 
 ### Ubuntu namespace permission errors
 
-If `atm start --seat hello` shows `bwrap: setting up uid map: Permission denied`, check for an AppArmor
-namespace or capability denial for `bwrap` in the kernel log:
+On Ubuntu 24.04, `atm start --seat hello` can fail even with the updated Bubblewrap package. If it says
+`hello exited at once`, look in `Last output` or the named output file for:
+
+```text
+bwrap: setting up uid map: Permission denied
+```
+
+Check for an AppArmor namespace or capability denial for `bwrap` in the kernel log:
 
 ```sh
 sudo journalctl -k -b --grep='apparmor="DENIED"'
 ```
 
-**Proposed fix; not yet run on a real Ubuntu host.** If the log confirms this denial, and no AppArmor
-profile already attaches to `/usr/bin/bwrap`, an administrator can create `/etc/apparmor.d/atm-bwrap`
-using [Ubuntu's documented per-program profile pattern](https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890#p-99950-unprivileged-user-namespace-restrictions-15):
+If the log confirms the denial and no AppArmor profile already attaches to `/usr/bin/bwrap`, create
+`/etc/apparmor.d/atm-bwrap` as an administrator, using
+[Ubuntu's documented per-program profile pattern](https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890#p-99950-unprivileged-user-namespace-restrictions-15):
 
 ```text
 abi <abi/4.0>,
@@ -193,13 +199,20 @@ include <tunables/global>
 }
 ```
 
-Do not add this if a Bubblewrap profile already exists, such as Ubuntu 26.04's
-`/etc/apparmor.d/bwrap-userns-restrict`: ask your administrator to check that profile instead. The draft
-allows user namespaces for callers of the distro Bubblewrap binary, not all programs. It is not a full
-AppArmor confinement profile and does not replace ATM's sandbox.
+Load the profile, then retry the seat as your normal user:
 
-Load the new profile with `sudo apparmor_parser -r /etc/apparmor.d/atm-bwrap`, then retry the seat as your
-normal user. See [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
+```sh
+sudo apparmor_parser -r /etc/apparmor.d/atm-bwrap
+atm start --seat hello
+```
+
+This fixed the denial in an Ubuntu 24.04.5 VM with AppArmor enabled. In an Ubuntu 26.04.1 VM the shipped
+`/etc/apparmor.d/bwrap-userns-restrict` profile worked without changes. If a profile already attaches to
+`/usr/bin/bwrap`, have your administrator check it rather than adding another one.
+
+This exception allows callers of the distro Bubblewrap binary to use user namespaces; it does not open them
+up for all programs or replace ATM's sandbox. See
+[Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
 Don't turn off AppArmor or ATM sandboxing to get through setup.
 
 ## Updating from a checkout

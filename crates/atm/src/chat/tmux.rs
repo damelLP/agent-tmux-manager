@@ -260,11 +260,34 @@ impl Launch {
 
 /// Marks `pane`, just made by atm, as atm's own while it runs the process atm started in it, and returns it. tmux
 /// never gives a pane id twice in a server's life, so the mark cannot pass to another pane; a pane respawned with
-/// another process (`respawn-pane`) keeps the mark, which no longer names its process.
+/// another process (`respawn-pane`) keeps the mark, which no longer names its process. A pane that cannot be
+/// marked is killed here: `Tmux::close` kills only a marked one.
 fn made(pane: String) -> Result<String, String> {
-    let pid = run(&["display-message", "-p", "-t", &pane, "#{pane_pid}"])?;
-    run(&["set-option", "-p", "-t", &pane, "@atm-made", &pid])?;
-    Ok(pane)
+    marked(
+        pane,
+        |pane| {
+            let pid = run(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?;
+            run(&["set-option", "-p", "-t", pane, "@atm-made", &pid]).map(drop)
+        },
+        |pane| run(&["kill-pane", "-t", pane]).map(drop),
+    )
+}
+
+/// `pane`, just opened, once `mark` has marked it. One that cannot be marked is closed again: without atm's own
+/// mark nothing would ever kill it, and without its name it would not count as open, so the next `=` would open
+/// a second. Returns why it could not be marked.
+pub fn marked(
+    pane: String,
+    mark: impl FnOnce(&str) -> Result<(), String>,
+    close: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    match mark(&pane) {
+        Ok(()) => Ok(pane),
+        Err(why) => {
+            let _ = close(&pane);
+            Err(why)
+        }
+    }
 }
 
 /// Whether a pane whose `@atm-made` is `mark` and whose process is `pid` still runs what atm started in it: only
@@ -755,6 +778,33 @@ mod tests {
         let poll = parse_poll(&format!("chief\t1\t1\t1\t0\t1\t1\t{why}")).unwrap();
         assert_eq!(poll.focus.as_deref(), Some("chief"));
         assert!(poll.shown && poll.insert && poll.quit);
+    }
+
+    #[test]
+    fn a_pane_that_cannot_be_marked_is_closed_again() {
+        // Unmarked it would stay open and unseen, and the next = would open a second one.
+        let closed = std::cell::RefCell::new(Vec::new());
+        let close = |pane: &str| {
+            closed.borrow_mut().push(pane.to_owned());
+            Ok(())
+        };
+        let why = "tmux set-option: no such pane: %12";
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), close),
+            Err(why.into()),
+            "the footer says why it was not opened"
+        );
+        assert_eq!(*closed.borrow(), ["%12"]);
+        // The reason stays the mark's when the pane cannot be closed either (it has gone, say).
+        let gone = |_: &str| Err("tmux display-message: can't find pane: %12".to_owned());
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), gone),
+            Err(why.into())
+        );
+        // A pane that takes its mark stays.
+        closed.borrow_mut().clear();
+        assert_eq!(marked("%13".into(), |_| Ok(()), close), Ok("%13".into()));
+        assert!(closed.borrow().is_empty());
     }
 
     #[test]

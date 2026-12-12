@@ -795,13 +795,14 @@ panes = ["diff"]
 
 `panes` is a list of names, never of commands: `"diff"` stands for `atm-chat-diff` on your `PATH`, and a name
 has only letters, digits, `-` and `_`. When `atm chat` lays out its window, the named panes open below the trace
-pane, one under the other in the order named, and the keyboard stays where it is: the trace pane keeps half its
-height and the named panes share the rest. `=`, which puts the default layout back, also opens a named pane that
-is not open, in its place: below the nearest pane named before it that is open, or below the trace pane when
-there is none. If a name has no program on your `PATH`, or the setting cannot be read, the chat starts without
-that pane and the footer says why. Chat reads the setting each time it lays out the window. `panes` is the only
-key read under `[chat]`: any other key there is ignored, so a misspelt one (`pane = ["diff"]`) opens nothing and
-says nothing.
+pane, one under the other in the order named, and the keyboard stays where it is. Each one takes the lower half
+of the pane above it: the first takes half of the trace pane's height, the second half of the first's, and so
+on. With two names the trace pane keeps half its height and each named pane has a quarter. `=`, which puts the
+default layout back, also opens a named pane that is not open, in its place: below the nearest pane named before
+it that is open, or below the trace pane when there is none, and it takes half of that pane's height. If a name
+has no program on your `PATH`, or the setting cannot be read, the chat starts without that pane and the footer
+says why. Chat reads the setting each time it lays out the window. `panes` is the only key read under `[chat]`:
+any other key there is ignored, so a misspelt one (`pane = ["diff"]`) opens nothing and says nothing.
 
 ## tmux settings for `atm chat`
 

@@ -9,7 +9,7 @@ use super::feed::{self, Feed, Stream, Update};
 use super::links::Marks;
 use super::panes::{self, programs};
 use super::text::now_ms;
-use super::tmux::{classify, open_for, Launch, Pane, Tmux};
+use super::tmux::{classify, marked, open_for, Launch, Pane, Tmux};
 use super::{name_popup, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
@@ -77,8 +77,12 @@ pub fn layout(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
     if tmux.panes()?.iter().any(|p| !p.part.is_empty()) {
         // The layout was put back. What it could not do is said in the window and here, and is no failure.
         if let Some(why) = show_layout(&launch(paths)?)? {
-            if let Some(talk) = classify(&tmux.panes()?, &tmux.pane).talk {
-                let _ = tmux.notify(&talk, &why);
+            // Telling the talk part is extra: a tmux that fails now takes nothing from the layout or from the
+            // line printed here.
+            if let Ok(panes) = tmux.panes() {
+                if let Some(talk) = classify(&panes, &tmux.pane).talk {
+                    let _ = tmux.notify(&talk, &why);
+                }
             }
             eprintln!("atm: {why}");
         }
@@ -697,22 +701,6 @@ fn open_below(t: &Tmux, launch: &Launch, target: &str, name: &str) -> Result<Str
     marked(pane, |pane| t.mark_own(pane, name), |pane| t.close(pane))
 }
 
-/// `pane`, just opened, once `mark` has named it. One that cannot be named is closed again: unmarked, it would
-/// not count as open, and the next `=` would open a second. Returns why it could not be named.
-fn marked(
-    pane: String,
-    mark: impl FnOnce(&str) -> Result<(), String>,
-    close: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<String, String> {
-    match mark(&pane) {
-        Ok(()) => Ok(pane),
-        Err(why) => {
-            let _ = close(&pane);
-            Err(why)
-        }
-    }
-}
-
 fn toggle_trace(t: &Tmux, launch: &Launch) -> Result<String, String> {
     let layout = classify(&t.panes()?, &t.pane);
     match layout.trace {
@@ -855,9 +843,10 @@ fn default_layout(
     };
     if mine || replaced == Some(&t.pane) {
         t.select(&agents)?;
-        // This part goes, and the keyboard is in the agents part: that one says it in its place.
+        // This part goes, and the keyboard is in the agents part: that one says it in its place. A notice
+        // that cannot be left there does not keep this pane open.
         if let Some(why) = &notice {
-            t.notify(&agents, why)?;
+            let _ = t.notify(&agents, why);
         }
         t.close(&t.pane)?;
     }
@@ -1014,33 +1003,6 @@ mod tests {
                 .0
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn a_pane_that_cannot_be_marked_is_closed_again() {
-        // Unmarked it would stay open and unseen, and the next = would open a second one.
-        let closed = std::cell::RefCell::new(Vec::new());
-        let close = |pane: &str| {
-            closed.borrow_mut().push(pane.to_owned());
-            Ok(())
-        };
-        let why = "tmux set-option: no such pane: %12";
-        assert_eq!(
-            marked("%12".into(), |_| Err(why.into()), close),
-            Err(why.into()),
-            "the footer says why it was not opened"
-        );
-        assert_eq!(*closed.borrow(), ["%12"]);
-        // The reason stays the mark's when the pane cannot be closed either (it has gone, say).
-        let gone = |_: &str| Err("tmux display-message: can't find pane: %12".to_owned());
-        assert_eq!(
-            marked("%12".into(), |_| Err(why.into()), gone),
-            Err(why.into())
-        );
-        // A pane that takes its mark stays.
-        closed.borrow_mut().clear();
-        assert_eq!(marked("%13".into(), |_| Ok(()), close), Ok("%13".into()));
-        assert!(closed.borrow().is_empty());
     }
 
     #[test]

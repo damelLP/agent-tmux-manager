@@ -12,12 +12,11 @@ mod support;
 
 use atm_cli::client;
 use atm_core::limits::MAX_BODY;
-use atm_core::message::{Draft, Message};
+use atm_core::message::Message;
 use atm_core::registry::Record;
 use atmd::daemon::peer::handshake::{Calling, Hello, PairKey};
 use atmd::launcher::{Report, Spec};
 use atmd::registry::Registry;
-use atmd::store::Store;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -480,7 +479,8 @@ fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
     let owner = stored(&sb)[0].from.to_string();
     let mut impersonation = incoming("coder", &owner, 3);
     impersonation["reply_to"] = about.clone();
-    assert_eq!(deliver(port, &impersonation), missing);
+    impersonation["final_text"] = json!(true);
+    assert_eq!(deliver(port, &impersonation)["result"]["taken"], "stored");
     let mut params = incoming("coder", "builder", 4);
     params["reply_to"] = about;
     params["final_text"] = json!(true);
@@ -489,8 +489,14 @@ fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
         deliver(port, &params),
         json!({"result": {"taken": "stored"}})
     );
-    let remote = &stored(&sb)[1];
+    let messages = stored(&sb);
+    let to_owner = &messages[1];
+    assert_eq!(to_owner.from.to_string(), "coder@south");
+    assert_eq!(to_owner.to.to_string(), owner);
+    assert_eq!(to_owner.reply_to, None);
+    let remote = &messages[2];
     assert_eq!(remote.from.to_string(), "coder@south");
+    assert_eq!(remote.to.to_string(), "builder");
     assert_eq!(remote.reply_to, None);
     assert_eq!(remote.sent_at, Some(remote.at));
     fs::write(sb.dir.path().join("held.release"), "").unwrap();
@@ -500,48 +506,57 @@ fn a_peer_name_cannot_take_a_local_waiter_or_point_at_an_unrelated_message() {
 }
 
 #[test]
-fn only_a_conversation_the_owner_began_can_reach_a_local_person() {
+fn a_peer_can_send_to_the_owner_but_not_to_other_local_people() {
     let port = free_port();
-    let sb = north(port);
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        port,
+        &[Peer::at("south", free_port(), NORTH_SOUTH).reach("[]")],
+    );
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
-    // Outbound sends open in 3b. Seed the one message the owner sent to this peer beforehand.
-    Store::open(&sb.paths.root)
-        .unwrap()
-        .append(Draft {
-            from: owner.parse().unwrap(),
-            to: serde_json::from_str(r#""coder@south""#).unwrap(),
-            body: "the owner started it".into(),
-            reply_to: None,
-            blocker: false,
-            fyi: false,
-            notice: false,
-            final_text: false,
-            firing: None,
-            sent_at: None,
-        })
-        .unwrap();
     let _daemon = start(&sb, &[]);
     sb.call("person.add", json!({"name": "guest", "reach": ["builder"]}))
         .unwrap();
-    let about = json!({"install": "north", "store": store_id(&sb), "number": 1, "extra": 1});
-    let missing = deliver(port, &incoming("coder", &owner, 1));
-    assert_eq!(missing["error"]["code"], "not_found");
-    for (number, from, to) in [(2, "coder", "@guest"), (3, "other", owner.as_str())] {
-        let mut params = incoming(from, to, number);
-        params["reply_to"] = about.clone();
-        assert_eq!(deliver(port, &params), missing);
-    }
-    assert_eq!(stored(&sb).len(), 1);
-    let mut params = incoming("coder", &owner, 4);
-    params["reply_to"] = about;
+    let mut history = follow(&sb);
     assert_eq!(
-        deliver(port, &params),
-        json!({"result": {"taken": "stored"}})
+        deliver(port, &incoming("coder", &owner, 1))["result"]["taken"],
+        "stored"
     );
-    let answer = &stored(&sb)[1];
+    let fresh = next_matching(&mut history, |m| m.body == "say received");
+    assert_eq!(fresh.from.to_string(), "coder@south");
+    assert_eq!(fresh.to.to_string(), owner);
+    assert_eq!(fresh.reply_to, None);
+
+    let sent = sb
+        .call("send", json!({"reply_to": fresh.id, "body": "owner reply"}))
+        .unwrap();
+    assert_eq!(sent["id"], "m2");
+    let about = json!({"install": "north", "store": store_id(&sb), "number": 2, "extra": 1});
+    let mut params = incoming("coder", &owner, 2);
+    params["reply_to"] = about.clone();
+    params["body"] = json!("answer to the owner");
+    params["final_text"] = json!(true);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let answer = next_final(&mut history, "answer to the owner");
     assert_eq!(answer.from.to_string(), "coder@south");
     assert_eq!(answer.to.to_string(), owner);
-    assert_eq!(answer.reply_to.unwrap().to_string(), "m1");
+    assert_eq!(answer.reply_to.unwrap().to_string(), "m2");
+
+    let mut other = incoming("@visitor", &owner, 3);
+    other["reply_to"] = about;
+    other["body"] = json!("another first message");
+    assert_eq!(deliver(port, &other)["result"]["taken"], "stored");
+    let other = next_matching(&mut history, |m| m.body == "another first message");
+    assert_eq!(other.from.to_string(), "@visitor@south");
+    assert_eq!(other.reply_to, None);
+
+    let listed = deliver(port, &incoming("coder", "@guest", 4));
+    let absent = deliver(port, &incoming("coder", "@not-a-person", 5));
+    assert_eq!(listed["error"]["code"], "not_found");
+    assert_eq!(listed, absent);
+    assert_eq!(stored(&sb).len(), 4);
 }
 
 #[test]
@@ -788,6 +803,37 @@ fn messages_answers_and_explicit_replies_cross_in_both_directions() {
 }
 
 #[test]
+fn an_agent_can_send_a_first_message_to_the_owner_of_a_peer() {
+    let Pair { north, south } = scripted_pair("\"all\"", "[]");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&north);
+    listening(&south);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut history = follow(&south);
+    let body = format!("run $ATM send {owner}@south 'first to the owner' ; say done");
+    ok_atm(&north, &["send", "coder", "--blocker", &body]);
+    let received = next_matching(&mut history, |m| m.body == "first to the owner");
+    assert_eq!(received.from.to_string(), "coder@north");
+    assert_eq!(received.to.to_string(), owner);
+    assert!(received.reply_to.is_none());
+
+    south
+        .call(
+            "person.add",
+            json!({"name": "guest", "reach": ["reviewer"]}),
+        )
+        .unwrap();
+    for recipient in ["@guest@south", "@not-a-person@south"] {
+        let output = bounded_atm(&north, &["send", recipient, "--blocker", "not delivered"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .ends_with(&format!("{recipient} cannot be reached\n")));
+    }
+    assert_eq!(stored(&south).len(), 1);
+}
+
+#[test]
 fn remote_content_does_not_gain_local_command_or_file_authority() {
     let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
     launch_scripted(&south, "coder", "claude"); // A local agent with the remote sender's name.
@@ -836,10 +882,6 @@ fn remote_content_does_not_gain_local_command_or_file_authority() {
         (
             json!({"to": "reviewer@south", "as": "@ada@south", "body": "no"}),
             "bad address",
-        ),
-        (
-            json!({"to": "@ada@south", "body": "no"}),
-            "only be answered with --reply-to",
         ),
         (
             json!({"to": "reviewer@south", "body": "[Image #1]", "images": [{"number": 1, "path": file}]}),

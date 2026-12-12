@@ -159,12 +159,13 @@ use federation is unchanged.
 
 With paired installs, use `atm send reviewer@south "text"` and read the conversation with
 `atm history reviewer@south`. `--reply-to` and `--blocker` work across the pair. If the peer is down, send
-without `--blocker`: the message waits in your store, and `atm list` shows the queue. A remote person can
-only be answered with `--reply-to`; pictures, files, edits and schedules do not cross installs.
+without `--blocker`: the message waits in your store, and `atm list` shows the queue. A pairing lets the
+other install reach your owner address directly (`@owner@south`), even if its reach line names no agents.
+Listed people, pictures, files, edits and schedules do not cross installs.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry
-from the new name can be stored again, and an answer from it cannot join the owner's old conversation.
+from the new name can be stored again, and an answer from it has no link to the owner's old conversation.
 
 Restoring an older message log can reuse message numbers peers have already seen. A peer refuses a reused
 number with different content or a missing number below its saved mark. This can last until the restored

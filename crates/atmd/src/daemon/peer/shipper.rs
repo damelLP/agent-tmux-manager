@@ -256,26 +256,29 @@ fn attempt(
     } else {
         remote.name_there().to_owned()
     };
-    let about = message.reply_to.and_then(|id| d.store().get(&id));
     let refused = |why: &str| Attempt::Notice(render::undeliverable(&message.to.to_string(), why));
     if (message.wants_answer() || message.fyi)
-        && route::authorize_pair(d, &message.from, &message.to, about.as_ref()).is_err()
+        && route::authorize_pair(d, &message.from, &message.to).is_err()
     {
         return refused("the sender is no longer allowed to reach this peer");
     }
-    let reference = about.and_then(|about| match &about.origin {
-        Some(origin) if origin.peer() == &peer.name => Some(Reference {
-            install: origin.peer().clone(),
-            store: origin.store().clone(),
-            number: origin.number(),
-        }),
-        Some(_) => None,
-        None => Some(Reference {
-            install: live.federation.name.clone(),
-            store: store_id.clone(),
-            number: NonZeroU64::new(about.number())?,
-        }),
-    });
+    let reference =
+        message
+            .reply_to
+            .and_then(|id| d.store().get(&id))
+            .and_then(|about| match &about.origin {
+                Some(origin) if origin.peer() == &peer.name => Some(Reference {
+                    install: origin.peer().clone(),
+                    store: origin.store().clone(),
+                    number: origin.number(),
+                }),
+                Some(_) => None,
+                None => Some(Reference {
+                    install: live.federation.name.clone(),
+                    store: store_id.clone(),
+                    number: NonZeroU64::new(about.number())?,
+                }),
+            });
     let request = Deliver {
         store: store_id.clone(),
         number,

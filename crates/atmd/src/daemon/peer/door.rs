@@ -27,7 +27,7 @@ use crate::daemon::{read, route, watch::Recovery, Daemon};
 use crate::store::{OriginStatus, PeerAppend};
 use atm_core::address::Address;
 use atm_core::id::{MessageId, StoreId, ValidId};
-use atm_core::message::{Draft, Message, Origin};
+use atm_core::message::{Draft, Origin};
 use atm_protocol::{code, WireError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -592,8 +592,11 @@ fn receive(
     mut draft: Draft,
     origin: &Origin,
 ) -> Result<Taken, WireError> {
-    let resolve = || {
-        let r = reference?;
+    route::authorize_pair(d, &draft.from, &draft.to).map_err(|_| no_recipient())?;
+    if let Address::Agent(name) = &draft.to {
+        agent_target(d, name)?;
+    }
+    draft.reply_to = reference.and_then(|r| {
         let message = if &r.install == own && d.store().identity().as_ref() == Some(&r.store) {
             d.store().get(&MessageId::new(r.number.get())?)
         } else if &r.install == origin.peer() {
@@ -605,23 +608,10 @@ fn receive(
         } else {
             None
         }?;
-        message.between(&draft.from, &draft.to).then_some(message)
-    };
-    let about: Option<Message> = match &draft.to {
-        Address::Agent(name) => {
-            route::authorize_pair(d, &draft.from, &draft.to, None).map_err(|_| no_recipient())?;
-            agent_target(d, name)?;
-            resolve()
-        }
-        Address::Person(_) => {
-            let about = resolve();
-            route::authorize_pair(d, &draft.from, &draft.to, about.as_ref())
-                .map_err(|_| no_recipient())?;
-            about
-        }
-        Address::Remote(_) | Address::Group(_) => return Err(no_recipient()),
-    };
-    draft.reply_to = about.map(|m| m.id);
+        message
+            .between(&draft.from, &draft.to)
+            .then_some(message.id)
+    });
     match d
         .store()
         .append_peer(draft, origin.clone())

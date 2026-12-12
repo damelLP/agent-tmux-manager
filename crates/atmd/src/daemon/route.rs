@@ -122,7 +122,7 @@ pub(super) fn scheduled_message(
 ) -> io::Result<()> {
     d.router().synchronized(|| {
         if skip_notice {
-            if let Err(error) = authorize_pair(d, &from, &to, None) {
+            if let Err(error) = authorize_pair(d, &from, &to) {
                 eprintln!(
                     "atmd: not delivering a schedule skip from {from} to {to}: {}",
                     error.message
@@ -471,7 +471,7 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
-    authorize_pair(d, &edit.from, &old.to, None)?;
+    authorize_pair(d, &edit.from, &old.to)?;
     Ok(agent.clone())
 }
 
@@ -499,12 +499,7 @@ fn post<'a>(
         .unwrap_or_else(PoisonError::into_inner);
     // The owner can change reach while the request resolves a recipient or imports pictures. At this cut
     // either the message is stored and offered first, or the change is in force and the send is refused.
-    let about = if !draft.to.is_local() && draft.to.kind() == AddressKind::Person {
-        draft.reply_to.and_then(|id| d.store().get(&id))
-    } else {
-        None
-    };
-    let hold = authorize_pair(d, &draft.from, &draft.to, about.as_ref())?;
+    let hold = authorize_pair(d, &draft.from, &draft.to)?;
     let queued = match (&draft.to, hold) {
         (Address::Remote(remote), Some(hold)) => Some(hold_reason(remote.peer(), hold)),
         (Address::Agent(_) | Address::Person(_) | Address::Group(_), _)
@@ -622,7 +617,7 @@ fn recipient(
         (Some(_), Some(_)) => return Err(invalid_params("give a NAME or --reply-to, not both")),
         (None, None) => return Err(invalid_params("give a NAME or --reply-to")),
     };
-    authorize_pair(d, from, &to, earlier.as_ref())?;
+    authorize_pair(d, from, &to)?;
     match &to {
         Address::Group(_) => return Err(refused("groups are not built yet")),
         Address::Person(_) => (),
@@ -738,21 +733,18 @@ fn is_person(d: &Daemon, name: &str) -> bool {
     d.people().is_owner(name) || d.people().is_listed(name)
 }
 
-/// An explicit send involving a listed person must respect reach. A peer delivering a message supplies
-/// the resolved conversation anchor for an owner recipient; an agent recipient needs only the reach line.
-/// The final check runs under the routing gate. Local automatic answers to accepted messages are kept.
+/// An explicit send involving a listed person must respect reach. A paired install can reach the owner
+/// directly; which agents it may reach is a separate setting. The final check runs under the routing gate.
+/// Local automatic answers to accepted messages are kept.
 pub(super) fn authorize_pair(
     d: &Daemon,
     from: &Address,
     to: &Address,
-    about: Option<&Message>,
 ) -> Result<Option<PeerHold>, WireError> {
     if let Address::Remote(remote) = from {
         let allowed = match to {
             Address::Agent(agent) => d.peers().reaches(remote.peer(), agent),
-            Address::Person(name) => {
-                d.people().is_owner(name) && about.is_some_and(|m| m.between(from, to))
-            }
+            Address::Person(name) => d.people().is_owner(name),
             Address::Group(_) | Address::Remote(_) => false,
         };
         return if allowed {
@@ -778,19 +770,11 @@ pub(super) fn authorize_pair(
             Address::Person(_) => None, // Listed people already failed the reach check above.
             Address::Group(_) | Address::Remote(_) => return Err(hidden()),
         };
-        let hold = match d.peers().outbound(remote.peer(), agent) {
-            Outbound::Hidden => return Err(hidden()),
-            Outbound::Off(why) => return Err(refused(format!("{} is off: {why}", remote.peer()))),
-            Outbound::Ready(hold) => hold,
+        return match d.peers().outbound(remote.peer(), agent) {
+            Outbound::Hidden => Err(hidden()),
+            Outbound::Off(why) => Err(refused(format!("{} is off: {why}", remote.peer()))),
+            Outbound::Ready(hold) => Ok(hold),
         };
-        if to.kind() == AddressKind::Person
-            && !about.is_some_and(|m| &m.from == to && m.between(from, to))
-        {
-            return Err(refused(
-                "a person in another install can only be answered with --reply-to",
-            ));
-        }
-        return Ok(hold);
     }
     if let Address::Person(name) = to {
         if !is_person(d, name) {

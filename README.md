@@ -101,8 +101,9 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   `PATH` above in each terminal. If `atmd` was already running, press `Ctrl-C` in its terminal and run it again.
 - **`atmd is not running`:** look at the daemon terminal for an error, then run `atmd` there and leave it running.
   `atm version` in the chat terminal should show both versions before you continue.
-- **Claude asks you to log in:** repeat `claude auth login --claudeai` as the same user who runs `atmd` and
-  check `claude auth status`. Then stop the agent if running (`atm stop hello`) and run `atm start --seat hello`.
+- **Claude asks you to log in, or the first turn ends without an answer:** run `claude auth status` as the
+  same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then stop
+  the agent if running (`atm stop hello`) and run `atm start --seat hello`.
 - **`bwrap: Unknown option --ro-bind-fd`:** the daemon started, but the agent's Bubblewrap is too old. Check
   the flags in step 1 and restart `atmd` after fixing the binary. For a namespace permission error, run from
   a host terminal. On Ubuntu, check the

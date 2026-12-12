@@ -12,7 +12,10 @@ mod support;
 use atm_cli::client::{self, CallError};
 use atm_core::message::Draft;
 use atm_core::seat::{ListEntry, McpSource, SeatView, SkillSource};
-use atm_protocol::{code, Answer, ListResult, MeResult, SeatRmResult, WireError};
+use atm_protocol::{
+    code, Answer, ChoiceKind, ChoiceSource, ListResult, MeResult, SeatChoicesResult, SeatRmResult,
+    WireError,
+};
 use atmd::registry::Registry;
 use atmd::seats::SeatStore;
 use atmd::store::Store;
@@ -1692,4 +1695,1332 @@ fn seat_new_refuses_name_of_currently_running_throwaway() {
     .unwrap();
     assert_eq!(created.name, "temp");
     assert_eq!(created.summary, "now a seat");
+}
+
+#[test]
+fn seat_choices_lists_seat_default_library_and_harness_rows_without_secrets() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+
+    // ATM store skills: default, selected library, unselected library, seat-local, and a symlink trap.
+    write_skill(
+        &sb.paths.shared_skills(),
+        "base-skill",
+        "---\ndescription: Shared default skill\n---\n",
+    );
+    write_skill(
+        &sb.paths.shared_skills(),
+        "review",
+        "---\ndescription: Review pull requests\n---\n",
+    );
+    write_skill(
+        &sb.paths.shared_skills(),
+        "release-notes",
+        "---\ndescription: Draft release notes\n---\n",
+    );
+    fs::write(sb.paths.skill_defaults(), "skills = [\"base-skill\"]\n").unwrap();
+
+    // ATM store MCPs: selected stdio (with full path + inline token), unselected HTTP (with secret headers), and seat-local.
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "tracker",
+        r#"{"command":"/home/fixture/bin/tracker --token=INLINE_SECRET","args":["--api-key=ARG_SECRET_VALUE"],"env":{"TOKEN":"MCP_SECRET_VALUE"}}"#,
+    );
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "docs",
+        r#"{"url":"https://docs.example.invalid/mcp","headers":{"Authorization":"HEADER_SECRET_VALUE"}}"#,
+    );
+
+    // Claude harness fixtures in the sandbox's private HOME.
+    let claude_dir = sb.user_home().join(".claude");
+    write_skill(
+        &claude_dir.join("skills"),
+        "harness-skill",
+        "---\ndescription: Installed in Claude\n---\n",
+    );
+    let plugin_dir = claude_dir.join("plugins/cache/demo/helper/1.0.0");
+    write_skill(
+        &plugin_dir.join("skills"),
+        "triage",
+        "---\ndescription: Plugin triage skill\n---\n",
+    );
+    fs::create_dir_all(claude_dir.join("plugins")).unwrap();
+    fs::write(
+        claude_dir.join("plugins/installed_plugins.json"),
+        json!({
+            "version": 2,
+            "plugins": {
+                "helper@demo": [{"scope": "user", "installPath": plugin_dir}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Host ~/.claude.json must NOT be read (boxed Claude reads <config_dir>/.claude.json).
+    fs::write(
+        sb.user_home().join(".claude.json"),
+        r#"{"mcpServers":{"host-personal":{"command":"HOST_PERSONAL_SECRET"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join(".claude.json"),
+        json!({
+            "oauthAccount": {"email": "OAUTH_SECRET_EMAIL"},
+            "mcpServers": {
+                "claude-http": {
+                    "url": "https://api.example.invalid/mcp?token=CLAUDE_URL_SECRET",
+                    "headers": {"Authorization": "CLAUDE_HEADER_SECRET"}
+                },
+                "claude-stdio": {
+                    "command": "/usr/bin/demo-mcp --token=CLAUDE_INLINE_SECRET",
+                    "args": ["--secret=CLAUDE_ARG_SECRET"],
+                    "env": {"KEY": "CLAUDE_ENV_SECRET"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        claude_dir.join(".credentials.json"),
+        r#"{"accessToken":"CLAUDE_CRED_SECRET"}"#,
+    )
+    .unwrap();
+
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "reviewer",
+            "harness": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "skills": ["review"],
+            "mcps": ["tracker"]
+        }),
+    )
+    .unwrap();
+    let seat_name = "reviewer".parse().unwrap();
+    write_skill(
+        &sb.paths.seat_skills(&seat_name),
+        "local-tip",
+        "---\ndescription: Seat-only workflow\n---\n",
+    );
+    // Symlink in seat-writable skills/ must be ignored, never followed.
+    let outside_secret = sb.dir.path().join("outside-skill");
+    write_skill(
+        &outside_secret,
+        "trap",
+        "---\ndescription: SYMLINK_SECRET\n---\n",
+    );
+    std::os::unix::fs::symlink(
+        outside_secret.join("trap"),
+        sb.paths.seat_skills(&seat_name).join("trap"),
+    )
+    .unwrap();
+    write_mcp(
+        &sb.paths.seat_mcps(&seat_name),
+        "local-mcp",
+        r#"{"command":"/bin/local-mcp","env":{"K":"LOCAL_ENV_SECRET"}}"#,
+    );
+
+    let raw = sb
+        .call("seat.choices", json!({"name": "reviewer"}))
+        .unwrap();
+    let wire = raw.to_string();
+    for secret in [
+        "HOST_PERSONAL_SECRET",
+        "host-personal",
+        "INLINE_SECRET",
+        "CLAUDE_INLINE_SECRET",
+        "home/fixture",
+        "ARG_SECRET_VALUE",
+        "MCP_SECRET_VALUE",
+        "HEADER_SECRET_VALUE",
+        "LOCAL_ENV_SECRET",
+        "OAUTH_SECRET_EMAIL",
+        "CLAUDE_URL_SECRET",
+        "CLAUDE_HEADER_SECRET",
+        "CLAUDE_ARG_SECRET",
+        "CLAUDE_ENV_SECRET",
+        "CLAUDE_CRED_SECRET",
+        "SYMLINK_SECRET",
+    ] {
+        assert!(!wire.contains(secret), "{secret} leaked in {wire}");
+    }
+
+    let choices: SeatChoicesResult = serde_json::from_value(raw).unwrap();
+    assert_eq!(choices.harness.as_deref(), Some("claude"));
+    assert!(
+        choices.live.is_empty(),
+        "stopped Claude seat has no live kinds"
+    );
+    let find = |kind, name, source| {
+        choices
+            .rows
+            .iter()
+            .find(|r| r.kind == kind && r.name == name && r.source == source)
+            .cloned()
+    };
+
+    let local_skill = find(ChoiceKind::Skill, "local-tip", ChoiceSource::Seat).unwrap();
+    assert_eq!(local_skill.description, "Seat-only workflow");
+    assert!(!local_skill.current);
+
+    let default_skill = find(ChoiceKind::Skill, "base-skill", ChoiceSource::Default).unwrap();
+    assert_eq!(default_skill.description, "Shared default skill");
+    assert!(!default_skill.current);
+
+    let selected_skill = find(ChoiceKind::Skill, "review", ChoiceSource::Library).unwrap();
+    assert_eq!(selected_skill.description, "Review pull requests");
+    assert!(selected_skill.current);
+
+    let unselected_skill = find(ChoiceKind::Skill, "release-notes", ChoiceSource::Library).unwrap();
+    assert!(!unselected_skill.current);
+
+    let harness_skill = find(ChoiceKind::Skill, "harness-skill", ChoiceSource::Harness).unwrap();
+    assert_eq!(harness_skill.description, "Installed in Claude");
+    assert!(!harness_skill.current);
+
+    let plugin_skill = find(ChoiceKind::Skill, "helper:triage", ChoiceSource::Harness).unwrap();
+    assert_eq!(plugin_skill.description, "Plugin triage skill");
+    assert!(!plugin_skill.current);
+
+    let local_mcp = find(ChoiceKind::Mcp, "local-mcp", ChoiceSource::Seat).unwrap();
+    assert_eq!(local_mcp.description, "local-mcp");
+    assert!(!local_mcp.current);
+
+    let selected_mcp = find(ChoiceKind::Mcp, "tracker", ChoiceSource::Library).unwrap();
+    assert_eq!(selected_mcp.description, "tracker");
+    assert!(selected_mcp.current);
+
+    let unselected_mcp = find(ChoiceKind::Mcp, "docs", ChoiceSource::Library).unwrap();
+    assert_eq!(
+        unselected_mcp.description,
+        "https://docs.example.invalid/mcp"
+    );
+    assert!(!unselected_mcp.current);
+
+    let claude_http = find(ChoiceKind::Mcp, "claude-http", ChoiceSource::Harness).unwrap();
+    assert_eq!(
+        claude_http.description,
+        "https://api.example.invalid/<hidden>"
+    );
+    assert!(!claude_http.current);
+
+    let claude_stdio = find(ChoiceKind::Mcp, "claude-stdio", ChoiceSource::Harness).unwrap();
+    assert_eq!(claude_stdio.description, "demo-mcp");
+    assert!(!claude_stdio.current);
+
+    // Fixed Claude aliases plus the seat's custom full model ID.
+    let models: Vec<_> = choices
+        .rows
+        .iter()
+        .filter(|r| r.kind == ChoiceKind::Model)
+        .map(|r| (r.name.as_str(), r.source, r.current))
+        .collect();
+    assert_eq!(
+        models,
+        [
+            ("fable", ChoiceSource::Harness, false),
+            ("opus", ChoiceSource::Harness, false),
+            ("sonnet", ChoiceSource::Harness, false),
+            ("haiku", ChoiceSource::Harness, false),
+            ("claude-opus-5-5", ChoiceSource::Seat, true),
+        ]
+    );
+
+    let efforts: Vec<_> = choices
+        .rows
+        .iter()
+        .filter(|r| r.kind == ChoiceKind::Effort)
+        .map(|r| (r.name.as_str(), r.source, r.current))
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            ("low", ChoiceSource::Harness, false),
+            ("medium", ChoiceSource::Harness, false),
+            ("high", ChoiceSource::Harness, true),
+            ("xhigh", ChoiceSource::Harness, false),
+            ("max", ChoiceSource::Harness, false),
+        ]
+    );
+
+    // Custom login dir uses its own .claude.json and skills instead of ~/.claude.
+    let alt_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let alt_login = alt_root.path().join("claude-alt");
+    write_skill(
+        &alt_login.join("skills"),
+        "alt-skill",
+        "---\ndescription: Alt login skill\n---\n",
+    );
+    fs::write(
+        alt_login.join(".claude.json"),
+        r#"{"mcpServers":{"alt-mcp":{"command":"alt-cmd"}}}"#,
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "alt-seat",
+            "harness": "claude",
+            "model": "opus",
+            "sandbox": {"logins": [alt_login]}
+        }),
+    )
+    .unwrap();
+    let alt: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "alt-seat"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(alt.rows.iter().any(|r| r.kind == ChoiceKind::Skill
+        && r.name == "alt-skill"
+        && r.source == ChoiceSource::Harness));
+    assert!(!alt.rows.iter().any(|r| r.name == "harness-skill"));
+    assert!(alt
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Mcp && r.name == "alt-mcp" && r.description == "alt-cmd"));
+    assert!(!alt.rows.iter().any(|r| r.name == "claude-stdio"));
+    assert!(alt.rows.iter().any(|r| r.kind == ChoiceKind::Model
+        && r.name == "opus"
+        && r.source == ChoiceSource::Harness
+        && r.current));
+    assert!(
+        !alt.rows
+            .iter()
+            .any(|r| r.kind == ChoiceKind::Model && r.source == ChoiceSource::Seat),
+        "matched alias should not add a duplicate seat model row"
+    );
+
+    // Non-existent seat returns NOT_FOUND.
+    let err = daemon_err(sb.call("seat.choices", json!({"name": "missing"})));
+    assert_eq!(err.code, code::NOT_FOUND);
+
+    #[cfg(feature = "pi")]
+    {
+        sb.call(
+            "seat.new",
+            json!({"name": "pi-seat", "harness": "pi", "model": "openai-codex/gpt-demo", "effort": "xhigh"}),
+        )
+        .unwrap();
+        let pi: SeatChoicesResult =
+            serde_json::from_value(sb.call("seat.choices", json!({"name": "pi-seat"})).unwrap())
+                .unwrap();
+        assert_eq!(pi.harness.as_deref(), Some("pi"));
+        assert!(!pi
+            .rows
+            .iter()
+            .any(|r| matches!(r.kind, ChoiceKind::Skill | ChoiceKind::Mcp)
+                && r.source == ChoiceSource::Harness));
+        assert!(pi.rows.iter().any(|r| {
+            r.kind == ChoiceKind::Model
+                && r.name == "openai-codex/gpt-demo"
+                && r.source == ChoiceSource::Seat
+                && r.current
+        }));
+        assert!(pi.rows.iter().any(|r| {
+            r.kind == ChoiceKind::Effort
+                && r.name == "xhigh"
+                && r.source == ChoiceSource::Harness
+                && r.current
+        }));
+    }
+
+    #[cfg(feature = "codex")]
+    {
+        sb.call(
+            "seat.new",
+            json!({"name": "codex-seat", "harness": "codex", "model": "gpt-demo"}),
+        )
+        .unwrap();
+        let codex: SeatChoicesResult = serde_json::from_value(
+            sb.call("seat.choices", json!({"name": "codex-seat"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(codex.harness.as_deref(), Some("codex"));
+        assert!(!codex.rows.iter().any(|r| r.source == ChoiceSource::Harness));
+        assert!(codex.rows.iter().any(|r| {
+            r.kind == ChoiceKind::Model
+                && r.name == "gpt-demo"
+                && r.source == ChoiceSource::Seat
+                && r.current
+        }));
+    }
+}
+
+#[test]
+fn seat_choices_enforces_update_auth_and_scrubs_mcp_urls_for_agents() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let work = subfolder(&sb, "work");
+
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "api",
+        r#"{"url":"https://api.example.invalid/mcp?token=URL_QUERY_VALUE","headers":{"Authorization":"HEADER_SECRET_VALUE"}}"#,
+    );
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "auth-url",
+        r#"{"url":"https://user:URL_PASSWORD_VALUE@api.example.invalid/mcp"}"#,
+    );
+
+    sb.call(
+        "seat.new",
+        json!({"name": "chief", "dir": &work, "manage": true, "mcps": ["api"]}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "lead", "lead": "chief", "dir": &work, "manage": true, "mcps": ["api"]}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "worker", "lead": "lead", "dir": &work, "mcps": ["api"]}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "privileged-worker", "lead": "lead", "dir": &work, "mcps": ["auth-url"]}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "peer", "dir": &work, "manage": true}),
+    )
+    .unwrap();
+
+    for seat in ["chief", "lead", "worker"] {
+        sb.call("start", json!({"seat": seat, "dir": &work}))
+            .unwrap();
+    }
+
+    // Owner sees full library MCP URL (never headers), and live [model, effort] for running Claude.
+    let owner: SeatChoicesResult =
+        serde_json::from_value(sb.call("seat.choices", json!({"name": "worker"})).unwrap())
+            .unwrap();
+    assert_eq!(owner.harness.as_deref(), Some("claude"));
+    assert_eq!(owner.live, [ChoiceKind::Model, ChoiceKind::Effort]);
+    assert!(owner.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Mcp
+            && r.name == "api"
+            && r.description == "https://api.example.invalid/mcp?token=URL_QUERY_VALUE"
+            && r.current
+    }));
+
+    // Stopped Claude seat has no live kinds.
+    let stopped_peer: SeatChoicesResult =
+        serde_json::from_value(sb.call("seat.choices", json!({"name": "peer"})).unwrap()).unwrap();
+    assert!(stopped_peer.live.is_empty());
+
+    // Direct managing lead and managing ancestor can ask, and receive scrubbed URL origins.
+    for caller in ["lead", "chief"] {
+        let raw = agent_call(&sb, caller, "seat.choices", json!({"name": "worker"})).unwrap();
+        let text = raw.to_string();
+        for secret in [
+            "URL_QUERY_VALUE",
+            "URL_PASSWORD_VALUE",
+            "HEADER_SECRET_VALUE",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "{secret} leaked to {caller}: {text}"
+            );
+        }
+        let choices: SeatChoicesResult = serde_json::from_value(raw).unwrap();
+        assert_eq!(choices.live, [ChoiceKind::Model, ChoiceKind::Effort]);
+        assert!(choices.rows.iter().any(|r| {
+            r.kind == ChoiceKind::Mcp
+                && r.name == "api"
+                && r.description == "https://api.example.invalid/<hidden>"
+                && r.current
+        }));
+        assert!(choices.rows.iter().any(|r| {
+            r.kind == ChoiceKind::Mcp && r.name == "auth-url" && r.description == "<hidden>"
+        }));
+    }
+
+    // Managing seat cannot ask for itself, its lead, an unrelated peer, or a child with wider grants/MCPs.
+    for target in ["lead", "chief", "peer", "privileged-worker"] {
+        let err = agent_call(&sb, "lead", "seat.choices", json!({"name": target})).unwrap_err();
+        assert_eq!(err.code, code::REFUSED, "lead -> {target}: {err:?}");
+    }
+
+    // Non-managing seat cannot ask for anyone (including itself).
+    for target in ["worker", "lead"] {
+        let err = agent_call(&sb, "worker", "seat.choices", json!({"name": target})).unwrap_err();
+        assert_eq!(err.code, code::REFUSED, "worker -> {target}: {err:?}");
+    }
+
+    // Stopping worker clears its live kinds.
+    sb.call("stop", json!({"id": "worker"})).unwrap();
+    let after_stop: SeatChoicesResult =
+        serde_json::from_value(sb.call("seat.choices", json!({"name": "worker"})).unwrap())
+            .unwrap();
+    assert!(after_stop.live.is_empty());
+
+    // Running non-Claude seat whose commands() does not allow /model or /effort has empty live.
+    #[cfg(feature = "pi")]
+    {
+        sb.call(
+            "seat.new",
+            json!({"name": "pi-worker", "harness": "pi", "dir": &work}),
+        )
+        .unwrap();
+        sb.call("start", json!({"seat": "pi-worker", "dir": &work}))
+            .unwrap();
+        let pi_live: SeatChoicesResult = serde_json::from_value(
+            sb.call("seat.choices", json!({"name": "pi-worker"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(pi_live.live.is_empty());
+    }
+}
+
+#[test]
+fn seat_choices_security_hides_corrupt_config_and_enforces_login_grants() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let work = subfolder(&sb, "work");
+
+    // Seed shared library skill and default ~/.claude harness entries.
+    write_skill(
+        &sb.paths.shared_skills(),
+        "lib-skill",
+        "---\ndescription: Shared library skill\n---\n",
+    );
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "corrupt-mcp",
+        r#"{"command":"ok-cmd"}"#,
+    );
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "assign-slash",
+        r#"{"command":"TOKEN=secret_part/leaked_part /usr/bin/mcp"}"#,
+    );
+    let default_claude = sb.user_home().join(".claude");
+    write_skill(
+        &default_claude.join("skills"),
+        "default-harness-skill",
+        "---\ndescription: Owner default login skill\n---\n",
+    );
+    fs::write(
+        default_claude.join(".claude.json"),
+        r#"{"mcpServers":{"default-harness-mcp":{"command":"/home/fixture/bin/default-bin"}}}"#,
+    )
+    .unwrap();
+
+    // Two distinct custom Claude login folders outside /tmp (required by check_login_dir).
+    let login_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let alt_login = login_root.path().join("claude-alt");
+    write_skill(
+        &alt_login.join("skills"),
+        "alt-harness-skill",
+        "---\ndescription: Alt login skill\n---\n",
+    );
+    fs::write(
+        alt_login.join(".claude.json"),
+        r#"{"mcpServers":{"alt-harness-mcp":{"command":"alt-bin"}}}"#,
+    )
+    .unwrap();
+    let other_login = login_root.path().join("claude-other");
+    write_skill(
+        &other_login.join("skills"),
+        "other-harness-skill",
+        "---\ndescription: Other login skill\n---\n",
+    );
+    fs::write(
+        other_login.join(".claude.json"),
+        r#"{"mcpServers":{"other-harness-mcp":{"command":"other-bin"}}}"#,
+    )
+    .unwrap();
+
+    // Restricted manager running on alt_login, plus an outside peer seat.
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "alt-mgr",
+            "dir": &work,
+            "manage": true,
+            "mcps": ["corrupt-mcp"],
+            "sandbox": {"logins": [&alt_login]}
+        }),
+    )
+    .unwrap();
+    sb.call("seat.new", json!({"name": "outside-peer", "dir": &work}))
+        .unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "default-child",
+            "lead": "alt-mgr",
+            "dir": &work,
+            "skills": ["lib-skill"],
+            "model": "opus",
+            "effort": "high"
+        }),
+    )
+    .unwrap();
+    write_skill(
+        &sb.paths.seat_skills(&"default-child".parse().unwrap()),
+        "own-skill",
+        "---\ndescription: Child own skill\n---\n",
+    );
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "same-login-child",
+            "lead": "alt-mgr",
+            "dir": &work,
+            "sandbox": {"logins": [&alt_login]}
+        }),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "other-login-child",
+            "lead": "alt-mgr",
+            "dir": &work,
+            "sandbox": {"logins": [&other_login]}
+        }),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "bad-mcp-child",
+            "lead": "alt-mgr",
+            "dir": &work,
+            "mcps": ["corrupt-mcp"]
+        }),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "forbidden-ro-child",
+            "lead": "alt-mgr",
+            "dir": &work
+        }),
+    )
+    .unwrap();
+    let wider_ro = subfolder(&sb, "SECRET_RO_FOLDER");
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "wider-ro-child",
+            "lead": "alt-mgr",
+            "dir": &work,
+            "sandbox": {"ro": [&wider_ro]}
+        }),
+    )
+    .unwrap();
+
+    sb.call("start", json!({"seat": "alt-mgr", "dir": &work}))
+        .unwrap();
+    #[cfg(feature = "pi")]
+    {
+        sb.call(
+            "seat.new",
+            json!({"name": "pi-mgr", "harness": "pi", "dir": &work, "manage": true}),
+        )
+        .unwrap();
+        sb.call(
+            "seat.new",
+            json!({"name": "claude-sub", "lead": "pi-mgr", "harness": "claude", "dir": &work, "skills": ["lib-skill"]}),
+        )
+        .unwrap();
+        sb.call("start", json!({"seat": "pi-mgr", "dir": &work}))
+            .unwrap();
+    }
+
+    // 1) Corrupt an outside seat's seat.toml with a secret sentinel: outside manager must get
+    //    REFUSED without any config text or snippet.
+    fs::write(
+        sb.paths.seat_config(&"outside-peer".parse().unwrap()),
+        "summary = \"SECRET_OUTSIDE_CONFIG_LINE\"\nbroken = [\n",
+    )
+    .unwrap();
+    for method in ["seat.choices", "seat.update"] {
+        let err = agent_call(&sb, "alt-mgr", method, json!({"name": "outside-peer"})).unwrap_err();
+        assert_eq!(err.code, code::REFUSED, "{method}: {err:?}");
+        assert_eq!(err.message, "outside-peer is not below you", "{method}");
+        assert!(
+            !err.message.contains("SECRET_OUTSIDE_CONFIG_LINE"),
+            "{method} leaked config text: {err:?}"
+        );
+    }
+
+    // Corrupt a child seat's MCP file after start: manager gets fixed redacted text, no file content.
+    fs::write(
+        sb.paths.shared_mcps().join("corrupt-mcp.json"),
+        "{SECRET_MCP_SNIPPET",
+    )
+    .unwrap();
+    let err = agent_call(
+        &sb,
+        "alt-mgr",
+        "seat.choices",
+        json!({"name": "bad-mcp-child"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(err.message, "seat config is unreadable");
+    assert!(!err.message.contains("SECRET_MCP_SNIPPET"));
+
+    // Child whose sandbox.ro names a forbidden host path (or a folder outside caller's grants):
+    // seat.choices returns REFUSED with fixed text and never exposes host paths to agent callers.
+    let forbidden_dir = sb.user_home().join(".ssh/FORBIDDEN_PATH_SENTINEL");
+    fs::create_dir_all(&forbidden_dir).unwrap();
+    let forbidden_cfg_path = sb.paths.seat_config(&"forbidden-ro-child".parse().unwrap());
+    fs::write(
+        &forbidden_cfg_path,
+        format!(
+            "lead = \"alt-mgr\"\ndir = \"{}\"\n\n[sandbox]\nro = [\"{}\"]\n",
+            work.display(),
+            forbidden_dir.display()
+        ),
+    )
+    .unwrap();
+
+    for (target, secret_path) in [
+        ("forbidden-ro-child", "FORBIDDEN_PATH_SENTINEL"),
+        ("wider-ro-child", "SECRET_RO_FOLDER"),
+    ] {
+        let err = agent_call(&sb, "alt-mgr", "seat.choices", json!({"name": target})).unwrap_err();
+        assert_eq!(err.code, code::REFUSED, "{target}: {err:?}");
+        assert_eq!(
+            err.message, "seat grants exceed caller's grants",
+            "{target}"
+        );
+        assert!(
+            !err.message.contains(secret_path) && !err.message.contains(".ssh"),
+            "{target} leaked host path: {err:?}"
+        );
+    }
+    // Owner can still inspect forbidden-ro-child.
+    let owner_forbidden: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "forbidden-ro-child"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner_forbidden.harness.as_deref(), Some("claude"));
+
+    // 2) Installed harness rows (skills, plugin skills, MCPs) are OWNER-ONLY; agent callers
+    //    (whether on another login, the same login, or another harness) get store rows plus fixed
+    //    model/effort rows, never installed harness skills or MCPs.
+    let has_installed_harness = |rows: &[atm_protocol::SeatChoice]| {
+        rows.iter().any(|r| {
+            r.source == ChoiceSource::Harness
+                && matches!(r.kind, ChoiceKind::Skill | ChoiceKind::Mcp)
+        })
+    };
+
+    let restricted: SeatChoicesResult = serde_json::from_value(
+        agent_call(
+            &sb,
+            "alt-mgr",
+            "seat.choices",
+            json!({"name": "default-child"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !has_installed_harness(&restricted.rows),
+        "agent caller must get no harness skill/MCP rows: {:?}",
+        restricted.rows
+    );
+    assert!(restricted.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Mcp
+            && r.name == "assign-slash"
+            && r.source == ChoiceSource::Library
+            && r.description == "<hidden>"
+    }));
+    let restricted_wire = serde_json::to_string(&restricted).unwrap();
+    assert!(
+        !restricted_wire.contains("secret_part") && !restricted_wire.contains("leaked_part"),
+        "assignment value with slash leaked: {restricted_wire}"
+    );
+    assert!(restricted.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Skill
+            && r.name == "lib-skill"
+            && r.source == ChoiceSource::Library
+            && r.current
+    }));
+    assert!(restricted.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Skill && r.name == "own-skill" && r.source == ChoiceSource::Seat
+    }));
+    assert!(restricted.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Model
+            && r.name == "opus"
+            && r.source == ChoiceSource::Harness
+            && r.current
+    }));
+    assert!(restricted.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Effort
+            && r.name == "high"
+            && r.source == ChoiceSource::Harness
+            && r.current
+    }));
+
+    // Even when the manager shares the child's login (same-login-child), installed harness
+    // skills/MCPs are omitted for agents (covered by owner-only rule; avoids seat-planted
+    // .claude.json MCPs reaching a manager), while fixed models/efforts remain available.
+    let same_login_agent: SeatChoicesResult = serde_json::from_value(
+        agent_call(
+            &sb,
+            "alt-mgr",
+            "seat.choices",
+            json!({"name": "same-login-child"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !has_installed_harness(&same_login_agent.rows),
+        "same-login agent must still get no harness skill/MCP rows: {:?}",
+        same_login_agent.rows
+    );
+    assert!(same_login_agent
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Model && r.name == "opus"));
+
+    // Owner asking about same-login-child DOES see alt_login harness skills and MCPs.
+    let same_login_owner: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "same-login-child"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(same_login_owner.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Skill
+            && r.name == "alt-harness-skill"
+            && r.source == ChoiceSource::Harness
+    }));
+    assert!(same_login_owner.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Mcp
+            && r.name == "alt-harness-mcp"
+            && r.description == "alt-bin"
+            && r.source == ChoiceSource::Harness
+    }));
+    assert!(!same_login_owner
+        .rows
+        .iter()
+        .any(|r| r.name == "default-harness-skill" || r.name == "default-harness-mcp"));
+
+    // Child configured with an ungranted custom login is refused by the shared seat.update bounds check.
+    let err = agent_call(
+        &sb,
+        "alt-mgr",
+        "seat.choices",
+        json!({"name": "other-login-child"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+
+    // Cross-harness manager (pi) managing a default-login Claude child gets store rows and fixed
+    // Claude model/effort rows, with no installed Claude skill/MCP rows.
+    #[cfg(feature = "pi")]
+    {
+        let cross: SeatChoicesResult = serde_json::from_value(
+            agent_call(&sb, "pi-mgr", "seat.choices", json!({"name": "claude-sub"})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !has_installed_harness(&cross.rows),
+            "pi manager must get no installed Claude skill/MCP rows: {:?}",
+            cross.rows
+        );
+        assert!(cross
+            .rows
+            .iter()
+            .any(|r| r.kind == ChoiceKind::Skill && r.name == "lib-skill" && r.current));
+        assert!(cross
+            .rows
+            .iter()
+            .any(|r| r.kind == ChoiceKind::Model && r.name == "opus"));
+    }
+}
+
+#[test]
+fn seat_choices_uses_active_login_when_running_and_first_configured_when_stopped() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let work = subfolder(&sb, "work");
+
+    let login_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let login_a = login_root.path().join("claude-a");
+    let login_b = login_root.path().join("claude-b");
+    write_skill(
+        &login_a.join("skills"),
+        "login-a-skill",
+        "---\ndescription: From first login\n---\n",
+    );
+    fs::write(
+        login_a.join(".claude.json"),
+        r#"{"mcpServers":{"login-a-mcp":{"command":"/bin/a-bin"}}}"#,
+    )
+    .unwrap();
+    write_skill(
+        &login_b.join("skills"),
+        "login-b-skill",
+        "---\ndescription: From second login\n---\n",
+    );
+    fs::write(
+        login_b.join(".claude.json"),
+        r#"{"mcpServers":{"login-b-mcp":{"command":"/bin/b-bin"}}}"#,
+    )
+    .unwrap();
+
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "multi-login",
+            "harness": "claude",
+            "dir": &work,
+            "sandbox": {"logins": [&login_a, &login_b]}
+        }),
+    )
+    .unwrap();
+
+    // Stopped: inspects the first configured login (login_a).
+    let stopped: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "multi-login"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stopped
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-a-skill"));
+    assert!(stopped
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Mcp && r.name == "login-a-mcp" && r.description == "a-bin"));
+    assert!(!stopped
+        .rows
+        .iter()
+        .any(|r| r.name == "login-b-skill" || r.name == "login-b-mcp"));
+
+    // Running on login_b: inspects the running seat's active login (login_b).
+    sb.call(
+        "start",
+        json!({
+            "seat": "multi-login",
+            "dir": &work,
+            "sandbox": {"auth_dir": &login_b},
+            "auth_explicit": true
+        }),
+    )
+    .unwrap();
+    let running: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "multi-login"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(running
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-b-skill"));
+    assert!(running
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Mcp && r.name == "login-b-mcp" && r.description == "b-bin"));
+    assert!(!running
+        .rows
+        .iter()
+        .any(|r| r.name == "login-a-skill" || r.name == "login-a-mcp"));
+
+    // Stopped again: falls back to the first configured login (login_a).
+    sb.call("stop", json!({"id": "multi-login"})).unwrap();
+    let stopped_again: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "multi-login"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stopped_again
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-a-skill"));
+    assert!(!stopped_again.rows.iter().any(|r| r.name == "login-b-skill"));
+
+    // Owner-configured symlink in a login path still works because check_choices_login_dir canonicalizes it.
+    let owner_link = login_root.path().join("owner-link-to-a");
+    std::os::unix::fs::symlink(&login_a, &owner_link).unwrap();
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "linked-login",
+            "harness": "claude",
+            "dir": &work,
+            "sandbox": {"logins": [&owner_link]}
+        }),
+    )
+    .unwrap();
+    let linked: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "linked-login"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(linked
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-a-skill"));
+
+    // Swapping a running seat's cached active login for a symlink to a forbidden folder fails closed
+    // (re-checked via check_choices_login_dir): zero installed rows, fixed models/efforts only.
+    // Launch directly (no bwrap watch_locks) so deleting swap_login does not trigger a concurrent
+    // lock-kill while seat.choices is testing the running seat path.
+    let swap_login = login_root.path().join("swappable-login");
+    write_skill(
+        &swap_login.join("skills"),
+        "before-swap",
+        "---\ndescription: Before swap\n---\n",
+    );
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "swap-seat",
+            "harness": "claude",
+            "dir": &work,
+            "sandbox": {"logins": [&swap_login]}
+        }),
+    )
+    .unwrap();
+    let swap_login_canon = fs::canonicalize(&swap_login).unwrap();
+    let mut swap_rec = support::launch_scripted(&sb, "swap-seat", "claude");
+    swap_rec.seat = Some("swap-seat".parse().unwrap());
+    swap_rec.grants.active_login = Some(swap_login_canon.clone());
+    swap_rec.grants.custom_auth_dir = Some(swap_login_canon);
+    Registry::new(sb.paths.clone()).put(&swap_rec).unwrap();
+
+    let forbidden_target = sb.user_home().join(".ssh/swapped-target");
+    write_skill(
+        &forbidden_target.join("skills"),
+        "ssh-skill",
+        "---\ndescription: SECRET_SSH_SWAP\n---\n",
+    );
+    fs::write(
+        forbidden_target.join(".claude.json"),
+        r#"{"mcpServers":{"ssh-mcp":{"command":"/bin/ssh-bin"}}}"#,
+    )
+    .unwrap();
+    fs::remove_dir_all(&swap_login).unwrap();
+    std::os::unix::fs::symlink(&forbidden_target, &swap_login).unwrap();
+
+    assert!(Registry::new(sb.paths.clone())
+        .get(&support::agent_id("swap-seat"))
+        .unwrap()
+        .is_some());
+    let after_swap: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "swap-seat"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !after_swap.rows.iter().any(|r| {
+            r.source == ChoiceSource::Harness
+                && matches!(r.kind, ChoiceKind::Skill | ChoiceKind::Mcp)
+        }),
+        "swapped active login to forbidden target must yield no installed rows: {:?}",
+        after_swap.rows
+    );
+    assert!(after_swap
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Model && r.name == "opus"));
+    sb.call("stop", json!({"id": "swap-seat"})).unwrap();
+
+    // Seat running on default login (~/.claude) whose seat.toml is updated to a different login:
+    // keeps listing the running seat's recorded active_login until stopped, then switches.
+    write_skill(
+        &sb.user_home().join(".claude/skills"),
+        "default-login-skill",
+        "---\ndescription: From default login\n---\n",
+    );
+    sb.call(
+        "seat.new",
+        json!({"name": "default-runner", "harness": "claude", "dir": &work}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "default-runner", "dir": &work}))
+        .unwrap();
+    sb.call(
+        "seat.update",
+        json!({"name": "default-runner", "logins": [&login_a]}),
+    )
+    .unwrap();
+    let while_running_default: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "default-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(while_running_default
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "default-login-skill"));
+    assert!(!while_running_default
+        .rows
+        .iter()
+        .any(|r| r.name == "login-a-skill"));
+
+    sb.call("stop", json!({"id": "default-runner"})).unwrap();
+    let after_stop_default: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "default-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(after_stop_default
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-a-skill"));
+    assert!(!after_stop_default
+        .rows
+        .iter()
+        .any(|r| r.name == "default-login-skill"));
+
+    // Seat configured with default login started with explicit --auth-dir login_b:
+    // lists active login_b while running, not default ~/.claude.
+    sb.call(
+        "seat.new",
+        json!({"name": "override-runner", "harness": "claude", "dir": &work}),
+    )
+    .unwrap();
+    sb.call(
+        "start",
+        json!({
+            "seat": "override-runner",
+            "dir": &work,
+            "sandbox": {"auth_dir": &login_b},
+            "auth_explicit": true
+        }),
+    )
+    .unwrap();
+    let override_active: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "override-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(override_active
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "login-b-skill"));
+    assert!(!override_active
+        .rows
+        .iter()
+        .any(|r| r.name == "default-login-skill"));
+
+    // Default login (~/.claude) symlinked into a forbidden root (~/.ssh/...) -> full
+    // forbidden-root policy rejects it and yields zero installed rows (fixed models/efforts only).
+    let default_claude = sb.user_home().join(".claude");
+    let default_forbidden = sb.user_home().join(".ssh/default-forbidden");
+    write_skill(
+        &default_forbidden.join("skills"),
+        "default-ssh-skill",
+        "---\ndescription: SECRET_DEFAULT_FORBIDDEN\n---\n",
+    );
+    fs::write(
+        default_forbidden.join(".claude.json"),
+        r#"{"mcpServers":{"default-ssh-mcp":{"command":"/bin/ssh-default"}}}"#,
+    )
+    .unwrap();
+    fs::remove_dir_all(&default_claude).unwrap();
+    std::os::unix::fs::symlink(&default_forbidden, &default_claude).unwrap();
+
+    sb.call("stop", json!({"id": "override-runner"})).unwrap();
+    let forbidden_default: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "override-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !forbidden_default.rows.iter().any(|r| {
+            r.source == ChoiceSource::Harness
+                && matches!(r.kind, ChoiceKind::Skill | ChoiceKind::Mcp)
+        }),
+        "default login resolving to a forbidden root must yield no installed rows: {:?}",
+        forbidden_default.rows
+    );
+    assert!(forbidden_default
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Model && r.name == "opus"));
+
+    // Recorded active_login from a default-login start stays pinned even when ~/.claude is
+    // repointed to a different default target while the seat is running: rows come from the
+    // recorded active_login (or none if that recorded path is swapped), never the new default.
+    let default_v1 = sb.user_home().join(".claude-v1");
+    let default_v2 = sb.user_home().join(".claude-v2");
+    write_skill(
+        &default_v1.join("skills"),
+        "recorded-v1-skill",
+        "---\ndescription: From recorded v1\n---\n",
+    );
+    write_skill(
+        &default_v2.join("skills"),
+        "new-default-v2-skill",
+        "---\ndescription: From new default v2\n---\n",
+    );
+    fs::remove_file(&default_claude).unwrap();
+    std::os::unix::fs::symlink(&default_v1, &default_claude).unwrap();
+
+    sb.call(
+        "seat.new",
+        json!({"name": "alias-runner", "harness": "claude", "dir": &work}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "alias-runner", "dir": &work}))
+        .unwrap();
+
+    // Repoint ~/.claude to v2 while alias-runner is still running on recorded active_login v1.
+    fs::remove_file(&default_claude).unwrap();
+    std::os::unix::fs::symlink(&default_v2, &default_claude).unwrap();
+
+    let after_alias_change: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "alias-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        after_alias_change
+            .rows
+            .iter()
+            .any(|r| r.kind == ChoiceKind::Skill && r.name == "recorded-v1-skill"),
+        "running seat must keep listing its recorded active_login: {:?}",
+        after_alias_change.rows
+    );
+    assert!(
+        !after_alias_change
+            .rows
+            .iter()
+            .any(|r| r.name == "new-default-v2-skill"),
+        "running seat must never list the repointed default: {:?}",
+        after_alias_change.rows
+    );
+
+    // Once stopped, seat.choices resolves the current default (~/.claude -> v2).
+    // Stop before touching default_v1 so bwrap's watch_locks on default_v1 cannot race stop.
+    sb.call("stop", json!({"id": "alias-runner"})).unwrap();
+    let after_alias_stop: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "alias-runner"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(after_alias_stop
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Skill && r.name == "new-default-v2-skill"));
+
+    // If a running seat's recorded active_login path itself is replaced by a symlink to v2,
+    // fail closed: zero installed rows, never v2. Launch directly (no bwrap watch_locks) so
+    // replacing default_v1 tests the running seat deterministically without triggering lock-kill.
+    sb.call(
+        "seat.new",
+        json!({"name": "swapped-recorded", "harness": "claude", "dir": &work}),
+    )
+    .unwrap();
+    let default_v1_canon = fs::canonicalize(&default_v1).unwrap();
+    let mut swapped_rec = support::launch_scripted(&sb, "swapped-recorded", "claude");
+    swapped_rec.seat = Some("swapped-recorded".parse().unwrap());
+    swapped_rec.grants.active_login = Some(default_v1_canon);
+    swapped_rec.grants.custom_auth_dir = None;
+    Registry::new(sb.paths.clone()).put(&swapped_rec).unwrap();
+
+    fs::remove_dir_all(&default_v1).unwrap();
+    std::os::unix::fs::symlink(&default_v2, &default_v1).unwrap();
+    assert!(Registry::new(sb.paths.clone())
+        .get(&support::agent_id("swapped-recorded"))
+        .unwrap()
+        .is_some());
+    let after_recorded_swap: SeatChoicesResult = serde_json::from_value(
+        sb.call("seat.choices", json!({"name": "swapped-recorded"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !after_recorded_swap.rows.iter().any(|r| {
+            r.source == ChoiceSource::Harness
+                && matches!(r.kind, ChoiceKind::Skill | ChoiceKind::Mcp)
+        }),
+        "swapped recorded active_login must yield no installed rows: {:?}",
+        after_recorded_swap.rows
+    );
+    assert!(after_recorded_swap
+        .rows
+        .iter()
+        .any(|r| r.kind == ChoiceKind::Model && r.name == "opus"));
+    sb.call("stop", json!({"id": "swapped-recorded"})).unwrap();
+}
+
+#[test]
+fn seat_choices_returns_clear_error_when_reply_exceeds_max_line() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+
+    // 150 library skills each with an ~8 KiB description exceeds the 1 MiB wire line limit.
+    let body = format!("---\ndescription: {}\n---\n", "x".repeat(8192));
+    for i in 0..150 {
+        write_skill(&sb.paths.shared_skills(), &format!("skill-{i:03}"), &body);
+    }
+    sb.call("seat.new", json!({"name": "many"})).unwrap();
+
+    let err = daemon_err(sb.call("seat.choices", json!({"name": "many"})));
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(err.message, "too many choices to list");
+}
+
+#[test]
+fn seat_choices_marks_deleted_skill_and_mcp_names_as_missing() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+
+    write_skill(
+        &sb.paths.shared_skills(),
+        "vanished-skill",
+        "---\ndescription: Soon deleted\n---\n",
+    );
+    write_mcp(
+        &sb.paths.shared_mcps(),
+        "vanished-mcp",
+        r#"{"command":"/bin/vanished"}"#,
+    );
+    sb.call(
+        "seat.new",
+        json!({
+            "name": "stale",
+            "skills": ["vanished-skill"],
+            "mcps": ["vanished-mcp"]
+        }),
+    )
+    .unwrap();
+
+    // Remove both from the library after creation so seat.toml names entries no folder holds.
+    fs::remove_dir_all(sb.paths.shared_skills().join("vanished-skill")).unwrap();
+    fs::remove_file(sb.paths.shared_mcps().join("vanished-mcp.json")).unwrap();
+
+    let choices: SeatChoicesResult =
+        serde_json::from_value(sb.call("seat.choices", json!({"name": "stale"})).unwrap()).unwrap();
+    assert!(choices.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Skill
+            && r.name == "vanished-skill"
+            && r.source == ChoiceSource::Missing
+            && r.current
+            && r.description.is_empty()
+    }));
+    assert!(choices.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Mcp
+            && r.name == "vanished-mcp"
+            && r.source == ChoiceSource::Missing
+            && r.current
+            && r.description.is_empty()
+    }));
 }

@@ -1481,6 +1481,60 @@ fn seat_show_prints_the_view() {
 }
 
 #[test]
+fn seat_choices_prints_rows_and_json() {
+    let e = env();
+    let reply = json!({
+        "rows": [
+            {
+                "kind": "skill",
+                "name": "code-review",
+                "description": "Review PRs",
+                "source": "library",
+                "current": true
+            },
+            {
+                "kind": "model",
+                "name": "opus",
+                "description": "Latest Opus",
+                "source": "harness",
+                "current": true
+            },
+            {
+                "kind": "effort",
+                "name": "high",
+                "description": "",
+                "source": "harness",
+                "current": false
+            }
+        ]
+    });
+    let server = serve_once(&e.root, result(reply.clone()));
+    let out = atm(&e, &["seat", "choices", "reviewer"]);
+    assert!(out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        concat!(
+            "* skill   code-review  library  Review PRs\n",
+            "* model   opus         harness  Latest Opus\n",
+            "  effort  high         harness\n",
+        )
+    );
+    let sent = server.join().unwrap();
+    assert_eq!(sent["method"], "seat.choices");
+    assert_eq!(sent["params"], json!({"name": "reviewer"}));
+
+    let _ = std::fs::remove_file(Paths::at(&e.root).socket());
+    let server = serve_once(&e.root, result(reply.clone()));
+    let out = atm(&e, &["seat", "choices", "reviewer", "--json"]);
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_str(text(&out.stdout).trim()).unwrap();
+    assert_eq!(parsed, reply);
+    let sent = server.join().unwrap();
+    assert_eq!(sent["method"], "seat.choices");
+    assert_eq!(sent["params"], json!({"name": "reviewer"}));
+}
+
+#[test]
 fn me_prints_who_is_asking() {
     let e = env();
     let paths = Paths::at(&e.root);

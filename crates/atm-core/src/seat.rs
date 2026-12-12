@@ -5,13 +5,171 @@ use crate::id::{AgentId, ValidId};
 use crate::sandbox::SandboxConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum bytes embedded directly from responsibilities.md or notes/handover.md in the startup brief.
 pub const MAX_BRIEF_SECTION_BYTES: usize = 32 * 1024;
 
 /// Maximum UTF-8 bytes in soul.md, kept well below Linux's per-argument limit.
 pub const MAX_SOUL_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 bytes read from `SKILL.md` when reading front-matter `description`.
+pub const MAX_SKILL_HEADER_BYTES: usize = 16 * 1024;
+
+/// Placeholder used when hiding secret parts of MCP URLs or settings from agent callers.
+pub const HIDDEN: &str = "<hidden>";
+
+/// Program file name of an MCP `command` entry: strips directory components (so host home paths
+/// are never shown) and anything after whitespace (so inline arguments or tokens are never shown).
+/// Validates the whole program token before taking the basename: returns `<hidden>` if the token
+/// contains `=` or control characters, or empty string when no plain file name is present.
+pub fn command_name(command: &str) -> String {
+    let Some(program) = command.split_whitespace().next() else {
+        return String::new();
+    };
+    if program.contains('=') || program.chars().any(char::is_control) {
+        return HIDDEN.to_owned();
+    }
+    let Some(name) = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit('\\').next())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+    else {
+        return String::new();
+    };
+    name.to_owned()
+}
+
+/// `scheme://host[:port]` of `url`, without path, query or fragment, which can hold secrets; the rest shows as
+/// `/<hidden>`. Strict on purpose, so no parser can read a secret as the host: a URL with sign-in details (`@`),
+/// a `\`, or anything but a plain `host[:port]` before the path is `<hidden>` whole.
+pub fn url_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return HIDDEN.to_owned();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if url.contains(['@', '\\']) || !plain_chars(scheme, "+-.") || !host_port(authority) {
+        return HIDDEN.to_owned();
+    }
+    if rest.len() > authority.len() {
+        format!("{scheme}://{authority}/{HIDDEN}")
+    } else {
+        format!("{scheme}://{authority}")
+    }
+}
+
+/// `host`, `host:port`, `[ipv6]` or `[ipv6]:port`, with a host of ASCII letters, digits, `.` and `-`.
+fn host_port(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, Some(port)),
+        _ => (authority, None),
+    };
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(ipv6) => {
+            plain_chars(ipv6, ":.")
+                && ipv6
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || ":.".contains(c))
+        }
+        None => plain_chars(host, ".-"),
+    };
+    host_ok && port.is_none_or(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Non-empty, and only ASCII letters, digits and `extra`.
+fn plain_chars(text: &str, extra: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// Extracts the top-level `description` field from YAML front matter in `SKILL.md`.
+/// Returns an empty string when there is no valid front matter or no `description`.
+pub fn skill_description(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return String::new();
+    }
+    let mut front_matter = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        let trimmed = line.trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            closed = true;
+            break;
+        }
+        front_matter.push(line);
+    }
+    if !closed {
+        return String::new();
+    }
+    let mut iter = front_matter.into_iter();
+    while let Some(line) = iter.next() {
+        let Some(rest) = line.strip_prefix("description:") else {
+            continue;
+        };
+        let value = rest.trim();
+        let raw = if is_block_scalar(value) || value.is_empty() {
+            collect_indented(iter, None)
+        } else if let Some(unquoted) = parse_yaml_quoted(value) {
+            unquoted
+        } else {
+            collect_indented(iter, Some(value))
+        };
+        return raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    String::new()
+}
+
+fn is_block_scalar(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('|').or_else(|| value.strip_prefix('>')) else {
+        return false;
+    };
+    rest.bytes().all(|b| matches!(b, b'-' | b'+' | b'1'..=b'9'))
+}
+
+fn collect_indented<'a>(lines: impl Iterator<Item = &'a str>, first: Option<&'a str>) -> String {
+    let mut parts: Vec<&str> = first.into_iter().collect();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        parts.push(line.trim());
+    }
+    parts.join(" ")
+}
+
+fn parse_yaml_quoted(value: &str) -> Option<String> {
+    if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r' | 't') => out.push(' '),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    Some(out)
+}
 
 /// Voice names use the seat ID size and initial-character rules, but a narrower alphabet.
 pub fn parse_voice(name: &str) -> Result<ValidId, &'static str> {
@@ -365,5 +523,92 @@ mod tests {
             "{keys:?}"
         );
         assert_eq!(serde_json::from_value::<SeatView>(value).unwrap(), view);
+    }
+
+    #[test]
+    fn url_origin_keeps_only_a_plain_scheme_and_host() {
+        for (url, shown) in [
+            ("https://example.invalid", "https://example.invalid"),
+            (
+                "https://example.invalid/mcp?token=SECRET",
+                "https://example.invalid/<hidden>",
+            ),
+            (
+                "http://example.invalid:8080#SECRET",
+                "http://example.invalid:8080/<hidden>",
+            ),
+            ("http://[::1]:8080/mcp", "http://[::1]:8080/<hidden>"),
+            ("https://user:SECRET@example.invalid/mcp", "<hidden>"),
+            ("https://user:SECRET#@example.invalid", "<hidden>"),
+            ("https://user:SECRET?@example.invalid", "<hidden>"),
+            ("https://example.invalid\\SECRET", "<hidden>"),
+            ("https://user:1234", "https://user:1234"),
+            ("https://example.invalid:SECRET", "<hidden>"),
+            ("https://a:1:2", "<hidden>"),
+            ("https://[SECRET]", "<hidden>"),
+            ("https://", "<hidden>"),
+            ("SECRET", "<hidden>"),
+        ] {
+            assert_eq!(url_origin(url), shown, "{url}");
+        }
+    }
+
+    #[test]
+    fn skill_description_parses_yaml_front_matter() {
+        assert_eq!(
+            skill_description("---\nname: review\ndescription: Review PRs\n---\n# Body\n"),
+            "Review PRs"
+        );
+        assert_eq!(
+            skill_description("\u{feff}---\r\ndescription: 'Don''t skip tests'\r\n---\r\n"),
+            "Don't skip tests"
+        );
+        assert_eq!(
+            skill_description("---\ndescription: \"Check \\\"quoted\\\"\\nlines\"\n---\n"),
+            "Check \"quoted\" lines"
+        );
+        assert_eq!(
+            skill_description(
+                "---\nname: x\ndescription: >-\n  First line\n  second line.\nauthor: Ada\n---\n"
+            ),
+            "First line second line."
+        );
+        assert_eq!(
+            skill_description("---\ndescription: Line one\n  line two\nnext: val\n---\n"),
+            "Line one line two"
+        );
+        assert_eq!(
+            skill_description("---\nmetadata:\n  description: nested\n---\n"),
+            ""
+        );
+        assert_eq!(
+            skill_description("# No front matter\ndescription: body\n"),
+            ""
+        );
+        assert_eq!(skill_description("---\ndescription: unclosed\n"), "");
+        assert_eq!(skill_description("---\ndescription:\nother: x\n---\n"), "");
+    }
+
+    #[test]
+    fn command_name_keeps_only_program_file_name() {
+        for (command, shown) in [
+            ("/usr/local/bin/demo-indexer", "demo-indexer"),
+            ("/home/alice/.local/bin/my-mcp", "my-mcp"),
+            ("npx", "npx"),
+            ("./local-tool", "local-tool"),
+            ("/usr/bin/demo-mcp --token=SECRET", "demo-mcp"),
+            ("API_KEY=SECRET /usr/bin/demo-mcp", "<hidden>"),
+            ("TOKEN=abc/def", "<hidden>"),
+            ("TOKEN=abc/def /usr/bin/demo-mcp", "<hidden>"),
+            (r"TOKEN=abc\def /usr/bin/demo-mcp", "<hidden>"),
+            ("/dir\x07/bin/demo-mcp", "<hidden>"),
+            (r"C:\Users\alice\bin\tool.exe", "tool.exe"),
+            ("", ""),
+            ("   ", ""),
+            ("/", ""),
+            ("..", ""),
+        ] {
+            assert_eq!(command_name(command), shown, "{command}");
+        }
     }
 }

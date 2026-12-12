@@ -14,13 +14,14 @@ use atm_core::paths::Paths;
 use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
-    AgentStatus, Answer, ContextUsage, Ended, HistoryLine, HistoryParams, InterruptParams,
-    Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState,
-    PeerSwitchParams, PeerSwitchResult, PersonAssistantParams, PersonEntry, PersonListEntry,
-    PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult,
-    SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams,
-    SeenResult, SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody, StepBodyParams,
-    StopParams, StopResult, TraceLine, TraceParams, Work,
+    AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HistoryLine, HistoryParams,
+    InterruptParams, Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult,
+    PeerState, PeerSwitchParams, PeerSwitchResult, PersonAssistantParams, PersonEntry,
+    PersonListEntry, PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams,
+    RestartResult, SeatChoice, SeatChoicesParams, SeatChoicesResult, SeatNewParams, SeatRmParams,
+    SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
+    StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult,
+    TraceLine, TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
@@ -366,6 +367,14 @@ enum SeatCommand {
         /// The seat's name
         name: SeatName,
         /// Print the seat view as one JSON object on one line; new fields may be added, so ignore unknown fields
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the skills, MCPs, models and efforts available to a seat
+    Choices {
+        /// The seat's name
+        name: SeatName,
+        /// Print the choices as one JSON object on one line; new fields may be added, so ignore unknown fields
         #[arg(long)]
         json: bool,
     },
@@ -1097,6 +1106,21 @@ fn run(
             } else {
                 let view: SeatView = call(paths, "seat.show", &params, FIRST_LINE_WAIT)?;
                 say(out, seat_lines(&view, tty))?;
+            }
+        }
+        Command::Seat(SeatCommand::Choices { name, json }) => {
+            let params = SeatChoicesParams { name };
+            if json {
+                // Keep the whole daemon reply, including fields a newer daemon may add.
+                let reply: serde_json::Value =
+                    call(paths, "seat.choices", &params, FIRST_LINE_WAIT)?;
+                say(out, json_line(&reply)?)?;
+            } else {
+                let choices: SeatChoicesResult =
+                    call(paths, "seat.choices", &params, FIRST_LINE_WAIT)?;
+                if !choices.rows.is_empty() {
+                    say(out, seat_choices_lines(&choices.rows, tty))?;
+                }
             }
         }
         Command::Seat(SeatCommand::List) => {
@@ -1880,6 +1904,60 @@ fn me_lines(me: &MeResult, tty: bool) -> String {
             text
         }
     }
+}
+
+/// Choices as `atm seat choices` prints them without `--json`: current marker (`*` or space),
+/// kind, name, source, and optional description, aligned into columns.
+fn seat_choices_lines(rows: &[SeatChoice], tty: bool) -> String {
+    let formatted: Vec<(&'static str, &'static str, String, &'static str, String)> = rows
+        .iter()
+        .map(|row| {
+            let mark = if row.current { "*" } else { " " };
+            let kind = match row.kind {
+                ChoiceKind::Skill => "skill",
+                ChoiceKind::Mcp => "mcp",
+                ChoiceKind::Model => "model",
+                ChoiceKind::Effort => "effort",
+            };
+            let name = line_shown(&row.name, tty).into_owned();
+            let source = match row.source {
+                ChoiceSource::Seat => "seat",
+                ChoiceSource::Default => "default",
+                ChoiceSource::Library => "library",
+                ChoiceSource::Harness => "harness",
+                ChoiceSource::Missing => "missing",
+            };
+            let description = line_shown(&row.description, tty).into_owned();
+            (mark, kind, name, source, description)
+        })
+        .collect();
+    let kind_w = formatted
+        .iter()
+        .map(|(_, k, _, _, _)| k.len())
+        .max()
+        .unwrap_or(0);
+    let name_w = formatted
+        .iter()
+        .map(|(_, _, n, _, _)| n.chars().count())
+        .max()
+        .unwrap_or(0);
+    let source_w = formatted
+        .iter()
+        .map(|(_, _, _, s, _)| s.len())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<String> = formatted
+        .into_iter()
+        .map(|(mark, kind, name, source, description)| {
+            let mut line = format!("{mark} {kind:<kind_w$}  {name:<name_w$}  {source:<source_w$}");
+            if !description.is_empty() {
+                line.push_str("  ");
+                line.push_str(&description);
+            }
+            line.trim_end().to_owned()
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// A seat as `atm seat show` prints it without `--json`: name and state, summary, section, defaults, voice, `manage`,
@@ -2810,6 +2888,12 @@ mod tests {
         assert!(
             matches!(seat(&["atm", "seat", "show", "a"]), SeatCommand::Show { name, json: false } if name == "a")
         );
+        assert!(
+            matches!(seat(&["atm", "seat", "choices", "a"]), SeatCommand::Choices { name, json: false } if name == "a")
+        );
+        assert!(
+            matches!(seat(&["atm", "seat", "choices", "a", "--json"]), SeatCommand::Choices { name, json: true } if name == "a")
+        );
         assert!(matches!(seat(&["atm", "seat", "list"]), SeatCommand::List));
         assert!(
             matches!(seat(&["atm", "seat", "rm", "a"]), SeatCommand::Rm { name } if name == "a")
@@ -2819,6 +2903,7 @@ mod tests {
             &["atm", "seat"][..],
             &["atm", "seat", "new"],
             &["atm", "seat", "show"],
+            &["atm", "seat", "choices"],
             &["atm", "seat", "rm"],
             &["atm", "seat", "list", "x"],
             &["atm", "seat", "update", "a", "--manage", "--no-manage"],
@@ -3044,6 +3129,27 @@ mod tests {
         );
         assert!(!shown.contains("secret") && !shown.contains("https://x"));
         assert!(seat_lines(&view(), false).contains("summary: Reviews\x1b[2J PRs\nfake  row"));
+
+        let choices = [
+            SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: "review".into(),
+                description: "Checks\x1b[2J\nfake".into(),
+                source: ChoiceSource::Library,
+                current: true,
+            },
+            SeatChoice {
+                kind: ChoiceKind::Effort,
+                name: "high".into(),
+                description: String::new(),
+                source: ChoiceSource::Harness,
+                current: false,
+            },
+        ];
+        assert_eq!(
+            seat_choices_lines(&choices, true),
+            "* skill   review  library  Checks\\x1b[2J\\x0afake\n  effort  high    harness"
+        );
 
         let me = |m: MeResult, tty| me_lines(&m, tty);
         assert_eq!(

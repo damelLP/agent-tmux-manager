@@ -107,6 +107,7 @@ version = "0.9.0"
 dependencies = [
  "atm-core",
  "jiff",
+ "libc",
  "serde",
  "serde_json",
 ]

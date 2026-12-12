@@ -385,6 +385,7 @@ fn dispatch(
         "seat.new" => invoke(params, |p| seat::new(daemon, &caller, p)),
         "seat.update" => invoke(params, |p| seat::update(daemon, &caller, p)),
         "seat.show" => invoke(params, |p| seat::show(daemon, &caller, p)),
+        "seat.choices" => invoke(params, |p| seat::choices(daemon, &caller, p, &out.id)),
         "seat.rm" => invoke(params, |p| seat::rm(daemon, &caller, p)),
         "person.add" => invoke(params, |p| people::add(daemon, &caller, p)),
         "person.assistant" => invoke(params, |p| people::assistant(daemon, &caller, p)),

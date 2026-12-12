@@ -49,6 +49,11 @@ enum Mountable {
     Grant,
     /// A harness `auth_dir`: a `~/.*` folder is fine unless it is, holds or sits in a [`SENSITIVE`] one.
     Login,
+    /// A default harness login checked for `seat.choices`: same full forbidden-root policy as
+    /// [`Mountable::Login`], with the test-sandbox exception that a canonical path strictly inside
+    /// a `/tmp`-hosted `host_home` is allowed (still forbidding `/tmp`, outside-home `/tmp` paths,
+    /// `host_home`, state/config, `/`, `/var/tmp`, and every [`SENSITIVE`] folder).
+    DefaultChoicesLogin,
     /// A binary's package folder, read-only: as `Login`, but a folder under `/tmp` is fine (wrappers may live there).
     Package,
 }
@@ -91,6 +96,58 @@ pub fn check_login_dir(
     match forbidden_root(&dir, host_home, &paths.root, Mountable::Login) {
         Some(why) => Err(forbidden(&dir, why)),
         None => Ok(dir),
+    }
+}
+
+/// Which login root `seat.choices` is validating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoicesLoginRoot<'a> {
+    /// No recorded active login and no configured login: resolve the harness default login dir.
+    Default,
+    /// A configured login path or recorded custom active login: full [`Mountable::Login`] policy.
+    Configured(&'a Path),
+    /// A running seat's recorded `active_login` from a default-login start: validate this exact
+    /// path directly (without re-resolving the default alias) under the full default-choices policy.
+    RecordedDefault(&'a Path),
+}
+
+/// Canonicalizes and validates a login root for `seat.choices` discovery, applying the full
+/// forbidden-root policy (`check_config_dir` + `forbidden_root`) to every root including the
+/// default login and a running seat's recorded `active_login`. Does not affect boxed starts.
+pub fn check_choices_login_dir(
+    kind: crate::HarnessKind,
+    host_home: &Path,
+    root: ChoicesLoginRoot<'_>,
+    paths: &Paths,
+) -> Result<PathBuf, SandboxError> {
+    match root {
+        ChoicesLoginRoot::Configured(raw) => check_login_dir(raw, host_home, paths),
+        ChoicesLoginRoot::Default => {
+            let dir = crate::harness::default_auth_dir(kind, host_home)?;
+            check_default_choices_dir(&dir, host_home, paths)?;
+            Ok(dir)
+        }
+        ChoicesLoginRoot::RecordedDefault(raw) => {
+            let expanded = expand_tilde(raw, host_home);
+            if !expanded.is_absolute() {
+                return Err(forbidden(raw, "auth_dir must be absolute or start with ~/"));
+            }
+            let dir = existing_dir(&expanded)?;
+            check_default_choices_dir(&dir, host_home, paths)?;
+            Ok(dir)
+        }
+    }
+}
+
+fn check_default_choices_dir(
+    dir: &Path,
+    host_home: &Path,
+    paths: &Paths,
+) -> Result<(), SandboxError> {
+    check_config_dir(dir, paths)?;
+    match forbidden_root(dir, host_home, &paths.root, Mountable::DefaultChoicesLogin) {
+        Some(why) => Err(forbidden(dir, why)),
+        None => Ok(()),
     }
 }
 
@@ -183,7 +240,10 @@ fn forbidden_root(
         // Test exception: allow tempdir workspaces under `/tmp` only when `host_home` itself lives
         // strictly inside `/tmp` (still refusing `/tmp` itself and `state_root` checked above).
         let allow_tmp_subpaths = usage == Mountable::Package
-            || usage == Mountable::Grant && is_strictly_under(&canonical_home, tmp_root);
+            || (usage == Mountable::Grant && is_strictly_under(&canonical_home, tmp_root))
+            || (usage == Mountable::DefaultChoicesLogin
+                && is_strictly_under(&canonical_home, tmp_root)
+                && is_strictly_under(canonical, &canonical_home));
         if is_tmp_root || !allow_tmp_subpaths {
             return Some("/tmp cannot be mounted".into());
         }
@@ -199,7 +259,7 @@ fn forbidden_root(
                 _ => None,
             }
         }
-        Mountable::Login | Mountable::Package => {
+        Mountable::Login | Mountable::DefaultChoicesLogin | Mountable::Package => {
             let sensitive = SENSITIVE.iter().find(|name| {
                 [host_home, &canonical_home].iter().any(|home| {
                     let s = home.join(name);
@@ -962,6 +1022,144 @@ mod tests {
                 "{}",
                 dir.display()
             );
+        }
+    }
+
+    #[test]
+    fn choices_login_dir_applies_full_forbidden_root_policy_to_default_login() {
+        let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = fs::canonicalize(base.path()).unwrap().join("home");
+        let state = home.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let paths = Paths::at(&state);
+
+        // Real default ~/.claude passes (both Default and RecordedDefault).
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        assert_eq!(
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &home,
+                ChoicesLoginRoot::Default,
+                &paths
+            ),
+            Ok(claude.clone())
+        );
+        assert_eq!(
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &home,
+                ChoicesLoginRoot::RecordedDefault(&claude),
+                &paths
+            ),
+            Ok(claude.clone())
+        );
+
+        // Default ~/.claude symlinked into a forbidden root (sensitive folder, home, /, /tmp, state) is refused.
+        let ssh_target = home.join(".ssh/target");
+        fs::create_dir_all(&ssh_target).unwrap();
+        let tmp_target = tempfile::tempdir_in("/tmp").unwrap();
+        for target in [
+            ssh_target.as_path(),
+            home.as_path(),
+            Path::new("/"),
+            tmp_target.path(),
+            state.as_path(),
+        ] {
+            let _ = fs::remove_dir_all(&claude);
+            let _ = fs::remove_file(&claude);
+            symlink(target, &claude).unwrap();
+            for root in [
+                ChoicesLoginRoot::Default,
+                ChoicesLoginRoot::RecordedDefault(target),
+            ] {
+                let err = check_choices_login_dir(crate::HarnessKind::Claude, &home, root, &paths)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, SandboxError::ForbiddenPath { .. }),
+                    "target {} ({root:?}): expected ForbiddenPath, got {err:?}",
+                    target.display()
+                );
+            }
+        }
+
+        // RecordedDefault validates the passed path directly, never re-resolving ~/.claude.
+        let recorded_v1 = home.join(".claude-v1");
+        let new_default_v2 = home.join(".claude-v2");
+        fs::create_dir_all(&recorded_v1).unwrap();
+        fs::create_dir_all(&new_default_v2).unwrap();
+        let _ = fs::remove_file(&claude);
+        symlink(&new_default_v2, &claude).unwrap();
+        assert_eq!(
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &home,
+                ChoicesLoginRoot::RecordedDefault(&recorded_v1),
+                &paths
+            ),
+            Ok(recorded_v1.clone())
+        );
+
+        // Explicit/active configured override pointing at a forbidden root is also refused.
+        let err = check_choices_login_dir(
+            crate::HarnessKind::Claude,
+            &home,
+            ChoicesLoginRoot::Configured(&ssh_target),
+            &paths,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SandboxError::ForbiddenPath { .. }), "{err:?}");
+
+        // Under a /tmp test home, default ~/.claude inside home is allowed, but a symlink to
+        // a sibling /tmp dir outside home or to ~/.ssh is still refused.
+        let tmp_home_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let tmp_home = fs::canonicalize(tmp_home_dir.path()).unwrap();
+        let tmp_state = tmp_home.join("state");
+        fs::create_dir_all(&tmp_state).unwrap();
+        let tmp_paths = Paths::at(&tmp_state);
+        let tmp_claude = tmp_home.join(".claude");
+        fs::create_dir_all(&tmp_claude).unwrap();
+        assert_eq!(
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &tmp_home,
+                ChoicesLoginRoot::Default,
+                &tmp_paths
+            ),
+            Ok(tmp_claude.clone())
+        );
+        assert_eq!(
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &tmp_home,
+                ChoicesLoginRoot::RecordedDefault(&tmp_claude),
+                &tmp_paths
+            ),
+            Ok(tmp_claude.clone())
+        );
+        let tmp_ssh = tmp_home.join(".ssh/target");
+        fs::create_dir_all(&tmp_ssh).unwrap();
+        for target in [tmp_target.path(), tmp_ssh.as_path()] {
+            let _ = fs::remove_dir_all(&tmp_claude);
+            let _ = fs::remove_file(&tmp_claude);
+            symlink(target, &tmp_claude).unwrap();
+            for root in [
+                ChoicesLoginRoot::Default,
+                ChoicesLoginRoot::RecordedDefault(target),
+            ] {
+                let err = check_choices_login_dir(
+                    crate::HarnessKind::Claude,
+                    &tmp_home,
+                    root,
+                    &tmp_paths,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, SandboxError::ForbiddenPath { .. }),
+                    "tmp-home target {} ({root:?}): expected ForbiddenPath, got {err:?}",
+                    target.display()
+                );
+            }
         }
     }
 }

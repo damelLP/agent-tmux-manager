@@ -6,9 +6,10 @@ use atm_core::address::Address;
 use atm_core::limits::MAX_LINE;
 use atm_protocol::{
     code, Answer, Body, HistoryFileLine, HistoryFileParams, HistoryImageLine, HistoryImageParams,
-    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatNewParams,
-    SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StartParams,
-    StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams, UsageRow, WireError,
+    HistoryLine, HistoryParams, InterruptParams, MeResult, Request, Response, SeatChoicesParams,
+    SeatNewParams, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
+    StartParams, StatusParams, StepBodyParams, StopParams, TraceLine, TraceParams, UsageRow,
+    WireError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Serialize};
@@ -137,6 +138,13 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
                 Err(e) => out.error(e),
             }
         }),
+        "seat.choices" => with(params, &mut out, |p: SeatChoicesParams, out| {
+            let choices = shared.lock().seat_choices(&p.name);
+            match choices {
+                Ok(result) => out.result(&result),
+                Err(e) => out.error(e),
+            }
+        }),
         "seat.new" => with(params, &mut out, |p: SeatNewParams, out| {
             match shared.change(|w, _| w.create_seat(p)) {
                 Ok(view) => out.result(&view),
@@ -150,13 +158,7 @@ pub fn handle(shared: &Arc<Shared>, me: &Address, stream: UnixStream) -> io::Res
             }
         }),
         "seat.update" => with(params, &mut out, |p: SeatUpdateParams, out| {
-            let Some(section) = p.section else {
-                return out.error(WireError::new(
-                    code::INVALID_PARAMS,
-                    "the stand-in only updates section names",
-                ));
-            };
-            match shared.change(|w, _| w.name_section(&p.name, section)) {
+            match shared.change(|w, _| w.update_seat(p)) {
                 Ok(view) => out.result(&view),
                 Err(e) => out.error(e),
             }

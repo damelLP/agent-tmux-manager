@@ -10,9 +10,9 @@ use atm_core::paths::Paths;
 use atm_core::seat::{ListEntry, SeatConfig, SeatView};
 use atm_core::step::{Step, StepKind};
 use atm_protocol::{
-    code, AgentStatus, Ended, HistoryFileParams, Hold, Interrupted, ListResult, SeatNewParams,
-    SendImage, SendParams, StartParams, StartResult, StatusLine, StepBody, StopResult, TraceLine,
-    TurnEnd, TurnStart, WireError, Work,
+    code, AgentStatus, ChoiceKind, Ended, HistoryFileParams, Hold, Interrupted, ListResult,
+    SeatChoicesResult, SeatNewParams, SeatUpdateParams, SendImage, SendParams, StartParams,
+    StartResult, StatusLine, StepBody, StopResult, TraceLine, TurnEnd, TurnStart, WireError, Work,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
@@ -1446,6 +1446,19 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             .show(name, self.agents.iter().any(|a| a.id == name.as_str()))
     }
 
+    pub fn seat_choices(&self, name: &SeatName) -> Result<SeatChoicesResult, WireError> {
+        let running_claude = self
+            .agents
+            .iter()
+            .any(|a| a.id == name.as_str() && a.harness == "claude");
+        let live = if running_claude {
+            vec![ChoiceKind::Model, ChoiceKind::Effort]
+        } else {
+            Vec::new()
+        };
+        self.seats.choices(name, live)
+    }
+
     pub fn create_seat(&mut self, params: SeatNewParams) -> Result<SeatView, WireError> {
         self.room_for(&params.name)?;
         let view = self.seats.create(params)?;
@@ -1496,13 +1509,9 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
         }
     }
 
-    pub fn name_section(
-        &mut self,
-        name: &SeatName,
-        text: Option<String>,
-    ) -> Result<SeatView, WireError> {
-        let running = self.agents.iter().any(|a| a.id == name.as_str());
-        let view = self.seats.name_section(name, text, running)?;
+    pub fn update_seat(&mut self, params: SeatUpdateParams) -> Result<SeatView, WireError> {
+        let running = self.agents.iter().any(|a| a.id == params.name.as_str());
+        let view = self.seats.update(params, running)?;
         self.version += 1;
         Ok(view)
     }

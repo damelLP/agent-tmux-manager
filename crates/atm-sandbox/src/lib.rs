@@ -16,7 +16,7 @@ mod paths;
 pub use bwrap::BOX_IMAGES;
 pub use grants::check_login_grants;
 pub use harness::default_auth_dir;
-pub use paths::{check_grant_dir, check_login_dir};
+pub use paths::{check_choices_login_dir, check_grant_dir, check_login_dir, ChoicesLoginRoot};
 
 /// Resolve the whole authorization list without preparing or mounting unused accounts.
 pub fn login_list(

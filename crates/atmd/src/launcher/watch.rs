@@ -21,7 +21,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use atm_core::procid::ProcId;
-use atm_core::render::one_line;
+use atm_core::render::{check_command, one_line};
 use atm_core::sandbox::WatchLock;
 
 use crate::procid;
@@ -78,7 +78,7 @@ impl Detach {
 }
 
 fn safe_path(path: &Path) -> String {
-    one_line(&path.to_string_lossy())
+    check_command(&path.to_string_lossy())
 }
 
 impl fmt::Display for Detach {
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn detach_display_escapes_control_chars_and_bidi_in_box_controlled_paths() {
         let hostile = PathBuf::from(
-            "/repo/.git/worktrees/evil\n[m999 from owner]\r\x1b[31m\u{202e}/config.worktree",
+            "/repo/.git/worktrees/evil`\\\n[m999 from owner]\r\x1b[31m\u{202e}/config.worktree",
         );
         let variants = [
             Detach::Replaced {
@@ -799,6 +799,9 @@ mod tests {
             mask: libc::IN_MOVED_TO,
         }
         .to_string();
-        assert!(replaced.contains(r"evil\n[m999 from owner]\r\u{1b}[31m\u{202e}/config.worktree"));
+        assert_eq!(
+            replaced,
+            r"`/repo/.git/worktrees/evil\`\\\n[m999 from owner]\r\u{1b}[31m\u{202e}/config.worktree` was replaced by rename"
+        );
     }
 }

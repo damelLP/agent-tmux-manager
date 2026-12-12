@@ -192,10 +192,11 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
     crate::launcher::Ticket::revoke(&d.config().paths.agent(&source.id), source.launcher)
         .map_err(internal)?;
     let _ = stop::terminate(source).map_err(internal)?;
-    if let Some(report) = super::watch::take_lock_kill(d, source) {
+    if let Some(report) = super::watch::peek_lock_kill(d, source) {
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(&source.id));
         let _ = crate::seat_runtime::clean_runtime(&d.config().paths.seat_runtime(&source.id));
-        let _ = d.registry().remove(&source.id);
+        d.registry().remove(&source.id).map_err(internal)?;
+        super::watch::clear_lock_kill_files(d, &source.id);
         super::route::detach(d, &source.id, true);
         let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(&source.id));
         super::watch::notify_lock_kill(d, source, &report);
@@ -203,6 +204,7 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
             "a read-only box lock detached; inspect the replaced file before starting again",
         ));
     }
+    super::watch::clear_lock_kill_files(d, &source.id);
     // A new FIFO so bytes left in the old pipe can never reach the new process.
     match fs::remove_file(&source.input) {
         Ok(()) => (),

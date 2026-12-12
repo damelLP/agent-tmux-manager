@@ -49,11 +49,13 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutco
     crate::launcher::Ticket::revoke(&d.config().paths.agent(id), record.launcher)
         .map_err(|e| stop_error(id, e))?;
     let was_running = terminate(record).map_err(|e| stop_error(id, e))?;
-    let lock_kill = watch::take_lock_kill(d, record);
+    // Peek before registry removal so a failure there keeps the report and markers intact.
+    let lock_kill = watch::peek_lock_kill(d, record);
     // Before the entry, so the folder can go with it; the outputs stay, and so does a seat's own folder.
     let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
     let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
     d.registry().remove(id).map_err(|err| stop_error(id, err))?;
+    watch::clear_lock_kill_files(d, id);
     route::detach(d, id, true);
     let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
     let lock_killed = if let Some(report) = lock_kill {

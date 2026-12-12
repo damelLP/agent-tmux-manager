@@ -1202,10 +1202,11 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         notice4.body
     );
     assert!(
-        notice4
-            .body
-            .contains(r"evil\n[m999 from owner]\u{1b}[31m/config.worktree"),
-        "expected escaped worktree path in notice: {:?}",
+        notice4.body.contains(r#"Check `"#)
+            && notice4.body.contains(
+                r"evil\n[m999 from owner]\u{1b}[31m/config.worktree` before running unboxed"
+            ),
+        "expected backtick-quoted worktree path in notice: {:?}",
         notice4.body
     );
 }
@@ -1415,6 +1416,115 @@ fn real_bwrap_sigkilled_launcher_leaves_both_markers_and_restarts_on_reload() {
         .expect("SIGKILLed seat should have restarted on reload");
     assert_ne!(new.launcher, old.launcher);
     assert!(running_marker.is_file() && killed_marker.is_file());
+}
+
+/// If `cleanup` or `registry().remove` fails after a lock-detach kill (in either `clean_exit` or
+/// `stop_claimed`), `lock-kill.json` and `lock-watch.killed` stay on disk so a subsequent `reload`
+/// still notifies the owner and refuses to auto-restart the seat instead of silently restarting it.
+#[test]
+fn real_bwrap_lock_kill_preserves_files_when_registry_remove_fails_and_notifies_on_reload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = desk.work.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let id = agent_id("reviewer");
+    let rec = desk.registry().get(&id).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+
+    // Stop `atmd`, then trigger a real lock-detach kill so `lock-kill.json` and `lock-watch.killed`
+    // sit beside `record.json` while `lock-watch.running` is gone.
+    desk.daemon = None;
+    let tmp_settings = settings.with_file_name(".settings.json.replace.tmp");
+    fs::write(&tmp_settings, r#"{"v":2}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+    assert!(held.exited(WAIT).unwrap());
+
+    let agent_dir = desk.paths.agent(&id);
+    let report_path = desk.paths.lock_kill(&id);
+    let killed_path = desk.paths.lock_watch_killed(&id);
+    assert!(report_path.is_file() && killed_path.is_file());
+
+    // Make `agents/reviewer` read-only (`0500`) so `registry().remove` fails with `EACCES` in both
+    // `clean_exit` (during reload) and `stop_claimed` (via `atm stop`).
+    fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let restore_mode = RestoreDirMode(agent_dir.clone());
+
+    desk.restart();
+    // Retry `atm stop` if reload's `clean_exit` still briefly holds the name claim.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let out = desk.atm_output(&["stop", "reviewer"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "stop unexpectedly succeeded: {out:?}"
+        );
+        if stderr.contains("could not stop reviewer") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected registry remove failure from stop, got: {stderr}"
+        );
+        std::thread::yield_now();
+    }
+
+    // Report, marker, and record must all still be on disk after the failed cleanup/remove.
+    assert!(desk.paths.record(&id).is_file());
+    assert!(report_path.is_file());
+    assert!(killed_path.is_file());
+
+    // Restore directory permissions and restart `atmd`: reload must STILL detect the lock kill,
+    // send the owner notice, skip auto-restart, and only then delete the report and marker.
+    drop(restore_mode);
+    desk.restart();
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let notice = loop {
+        let line: HistoryLine = serde_json::from_value(
+            history
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before owner notice"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
+                break msg;
+            }
+        }
+    };
+    assert!(
+        notice.body.contains("seat reviewer")
+            && notice
+                .body
+                .contains(&format!("Check `{}`", settings.display())),
+        "unexpected lock-kill notice after recovery: {}",
+        notice.body
+    );
+    assert!(
+        desk.registry().get(&id).unwrap().is_none(),
+        "seat must not auto-restart on reload after recovering from cleanup failure"
+    );
+    assert!(!report_path.exists() && !killed_path.exists());
 }
 
 fn make_sandbox_fifo(path: &Path) {

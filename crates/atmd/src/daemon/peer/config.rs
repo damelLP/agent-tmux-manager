@@ -104,9 +104,9 @@ struct PeerSection {
     name: ValidId,
     address: SocketAddr,
     reach: Reach,
-    /// The peer's tailnet login. Reserved: read and not used yet.
-    #[serde(default, rename = "login")]
-    _login: Option<String>,
+    /// The peer's tailnet login. Reserved: read, said in the log to be unchecked, and not used yet.
+    #[serde(default)]
+    login: Option<String>,
 }
 
 /// Why a section is refused. `shown` is for `atm list`: one of a few fixed texts, with nothing of the file in
@@ -239,6 +239,11 @@ pub(super) fn read(
             ));
         }
         names.push(&peer.name);
+        // The line is read so that a section written for a later step still starts; nothing checks it yet,
+        // and whoever wrote it must not think that something does.
+        if peer.login.is_some() {
+            note(format!("peer '{}': login is not checked yet", peer.name));
+        }
     }
     let mut peers: Vec<Peer> = Vec::new();
     let mut off: Vec<OffPeer> = Vec::new();
@@ -407,7 +412,10 @@ pub(super) mod tests {
         let (_dir, paths) = home(&config);
         key(&paths, "south", 1);
         key(&paths, "east", 2);
-        let federation = read(&paths, |note| panic!("{note}")).unwrap().unwrap();
+        let mut notes = Vec::new();
+        let federation = read(&paths, |note| notes.push(note)).unwrap().unwrap();
+        // A login line is read and checked by nothing yet: the log says so, for the peer that has one.
+        assert_eq!(notes, ["peer 'east': login is not checked yet"]);
         assert_eq!(federation.name, "north");
         assert_eq!(federation.listen, "127.0.0.1:7411".parse().unwrap());
         let [south, east] = federation.peers.as_slice() else {

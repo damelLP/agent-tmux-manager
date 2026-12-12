@@ -972,7 +972,8 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         &[
             missing,
             Peer::at("east", free_port(), NORTH_EAST),
-            Peer::at("west", free_port(), [3; 32]),
+            // A login line, which a later step checks: this one reads it and says that nothing does.
+            Peer::at("west", free_port(), [3; 32]).reach("\"all\"\nlogin = \"ada@example.org\""),
         ],
     );
     write_key(&sb, "east", &STANDARD.encode(NORTH_EAST), 0o644);
@@ -1036,6 +1037,13 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         "{log}"
     );
     assert!(!log.contains(&STANDARD.encode(NORTH_EAST)), "{log}");
+    let unchecked = "atmd: federation: peer 'west': login is not checked yet";
+    assert_eq!(
+        log.lines().filter(|line| *line == unchecked).count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("ada@example.org"), "{log}");
 }
 
 /// The lines `atm list` prints for `sb`'s owner.

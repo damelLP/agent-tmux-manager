@@ -670,6 +670,10 @@ impl Quiet {
         })
     }
 
+    pub(super) fn shipping_holds() -> Self {
+        Self::new(|count| format!("{count} more peer delivery hold changes are not logged"))
+    }
+
     pub(super) fn peer_errors() -> Self {
         Self::new(|count| format!("{count} more peer delivery replies with errors are not logged"))
     }

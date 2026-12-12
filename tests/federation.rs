@@ -23,15 +23,15 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-#[cfg(debug_assertions)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{agent_id, launch, launch_scripted, Atmd, Sandbox};
+use support::{agent_id, launch, launch_scripted, Sandbox};
 
 /// How long a test waits for something that must happen. Generous: it is a bound, never a measure.
 const WAIT: Duration = Duration::from_secs(30);
@@ -107,8 +107,61 @@ fn write_key(sb: &Sandbox, peer: &str, text: &str, mode: u32) {
     fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Starts `sb`'s daemon with a door that retries its address at once, and with no memory of a peer that did
-/// not answer: every `peer.list` asks.
+#[derive(Default)]
+struct DaemonLog {
+    text: String,
+    closed: bool,
+}
+
+struct Atmd {
+    process: support::Atmd,
+    log: Arc<(Mutex<DaemonLog>, Condvar)>,
+}
+
+impl Atmd {
+    fn capture(mut process: support::Atmd) -> Self {
+        let log = Arc::<(Mutex<DaemonLog>, Condvar)>::default();
+        let writer = Arc::clone(&log);
+        let stderr = process.child.stderr.take().unwrap();
+        thread::spawn(move || {
+            let (state, changed) = &*writer;
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let mut state = state.lock().unwrap();
+                state.text.push_str(&line);
+                state.text.push('\n');
+                changed.notify_all();
+            }
+            state.lock().unwrap().closed = true;
+            changed.notify_all();
+        });
+        Self { process, log }
+    }
+
+    fn wait_log(&self, what: &str, ready: impl Fn(&DaemonLog) -> bool) -> String {
+        let (state, changed) = &*self.log;
+        let (state, _) = changed
+            .wait_timeout_while(state.lock().unwrap(), WAIT, |state| {
+                !state.closed && !ready(state)
+            })
+            .unwrap();
+        assert!(ready(&state), "no {what} in daemon log:\n{}", state.text);
+        state.text.clone()
+    }
+
+    fn line(&self, prefix: &str) {
+        self.wait_log(prefix, |log| {
+            log.text.lines().any(|line| line.starts_with(prefix))
+        });
+    }
+
+    fn listening(&self) {
+        self.line("atmd: the peer door listens on ");
+    }
+}
+
+/// Starts `sb`'s daemon and waits for the configured door's first state change. That may be a
+/// deliberate bind failure or boot recovery, in which case the test waits for listening later.
+/// The door retries immediately; every `peer.list` asks again.
 fn start(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
     start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env)
 }
@@ -121,7 +174,19 @@ fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)]) -> Atmd {
         ("ATM_CORE_PEER_SHIP_AGAIN_MS", "3600000"),
     ];
     all.extend_from_slice(env);
-    sb.atmd_from(exe, &all)
+    let daemon = Atmd::capture(sb.atmd_from(exe, &all));
+    if fs::read_to_string(sb.paths.config())
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == "[federation]"))
+    {
+        daemon.wait_log("initial peer door state", |log| {
+            log.text.lines().any(|line| {
+                line.starts_with("atmd: the peer door listens on ")
+                    || line.starts_with("atmd: the peer door is not listening on ")
+                    || line.starts_with("atmd: federation is off: ")
+            })
+        });
+    }
+    daemon
 }
 
 /// `peer.list`, as the owner.
@@ -129,20 +194,10 @@ fn peer_list(sb: &Sandbox) -> Value {
     sb.call("peer.list", json!({})).unwrap()
 }
 
-/// Waits until `sb`'s own door listens.
+/// Checks both the socket readiness reported by `start` and the owner's view of it.
 fn listening(sb: &Sandbox) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let door = &peer_list(sb)["door"];
-        if door["listening"] == true {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the door does not listen: {door}"
-        );
-        thread::yield_now();
-    }
+    let door = &peer_list(sb)["door"];
+    assert_eq!(door["listening"], true, "{door}");
 }
 
 /// What `peer.list` says of the one peer `name`.
@@ -157,16 +212,75 @@ fn peer_state(sb: &Sandbox, name: &str) -> Value {
     peer.clone()
 }
 
-/// Waits until the clock reads later than `since`, a time in milliseconds since the Unix epoch.
+/// A real clock event, so two samples cannot get the same millisecond by accident.
 fn clock_passed(since: u64) {
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
+    let next = since + 1;
+    let timer = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: libc::timespec {
+            tv_sec: (next / 1000).try_into().unwrap(),
+            tv_nsec: ((next % 1000) * 1_000_000).try_into().unwrap(),
+        },
     };
-    while now() <= u128::from(since) {
-        thread::yield_now();
+    // SAFETY: create and own a timer fd; `timer` and the null optional old value are valid for settime.
+    let mut clock = unsafe {
+        let fd = libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let clock = fs::File::from_raw_fd(fd);
+        assert_eq!(
+            libc::timerfd_settime(fd, libc::TFD_TIMER_ABSTIME, &timer, std::ptr::null_mut()),
+            0
+        );
+        clock
+    };
+    readable(&clock, Instant::now() + WAIT);
+    clock.read_exact(&mut [0; 8]).unwrap();
+}
+
+fn readable(file: &fs::File, deadline: Instant) {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for fd {}",
+            file.as_raw_fd()
+        );
+        let mut poll = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `file` owns the fd, and `poll` points to one live entry.
+        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().try_into().unwrap()) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        assert_eq!(ready, 1, "timed out waiting for fd {}", file.as_raw_fd());
+        assert_ne!(poll.revents & libc::POLLIN, 0, "poll: {}", poll.revents);
+        return;
+    }
+}
+
+/// Wait for a fixture's file creation or atomic rename, without polling the filesystem.
+fn wait_file(path: &Path) {
+    let parent = std::ffi::CString::new(path.parent().unwrap().as_os_str().as_bytes()).unwrap();
+    // SAFETY: `parent` is a valid C string and `watch` owns the watch descriptor.
+    let mut watch = unsafe {
+        let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let watch = fs::File::from_raw_fd(fd);
+        assert!(
+            libc::inotify_add_watch(fd, parent.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO) >= 0
+        );
+        watch
+    };
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        readable(&watch, deadline);
+        assert!(watch.read(&mut [0; 4096]).unwrap() > 0);
     }
 }
 
@@ -209,18 +323,9 @@ struct Call {
 }
 
 impl Call {
-    /// Connects, once the door listens.
+    /// Connects to a door whose listener is ready.
     fn to(port: u16) -> Self {
-        let deadline = Instant::now() + WAIT;
-        let stream = loop {
-            match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
-                Ok(stream) => break stream,
-                Err(error) => {
-                    assert!(Instant::now() < deadline, "no door on {port}: {error}");
-                    thread::yield_now();
-                }
-            }
-        };
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
         Self {
@@ -231,7 +336,6 @@ impl Call {
 
     /// Connects from `source`, another loopback address than the one every other call comes from.
     fn from(source: Ipv4Addr, port: u16) -> Self {
-        use std::os::fd::FromRawFd;
         let address = |ip: Ipv4Addr, port: u16| libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: port.to_be(),
@@ -1070,16 +1174,11 @@ fn peer_reach_denials_do_not_leak_agents_or_peers() {
     assert!(stored(&plain).is_empty());
 }
 
-fn wait_held(sb: &Sandbox, peer: &str, kind: &str) -> Value {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let state = peer_state(sb, peer);
-        if state["queue"]["held"]["kind"] == kind {
-            return state;
-        }
-        assert!(Instant::now() < deadline, "not held as {kind}: {state}");
-        thread::yield_now();
-    }
+fn wait_held(daemon: &Atmd, sb: &Sandbox, peer: &str, kind: &str) -> Value {
+    daemon.line(&format!("atmd: peer '{peer}' delivery held: {kind} ("));
+    let state = peer_state(sb, peer);
+    assert_eq!(state["queue"]["held"]["kind"], kind, "{state}");
+    state
 }
 
 fn south_lists_north(sb: &Sandbox) {
@@ -1094,9 +1193,9 @@ fn south_lists_north(sb: &Sandbox) {
 #[test]
 fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
     let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
-    let _north = start(&north, &[]);
+    let north_daemon = start(&north, &[]);
     ok_atm(&north, &["send", "reviewer@south", "say first"]);
-    wait_held(&north, "south", "unreachable");
+    wait_held(&north_daemon, &north, "south", "unreachable");
     for (id, word) in [(2, "second"), (3, "third")] {
         let queued = ok_atm(&north, &["send", "reviewer@south", &format!("say {word}")]);
         assert!(
@@ -1199,11 +1298,7 @@ exec "$here/real-launcher" "$@"
     }
 
     fn entered(&self) {
-        let deadline = Instant::now() + WAIT;
-        while !self.dir.join("entered").is_file() {
-            assert!(Instant::now() < deadline, "launcher did not enter its gate");
-            thread::yield_now();
-        }
+        wait_file(&self.dir.join("entered"));
     }
 
     fn release(&mut self) {
@@ -1240,9 +1335,10 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         south_port,
         &[Peer::at("north", north_port, NORTH_SOUTH)],
     );
+    launch_scripted(&south, "other", "claude");
     let mut gate = StartupGate::new(&south);
-    let _north = start(&north, &[]);
-    let _south = gate.start(&south);
+    let north_daemon = start(&north, &[]);
+    let south_daemon = gate.start(&south);
     listening(&north);
     listening(&south);
     start_reviewer(&south);
@@ -1251,33 +1347,44 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     gate.entered();
     let mut history = follow(&north);
     ok_atm(&north, &["send", "reviewer@south", "say after restart"]);
-    let held = wait_held(&north, "south", "starting");
+    let held = wait_held(&north_daemon, &north, "south", "starting");
     assert_eq!(held["queue"]["held"]["recipient"], "reviewer@south");
     assert!(atm_list(&north, &[])
         .join("\n")
         .contains("reviewer@south is being started"));
     assert!(stored(&south).iter().all(|m| m.origin.is_none()));
-    gate.release();
-    let mut recovering = follow(&south);
-    next_matching(&mut recovering, |m| {
-        m.notice && m.body.starts_with("Fresh start:")
-    });
-    // The fresh-start notice is posted just before the restart releases its name claim.
-    // A list racing that release can trigger one more conflict, so keep driving with lists
-    // until the receiver has stored the message. The shipper's timer never drives this test.
-    let deadline = Instant::now() + WAIT;
-    while stored(&south).iter().all(|m| m.origin.is_none()) {
-        peer_list(&south);
-        assert!(
-            Instant::now() < deadline,
-            "message did not reach the restarted seat"
-        );
-    }
-    next_final(&mut history, "after restart");
-    assert_eq!(
-        stored(&south).iter().filter(|m| m.origin.is_some()).count(),
-        1
+    let denied = bounded_atm(
+        &north,
+        &["send", "reviewer@south", "--blocker", "say never"],
     );
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("reviewer@south is being started"));
+    let mut other = client::open(
+        &north.paths.socket(),
+        "send",
+        json!({
+            "to": "other@south", "body": "say other answered", "wait": true, "blocker": true,
+        }),
+        WAIT,
+    )
+    .unwrap();
+    let sent = other.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(sent["to"], "other@south", "{sent}");
+    assert_eq!(sent["waiting"], true, "{sent}");
+    gate.release();
+    // The daemon reports completion only after releasing the name claim. One keyed list
+    // now releases the shipper, and the same ordered queue carries both messages.
+    south_daemon.line("atmd: restarted reviewer");
+    peer_list(&south);
+    next_final(&mut history, "after restart");
+    let reply = other.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(reply["reply"]["body"], "other answered", "{reply}");
+    let incoming: Vec<_> = stored(&south)
+        .into_iter()
+        .filter(|m| m.origin.is_some())
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(incoming, ["say after restart", "say other answered"]);
     assert!(stored(&north).iter().all(|m| !m.notice));
 }
 
@@ -1298,7 +1405,7 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
         &[Peer::at("north", north_port, NORTH_SOUTH)],
     );
     let mut gate = StartupGate::new(&south);
-    let _north = start(&north, &[]);
+    let north_daemon = start(&north, &[]);
     let south_daemon = gate.start(&south);
     let old = start_reviewer(&south);
     drop(south_daemon);
@@ -1307,14 +1414,14 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     assert!(launcher.exited(WAIT).unwrap());
     let mut history = follow(&north);
     ok_atm(&north, &["send", "reviewer@south", "say after boot"]);
-    wait_held(&north, "south", "unreachable");
+    wait_held(&north_daemon, &north, "south", "unreachable");
     gate.arm();
-    let _south = gate.start(&south);
+    let south_daemon = gate.start(&south);
     gate.entered();
     assert_eq!(peer_list(&south)["door"]["listening"], false);
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
     gate.release();
-    listening(&south);
+    south_daemon.listening();
     peer_list(&south);
     next_final(&mut history, "after boot");
     assert_eq!(
@@ -1384,7 +1491,7 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
         &[Peer::at("north", north_port, NORTH_SOUTH)],
     );
     launch_scripted(&south, "reviewer", "claude");
-    let _north = start(&north, &[]);
+    let north_daemon = start(&north, &[]);
     let south_daemon = start(&south, &[]);
     listening(&south);
     ok_atm(&north, &["send", "reviewer@south", "gate held ; say first"]);
@@ -1395,7 +1502,7 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
     // No list pulse until the shipper observes the lost receipt.
     drop(Call::to(south_port));
     drop_receipt.send(()).unwrap();
-    wait_held(&north, "south", "unreachable");
+    wait_held(&north_daemon, &north, "south", "unreachable");
     ok_atm(&north, &["send", "reviewer@south", "say next"]);
     peer_list(&south);
     let mut history = follow(&south);
@@ -1448,7 +1555,7 @@ fn a_cursor_past_a_rewound_log_counts_as_the_end() {
     let sb = north_of(port);
     let daemon = start(&sb, &[]);
     ok_atm(&sb, &["send", "reviewer@south", "only retained message"]);
-    wait_held(&sb, "south", "unreachable");
+    wait_held(&daemon, &sb, "south", "unreachable");
     drop(daemon);
     let cursor = sb.paths.peer_cursor(&"south".parse().unwrap());
     fs::write(
@@ -1567,7 +1674,7 @@ fn a_queued_typed_message_is_rechecked_after_the_sender_loses_reach() {
             "run $ATM send reviewer@south 'say forbidden after restart' ; say queued",
         ],
     );
-    wait_held(&north, "south", "unreachable");
+    wait_held(&daemon, &north, "south", "unreachable");
     drop(daemon);
     federate(
         &north,
@@ -2071,7 +2178,7 @@ fn a_door_whose_port_is_taken_starts_listening_once_the_port_is_free() {
     let (held, _) = holder.accept().unwrap();
     drop((caller, held));
     drop(holder);
-    listening(&sb);
+    daemon.listening();
     assert_eq!(
         peer_list(&sb)["door"],
         json!({"address": format!("127.0.0.1:{port}"), "listening": true})
@@ -2330,9 +2437,9 @@ fn with_no_federation_section_nothing_listens_or_changes_in_the_message_store() 
 
 /// Stops `daemon` and gives its log.
 fn log_of(mut daemon: Atmd) -> String {
-    daemon.child.kill().unwrap();
-    daemon.child.wait().unwrap();
-    daemon.stderr()
+    daemon.process.child.kill().unwrap();
+    daemon.process.child.wait().unwrap();
+    daemon.wait_log("end of stderr", |log| log.closed)
 }
 
 #[test]
@@ -2578,7 +2685,7 @@ fn atm_list_says_that_the_door_is_not_listening_until_its_port_is_free() {
     let sb = Sandbox::new();
     federate(&sb, "north", port, &[]);
     launch(&sb, "builder", &[]);
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
     let rows = peer_rows(&sb, 1);
     let [row] = rows.as_slice() else {
         panic!("{rows:?}");
@@ -2586,7 +2693,7 @@ fn atm_list_says_that_the_door_is_not_listening_until_its_port_is_free() {
     let said = format!("the peer door is not listening on 127.0.0.1:{port}: ");
     assert!(row.starts_with(&said) && row.contains("in use"), "{row}");
     drop(holder);
-    listening(&sb);
+    daemon.listening();
     assert_eq!(peer_rows(&sb, 1), [""; 0]);
 }
 
@@ -2719,9 +2826,9 @@ fn an_old_peer_holds_the_head_and_the_retry_accepts_result_extensions() {
         }
     });
     let sb = north_of(port);
-    let _daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
     ok_atm(&sb, &["send", "reviewer@south", "first"]);
-    wait_held(&sb, "south", "unsupported");
+    wait_held(&daemon, &sb, "south", "unsupported");
     ok_atm(&sb, &["send", "reviewer@south", "second"]);
     assert_eq!(
         peer_rows(&sb, 0),
@@ -2845,11 +2952,7 @@ exec sleep 1000"#;
     fn said(&self) -> String {
         // Opening the gate for writing waits for the agent to be at it; closing it lets the agent go on.
         drop(fs::OpenOptions::new().write(true).open(&self.gate).unwrap());
-        let deadline = Instant::now() + WAIT;
-        while !self.answer.exists() {
-            assert!(Instant::now() < deadline, "the agent did not answer");
-            thread::yield_now();
-        }
+        wait_file(&self.answer);
         let text = fs::read_to_string(&self.answer).unwrap();
         let (lines, exit) = text.trim_end().rsplit_once("exit: ").expect(&text);
         assert_eq!(exit, "0", "{text}");

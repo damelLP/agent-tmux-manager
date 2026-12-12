@@ -85,11 +85,12 @@ impl Shipper {
         (waiting != 0 || held.is_some()).then_some(PeerQueue { waiting, held })
     }
 
-    fn hold(&self, why: Hold, message: &Message) {
+    /// Publish the state before logging a transition, and never log each retry of the same hold.
+    fn hold(&self, why: Hold, message: &Message) -> bool {
         let mut progress = self.progress();
-        progress.held = Some(match why {
-            Hold::NoAnswer => match progress.held.take() {
-                Some(held @ PeerHold::Unreachable { .. }) => held,
+        let held = match why {
+            Hold::NoAnswer => match progress.held.as_ref() {
+                Some(PeerHold::Unreachable { since }) => PeerHold::Unreachable { since: *since },
                 _ => PeerHold::Unreachable { since: now_ms() },
             },
             Hold::Starting => PeerHold::Starting {
@@ -97,7 +98,10 @@ impl Shipper {
             },
             Hold::Unsupported => PeerHold::Unsupported,
             Hold::LocalFailure => PeerHold::LocalFailure,
-        });
+        };
+        let changed = progress.held.as_ref() != Some(&held);
+        progress.held = Some(held);
+        changed
     }
 
     fn settle(&self, live: &Live, peer: &Peer, store: StoreId, number: NonZeroU64) {
@@ -160,7 +164,16 @@ impl Shipper {
                 },
                 Attempt::Retry(why) => why,
             };
-            self.hold(hold, message);
+            if self.hold(hold, message) {
+                note(&live.hold_notes, || {
+                    format!(
+                        "peer '{}' delivery held: {} ({})",
+                        peer.name,
+                        hold.label(),
+                        message.to
+                    )
+                });
+            }
             self.retry.wait(seen, live.limits.ship_again);
         }
         self.settle(live, peer, store_id, number);
@@ -229,6 +242,17 @@ enum Hold {
     Starting,
     Unsupported,
     LocalFailure,
+}
+
+impl Hold {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoAnswer => "unreachable",
+            Self::Starting => "starting",
+            Self::Unsupported => "unsupported",
+            Self::LocalFailure => "local failure",
+        }
+    }
 }
 
 enum Attempt {

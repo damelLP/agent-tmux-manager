@@ -72,12 +72,13 @@ pub(super) fn restart(
             .map_err(|_| refused("its delivery worker ended before the restart"))
             .and_then(|()| replace(&daemon, &record));
         worker.finish_restart();
-        if let Err(error) = result {
-            notice(
+        match result {
+            Ok(()) => eprintln!("atmd: restarted {}", record.id),
+            Err(error) => notice(
                 &daemon,
                 requester,
                 format!("Could not restart {}: {}", record.id, error.message),
-            );
+            ),
         }
     }) {
         run.finish_restart();

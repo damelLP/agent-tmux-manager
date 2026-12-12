@@ -79,6 +79,7 @@ pub(super) struct Live {
     /// The same for peers that gave no list: its own, so that the door's callers cannot use these up.
     asks: Mutex<Quiet>,
     shipping_notes: Mutex<Quiet>,
+    hold_notes: Mutex<Quiet>,
     peer_errors: Mutex<Quiet>,
     shippers: HashMap<ValidId, Shipper>,
     /// The peers that did not answer when they were last asked, by name.
@@ -163,6 +164,7 @@ impl Peers {
             federation,
             shippers,
             shipping_notes: Mutex::new(Quiet::shipping()),
+            hold_notes: Mutex::new(Quiet::shipping_holds()),
             peer_errors: Mutex::new(Quiet::peer_errors()),
             limits: Times {
                 exchange: limits.peer_exchange,

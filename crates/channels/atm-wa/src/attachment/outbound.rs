@@ -12,9 +12,12 @@ use whatsapp_rust::{
     client::Client,
     download::MediaType,
     prelude::MessageBuilderExt,
-    upload::ClientUploadError,
+    upload::{ClientUploadError, UploadResponse},
     wacore::upload::{EncryptedMediaInfo, UploadSource, encrypt_media_streaming},
-    waproto::whatsapp::{Message, message::DocumentMessage},
+    waproto::whatsapp::{
+        Message,
+        message::{AudioMessage, DocumentMessage},
+    },
 };
 
 use super::{expand_seat_dir, fd_path, home_dir};
@@ -147,13 +150,18 @@ impl Reply {
             }
             let reason = match attempt {
                 Ok(message) => {
+                    let failure = if message.audio_message.as_option().is_some() {
+                        "WhatsApp audio send failed"
+                    } else {
+                        "WhatsApp document send failed"
+                    };
                     if send(message).await.is_ok() {
                         continue;
                     }
                     if !ready().await? {
                         return Ok(());
                     }
-                    "WhatsApp document send failed".to_owned()
+                    failure.to_owned()
                 }
                 Err(error) => error.to_string(),
             };
@@ -198,11 +206,12 @@ impl SeatFolder {
             .and_then(|name| name.to_str())
             .filter(|name| !name.contains('\\') && !name.chars().any(char::is_control))
             .context("file name is not suitable for WhatsApp")?;
-        let mime = mime_for_path(&path);
+        let (media_type, mime) = media_type_for_path(&path);
         Ok(Attachment {
             file,
             name: name.to_owned(),
             mime,
+            media_type,
         })
     }
 }
@@ -234,40 +243,93 @@ pub struct Attachment {
     file: File,
     name: String,
     mime: &'static str,
+    media_type: MediaType,
 }
 
 impl Attachment {
     pub async fn upload(self, client: &Client) -> Result<Message> {
-        let Self { file, name, mime } = self;
-        let (encrypted, info) = tokio::task::spawn_blocking(move || encrypt(file))
+        let Self {
+            file,
+            name,
+            mime,
+            media_type,
+        } = self;
+        let (encrypted, info) = tokio::task::spawn_blocking(move || encrypt(file, media_type))
             .await
             .context("could not prepare file")??;
         let receipt = client
-            .upload_stream(encrypted, info, MediaType::Document)
+            .upload_stream(encrypted, info, media_type)
             .await
-            .map_err(document_upload_error)?;
-        let mut message = Message::default();
-        message.document_message = DocumentMessage::default()
-            .with_file_name(name)
-            .with_mimetype(mime)
-            .with_url(receipt.url)
-            .with_direct_path(receipt.direct_path)
-            .with_media_key(receipt.media_key)
-            .with_file_sha256(receipt.file_sha256)
-            .with_file_enc_sha256(receipt.file_enc_sha256)
-            .with_file_length(receipt.file_length)
-            .with_media_key_timestamp(receipt.media_key_timestamp)
-            .into();
-        Ok(message)
+            .map_err(|error| upload_error(error, media_type))?;
+        Ok(UploadedMedia::from(receipt).into_message(media_type, name, mime))
     }
 }
 
-fn document_upload_error(error: ClientUploadError) -> anyhow::Error {
-    let reason = if error.http_status() == Some(413) {
+struct UploadedMedia {
+    url: String,
+    direct_path: String,
+    media_key_timestamp: i64,
+    info: EncryptedMediaInfo,
+}
+
+impl From<UploadResponse> for UploadedMedia {
+    fn from(upload: UploadResponse) -> Self {
+        Self {
+            url: upload.url,
+            direct_path: upload.direct_path,
+            media_key_timestamp: upload.media_key_timestamp,
+            info: EncryptedMediaInfo {
+                media_key: upload.media_key,
+                file_sha256: upload.file_sha256,
+                file_enc_sha256: upload.file_enc_sha256,
+                file_length: upload.file_length,
+                streaming_sidecar: upload.streaming_sidecar,
+            },
+        }
+    }
+}
+
+impl UploadedMedia {
+    fn into_message(self, media_type: MediaType, name: String, mime: &str) -> Message {
+        let mut message = Message::default();
+        if media_type == MediaType::Audio {
+            let mut audio = AudioMessage::default()
+                .with_mimetype(mime)
+                .with_url(self.url)
+                .with_direct_path(self.direct_path)
+                .with_media_key(self.info.media_key)
+                .with_file_sha256(self.info.file_sha256)
+                .with_file_enc_sha256(self.info.file_enc_sha256)
+                .with_file_length(self.info.file_length)
+                .with_media_key_timestamp(self.media_key_timestamp)
+                .with_ptt(false);
+            audio.streaming_sidecar = self.info.streaming_sidecar;
+            message.audio_message = audio.into();
+        } else {
+            message.document_message = DocumentMessage::default()
+                .with_file_name(name)
+                .with_mimetype(mime)
+                .with_url(self.url)
+                .with_direct_path(self.direct_path)
+                .with_media_key(self.info.media_key)
+                .with_file_sha256(self.info.file_sha256)
+                .with_file_enc_sha256(self.info.file_enc_sha256)
+                .with_file_length(self.info.file_length)
+                .with_media_key_timestamp(self.media_key_timestamp)
+                .into();
+        }
+        message
+    }
+}
+
+fn upload_error(error: ClientUploadError, media_type: MediaType) -> anyhow::Error {
+    let reason = match (error.http_status(), media_type) {
         // The published document limit is an upper bound, not a guarantee.
-        "WhatsApp rejected the upload size (documents up to 2 GB)"
-    } else {
-        "WhatsApp upload failed"
+        (Some(413), MediaType::Document) => {
+            "WhatsApp rejected the upload size (documents up to 2 GB)"
+        }
+        (Some(413), _) => "WhatsApp rejected the upload size",
+        _ => "WhatsApp upload failed",
     };
     anyhow::Error::new(error).context(reason)
 }
@@ -290,11 +352,11 @@ impl UploadSource for Ciphertext {
     }
 }
 
-fn encrypt(file: File) -> Result<(Ciphertext, EncryptedMediaInfo)> {
+fn encrypt(file: File, media_type: MediaType) -> Result<(Ciphertext, EncryptedMediaInfo)> {
     // The SDK can stream retryable ciphertext, not a plaintext reader. Stage
     // it privately on disk so neither plaintext nor ciphertext needs a Vec.
     let mut encrypted = tempfile::tempfile().context("could not stage file for upload")?;
-    let info = encrypt_media_streaming(file, &mut encrypted, MediaType::Document)
+    let info = encrypt_media_streaming(file, &mut encrypted, media_type)
         .context("could not prepare file for upload")?;
     let len = encrypted
         .metadata()
@@ -324,13 +386,17 @@ fn failure_notice(requested: &str, reason: &str) -> String {
     format!("[file] {name} could not be sent: {reason}")
 }
 
-fn mime_for_path(file: &Path) -> &'static str {
+fn media_type_for_path(file: &Path) -> (MediaType, &'static str) {
     let ext = file
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    match ext.as_str() {
+    let mime = match ext.as_str() {
+        "mp3" => return (MediaType::Audio, "audio/mpeg"),
+        "m4a" => return (MediaType::Audio, "audio/mp4"),
+        "aac" => return (MediaType::Audio, "audio/aac"),
+        "ogg" | "opus" => return (MediaType::Audio, "audio/ogg; codecs=opus"),
         "pdf" => "application/pdf",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -360,13 +426,11 @@ fn mime_for_path(file: &Path) -> &'static str {
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mkv" => "video/x-matroska",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
         "wav" => "audio/wav",
-        "ogg" | "opus" => "audio/ogg",
         "flac" => "audio/flac",
         _ => "application/octet-stream",
-    }
+    };
+    (MediaType::Document, mime)
 }
 
 #[cfg(test)]
@@ -386,17 +450,33 @@ mod tests {
     fn only_a_size_refusal_mentions_the_document_limit() {
         use whatsapp_rust::http::HttpStatusError;
 
-        let refused = |status| {
-            document_upload_error(ClientUploadError::Status {
-                context: "private upstream response".into(),
-                status: HttpStatusError { status },
-            })
+        let refused = |status, media_type| {
+            upload_error(
+                ClientUploadError::Status {
+                    context: "private upstream response".into(),
+                    status: HttpStatusError { status },
+                },
+                media_type,
+            )
         };
         assert_eq!(
-            failure_notice("/somewhere/video.mp4", &refused(413).to_string()),
+            failure_notice(
+                "/somewhere/video.mp4",
+                &refused(413, MediaType::Document).to_string()
+            ),
             "[file] video.mp4 could not be sent: WhatsApp rejected the upload size (documents up to 2 GB)"
         );
-        assert_eq!(refused(403).to_string(), "WhatsApp upload failed");
+        assert_eq!(
+            refused(403, MediaType::Document).to_string(),
+            "WhatsApp upload failed"
+        );
+        assert_eq!(
+            failure_notice(
+                "/somewhere/drill.mp3",
+                &refused(413, MediaType::Audio).to_string()
+            ),
+            "[file] drill.mp3 could not be sent: WhatsApp rejected the upload size"
+        );
     }
 
     #[test]
@@ -459,6 +539,58 @@ mod tests {
         assert!(
             matches!(Reply::split(dozen, id()).items.as_slice(), [Item::Poll(def)] if def.options.len() == 12)
         );
+    }
+
+    #[test]
+    fn playable_audio_extensions_choose_audio_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let seat = SeatFolder::open(dir.path(), None).unwrap();
+        for (name, media_type, mime) in [
+            ("drill.MP3", MediaType::Audio, "audio/mpeg"),
+            ("track.m4a", MediaType::Audio, "audio/mp4"),
+            ("track.aac", MediaType::Audio, "audio/aac"),
+            ("track.ogg", MediaType::Audio, "audio/ogg; codecs=opus"),
+            ("track.opus", MediaType::Audio, "audio/ogg; codecs=opus"),
+            ("track.wav", MediaType::Document, "audio/wav"),
+            ("track.flac", MediaType::Document, "audio/flac"),
+            ("track.mp4", MediaType::Document, "video/mp4"),
+            ("track.mp3.pdf", MediaType::Document, "application/pdf"),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"synthetic file").unwrap();
+            let file = seat.attachment(path.to_str().unwrap(), None).unwrap();
+            assert_eq!((file.media_type, file.mime), (media_type, mime), "{name}");
+        }
+    }
+
+    #[test]
+    fn uploaded_audio_builds_a_non_ptt_message_with_streaming_metadata() {
+        let file = tempfile::tempfile().unwrap();
+        let length = 70 * 1024;
+        file.set_len(length).unwrap();
+        let (media_type, mime) = media_type_for_path(Path::new("track.ogg"));
+        let (_, info) = encrypt(file, media_type).unwrap();
+        let sidecar = info.streaming_sidecar.clone().unwrap();
+        assert!(!sidecar.is_empty());
+        let media_key = info.media_key;
+        let message = UploadedMedia {
+            url: "synthetic-url".into(),
+            direct_path: "/audio/upload".into(),
+            media_key_timestamp: 123,
+            info,
+        }
+        .into_message(media_type, "track.ogg".into(), mime);
+        assert!(message.document_message.as_option().is_none());
+        let audio = message.audio_message.unwrap();
+        assert_eq!(audio.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+        assert_eq!(audio.ptt, Some(false));
+        assert_eq!(audio.seconds, None);
+        assert_eq!(audio.url.as_deref(), Some("synthetic-url"));
+        assert_eq!(audio.direct_path.as_deref(), Some("/audio/upload"));
+        assert_eq!(audio.media_key.as_deref(), Some(media_key.as_slice()));
+        assert_eq!(audio.media_key_timestamp, Some(123));
+        assert_eq!(audio.file_length, Some(length));
+        assert_eq!(audio.streaming_sidecar, Some(sidecar));
     }
 
     #[test]
@@ -698,7 +830,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         let size = 80 * 1024 * 1024;
         file.set_len(size as u64).unwrap();
-        let (ciphertext, info) = encrypt(file).unwrap();
+        let (ciphertext, info) = encrypt(file, MediaType::Document).unwrap();
         assert_eq!(info.file_length, size as u64);
         assert_eq!(ciphertext.len(), encrypted_len(size) as u64);
         assert!(info.streaming_sidecar.is_none());

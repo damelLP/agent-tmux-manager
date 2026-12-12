@@ -2663,6 +2663,13 @@ fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_
             host.home.join(".pi/agent/mcp.json"),
         ],
     );
+    // Relocated Pi locks carry the host backing path in `path` and `~/.pi/...` in `box_path`.
+    let pi_mcp_lock = prepared
+        .watch_locks
+        .iter()
+        .find(|w| w.path == pi_auth.join("agent/mcp.json"))
+        .unwrap();
+    assert_eq!(pi_mcp_lock.box_path, host.home.join(".pi/agent/mcp.json"));
 
     // 3. Codex seat: config.toml, shell_snapshots, and skills mask watched; skill overlay inside
     //    the private `skills/` tmpfs is not watched.

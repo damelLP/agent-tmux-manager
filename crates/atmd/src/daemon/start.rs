@@ -560,6 +560,7 @@ fn launch_prepared(
         .into_iter()
         .map(|lock| launcher::WatchLock {
             path: lock.path,
+            box_path: Some(lock.box_path),
             dev: lock.dev,
             ino: lock.ino,
         })

@@ -910,7 +910,7 @@ pub(crate) fn prepare(
     }
     let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts));
     let mut watch_locks = Vec::with_capacity(watch_paths.len());
-    for path in watch_paths {
+    for (path, box_path) in watch_paths {
         let (dev, ino) = match pinned.get(&path) {
             Some(&id) => id,
             None => {
@@ -920,7 +920,12 @@ pub(crate) fn prepare(
                 id
             }
         };
-        watch_locks.push(WatchLock { path, dev, ino });
+        watch_locks.push(WatchLock {
+            path,
+            box_path,
+            dev,
+            ino,
+        });
     }
     if let Some(inbox) = agent.and_then(|agent| agent.image_inbox.as_deref()) {
         let inbox = prepare_image_inbox(state, inbox)?;
@@ -1074,9 +1079,9 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 /// after mounts finish (via `--info-fd` and `--block-fd`), and `SIGKILL`s the box on any detach. Residual race:
 /// `inotify` is asynchronous, leaving a brief (typically microsecond) scheduling window between a host rename and
 /// `SIGKILL` landing; `atmd` therefore notifies the owner to inspect the replaced file before running unboxed.
-fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<PathBuf> {
+fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<(PathBuf, PathBuf)> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
     for mount in mounts {
         if matches!(mount.kind, Kind::RemountRo | Kind::Dir | Kind::Symlink) {
             continue;
@@ -1109,9 +1114,13 @@ fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<P
                     break;
                 }
                 let mut host = root_src.clone();
+                let mut boxed = root_dst.clone();
                 for part in rel.components() {
                     host.push(part);
-                    push_unique(&mut out, host.clone());
+                    boxed.push(part);
+                    if !out.iter().any(|(h, _)| h == &host) {
+                        out.push((host.clone(), boxed.clone()));
+                    }
                 }
                 cursor = root_dst.clone();
                 is_leaf = false;

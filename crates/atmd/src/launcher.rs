@@ -138,7 +138,7 @@ pub fn run() -> i32 {
         Err(error) => return fail(&mut report, error, 1),
     };
     // `_input` is held until we exit: the pipe stays open even if the agent closes its own end.
-    let (agent, _input, watch_active) = match start(&spec, watch.as_ref()) {
+    let (agent, _input, watch_active, box_ns) = match start(&spec, watch.as_ref()) {
         Ok(started) => started,
         Err(error) => {
             let code = fail(&mut report, error, 1);
@@ -159,6 +159,7 @@ pub fn run() -> i32 {
     let end = wait_for_end(
         &sig_fd,
         watch_active.then_some(watch.as_ref()).flatten(),
+        box_ns.as_ref(),
         agent.pid as libc::pid_t,
         Duration::from_millis(spec.grace_ms),
     );
@@ -216,10 +217,23 @@ fn block_signals() -> libc::sigset_t {
     }
 }
 
+#[derive(Deserialize)]
+struct BwrapInfo {
+    #[serde(rename = "child-pid")]
+    child_pid: Option<u32>,
+    #[serde(rename = "mnt-namespace")]
+    mnt_namespace: Option<u64>,
+}
+
 /// Steps 3 to 7: our own fds, the subreaper flag, the pipe, the agent, and (when watching a `bwrap`
 /// box) the post-mount `(dev, ino)` handshake via `--info-fd` and `--block-fd`. Returns the agent,
-/// not yet reaped, our hold on its input pipe, and whether the runtime lock watch should stay active.
-fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File, bool), String> {
+/// not yet reaped, our hold on its input pipe, whether the runtime lock watch should stay active,
+/// and (when `bwrap --info-fd` reported `child-pid` and `mnt-namespace`) the box child mount-ns
+/// identity for verifying `/proc/<child_pid>/mountinfo` after an `IN_Q_OVERFLOW`.
+fn start(
+    spec: &Spec,
+    watch: Option<&watch::LockWatch>,
+) -> Result<(ProcId, File, bool, Option<watch::BoxMountNs>), String> {
     let named = |what: &str, path: &Path, err: io::Error| {
         format!("cannot {what} {}: {err}", path.display())
     };
@@ -258,7 +272,7 @@ fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File,
     };
     if let Some(w) = watch.filter(|_| !spec.bwrap_mount_sync) {
         w.drain_check()
-            .and_then(|()| w.verify_all())
+            .and_then(|_| w.verify_all())
             .map_err(|detach| format!("locked path detached before start: {detach}"))?;
     }
     let sync = if watch.is_some() && spec.bwrap_mount_sync {
@@ -332,7 +346,7 @@ fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File,
     };
 
     let Some((info_r, info_w, block_r, mut block_w)) = sync else {
-        return Ok((agent, input, watch.is_some()));
+        return Ok((agent, input, watch.is_some(), None));
     };
     // Drop the child's pipe ends so `info_r` reaches EOF as soon as `bwrap` finishes mounting or exits.
     drop(info_w);
@@ -340,11 +354,17 @@ fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File,
 
     const INFO_LIMIT: u64 = 16 * 1024;
     let mut info = Vec::new();
-    if let Err(err) = info_r.take(INFO_LIMIT).read_to_end(&mut info) {
+    if let Err(err) = info_r.take(INFO_LIMIT + 1).read_to_end(&mut info) {
         // SAFETY: `child` is our unreaped child process.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
         drop(block_w);
         return Err(format!("cannot read bwrap mount info: {err}"));
+    }
+    if info.len() as u64 > INFO_LIMIT {
+        // SAFETY: `child` is our unreaped child process.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        drop(block_w);
+        return Err("bwrap --info-fd output exceeded limit".to_owned());
     }
     if info.is_empty() {
         // `bwrap` exited (or failed) before finishing mounts and writing `--info-fd`. Keep `Report::Started`
@@ -353,10 +373,42 @@ fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File,
         drop(block_w);
         // SAFETY: `child` is our unreaped child process (or zombie, where SIGKILL is a no-op).
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
-        return Ok((agent, input, false));
+        return Ok((agent, input, false, None));
     }
+    let parsed_info: BwrapInfo = match serde_json::from_slice(&info) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            // SAFETY: `child` is our unreaped child process.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+            drop(block_w);
+            return Err(format!("invalid bwrap --info-fd JSON: {err}"));
+        }
+    };
+    let box_ns = match (parsed_info.child_pid, parsed_info.mnt_namespace) {
+        (Some(child_pid), Some(mnt_namespace)) => {
+            let Some(child_stat) = procid::stat(child_pid) else {
+                // SAFETY: `child` is our unreaped child process.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+                drop(block_w);
+                return Err("cannot read boxed child start time from /proc".to_owned());
+            };
+            Some(watch::BoxMountNs {
+                child: ProcId {
+                    pid: child_pid,
+                    start: child_stat.start,
+                },
+                mnt_namespace,
+            })
+        }
+        _ => None,
+    };
     if let Some(w) = watch {
-        if let Err(detach) = w.drain_check().and_then(|()| w.verify_all()) {
+        // Captured: bubblewrap 0.13.1 on Linux 7.3, 2026-12-12 — `--info-fd` is written and
+        // `--block-fd` pauses before `bwrap` runs `setup_newroot()`. Re-verifying host `(dev, ino)`
+        // here closes the `[prepare .. arm]` gap before mounts start, while the already-armed
+        // `inotify` watch catches any detach during `setup_newroot()` and runtime (using `box_ns`
+        // to inspect `/proc/<child_pid>/mountinfo` if the queue overflows once running).
+        if let Err(detach) = w.drain_check().and_then(|_| w.verify_all()) {
             // Kill `bwrap` while it is still blocked on `--block-fd` so the boxed command never execs.
             // SAFETY: `child` is our unreaped child process.
             unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
@@ -375,7 +427,7 @@ fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File,
         }
     }
     drop(block_w);
-    Ok((agent, input, true))
+    Ok((agent, input, true, box_ns))
 }
 
 fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
@@ -516,6 +568,7 @@ enum EndReason {
 fn wait_for_end(
     sig_fd: &OwnedFd,
     watch: Option<&watch::LockWatch>,
+    box_ns: Option<&watch::BoxMountNs>,
     agent: libc::pid_t,
     grace: Duration,
 ) -> EndReason {
@@ -523,7 +576,7 @@ fn wait_for_end(
     let mut asked = false;
     loop {
         if let Some(w) = watch {
-            if let Err(detach) = w.drain_check() {
+            if let Err(detach) = w.check_events(box_ns) {
                 // SAFETY: the agent is our unreaped child, so this pid is still its own.
                 unsafe { libc::kill(agent, libc::SIGKILL) };
                 return EndReason::LockDetach(detach);
@@ -587,7 +640,7 @@ fn wait_for_end(
                 )));
             }
             if watch_pfd.revents & libc::POLLIN != 0 {
-                if let Err(detach) = w.drain_check() {
+                if let Err(detach) = w.check_events(box_ns) {
                     // SAFETY: the agent is our unreaped child, so this pid is still its own.
                     unsafe { libc::kill(agent, libc::SIGKILL) };
                     return EndReason::LockDetach(detach);

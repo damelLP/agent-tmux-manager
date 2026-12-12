@@ -128,6 +128,9 @@ pub struct CheckSpec {
 pub struct WatchLock {
     /// Canonical host path of the locked file, mask mount point, or intermediate directory.
     pub path: PathBuf,
+    /// Mount point path inside the box (column 5 of `/proc/<child_pid>/mountinfo`).
+    /// Differs from `path` when the parent bind is relocated (e.g. Pi `auth_dir` mounted at `~/.pi`).
+    pub box_path: PathBuf,
     /// `st_dev` observed when the sandbox was prepared.
     pub dev: u64,
     /// `st_ino` observed when the sandbox was prepared.

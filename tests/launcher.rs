@@ -504,6 +504,7 @@ fn launch_real_box(
         .into_iter()
         .map(|w| WatchLock {
             path: w.path,
+            box_path: Some(w.box_path),
             dev: w.dev,
             ino: w.ino,
         })
@@ -855,19 +856,223 @@ fn real_bwrap_refuses_start_when_lock_replaced_before_mounts_finish() {
     );
 }
 
-/// Real kernel `IN_Q_OVERFLOW` fails closed and immediately `SIGKILL`s the running box.
-#[test]
-fn real_bwrap_overflow_fails_closed_and_kills_box() {
+/// Stops `launcher` with `SIGSTOP`, asserts it reached state `T`, runs `while_stopped`, and
+/// resumes it with `SIGCONT`.
+fn while_launcher_stopped(held_launcher: &Held, pid: u32, while_stopped: impl FnOnce()) {
+    held_launcher.signal(libc::SIGSTOP).unwrap();
+    let stat_path = format!("/proc/{pid}/stat");
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    let mut stopped = false;
+    while Instant::now() < stop_deadline {
+        let content = fs::read_to_string(&stat_path).unwrap();
+        if let Some(after) = content.rsplit_once(") ").map(|(_, rest)| rest) {
+            if after.starts_with('T') {
+                stopped = true;
+                break;
+            }
+        }
+        std::hint::spin_loop();
+    }
+    assert!(
+        stopped,
+        "launcher pid {pid} did not enter stopped (T) state"
+    );
+    while_stopped();
+    held_launcher.signal(libc::SIGCONT).unwrap();
+}
+
+fn flood_sibling_renames(dir: &Path) {
     let max_events: usize = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
         .unwrap()
         .trim()
         .parse()
         .unwrap();
+    let a = dir.join(".overflow-a");
+    let b = dir.join(".overflow-b");
+    fs::write(&a, "x").unwrap();
+    // Each rename emits IN_MOVED_FROM + IN_MOVED_TO (2 events); exceed max_queued_events cleanly.
+    let pairs = max_events / 2 + 512;
+    for _ in 0..pairs {
+        fs::rename(&a, &b).unwrap();
+        fs::rename(&b, &a).unwrap();
+    }
+}
 
-    let host = RealBoxHost::new();
-    let claude = host.home.join(".claude");
-    fs::write(claude.join("settings.json"), r#"{"v":1}"#).unwrap();
-    let ready_fifo = host.work.join("ready.fifo");
+/// Real kernel `IN_Q_OVERFLOW` from sibling temp-file renames checks `/proc/<child_pid>/mountinfo`:
+/// - When every lock mount is still intact (tested on both Claude and relocated Pi where
+///   `box_path != path`), the box stays alive (preventing cross-seat overflow DoS), and a
+///   subsequent real detach still kills it.
+/// - When a real detach was hidden inside the overflow flood, `mountinfo` catches the missing mount
+///   and immediately `SIGKILL`s the box, naming the detached file in `LockKillReport`.
+#[test]
+fn real_bwrap_overflow_verifies_mountinfo_to_survive_sibling_flood_and_catch_real_detach() {
+    #[derive(Clone, Copy)]
+    enum OverflowCase {
+        ClaudeSibling,
+        ClaudeDetach,
+        PiRelocatedSibling,
+    }
+    for case in [
+        OverflowCase::ClaudeSibling,
+        OverflowCase::ClaudeDetach,
+        OverflowCase::PiRelocatedSibling,
+    ] {
+        let host = RealBoxHost::new();
+        let ready_fifo = host.work.join("ready.fifo");
+        make_fifo(&ready_fifo);
+        let ready_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready_fifo)
+            .unwrap();
+        let mut ready = BufReader::new(ready_file);
+
+        let (_keep, harness, config, seat, flood_dir, target, detach_during_overflow) = match case {
+            OverflowCase::ClaudeSibling | OverflowCase::ClaudeDetach => {
+                let claude = host.home.join(".claude");
+                let settings = claude.join("settings.json");
+                fs::write(&settings, r#"{"v":1}"#).unwrap();
+                (
+                    None,
+                    HarnessKind::Claude,
+                    SandboxConfig::default(),
+                    None,
+                    claude,
+                    settings,
+                    matches!(case, OverflowCase::ClaudeDetach),
+                )
+            }
+            OverflowCase::PiRelocatedSibling => {
+                let accounts = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let pi_auth = fs::canonicalize(accounts.path()).unwrap().join("pi-b");
+                let agent_dir = pi_auth.join("agent");
+                fs::create_dir_all(&agent_dir).unwrap();
+                let settings = agent_dir.join("settings.json");
+                fs::write(&settings, r#"{"v":1}"#).unwrap();
+                (
+                    Some(accounts),
+                    HarnessKind::Pi,
+                    SandboxConfig {
+                        auth_dir: Some(pi_auth),
+                        ..Default::default()
+                    },
+                    Some(SeatMounts {
+                        mask_harness_personal: true,
+                        ..Default::default()
+                    }),
+                    agent_dir,
+                    settings,
+                    false,
+                )
+            }
+        };
+
+        let script = format!(
+            r#"trap '' TERM
+printf 'READY\n' > '{ready}'
+while IFS= read -r cmd; do
+  if [ "$cmd" = ping ]; then printf 'PONG\n' > '{ready}'; fi
+done
+"#,
+            ready = ready_fifo.display()
+        );
+        let prepared =
+            atm_sandbox::prepare(&host.sandbox_spec(harness, &script, config, seat)).unwrap();
+        let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+        let (launcher, agent) = match report {
+            Report::Started { launcher, agent } => (launcher, agent),
+            Report::Failed { error } => panic!("launch failed: {error}"),
+        };
+        let guard_launcher = Guarded::hold(launcher);
+        let guard_agent = Guarded::hold(agent);
+
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+
+        let held_launcher = guard_launcher.0.as_ref().unwrap();
+        while_launcher_stopped(held_launcher, launcher.pid, || {
+            // Flood sibling renames first so the inotify queue is already full, then (in the
+            // detach case) replace the lock so its IN_MOVED_TO event is dropped by the kernel.
+            flood_sibling_renames(&flood_dir);
+            if detach_during_overflow {
+                atomic_replace(&target, r#"{"v":2}"#);
+            }
+        });
+
+        if detach_during_overflow {
+            assert!(
+                held_launcher.exited(Duration::from_secs(10)).unwrap(),
+                "launcher did not kill box when real detach was hidden by IN_Q_OVERFLOW"
+            );
+            assert!(
+                guard_agent
+                    .0
+                    .as_ref()
+                    .unwrap()
+                    .exited(Duration::from_secs(10))
+                    .unwrap(),
+                "boxed agent did not die promptly on detach hidden by IN_Q_OVERFLOW"
+            );
+            let report_path = spec.lock_kill_report.as_ref().unwrap();
+            let kill_report: LockKillReport =
+                serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+            assert_eq!(kill_report.launcher, launcher);
+            assert_eq!(kill_report.path.as_deref(), Some(target.as_path()));
+            assert!(
+                kill_report.reason.contains("mount detached"),
+                "unexpected mountinfo detach reason: {kill_report:?}"
+            );
+        } else {
+            // Sibling flood caused IN_Q_OVERFLOW, but mountinfo confirmed all locks stayed mounted.
+            {
+                let mut pipe = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&spec.input)
+                    .unwrap();
+                writeln!(pipe, "ping").unwrap();
+            }
+            line.clear();
+            ready.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim(),
+                "PONG",
+                "sibling overflow flood killed intact box"
+            );
+            assert!(
+                !spec.lock_kill_report.as_ref().unwrap().exists(),
+                "no lock-kill report should exist while box is intact"
+            );
+
+            // A real host rename afterwards still kills the box immediately.
+            atomic_replace(&target, r#"{"v":2}"#);
+            assert!(held_launcher.exited(Duration::from_secs(10)).unwrap());
+            assert!(guard_agent
+                .0
+                .as_ref()
+                .unwrap()
+                .exited(Duration::from_secs(10))
+                .unwrap());
+        }
+    }
+}
+
+/// When `/proc/<child_pid>/mountinfo` cannot be verified (no `bwrap` child-pid / mount namespace),
+/// a real kernel `IN_Q_OVERFLOW` fails closed and immediately `SIGKILL`s the process.
+#[test]
+fn overflow_fails_closed_when_mountinfo_cannot_be_verified() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("login");
+    let work = root.join("work");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let settings = dir.join("settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let meta = fs::symlink_metadata(&settings).unwrap();
+    let ready_fifo = work.join("ready.fifo");
     make_fifo(&ready_fifo);
     let ready_file = fs::OpenOptions::new()
         .read(true)
@@ -876,18 +1081,35 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
         .unwrap();
     let mut ready = BufReader::new(ready_file);
 
-    let script = format!(
-        "trap '' TERM\necho READY > '{}'\ncat >/dev/null\n",
-        ready_fifo.display()
-    );
-    let prepared = atm_sandbox::prepare(&host.sandbox_spec(
-        HarnessKind::Claude,
-        &script,
-        SandboxConfig::default(),
-        None,
-    ))
-    .unwrap();
-    let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+    let report_path = root.join("lock-kill.json");
+    let spec = Spec {
+        dir: work,
+        argv: vec![
+            "/usr/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "trap '' TERM\necho READY > '{}'\ncat >/dev/null\n",
+                ready_fifo.display()
+            ),
+        ],
+        atm_core_home: None,
+        input: root.join("in"),
+        output: root.join("out"),
+        grace_ms: 30_000,
+        replacement: None,
+        fds: Vec::new(),
+        watch_locks: vec![WatchLock {
+            path: settings,
+            box_path: None,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }],
+        bwrap_mount_sync: false,
+        lock_kill_report: Some(report_path.clone()),
+    };
+    let json = serde_json::to_string(&spec).unwrap();
+    let (report, ran, _pipe) = run_launcher(&json, &root.join("log"), &[], Vec::new());
+    assert_eq!(ran.1, Some(0));
     let (launcher, agent) = match report {
         Report::Started { launcher, agent } => (launcher, agent),
         Report::Failed { error } => panic!("launch failed: {error}"),
@@ -899,36 +1121,14 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
     ready.read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "READY");
 
-    // Pause the launcher momentarily so the kernel queues sibling renames past max_queued_events,
-    // guaranteeing a genuine kernel IN_Q_OVERFLOW without races or sleeps.
     let held_launcher = guard_launcher.0.as_ref().unwrap();
-    held_launcher.signal(libc::SIGSTOP).unwrap();
-    let stat_path = format!("/proc/{}/stat", launcher.pid);
-    let stop_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < stop_deadline {
-        let content = fs::read_to_string(&stat_path).unwrap();
-        if let Some(after) = content.rsplit_once(") ").map(|(_, rest)| rest) {
-            if after.starts_with('T') {
-                break;
-            }
-        }
-        std::hint::spin_loop();
-    }
+    while_launcher_stopped(held_launcher, launcher.pid, || {
+        flood_sibling_renames(&dir);
+    });
 
-    let a = claude.join(".overflow-a");
-    let b = claude.join(".overflow-b");
-    fs::write(&a, "x").unwrap();
-    // Each rename emits IN_MOVED_FROM + IN_MOVED_TO (2 events); exceed max_queued_events cleanly.
-    let pairs = max_events / 2 + 512;
-    for _ in 0..pairs {
-        fs::rename(&a, &b).unwrap();
-        fs::rename(&b, &a).unwrap();
-    }
-
-    held_launcher.signal(libc::SIGCONT).unwrap();
     assert!(
         held_launcher.exited(Duration::from_secs(10)).unwrap(),
-        "launcher did not fail closed on IN_Q_OVERFLOW"
+        "launcher did not fail closed on unverifiable IN_Q_OVERFLOW"
     );
     assert!(
         guard_agent
@@ -937,11 +1137,10 @@ fn real_bwrap_overflow_fails_closed_and_kills_box() {
             .unwrap()
             .exited(Duration::from_secs(10))
             .unwrap(),
-        "boxed agent did not die promptly on IN_Q_OVERFLOW"
+        "agent did not die promptly on unverifiable IN_Q_OVERFLOW"
     );
-    let report_path = spec.lock_kill_report.as_ref().unwrap();
     let kill_report: LockKillReport =
-        serde_json::from_slice(&fs::read(report_path).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
     assert_eq!(kill_report.launcher, launcher);
     assert_eq!(kill_report.path, None);
     assert!(

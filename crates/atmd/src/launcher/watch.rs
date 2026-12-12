@@ -9,24 +9,46 @@
 //! file. `atm-launcher` therefore records the killed run and detached path in `lock-kill.json` so
 //! `atmd` always notifies the owner to inspect the file before running unboxed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use atm_core::procid::ProcId;
 use serde::{Deserialize, Serialize};
 
-/// One host path whose mount point inside the box sits below a host-writable bind.
+use crate::procid;
+
+/// One host path whose mount point inside the box sits below a host bind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchLock {
     pub path: PathBuf,
+    /// Mount point path inside the box (column 5 of `/proc/<child_pid>/mountinfo`).
+    /// Defaults to `path` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_path: Option<PathBuf>,
     pub dev: u64,
     pub ino: u64,
+}
+
+impl WatchLock {
+    pub(crate) fn mount_point(&self) -> &Path {
+        self.box_path.as_deref().unwrap_or(self.path.as_path())
+    }
+}
+
+/// Identifies PID 1 inside a `bwrap` box and its mount namespace, captured from `bwrap --info-fd`
+/// after mounts finish. Used to inspect `/proc/<child_pid>/mountinfo` on `IN_Q_OVERFLOW` without
+/// being fooled by PID reuse or a namespace change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxMountNs {
+    pub(crate) child: ProcId,
+    pub(crate) mnt_namespace: u64,
 }
 
 /// Directory-entry lifecycle events on a watched parent directory. Omitting `IN_CREATE`,
@@ -50,7 +72,9 @@ pub(crate) enum Detach {
     ParentLost { dir: Option<PathBuf>, mask: u32 },
     /// Post-mount inode/path verification found a lock missing, swapped, or turned into a symlink.
     Mismatch { path: PathBuf, why: String },
-    /// The kernel `inotify` queue overflowed; events may have been lost, so fail closed.
+    /// After `IN_Q_OVERFLOW`, `/proc/<child_pid>/mountinfo` confirmed a lock mount point detached.
+    MountDetached { path: PathBuf },
+    /// The kernel `inotify` queue overflowed and `/proc/<child_pid>/mountinfo` could not be verified.
     Overflow,
     /// Unexpected watcher I/O or protocol failure; fail closed rather than running unwatched.
     WatchError(String),
@@ -59,7 +83,9 @@ pub(crate) enum Detach {
 impl Detach {
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
-            Self::Replaced { path, .. } | Self::Mismatch { path, .. } => Some(path.as_path()),
+            Self::Replaced { path, .. }
+            | Self::Mismatch { path, .. }
+            | Self::MountDetached { path } => Some(path.as_path()),
             Self::ParentLost { dir, .. } => dir.as_deref(),
             Self::Overflow | Self::WatchError(_) => None,
         }
@@ -98,6 +124,13 @@ impl fmt::Display for Detach {
                 write!(f, "a watched folder was removed or lost its watch")
             }
             Self::Mismatch { path, why } => write!(f, "{} {why}", path.display()),
+            Self::MountDetached { path } => {
+                write!(
+                    f,
+                    "{} mount detached (verified after inotify queue overflow)",
+                    path.display()
+                )
+            }
             Self::Overflow => write!(f, "inotify event queue overflowed"),
             Self::WatchError(why) => write!(f, "lock watcher error: {why}"),
         }
@@ -222,9 +255,11 @@ impl LockWatch {
     }
 
     /// Drains all queued `inotify` events without blocking. Returns `Err(Detach)` on the first
-    /// event affecting a watched lock, a watched parent, queue overflow, or watcher error.
-    pub(crate) fn drain_check(&self) -> Result<(), Detach> {
+    /// explicit detach, parent loss, or watcher error, or `Ok(true)` when `IN_Q_OVERFLOW` occurred
+    /// so the caller can verify the box's `/proc/<child_pid>/mountinfo` after the queue has room.
+    pub(crate) fn drain_check(&self) -> Result<bool, Detach> {
         let mut buf = EventBuf([0u8; 8192]);
+        let mut overflowed = false;
         loop {
             // SAFETY: `self.fd` is a valid non-blocking inotify fd and `buf.0` is writable.
             let n =
@@ -235,7 +270,7 @@ impl LockWatch {
                     continue;
                 }
                 if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(());
+                    return Ok(overflowed);
                 }
                 return Err(Detach::WatchError(format!("inotify read failed: {err}")));
             }
@@ -248,8 +283,71 @@ impl LockWatch {
             let Some(bytes) = buf.0.get(..len) else {
                 return Err(Detach::WatchError("inotify read exceeded buffer".into()));
             };
-            parse_events(bytes, &self.parents)?;
+            overflowed |= parse_events(bytes, &self.parents)?;
         }
+    }
+
+    /// Drains `inotify` and, if `IN_Q_OVERFLOW` occurred, verifies every watched lock mount point
+    /// in `/proc/<child_pid>/mountinfo`. A sibling box flooding a shared folder with temp-file
+    /// renames therefore cannot kill this box while its own locks stay mounted, whereas a real
+    /// detach hidden in the overflow (or an unverifiable `mountinfo`) still kills it immediately.
+    pub(crate) fn check_events(&self, box_ns: Option<&BoxMountNs>) -> Result<(), Detach> {
+        if self.drain_check()? {
+            self.verify_mountinfo(box_ns)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies that every watched lock's box mount point is still present in the box child's
+    /// `/proc/<child_pid>/mountinfo`, failing closed with [`Detach::Overflow`] if the child
+    /// identity, mount namespace, or `mountinfo` cannot be verified.
+    pub(crate) fn verify_mountinfo(&self, box_ns: Option<&BoxMountNs>) -> Result<(), Detach> {
+        const MOUNTINFO_LIMIT: u64 = 16 * 1024 * 1024;
+        let Some(ns) = box_ns else {
+            return Err(Detach::Overflow);
+        };
+        let Some(before) = procid::stat(ns.child.pid) else {
+            return Err(Detach::Overflow);
+        };
+        if before.zombie || before.start != ns.child.start {
+            return Err(Detach::Overflow);
+        }
+        let expected_ns = OsString::from(format!("mnt:[{}]", ns.mnt_namespace));
+        let Ok(actual_ns) = fs::read_link(format!("/proc/{}/ns/mnt", ns.child.pid)) else {
+            return Err(Detach::Overflow);
+        };
+        if actual_ns != expected_ns {
+            return Err(Detach::Overflow);
+        }
+        let Ok(file) = File::open(format!("/proc/{}/mountinfo", ns.child.pid)) else {
+            return Err(Detach::Overflow);
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MOUNTINFO_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MOUNTINFO_LIMIT
+        {
+            return Err(Detach::Overflow);
+        }
+        let Some(after) = procid::stat(ns.child.pid) else {
+            return Err(Detach::Overflow);
+        };
+        if after.start != ns.child.start {
+            return Err(Detach::Overflow);
+        }
+        let Ok(mount_points) = parse_mountinfo_points(&bytes) else {
+            return Err(Detach::Overflow);
+        };
+        for lock in &self.locks {
+            if !mount_points.contains(lock.mount_point()) {
+                return Err(Detach::MountDetached {
+                    path: lock.path.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Re-verifies every watched lock via `O_PATH | O_NOFOLLOW`, `/proc/self/fd`, and `(dev, ino)`.
@@ -289,9 +387,10 @@ fn verify_one(lock: &WatchLock) -> Result<(), Detach> {
         }
     })?;
     if at != lock.path {
+        // Do not echo the current readlink target: it may contain untrusted names chosen by a box.
         return Err(Detach::Mismatch {
             path: lock.path.clone(),
-            why: format!("moved to {}", at.display()),
+            why: "moved away (canonical path changed)".into(),
         });
     }
     if meta.dev() != lock.dev || meta.ino() != lock.ino {
@@ -303,9 +402,10 @@ fn verify_one(lock: &WatchLock) -> Result<(), Detach> {
     Ok(())
 }
 
-fn parse_events(bytes: &[u8], parents: &HashMap<i32, WatchedParent>) -> Result<(), Detach> {
+fn parse_events(bytes: &[u8], parents: &HashMap<i32, WatchedParent>) -> Result<bool, Detach> {
     const HDR: usize = std::mem::size_of::<libc::inotify_event>();
     let mut offset = 0usize;
+    let mut overflowed = false;
     while offset < bytes.len() {
         let Some(name_start) = offset.checked_add(HDR) else {
             return Err(Detach::WatchError("inotify header offset overflow".into()));
@@ -327,7 +427,8 @@ fn parse_events(bytes: &[u8], parents: &HashMap<i32, WatchedParent>) -> Result<(
         offset = next;
 
         if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-            return Err(Detach::Overflow);
+            overflowed = true;
+            continue;
         }
         if ev.mask
             & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_UNMOUNT)
@@ -353,7 +454,48 @@ fn parse_events(bytes: &[u8], parents: &HashMap<i32, WatchedParent>) -> Result<(
             }
         }
     }
-    Ok(())
+    Ok(overflowed)
+}
+
+/// Extracts column 5 (`mount_point`, unescaped) from every line of `/proc/<pid>/mountinfo`.
+fn parse_mountinfo_points(bytes: &[u8]) -> Result<HashSet<PathBuf>, ()> {
+    let mut points = HashSet::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(raw_mp) = line.split(|&b| b == b' ').nth(4) else {
+            return Err(());
+        };
+        points.insert(unescape_mountinfo(raw_mp));
+    }
+    Ok(points)
+}
+
+/// Reverses Linux `mangle_path` octal escapes (`\040`, `\011`, `\012`, `\134`) in a `mountinfo` field.
+fn unescape_mountinfo(raw: &[u8]) -> PathBuf {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while let Some(&b) = raw.get(i) {
+        if b == b'\\' {
+            if let (Some(&d0), Some(&d1), Some(&d2)) =
+                (raw.get(i + 1), raw.get(i + 2), raw.get(i + 3))
+            {
+                if matches!(d0, b'0'..=b'3')
+                    && matches!(d1, b'0'..=b'7')
+                    && matches!(d2, b'0'..=b'7')
+                {
+                    let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
 }
 
 #[cfg(test)]
@@ -434,10 +576,19 @@ mod tests {
             );
         }
 
-        // Queue overflow (wd = -1) fails closed immediately.
+        // Queue overflow (wd = -1) returns Ok(true) so caller checks mountinfo, unless an explicit
+        // detach also sits in the same batch (which fails immediately).
         let mut overflow = encode_event(7, libc::IN_MOVED_TO, b"unrelated");
         overflow.extend(encode_event(-1, libc::IN_Q_OVERFLOW, b""));
-        assert_eq!(parse_events(&overflow, &parents), Err(Detach::Overflow));
+        assert_eq!(parse_events(&overflow, &parents), Ok(true));
+        overflow.extend(encode_event(7, libc::IN_MOVED_TO, b"settings.json"));
+        assert_eq!(
+            parse_events(&overflow, &parents),
+            Err(Detach::Replaced {
+                path: PathBuf::from("/home/u/.claude/settings.json"),
+                mask: libc::IN_MOVED_TO,
+            })
+        );
 
         // Parent loss fails closed.
         for mask in [
@@ -479,6 +630,7 @@ mod tests {
         let meta = fs::symlink_metadata(&settings).unwrap();
         let lock = WatchLock {
             path: settings.clone(),
+            box_path: None,
             dev: meta.dev(),
             ino: meta.ino(),
         };
@@ -518,6 +670,7 @@ mod tests {
         // Moving the parent directory trips ParentLost.
         let watch2 = LockWatch::arm(&[WatchLock {
             path: dir.join("target"),
+            box_path: None,
             dev: fs::symlink_metadata(dir.join("target")).unwrap().dev(),
             ino: fs::symlink_metadata(dir.join("target")).unwrap().ino(),
         }])
@@ -529,5 +682,18 @@ mod tests {
             watch2.drain_check(),
             Err(Detach::ParentLost { dir: Some(ref d), mask }) if *d == dir && mask & libc::IN_MOVE_SELF != 0
         ));
+    }
+
+    #[test]
+    fn mountinfo_parser_unescapes_spaces_tabs_and_backslashes_and_rejects_truncated_lines() {
+        let sample = concat!(
+            "100 99 0:42 / /home/u/.claude/settings.json ro,nosuid - tmpfs tmpfs rw\n",
+            "101 99 0:42 / /home/u/my\\040dir/a\\011b\\134c ro,nosuid - tmpfs tmpfs rw\n",
+        );
+        let points = parse_mountinfo_points(sample.as_bytes()).unwrap();
+        assert!(points.contains(Path::new("/home/u/.claude/settings.json")));
+        assert!(points.contains(Path::new("/home/u/my dir/a\tb\\c")));
+        assert!(!points.contains(Path::new("/home/u/.claude/missing.json")));
+        assert!(parse_mountinfo_points(b"100 99 0:42 /\n").is_err());
     }
 }

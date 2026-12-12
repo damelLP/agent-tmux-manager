@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io,
     path::{Path, PathBuf},
-    process::{ExitStatus, Output, Stdio},
+    process::{ExitStatus, Output},
     time::Duration,
 };
 
@@ -12,32 +12,27 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
     sync::mpsc,
     time::{Instant, sleep, timeout},
 };
 
+mod command;
+
+use command::Call;
+
 pub async fn add_person(atm: &Path, name: &str, agent: &str) -> Result<()> {
-    person_command(atm, "add", &[name, "--reach", agent]).await
+    person_command(atm, "add", Call::PersonAdd { name, agent }).await
 }
 
 pub async fn remove_person(atm: &Path, name: &str) -> Result<()> {
-    person_command(atm, "remove", &[name]).await
+    person_command(atm, "remove", Call::PersonRemove(name)).await
 }
 
-async fn person_command(atm: &Path, action: &str, args: &[&str]) -> Result<()> {
-    let output = timeout(
-        Duration::from_secs(8),
-        Command::new(atm)
-            .args(["person", action])
-            .args(args)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("atm person command timed out")?
-    .context("run atm person command")?;
+async fn person_command(atm: &Path, action: &str, call: Call<'_>) -> Result<()> {
+    let output = timeout(Duration::from_secs(8), call.output(atm))
+        .await
+        .context("atm person command timed out")?
+        .context("run atm person command")?;
     ensure!(
         output.status.success(),
         "atm person {action} failed ({}): {}",
@@ -51,13 +46,8 @@ async fn person_command(atm: &Path, action: &str, args: &[&str]) -> Result<()> {
 async fn seat_view(atm: &Path, agent: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
     const MAX_VIEW_BYTES: usize = 1024 * 1024;
     timeout(Duration::from_secs(3), async {
-        let mut child = Command::new(atm)
-            .args(["seat", "show", agent, "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
+        let mut child = Call::SeatShow(agent)
+            .spawn(atm)
             .context("start atm seat show")?;
         let mut output = Vec::new();
         child
@@ -186,25 +176,13 @@ async fn send_once(
     sent_at: Option<u64>,
     text: &str,
 ) -> Result<Option<Output>> {
-    let mut command = Command::new(atm);
-    command.arg("send");
-    if let Some(person) = person {
-        command.args(["--as", person]);
+    let mut child = Call::Send {
+        agent,
+        person,
+        sent_at,
     }
-    if let Some(sent_at) = sent_at {
-        command.arg("--sent-at").arg(sent_at.to_string());
-    }
-    let mut child = command
-        .args(["--", agent])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Match Clap's plain diagnostic even if the owner forces color.
-        .env_remove("CLICOLOR_FORCE")
-        .env("NO_COLOR", "1")
-        .kill_on_drop(true)
-        .spawn()
-        .context("start atm send")?;
+    .spawn(atm)
+    .context("start atm send")?;
     let write = child
         .stdin
         .take()
@@ -288,22 +266,6 @@ pub struct Conversation<'a> {
     pub guest: bool,
 }
 
-impl Conversation<'_> {
-    fn history(self, atm: &Path, follow: bool) -> Command {
-        let mut command = Command::new(atm);
-        command.arg("history");
-        if follow {
-            command.arg("--follow");
-        }
-        command.args(["--json", "--last", if follow { "50" } else { "1" }, "--"]);
-        if self.guest {
-            command.arg(self.recipient);
-        }
-        command.arg(self.agent);
-        command
-    }
-}
-
 pub struct ReplyCursor {
     path: PathBuf,
     last: MessageId,
@@ -356,12 +318,11 @@ fn save_cursor(path: &Path, id: MessageId) -> Result<()> {
 pub async fn history_tip(atm: &Path, thread: Conversation<'_>) -> Result<MessageId> {
     let output = timeout(
         Duration::from_secs(8),
-        thread
-            .history(atm, false)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        Call::History {
+            thread,
+            follow: false,
+        }
+        .output(atm),
     )
     .await
     .context("initial atm history snapshot timed out")?
@@ -425,15 +386,12 @@ async fn follow_once(
     after: &mut MessageId,
     replies: &mpsc::UnboundedSender<Reply>,
 ) -> Result<Option<ExitStatus>> {
-    let mut child = thread
-        .history(atm, true)
-        // Let the bridge handle terminal Ctrl-C before stopping the follower.
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start atm history")?;
+    let mut child = Call::History {
+        thread,
+        follow: true,
+    }
+    .spawn(atm)
+    .context("start atm history")?;
     let stdout = child
         .stdout
         .take()

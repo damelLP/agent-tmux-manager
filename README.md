@@ -33,6 +33,8 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    24.04 packages have them too. If either flag is missing on Ubuntu, check that your distro's security updates
    are enabled and install the updated `bubblewrap` package before continuing.
 
+   Ubuntu 22.04's updated package can start seats, but it lacks `--size`, which boxed scheduled checks need.
+
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
    For other install methods, see [Install](#install).
 
@@ -104,9 +106,10 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
 - **Claude asks you to log in, or the first turn ends without an answer:** run `claude auth status` as the
   same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then stop
   the agent if running (`atm stop hello`) and run `atm start --seat hello`.
-- **`bwrap: Unknown option --ro-bind-fd`:** the daemon started, but the agent's Bubblewrap is too old. Check
-  the flags in step 1 and restart `atmd` after updating Bubblewrap. For a namespace permission error, make sure
-  you're in a host terminal, not a Flatpak terminal or a container.
+- **`bwrap: Unknown option --ro-bind-fd`:** update Bubblewrap. On Ubuntu, run
+  `sudo apt update && sudo apt install --only-upgrade bubblewrap`, check the flags in step 1, then retry
+  `atm start --seat hello`. For a namespace permission error, make sure you're in a host terminal, not a
+  Flatpak terminal or a container.
 
 ## More chat keys
 

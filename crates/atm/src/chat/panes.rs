@@ -6,9 +6,8 @@ use super::tmux::Tmux;
 use atm_core::paths::Paths;
 use atm_protocol::{AgentStatus, StatusLine};
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,16 +29,14 @@ pub const BUILT_IN: [&str; 8] = [
 const PREFIX: &str = "atm-chat-";
 /// How often `atm chat focus --follow` asks tmux for the selection.
 const POLL: Duration = Duration::from_millis(300);
-/// More than a settings file holds: a longer one is not read.
-const CONFIG_MAX: u64 = 1 << 20;
 const NOT_A_LIST: &str = r#"not a list of names, like ["files"]"#;
 
 /// The panes named by `panes` under `[chat]` in ATM's resolved settings file, in the order named: his default
 /// layout opens them. Names only: each is looked up among [`programs`], never run or joined to a folder.
 pub fn named(paths: &Paths) -> Result<Vec<String>, String> {
-    let text = match read_config(&paths.config()) {
-        Ok(Some(text)) => text,
-        Ok(None) => return Ok(Vec::new()),
+    let text = match crate::config::read(&paths.config()) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(why) => return Err(setting_fault(&format!("the file cannot be read: {why}"))),
     };
     let config: toml::Table = toml::from_str(&text)
@@ -70,33 +67,6 @@ pub fn named(paths: &Paths) -> Result<Vec<String>, String> {
         }
     }
     Ok(names)
-}
-
-/// The settings file's text, or None when there is none. This runs before the chat first draws and again at
-/// `=`, so it never waits and never reads without end: the file is opened without blocking (a FIFO with no
-/// writer would hold a plain open for ever), must be a regular file once open (a link to one is), and is read
-/// whole or not at all.
-fn read_config(path: &Path) -> Result<Option<String>, String> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("it is not a regular file".into());
-    }
-    let mut text = String::new();
-    file.take(CONFIG_MAX + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() as u64 > CONFIG_MAX {
-        return Err("it is longer than 1 MiB".into());
-    }
-    Ok(Some(text))
 }
 
 /// Why the setting was not followed, in words that say where it is.
@@ -219,6 +189,7 @@ fn status(paths: &Paths) -> Result<StatusLine, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{with_config_fifo, CONFIG_MAX};
     use std::fs;
 
     fn program(dir: &Path, file: &str, mode: u32) {
@@ -347,20 +318,24 @@ mod tests {
         let fault =
             |why: &str| format!("config.toml: [chat] panes: the file cannot be read: {why}");
         // A FIFO nobody writes to: reading it as a file would never return, and the chat would never draw.
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.toml");
-        let made = Command::new("mkfifo").arg(&config).status().unwrap();
-        assert!(made.success());
         assert_eq!(
-            named(&Paths::at(dir.path())).unwrap_err(),
-            fault("it is not a regular file")
+            with_config_fifo(|paths| named(paths).unwrap_err()),
+            fault("it must be a regular file")
         );
         // A folder is no file either.
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("config.toml")).unwrap();
         assert_eq!(
             named(&Paths::at(dir.path())).unwrap_err(),
-            fault("it is not a regular file")
+            fault("it must be a regular file")
+        );
+        // Sockets fail even at open, but still get the same diagnosis.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let _socket = std::os::unix::net::UnixListener::bind(paths.config()).unwrap();
+        assert_eq!(
+            named(&paths).unwrap_err(),
+            fault("it must be a regular file")
         );
         // A link to a regular file is how settings kept elsewhere are used: it is read.
         let dir = tempfile::tempdir().unwrap();

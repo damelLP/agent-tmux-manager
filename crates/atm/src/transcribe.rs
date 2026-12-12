@@ -2,7 +2,7 @@
 
 use atm_core::paths::Paths;
 use serde::Deserialize;
-use std::{fs, io, process::Command};
+use std::{io, process::Command};
 
 const CONFIG_FILE: &str = "config.toml";
 const SET_URL: &str = "set url under [transcribe] in config.toml (see the README)";
@@ -26,7 +26,7 @@ pub struct Request {
 impl Request {
     /// Read `[transcribe]` from ATM's resolved settings file, ignoring other tables.
     pub fn load(paths: &Paths) -> Result<Self, String> {
-        let text = match fs::read_to_string(paths.config()) {
+        let text = match crate::config::read(&paths.config()) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SET_URL.into()),
             Err(e) => return Err(config_fault(&e.to_string())),
@@ -152,6 +152,13 @@ fn config_fault(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn rejects_a_config_fifo_without_waiting() {
+        let error = crate::config::with_config_fifo(|paths| Request::load(paths).unwrap_err());
+        assert_eq!(error, "config.toml: it must be a regular file");
+    }
 
     #[test]
     fn reads_only_the_transcribe_table() {

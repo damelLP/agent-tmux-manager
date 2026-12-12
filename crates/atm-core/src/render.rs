@@ -64,7 +64,8 @@ pub struct FiringNow {
 //                                         error and was replaced)
 //   Claude Code 2.1.340, opus-5-5:       plain 0/8, explicit 0/8
 //   Claude Code 2.1.340, sonnet-5-5:     plain 8/8, explicit 0/8
-//   Freehand (gpt-6.2-astra):            not run; to be run before a Freehand seat is named on a reach line
+//   Freehand (gpt-6.2-astra):            not run; run it with a Freehand seat as the subject before any
+//                                         Freehand seat goes on a reach line
 // The plain arm had neither the header's words nor the intro's sentence; the explicit arm had both, on a
 // session's first message. The trial does not say which of the two did it, nor what the header does alone
 // on a later wake. Eight runs per arm cannot rule out a failure around once in eight or rarer, or one on

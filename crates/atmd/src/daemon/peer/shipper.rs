@@ -160,9 +160,12 @@ impl Shipper {
     }
 
     fn ship(&self, d: &Daemon, live: &Live, peer: &Peer, message: &Message) {
+        let seen = self.retry.count();
         let (Some(number), Some(store_id)) =
             (NonZeroU64::new(message.number()), d.store().identity())
         else {
+            // The scan still points at this head. Do not spin if its required store metadata is missing.
+            self.retry.wait(seen, live.limits.ship_again);
             return;
         };
         loop {

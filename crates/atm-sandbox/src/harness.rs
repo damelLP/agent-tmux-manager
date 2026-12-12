@@ -662,6 +662,8 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 /// - `mcp/*.sock`: the sockets of its running MCP servers, to call or to take the place of;
 /// - `web.json`: the address and token of a running `freehand web`;
 /// - `copilot-sdk/`: handed to the Copilot runtime as its home; what that runs from it is unread;
+/// - a folder an MCP server's `env` names in a search list (`PATH`, `NODE_PATH`, `PYTHONPATH`,
+///   `LD_LIBRARY_PATH`) and that is not there yet: the box can make it, and the server then runs or loads from it;
 /// - the folder itself: Freehand writes the sign-in through a temporary file beside it
 ///   (`.auth.json.<pid>.tmp`, opened with `O_CREAT | O_TRUNC` and no `O_NOFOLLOW`; `runtime/auth.py`), and opens
 ///   `auth.lock` and `config.lock` for appending, so a link the box plants at one of those names makes the owner's
@@ -693,7 +695,8 @@ fn freehand(m: &mut HarnessMounts, auth_dir: &Path, host_home: &Path) -> Result<
 /// `command`, alone or in a list) and of a `project_scripts` command, and an `mcp_servers` entry's `command`.
 /// Handed to a server, so locked where they exist: its `args`, its `env` values (each part of a `:` list) and its
 /// `cwd`. A server is started in its `cwd`, so its relative arguments, and a relative command holding a `/`, are
-/// read from there.
+/// read from there. In all of these only `~/`, `$HOME` and `$FREEHAND_HOME` are expanded: Freehand puts any
+/// `${NAME}` of its own environment into an `env` value, and a path spelled through another name is not seen.
 /// From freehand 0.1.5's `hooks.py`, `workbench.py` and `mcp.py` (`Popen(argv, env=, cwd=)`), 2026-12-12.
 fn freehand_locks(
     settings: &Value,

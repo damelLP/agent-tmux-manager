@@ -269,6 +269,8 @@ outside atm, run a command or overwrite a file:
   trusted as the project's are.
 - The sockets of your running MCP servers, and the address and token of a running `freehand web`.
 - `copilot-sdk`, the folder Freehand gives the Copilot runtime.
+- A folder in `~/.freehand` that an MCP server's `env` names in a search list (`PATH`, `NODE_PATH`, `PYTHONPATH`,
+  `LD_LIBRARY_PATH`) and that is not there yet: an agent can make it, and the server then runs or loads from it.
 - A bug in Freehand 0.1.5: it writes your sign-in through a temporary file in that folder and follows a link put
   at that name, so a link an agent plants there makes your own Freehand overwrite the file the link names, anywhere
   you can write (`~/.bashrc`, say), at its next token refresh.

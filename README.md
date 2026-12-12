@@ -267,7 +267,11 @@ This is a first step, with limits:
 - The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
 - A seat's soul opens its first message, since Freehand has no option for it.
 - In a box, `config.json`, `AGENTS.md`, `skills`, `commands` and `hooks` in `~/.freehand` are read-only, with what
-  your hooks, MCP servers and project scripts name in that folder. atm creates the five empty if they are missing.
+  your hooks, MCP servers and project scripts name in that folder. atm creates the five empty in `~/.freehand` if
+  they are missing.
+- A box shows `AGENTS.md`, `skills` and `commands` empty, whatever yours hold, so an agent runs without your own
+  instructions, skills and commands. (An agent without a seat whose definition file sets `personal = true` under
+  `[sandbox]` sees yours.) `config.json` is shown as it is, so an agent still has your MCP servers and hooks.
 
 The rest of `~/.freehand` stays writable in a box, because Freehand itself writes there. An agent that turns
 against you can read your sessions and other agents', and can use that folder to make your own Freehand, run

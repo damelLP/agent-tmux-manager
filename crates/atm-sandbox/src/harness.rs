@@ -225,6 +225,7 @@ fn personal(kind: HarnessKind) -> Personal {
         },
         // Known gap: the owner's MCP servers and hooks are named in `config.json` beside the provider and model
         // settings a session needs, so a seat's Freehand still has them.
+        // Seen: freehand 0.1.5 in a seat's box, 2026-12-12: `AGENTS.md` is `/dev/null` there, and turns run.
         HarnessKind::Freehand => Personal {
             folders: &["skills", "commands"],
             files: &["AGENTS.md"],
@@ -640,7 +641,8 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 /// (`auth.json`) is replaced by rename at each token refresh, and sessions are written beside it. `FREEHAND_HOME`
 /// names it. Locked is what Freehand reads from it as settings or instructions, or runs.
 /// From freehand 0.1.5's source (`session.py`, `hooks.py`, `mcp.py`, `usercommands.py`, `workbench.py`) and docs,
-/// 2026-12-12; UNVERIFIED against a real login:
+/// 2026-12-12. Seen with a login that day: seven turns in a seat's box, none failed on a lock. Not seen: a sign-in
+/// refresh in a box, or what each locked file does to a session.
 /// - `config.json`: the commands of `hooks`, `mcp_servers` and `project_scripts`, the folders trusted to add skills
 ///   and commands (`projects`), and where model requests go (`gateway`, `api_base`);
 /// - what those commands name inside the folder (see [`freehand_locks`]), as for Claude's hooks;

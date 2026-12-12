@@ -834,7 +834,7 @@ fn run(
             }
             // After this daemon's own rows, which are as they always were: the paired daemons'.
             let peers = peer_list(paths);
-            if let Some(line) = door_line(&peers) {
+            for line in federation_lines(&peers) {
                 if json {
                     eprintln!("{line}");
                 } else {
@@ -1379,14 +1379,21 @@ fn peer_list(paths: &Paths) -> PeerListResult {
     })
 }
 
-/// One line when this install's own door is not listening: paired daemons cannot ask it until it is.
-fn door_line(peers: &PeerListResult) -> Option<String> {
-    let door = peers.door.as_ref().filter(|door| !door.listening)?;
-    let reason = door.reason.as_deref().unwrap_or("no reason given");
-    Some(format!(
-        "the peer door is not listening on {}: {reason}",
-        door.address
-    ))
+/// What is wrong with this install's own federation, one line each: the settings ask for it and were
+/// refused, or its door is not listening, so that paired daemons cannot ask it until it is.
+fn federation_lines(peers: &PeerListResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(reason) = &peers.off {
+        lines.push(format!("federation: off ({reason})"));
+    }
+    if let Some(door) = peers.door.as_ref().filter(|door| !door.listening) {
+        let reason = door.reason.as_deref().unwrap_or("no reason given");
+        lines.push(format!(
+            "the peer door is not listening on {}: {reason}",
+            door.address
+        ));
+    }
+    lines
 }
 
 /// Per paired daemon, in the order of the settings: one row per agent, `<id>@<peer>  running  <summary>`, the
@@ -1433,6 +1440,9 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
             PeerState::Refused { .. } => lines.push(format!(
                 "{shown}: refused (check the key, the names and the address on both sides)"
             )),
+            PeerState::Off { reason } => {
+                lines.push(format!("{shown}: off ({})", line_shown(reason, tty)));
+            }
         }
     }
     lines
@@ -1456,6 +1466,9 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
             })),
             PeerState::Refused { since } => lines.push(serde_json::json!({
                 "peer": peer.name, "state": "refused", "since": since,
+            })),
+            PeerState::Off { reason } => lines.push(serde_json::json!({
+                "peer": peer.name, "state": "off", "reason": reason,
             })),
         }
     }
@@ -2774,6 +2787,7 @@ mod tests {
     fn what_a_paired_daemon_says_cannot_add_a_row_or_move_the_cursor() {
         use atm_protocol::{PeerAgent, PeerEntry};
         let peers = PeerListResult {
+            off: None,
             door: None,
             peers: vec![
                 PeerEntry {
@@ -2799,6 +2813,12 @@ mod tests {
                     name: "west".into(),
                     state: PeerState::Refused { since: 0 },
                 },
+                PeerEntry {
+                    name: "far".into(),
+                    state: PeerState::Off {
+                        reason: "its key file is missing".into(),
+                    },
+                },
             ],
         };
         assert_eq!(
@@ -2808,9 +2828,18 @@ mod tests {
                 "qa@south       running",
                 "east: unreachable since 00:00",
                 "west: refused (check the key, the names and the address on both sides)",
+                "far: off (its key file is missing)",
             ]
         );
-        assert_eq!(door_line(&peers), None);
+        assert!(federation_lines(&peers).is_empty());
+        let refused = PeerListResult {
+            off: Some("two peers share one key".into()),
+            ..PeerListResult::default()
+        };
+        assert_eq!(
+            federation_lines(&refused),
+            ["federation: off (two peers share one key)"]
+        );
         assert!(peer_lines(&PeerListResult::default(), &jiff::tz::TimeZone::UTC, true).is_empty());
         assert!(peer_json(&PeerListResult::default()).is_empty());
     }

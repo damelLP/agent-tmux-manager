@@ -28,11 +28,22 @@ use std::path::Path;
 /// More than a key file ever holds: 32 bytes in base64 are 44 characters.
 const KEY_FILE_MAX: u64 = 1024;
 
-/// This install's name and door, and the peers whose keys could be used.
+/// This install's name and door, and its peers.
 pub(super) struct Federation {
     pub name: ValidId,
     pub listen: SocketAddr,
+    /// The peers whose keys could be used. To the door and to the connector these are all there are.
     pub peers: Vec<Peer>,
+    /// The peers whose key files could not be used: never called, and unknown to the door.
+    pub off: Vec<OffPeer>,
+}
+
+/// A peer of the settings that is off.
+pub(super) struct OffPeer {
+    pub name: ValidId,
+    pub reach: Reach,
+    /// Why, for `atm list`: a fixed text about the key file, with nothing of the file in it.
+    pub reason: String,
 }
 
 /// A paired daemon.
@@ -78,12 +89,6 @@ impl<'de> Deserialize<'de> for Reach {
     }
 }
 
-/// The whole file: every other section is somebody else's.
-#[derive(Deserialize)]
-struct File {
-    federation: Option<Section>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Section {
@@ -104,47 +109,95 @@ struct PeerSection {
     _login: Option<String>,
 }
 
+/// Why a section is refused. `shown` is for `atm list`: one of a few fixed texts, with nothing of the file in
+/// it. `detail` is for the daemon's own log, and may quote the file.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub shown: &'static str,
+    pub detail: String,
+}
+
+fn refused(shown: &'static str, detail: impl Into<String>) -> Refused {
+    Refused {
+        shown,
+        detail: detail.into(),
+    }
+}
+
 /// Reads the section and the key files. `Ok(None)`: there is no section. `Err`: the section is refused, and
-/// says why. `note` is told of each peer that is left out for its key file.
+/// says why. `note` is told, for the log, of each peer that is off for its key file.
 pub(super) fn read(
     paths: &Paths,
     mut note: impl FnMut(String),
-) -> Result<Option<Federation>, String> {
+) -> Result<Option<Federation>, Refused> {
     let config = paths.config();
     let text = match std::fs::read_to_string(&config) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", config.display())),
+        Err(error) => {
+            return Err(refused(
+                "the settings file cannot be read",
+                format!("cannot read {}: {error}", config.display()),
+            ))
+        }
     };
-    let file: File =
-        toml::from_str(&text).map_err(|error| format!("{}: {error}", config.display()))?;
-    let Some(section) = file.federation else {
+    let file: toml::Table = match toml::from_str(&text) {
+        Ok(file) => file,
+        // A file that is not TOML has no section anyone can see. Without the word in it, it never had one.
+        Err(_) if !text.contains("federation") => return Ok(None),
+        Err(error) => {
+            return Err(refused(
+                "the settings file is not valid TOML",
+                format!("{}: {error}", config.display()),
+            ))
+        }
+    };
+    let Some(section) = file.get("federation") else {
         return Ok(None);
     };
+    let section: Section = section.clone().try_into().map_err(|error| {
+        refused(
+            "its settings are not what they must be; the atmd log says which",
+            format!("{}: [federation]: {error}", config.display()),
+        )
+    })?;
     // An address is one address: the door listens on exactly it, and a peer is called at exactly it.
     if section.listen.ip().is_unspecified() {
-        return Err(format!(
-            "listen is {}, which is every address; name one",
-            section.listen
+        return Err(refused(
+            "listen must be one address",
+            format!(
+                "listen is {}, which is every address; name one",
+                section.listen
+            ),
         ));
     }
     let mut names: Vec<&ValidId> = Vec::new();
     for peer in &section.peer {
         if peer.address.ip().is_unspecified() {
-            return Err(format!(
-                "the address of peer '{}' is {}, which is no address to call",
-                peer.name, peer.address
+            return Err(refused(
+                "a peer's address must be one address",
+                format!(
+                    "the address of peer '{}' is {}, which is no address to call",
+                    peer.name, peer.address
+                ),
             ));
         }
         if peer.name == section.name {
-            return Err(format!("peer '{}' has this install's own name", peer.name));
+            return Err(refused(
+                "a peer has this install's own name",
+                format!("peer '{}' has this install's own name", peer.name),
+            ));
         }
         if names.contains(&&peer.name) {
-            return Err(format!("two peers are named '{}'", peer.name));
+            return Err(refused(
+                "two peers have one name",
+                format!("two peers are named '{}'", peer.name),
+            ));
         }
         names.push(&peer.name);
     }
     let mut peers: Vec<Peer> = Vec::new();
+    let mut off: Vec<OffPeer> = Vec::new();
     let mut marks: Vec<[u8; 32]> = Vec::new();
     for peer in section.peer {
         let path = paths.peer_key(&peer.name);
@@ -156,18 +209,28 @@ pub(super) fn read(
                     peer.name,
                     path.display()
                 ));
+                off.push(OffPeer {
+                    name: peer.name,
+                    reach: peer.reach,
+                    reason: format!("its key file {why}"),
+                });
                 continue;
             }
         };
-        let mark = key.mark().map_err(|error| error.to_string())?;
+        let mark = key
+            .mark()
+            .map_err(|error| refused("a key could not be checked", error.to_string()))?;
         if let Some(other) = marks
             .iter()
             .position(|known| *known == mark)
             .and_then(|at| peers.get(at))
         {
-            return Err(format!(
-                "peers '{}' and '{}' share one key; every pair has its own",
-                other.name, peer.name
+            return Err(refused(
+                "two peers share one key",
+                format!(
+                    "peers '{}' and '{}' share one key; every pair has its own",
+                    other.name, peer.name
+                ),
             ));
         }
         marks.push(mark);
@@ -182,11 +245,12 @@ pub(super) fn read(
         name: section.name,
         listen: section.listen,
         peers,
+        off,
     }))
 }
 
 /// The key in `path`: a regular file of the daemon's login that nobody else can read, holding 32 bytes in
-/// base64. The error ends the sentence "its key file <path> ...", and never holds a byte of the file.
+/// base64. The error ends the sentence "its key file ...", and never holds a byte of the file or its path.
 fn load_key(path: &Path) -> Result<PairKey, String> {
     let file = OpenOptions::new()
         .read(true)
@@ -264,7 +328,16 @@ pub(super) mod tests {
         for (name, fill) in keys {
             key(&paths, name, *fill);
         }
-        read(&paths, |note| panic!("{note}")).err().unwrap()
+        read(&paths, |note| panic!("{note}")).err().unwrap().detail
+    }
+
+    /// What `atm list` is given for a refused section.
+    fn shown(config: &str, keys: &[(&str, u8)]) -> &'static str {
+        let (_dir, paths) = home(config);
+        for (name, fill) in keys {
+            key(&paths, name, *fill);
+        }
+        read(&paths, |note| panic!("{note}")).err().unwrap().shown
     }
 
     #[test]
@@ -350,6 +423,67 @@ pub(super) mod tests {
             refused(&config, &[("south", 1), ("east", 1)]),
             "peers 'south' and 'east' share one key; every pair has its own"
         );
+    }
+
+    #[test]
+    fn what_atm_list_is_told_of_a_refused_section_is_a_fixed_text_with_nothing_of_the_file() {
+        let south = peer("south", 7412);
+        let east = peer("east", 7413);
+        for (config, keys, said) in [
+            (
+                format!("{NORTH}secret = \"hunter2\"\n"),
+                vec![],
+                "its settings are not what they must be; the atmd log says which",
+            ),
+            (
+                "[federation]\nname = \"hunter2 x\"\nlisten = \"127.0.0.1:7411\"\n".to_owned(),
+                vec![],
+                "its settings are not what they must be; the atmd log says which",
+            ),
+            (
+                "[federation]\nname = \"hunter2\"\nlisten = \"127.0.0.1:7411\"\n[".to_owned(),
+                vec![],
+                "the settings file is not valid TOML",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("north", 7412)),
+                vec![("north", 1)],
+                "a peer has this install's own name",
+            ),
+            (
+                format!("{NORTH}\n{south}\n{south}"),
+                vec![("south", 1)],
+                "two peers have one name",
+            ),
+            (
+                format!("{NORTH}\n{south}\n{east}"),
+                vec![("south", 1), ("east", 1)],
+                "two peers share one key",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"0.0.0.0:7411\"\n".to_owned(),
+                vec![],
+                "listen must be one address",
+            ),
+            (
+                format!(
+                    "{NORTH}\n[[federation.peer]]\nname = \"south\"\naddress = \"[::]:7412\"\n\
+                     reach = \"all\"\n"
+                ),
+                vec![("south", 1)],
+                "a peer's address must be one address",
+            ),
+        ] {
+            let text = shown(&config, &keys);
+            assert_eq!(text, said, "{config}");
+            assert!(!text.contains("hunter2"));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_and_never_names_the_section_is_no_federation() {
+        let (_dir, paths) = home("[[channel]\nname = 'relay'\n");
+        assert!(read(&paths, |note| panic!("{note}")).unwrap().is_none());
     }
 
     #[test]
@@ -441,6 +575,14 @@ pub(super) mod tests {
             .iter()
             .map(|peer| peer.name.to_string())
             .collect();
+        // Every peer that is off has a note, and the reason `atm list` shows is the note without the path.
+        assert_eq!(federation.off.len(), notes.len());
+        for (off, note) in federation.off.iter().zip(&notes) {
+            let why = off.reason.strip_prefix("its key file ").unwrap();
+            assert!(note.starts_with(&format!("peer '{}' is off: its key file /", off.name)));
+            assert!(note.ends_with(why), "{note} / {why}");
+            assert!(!off.reason.contains('/'), "{}", off.reason);
+        }
         (left, notes)
     }
 

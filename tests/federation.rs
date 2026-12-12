@@ -935,13 +935,20 @@ fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
         format!("[federation]\nname = \"north\"\nlisten = \"127.0.0.1:{port}\"\nextra = 1\n"),
     )
     .unwrap();
+    let builder = Asker::start(&sb, "builder");
     let daemon = start(&sb, &[]);
-    launch(&sb, "builder", &[]);
     assert_eq!(
         sb.call("list", json!({})).unwrap()["ids"],
         json!(["builder"])
     );
-    assert_eq!(peer_list(&sb), json!({"peers": []}));
+    // The owner is told that it is off, in a text the daemon picked: what the file holds is in the log.
+    let why = "its settings are not what they must be; the atmd log says which";
+    assert_eq!(peer_list(&sb), json!({"off": why, "peers": []}));
+    assert_eq!(peer_rows(&sb, 1), [format!("federation: off ({why})")]);
+    // An agent is told nothing: its own row, and no other line on either stream.
+    let seen = builder.ask();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["id"], "builder");
     // Nothing listens where the section said.
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
     let log = log_of(daemon);
@@ -953,7 +960,9 @@ fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
 fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_works() {
     let sb = Sandbox::new();
     let port = free_port();
-    let mut missing = Peer::at("south", free_port(), NORTH_SOUTH);
+    // Where the peer with no key file is said to be, something listens: it must not be called.
+    let uncalled = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut missing = Peer::at("south", uncalled.local_addr().unwrap().port(), NORTH_SOUTH);
     missing.key = None;
     federate(
         &sb,
@@ -973,13 +982,36 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
         sb.call("list", json!({})).unwrap()["ids"],
         json!(["builder"])
     );
-    // The peer whose key could be used is the only one there is.
+    // The peer whose key could be used is the only one that is asked. The others are off, each with why,
+    // and the why is a text the daemon picked: no path, nothing out of the file.
     let list = peer_list(&sb);
-    let names: Vec<&str> = (list["peers"].as_array().unwrap().iter())
-        .map(|peer| peer["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, ["west"]);
-    // And the only one the door knows: the others' keys open nothing.
+    let peers = list["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 3, "{list}");
+    assert_eq!(peers[0]["name"], "west");
+    assert_eq!(peers[0]["state"], "unreachable");
+    let south = "its key file is missing";
+    let east = "its key file has mode 0644; it must be 0600";
+    assert_eq!(
+        peers[1..],
+        [
+            json!({"name": "south", "state": "off", "reason": south}),
+            json!({"name": "east", "state": "off", "reason": east}),
+        ]
+    );
+    let rows = peer_rows(&sb, 1);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        rows[1..],
+        [
+            format!("south: off ({south})"),
+            format!("east: off ({east})")
+        ]
+    );
+    // A peer that is off is never called.
+    uncalled.set_nonblocking(true).unwrap();
+    let called = uncalled.accept().map(|_| ()).map_err(|e| e.kind());
+    assert_eq!(called, Err(std::io::ErrorKind::WouldBlock));
+    // And to the door it is nobody: the others' keys open nothing.
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap_err(),
         b""

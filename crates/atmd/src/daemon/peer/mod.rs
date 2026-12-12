@@ -34,11 +34,17 @@ pub const BIND_AGAIN: Duration = Duration::from_secs(5);
 /// How long a paired daemon that did not answer is remembered so, and not asked again.
 pub const ASK_AGAIN: Duration = Duration::from_secs(15);
 
-/// This daemon's federation, if it has one.
-pub(super) struct Peers(Option<Arc<Live>>);
+/// This daemon's federation, if its settings ask for one.
+pub(super) enum Peers {
+    /// No `[federation]` section: nothing listens, nothing is asked, nothing is said.
+    None,
+    /// A section that was refused: off, with the fixed text that says why to the owner.
+    Refused(&'static str),
+    On(Arc<Live>),
+}
 
 /// A federation that is on.
-struct Live {
+pub(super) struct Live {
     federation: Federation,
     limits: Times,
     door: Mutex<Door>,
@@ -76,14 +82,14 @@ impl Peers {
     /// No federation.
     #[cfg(test)]
     pub(super) fn off() -> Self {
-        Self(None)
+        Self::None
     }
 
     /// Reads `[federation]` and the key files. Whatever is wrong with them is said in the log and turns
     /// federation off, or the one peer: it never stops the daemon.
     pub(super) fn open(paths: &Paths, limits: &Limits) -> Self {
         match config::read(paths, |note| eprintln!("atmd: federation: {note}")) {
-            Ok(Some(federation)) => Self(Some(Arc::new(Live {
+            Ok(Some(federation)) => Self::On(Arc::new(Live {
                 federation,
                 limits: Times {
                     exchange: limits.peer_exchange,
@@ -93,11 +99,11 @@ impl Peers {
                 door: Mutex::new(Door::Closed("it has not started".to_owned())),
                 quiet: Mutex::new(Quiet::new()),
                 missed: Mutex::default(),
-            }))),
-            Ok(None) => Self(None),
-            Err(why) => {
-                eprintln!("atmd: federation is off: {why}");
-                Self(None)
+            })),
+            Ok(None) => Self::None,
+            Err(refused) => {
+                eprintln!("atmd: federation is off: {}", refused.detail);
+                Self::Refused(refused.shown)
             }
         }
     }
@@ -105,7 +111,7 @@ impl Peers {
     /// Starts the door when federation is on, and says whether it did. A door that cannot be started is
     /// said in the log.
     pub(super) fn start(&self, d: &Arc<Daemon>) -> bool {
-        let Some(live) = &self.0 else {
+        let Self::On(live) = self else {
             return false;
         };
         match door::start(Arc::clone(d), Arc::clone(live)) {
@@ -122,14 +128,24 @@ impl Peers {
 /// its agents. The owner sees every peer. An agent sees the peers whose `reach` line names it: what a peer
 /// may reach here is what may see that peer. A peer nobody may see is not asked.
 pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireError> {
-    let Some(live) = &d.peers().0 else {
-        return Ok(PeerListResult::default());
+    let owner = matches!(caller, Caller::Person(_));
+    let live = match d.peers() {
+        Peers::On(live) => live,
+        Peers::None => return Ok(PeerListResult::default()),
+        // The settings are the owner's: an agent is told nothing of what is wrong with them.
+        Peers::Refused(why) => {
+            return Ok(PeerListResult {
+                off: owner.then(|| (*why).to_owned()),
+                ..PeerListResult::default()
+            })
+        }
+    };
+    let sees = |reach: &config::Reach| match caller {
+        Caller::Person(_) => true,
+        Caller::Agent(record) => reach.names(record.id.as_str()),
     };
     let visible: Vec<&Peer> = (live.federation.peers.iter())
-        .filter(|peer| match caller {
-            Caller::Person(_) => true,
-            Caller::Agent(record) => peer.reach.names(record.id.as_str()),
-        })
+        .filter(|peer| sees(&peer.reach))
         .collect();
     // All at once: one that does not answer costs its own time, not the others'.
     let states: Vec<PeerState> = thread::scope(|scope| {
@@ -154,7 +170,17 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             .collect()
     });
     let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
+    // After the peers that were asked, the ones that are off: in the settings, and nobody to the door.
+    let off = (live.federation.off.iter())
+        .filter(|peer| sees(&peer.reach))
+        .map(|peer| PeerEntry {
+            name: peer.name.to_string(),
+            state: PeerState::Off {
+                reason: peer.reason.clone(),
+            },
+        });
     Ok(PeerListResult {
+        off: None,
         door: Some(PeerDoor {
             address: live.federation.listen.to_string(),
             listening: *door == Door::Listening,
@@ -168,6 +194,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
                 name: peer.name.to_string(),
                 state,
             })
+            .chain(off)
             .collect(),
     })
 }
@@ -283,7 +310,7 @@ mod tests {
         for config in ["", "[[channel]]\nname = 'relay'\ncommand = '/bin/true'\n"] {
             let (dir, paths) = config::tests::home(config);
             let peers = Peers::open(&paths, &limits());
-            assert!(peers.0.is_none());
+            assert!(matches!(peers, Peers::None));
             assert!(!peers.start(&daemon(dir.path())));
         }
     }
@@ -293,7 +320,10 @@ mod tests {
         let config = "[federation]\nname = \"north\"\nlisten = \"north.example:7411\"\n";
         let (dir, paths) = config::tests::home(config);
         let peers = Peers::open(&paths, &limits());
-        assert!(peers.0.is_none());
+        assert!(matches!(
+            peers,
+            Peers::Refused("its settings are not what they must be; the atmd log says which")
+        ));
         assert!(!peers.start(&daemon(dir.path())));
     }
 
@@ -304,12 +334,22 @@ mod tests {
                       [[federation.peer]]\nname = \"east\"\naddress = \"127.0.0.1:7413\"\nreach = []\n";
         let (_dir, paths) = config::tests::home(config);
         config::tests::key(&paths, "south", 1);
-        let live = Peers::open(&paths, &limits()).0.unwrap();
+        let Peers::On(live) = Peers::open(&paths, &limits()) else {
+            panic!("federation is not on");
+        };
         assert_eq!(live.federation.name, "north");
         let names: Vec<&str> = (live.federation.peers.iter())
             .map(|peer| peer.name.as_str())
             .collect();
         assert_eq!(names, ["south"]);
+        // The other is in the settings and off, with why.
+        let [east] = live.federation.off.as_slice() else {
+            panic!("not one peer off");
+        };
+        assert_eq!(
+            (east.name.as_str(), east.reason.as_str()),
+            ("east", "its key file is missing")
+        );
         // Not listening until the door has bound its address.
         assert!(matches!(*live.door.lock().unwrap(), Door::Closed(_)));
     }

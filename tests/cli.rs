@@ -825,6 +825,79 @@ fn list_says_in_one_line_that_its_own_door_is_not_listening() {
 }
 
 #[test]
+fn list_says_in_one_line_each_what_is_off_and_why() {
+    // A peer whose key file was refused, beside one that answered.
+    let one_off = json!({
+        "door": {"address": "127.0.0.1:7411", "listening": true},
+        "peers": [
+            {"name": "south", "state": "answered", "agents": [{"id": "qa", "summary": ""}]},
+            {"name": "east", "state": "off", "reason": "its key file has mode 0644; it must be 0600"},
+        ],
+    });
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(two_agents())], vec![result(one_off.clone())]],
+    );
+    let out = atm(&e, &["list"]);
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "{}qa@south  running\neast: off (its key file has mode 0644; it must be 0600)\n",
+            two_agent_rows()
+        )
+    );
+    assert_eq!(text(&out.stderr), "");
+    server.join().unwrap();
+
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(json!({"agents": []}))], vec![result(one_off)]],
+    );
+    let out = atm(&e, &["list", "--json"]);
+    let lines: Vec<Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            json!({"peer": "south", "id": "qa", "running": true, "summary": ""}),
+            json!({"peer": "east", "state": "off",
+                   "reason": "its key file has mode 0644; it must be 0600"}),
+        ]
+    );
+    assert_eq!(text(&out.stderr), "");
+    server.join().unwrap();
+
+    // The whole section refused: one line, and with --json it goes where a person reads it.
+    let all_off = json!({"off": "two peers share one key", "peers": []});
+    let line = "federation: off (two peers share one key)\n";
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(two_agents())], vec![result(all_off.clone())]],
+    );
+    let out = atm(&e, &["list"]);
+    assert_eq!(text(&out.stdout), format!("{}{line}", two_agent_rows()));
+    assert_eq!(text(&out.stderr), "");
+    assert!(out.status.success());
+    server.join().unwrap();
+
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![vec![result(json!({"agents": []}))], vec![result(all_off)]],
+    );
+    let out = atm(&e, &["list", "--json"]);
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(text(&out.stderr), line);
+    assert!(out.status.success());
+    server.join().unwrap();
+}
+
+#[test]
 fn list_without_federation_prints_byte_for_byte_what_it_did_before_there_were_peers() {
     // A daemon with no [federation] section, and a daemon from before the request existed.
     let unknown =

@@ -692,6 +692,9 @@ pub struct ListResult {
 /// With no `[federation]` in the daemon's settings, both are empty.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerListResult {
+    /// Why federation is off, when the settings ask for it and were refused. Told to the owner only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<PeerDoor>,
     #[serde(default)]
@@ -727,6 +730,8 @@ pub enum PeerState {
     Unreachable { since: u64 },
     /// It was reached and gave no reply that opened: a wrong key, name or address on either side.
     Refused { since: u64 },
+    /// It is in the settings and is not asked, and to the door it is nobody: its key file cannot be used.
+    Off { reason: String },
 }
 
 /// A running agent of a paired daemon.
@@ -1476,7 +1481,17 @@ mod tests {
         assert_eq!(serde_json::to_value(&off).unwrap(), json!({"peers": []}));
         assert_eq!(serde_json::from_str::<PeerListResult>("{}").unwrap(), off);
 
+        let refused = PeerListResult {
+            off: Some("two peers share one key".into()),
+            ..PeerListResult::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({"off": "two peers share one key", "peers": []})
+        );
+
         let result = PeerListResult {
+            off: None,
             door: Some(PeerDoor {
                 address: "127.0.0.1:7411".into(),
                 listening: false,
@@ -1500,6 +1515,12 @@ mod tests {
                     name: "west".into(),
                     state: PeerState::Refused { since: 9 },
                 },
+                PeerEntry {
+                    name: "far".into(),
+                    state: PeerState::Off {
+                        reason: "its key file is missing".into(),
+                    },
+                },
             ],
         };
         let value = serde_json::to_value(&result).unwrap();
@@ -1516,6 +1537,7 @@ mod tests {
                      "agents": [{"id": "builder", "summary": "Builds"}]},
                     {"name": "east", "state": "unreachable", "since": 7},
                     {"name": "west", "state": "refused", "since": 9},
+                    {"name": "far", "state": "off", "reason": "its key file is missing"},
                 ],
             })
         );

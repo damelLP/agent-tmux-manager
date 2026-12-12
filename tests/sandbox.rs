@@ -1163,6 +1163,7 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
             .is_none(),
         "seat killed for lock detach must not auto-restart on reload"
     );
+    wait_claim_released(&desk, "reviewer");
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
     drop(after_reload);
 
@@ -1296,6 +1297,7 @@ done
         notice.body
     );
     assert!(desk.registry().get(&id).unwrap().is_none());
+    wait_claim_released(&desk, "reviewer");
     assert!(!running_marker.exists() && !killed_marker.exists());
     drop(history);
 
@@ -1336,6 +1338,7 @@ done
         desk.registry().get(&id).unwrap().is_none(),
         "seat killed without report file must not auto-restart on reload"
     );
+    wait_claim_released(&desk, "reviewer");
     assert!(!running_marker.exists() && !killed_marker.exists());
 }
 
@@ -1461,6 +1464,18 @@ fn real_bwrap_lock_kill_preserves_files_when_registry_remove_fails_and_notifies_
     // `clean_exit` (during reload) and `stop_claimed` (via `atm stop`).
     fs::set_permissions(&agent_dir, fs::Permissions::from_mode(0o500)).unwrap();
     let restore_mode = RestoreDirMode(agent_dir.clone());
+    // When running as root / CAP_DAC_OVERRIDE (e.g. in a root gate container), mode 0500 does not
+    // block file creation or unlink; restore permissions and skip cleanly.
+    let probe_path = agent_dir.join(".perm-probe");
+    if fs::File::create(&probe_path).is_ok() {
+        let _ = fs::remove_file(&probe_path);
+        drop(restore_mode);
+        eprintln!(
+            "skipping real_bwrap_lock_kill_preserves_files_when_registry_remove_fails_and_notifies_on_reload: \
+             mode 0500 did not block writes (likely running as root/CAP_DAC_OVERRIDE)"
+        );
+        return;
+    }
 
     desk.restart();
     // Retry `atm stop` if reload's `clean_exit` still briefly holds the name claim.
@@ -1524,7 +1539,26 @@ fn real_bwrap_lock_kill_preserves_files_when_registry_remove_fails_and_notifies_
         desk.registry().get(&id).unwrap().is_none(),
         "seat must not auto-restart on reload after recovering from cleanup failure"
     );
+    wait_claim_released(&desk, "reviewer");
     assert!(!report_path.exists() && !killed_path.exists());
+}
+
+/// Waits until `clean_exit` has finished clearing files and released its per-name claim.
+fn wait_claim_released(desk: &Desk, id: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match client::call(&desk.paths.socket(), "stop", json!({"id": id}), WAIT) {
+            Err(CallError::Daemon(err)) if err.code == atm_protocol::code::NOT_FOUND => return,
+            Err(CallError::Daemon(err)) if err.code == atm_protocol::code::CONFLICT => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {id} claim release"
+                );
+                std::thread::yield_now();
+            }
+            other => panic!("expected {id} to be stopped: {other:?}"),
+        }
+    }
 }
 
 fn make_sandbox_fifo(path: &Path) {

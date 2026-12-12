@@ -932,14 +932,27 @@ fn read_line_or_launcher_exit(
             panic!("poll waiting for {what}: {err}");
         }
         assert!(rc > 0, "timed out waiting for {what}");
-        if pfds[1].revents & libc::POLLIN != 0 {
+        if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             let report = fs::read_to_string(report_path).unwrap_or_else(|_| "<none>".into());
-            panic!("launcher exited while waiting for {what} (report: {report})");
+            panic!(
+                "launcher exited or pidfd errored ({:#x}) while waiting for {what} (report: {report})",
+                pfds[1].revents
+            );
+        }
+        if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            panic!(
+                "FIFO poll error ({:#x}) while waiting for {what}",
+                pfds[0].revents
+            );
         }
         if pfds[0].revents & libc::POLLIN != 0 {
             let mut line = String::new();
-            ready.read_line(&mut line).unwrap();
+            let n = ready.read_line(&mut line).unwrap();
+            assert!(n > 0, "FIFO reached EOF while waiting for {what}");
             return line;
+        }
+        if pfds[0].revents & libc::POLLHUP != 0 {
+            panic!("FIFO hung up while waiting for {what}");
         }
     }
 }
@@ -976,10 +989,22 @@ fn while_launcher_stopped(held_launcher: &Held, pid: u32, while_stopped: impl Fn
     held_launcher.signal(libc::SIGCONT).unwrap();
 }
 
+fn is_poll_syscall(nr: i64) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if nr == libc::SYS_poll {
+        return true;
+    }
+    nr == libc::SYS_ppoll
+}
+
 /// Waits until `launcher` has drained its queued `inotify` events, verified `mountinfo`, and
-/// returned to sleeping in `poll(2)`, failing immediately if it exited instead.
+/// returned to sleeping (`S`) in `poll(2)` / `ppoll(2)`, failing immediately if it exited instead.
+/// Prefers `/proc/<pid>/syscall` when readable (e.g. root or `ptrace_scope=0`) and falls back to
+/// `/proc/<pid>/wchan` containing `"poll"` (never accepting `"0"`) when Yama `ptrace_scope=1`
+/// denies `/proc/<pid>/syscall` on a detached non-child.
 fn wait_launcher_back_in_poll(held_launcher: &Held, pid: u32, report_path: &Path) {
     let stat_path = format!("/proc/{pid}/stat");
+    let syscall_path = format!("/proc/{pid}/syscall");
     let wchan_path = format!("/proc/{pid}/wchan");
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
@@ -992,9 +1017,17 @@ fn wait_launcher_back_in_poll(held_launcher: &Held, pid: u32, report_path: &Path
             .and_then(|c| c.rsplit_once(") ").map(|(_, rest)| rest.starts_with('S')))
             .unwrap_or(false);
         if sleeping {
-            let wchan = fs::read_to_string(&wchan_path).unwrap_or_default();
-            let wchan = wchan.trim();
-            if wchan.contains("poll") || wchan == "0" {
+            let in_poll = match fs::read_to_string(&syscall_path) {
+                Ok(s) => s
+                    .split_whitespace()
+                    .next()
+                    .and_then(|nr| nr.parse::<i64>().ok())
+                    .is_some_and(is_poll_syscall),
+                Err(_) => fs::read_to_string(&wchan_path)
+                    .ok()
+                    .is_some_and(|w| w.trim().contains("poll")),
+            };
+            if in_poll {
                 return;
             }
         }

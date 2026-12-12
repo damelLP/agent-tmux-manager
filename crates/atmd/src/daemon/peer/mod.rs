@@ -6,6 +6,16 @@
 //! - `wire`: one exchange's lines over TCP, under one deadline.
 //! - `door`: the listener, and the table of what a peer may ask.
 //! - `dial`: asking a peer. [`list`] is the local request that does, for the owner and for agents.
+//!
+//! One `reach` line works both ways. It names the local agents the peer sees in the list it gets from this
+//! door, and those same agents are the local ones that see that peer's list through `peer.list`: an agent a
+//! peer may not reach is told nothing of that peer. The owner sees every peer.
+//!
+//! What a peer says of its agents is another machine's text, and it reaches local agents. A remote summary
+//! is given to them as plain text made one line, with control characters, line separators and the marks
+//! that turn text round written as escapes (`atm_core::render::one_line`), so it cannot add a row or change
+//! how its neighbours read. That is all that is done to it: what it says is the peer's, and an agent that
+//! reads it reads words a paired install chose. A remote name is taken only if it is a name.
 
 mod config;
 mod dial;

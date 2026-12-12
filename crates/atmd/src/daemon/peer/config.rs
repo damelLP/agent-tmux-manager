@@ -21,7 +21,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -124,6 +124,21 @@ fn refused(shown: &'static str, detail: impl Into<String>) -> Refused {
     }
 }
 
+/// What `ip` is when it is not the address of one machine: every address, a group's, or a whole network's.
+/// The door listens on one address and a peer is one machine; none of these can be either.
+fn not_one_machine(ip: IpAddr) -> Option<&'static str> {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() {
+        Some("every address")
+    } else if ip.is_multicast() {
+        Some("a multicast address")
+    } else if matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()) {
+        Some("the broadcast address")
+    } else {
+        None
+    }
+}
+
 /// The kind of mistake in a section that does not read as one, in a text picked here: the owner reads
 /// `atm list`, not the log. The parser's own words, `said`, can quote the file, and stay in the log.
 fn mistake(said: &str) -> &'static str {
@@ -194,18 +209,15 @@ pub(super) fn read(
             )
         })?;
     // An address is one address: the door listens on exactly it, and a peer is called at exactly it.
-    if section.listen.ip().is_unspecified() {
+    if let Some(what) = not_one_machine(section.listen.ip()) {
         return Err(refused(
             "listen must be one address",
-            format!(
-                "listen is {}, which is every address; name one",
-                section.listen
-            ),
+            format!("listen is {}, which is {what}; name one", section.listen),
         ));
     }
     let mut names: Vec<&ValidId> = Vec::new();
     for peer in &section.peer {
-        if peer.address.ip().is_unspecified() {
+        if not_one_machine(peer.address.ip()).is_some() {
             return Err(refused(
                 "a peer's address must be one address",
                 format!(
@@ -617,6 +629,34 @@ pub(super) mod tests {
             (
                 "[federation]\nname = \"north\"\nlisten = \"[::]:7411\"\n".to_owned(),
                 "listen is [::]:7411, which is every address; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"[::ffff:0.0.0.0]:7411\"\n".to_owned(),
+                "which is every address; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"224.0.0.1:7411\"\n".to_owned(),
+                "listen is 224.0.0.1:7411, which is a multicast address; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"[ff02::1]:7411\"\n".to_owned(),
+                "listen is [ff02::1]:7411, which is a multicast address; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"255.255.255.255:7411\"\n".to_owned(),
+                "listen is 255.255.255.255:7411, which is the broadcast address; name one",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "239.1.2.3")),
+                "the address of peer 'south' is 239.1.2.3:7412, which is no address to call",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "[ff05::2]")),
+                "the address of peer 'south' is [ff05::2]:7412, which is no address to call",
+            ),
+            (
+                format!("{NORTH}\n{}", peer("south", 7412).replace("127.0.0.1", "255.255.255.255")),
+                "the address of peer 'south' is 255.255.255.255:7412, which is no address to call",
             ),
             (
                 format!(

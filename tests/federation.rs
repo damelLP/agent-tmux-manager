@@ -3704,12 +3704,17 @@ fn a_reply_that_opens_and_names_what_is_not_an_agent_counts_as_refused() {
 
 #[test]
 fn a_peer_that_does_not_understand_list_is_not_a_key_error() {
-    let port = answering(
-        NORTH_SOUTH,
-        json!({"error": {
-            "code": "unknown_method", "message": "not text we show",
-        }}),
-    );
+    let port = answering_with(NORTH_SOUTH, |request| {
+        // A delivery can reach the keyed listener before the list. Keep serving either order.
+        match request["method"].as_str() {
+            Some("list") => {
+                assert_eq!(request["params"], json!({}));
+                json!({"error": {"code": "unknown_method", "message": "not text we show"}})
+            }
+            Some("deliver") => json!({"result": {"taken": "stored"}}),
+            _ => panic!("unexpected peer request: {request}"),
+        }
+    });
     let sb = north_of(port);
     let _daemon = start(&sb, &[]);
     assert_eq!(

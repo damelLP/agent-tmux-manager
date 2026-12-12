@@ -2126,6 +2126,9 @@ fn entry(m: &Message, tty: bool) -> String {
             "[schedule {} set by {} for {}, try {}]",
             f.schedule, m.from, f.for_, f.attempt
         ),
+        None if m.notice && !m.from.is_local() && m.origin.is_none() => {
+            format!("a notice from this atm about {}", m.from)
+        }
         None => atm_core::render::peer_notice_attribution(m).unwrap_or_else(|| m.from.to_string()),
     };
     let mut text = format!("{}  {}  {}", m.id, from, lines.next().unwrap_or(""));

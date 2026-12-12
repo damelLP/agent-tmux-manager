@@ -186,17 +186,11 @@ pub fn shown(
     text
 }
 
-/// Names the source of a notice concerning a peer. A local delivery failure keeps the peer
-/// address for answer routing, but only a notice received through the door has an origin.
+/// Names the sender of a notice received from a peer. A local delivery failure keeps
+/// the peer address for routing but has no origin and is shown as a plain notice.
 pub fn peer_notice_attribution(message: &Message) -> Option<String> {
-    if !message.notice || message.from.is_local() {
-        return None;
-    }
-    Some(if message.origin.is_some() {
-        format!("a notice from {}, in another atm install", message.from)
-    } else {
-        format!("a notice from this atm about {}", message.from)
-    })
+    (message.notice && !message.from.is_local() && message.origin.is_some())
+        .then(|| format!("a notice from {}, in another atm install", message.from))
 }
 
 /// The local clock time of a status change, without a date.
@@ -666,8 +660,7 @@ mod tests {
         assert_eq!(show("coder@north", true, true), format!(
             "[m17, a notice from coder@north, in another atm install, Sat 6 Dec 14:05. What you say at the end of this turn is sent to nobody; to tell someone, run: {ATM} send NAME \"text\"]\n> Is the store done?"
         ));
-        assert!(show("coder@north", true, false)
-            .starts_with("[m17, a notice from this atm about coder@north, "));
+        assert!(show("coder@north", true, false).starts_with("[m17, a notice, Sat 6 Dec 14:05."));
     }
 
     #[test]

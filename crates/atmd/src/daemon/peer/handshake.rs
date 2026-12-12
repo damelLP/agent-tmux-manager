@@ -314,20 +314,33 @@ impl Hello {
         &self.to
     }
 
-    /// Draws the listener's nonce and derives this exchange's keys under the key of the peer the caller says
-    /// it is. Gives the second line to send, the only thing a listener writes before a request opens.
-    pub fn answer(self, pair: &PairKey) -> Result<(Vec<u8>, ListenerKeys), Failed> {
+    /// Draws the listener's nonce and derives this exchange's keys under `pair`, the key of the peer the
+    /// caller says it is. `from` and `to` are that peer's name and the listener's own as the listener's
+    /// settings have them: the keys are bound to those, never to the strings off the wire, which only chose
+    /// them. Gives the second line to send, the only thing a listener writes before a request opens.
+    pub fn answer(
+        self,
+        pair: &PairKey,
+        from: &str,
+        to: &str,
+    ) -> Result<(Vec<u8>, ListenerKeys), Failed> {
         let ns = random()?;
-        self.answer_with(pair, ns)
+        self.answer_with(pair, from, to, ns)
     }
 
-    fn answer_with(self, pair: &PairKey, ns: [u8; 32]) -> Result<(Vec<u8>, ListenerKeys), Failed> {
+    fn answer_with(
+        self,
+        pair: &PairKey,
+        from: &str,
+        to: &str,
+        ns: [u8; 32],
+    ) -> Result<(Vec<u8>, ListenerKeys), Failed> {
         let second = line(&Second {
             ns: STANDARD.encode(ns),
         })?;
         let session = Session {
-            from: self.from,
-            to: self.to,
+            from: from.to_owned(),
+            to: to.to_owned(),
             nc: self.nc,
             ns,
         };
@@ -393,7 +406,7 @@ mod tests {
         let (calling, first) = Calling::with("north", "south", [nc; 32]).unwrap();
         let (second, listener) = Hello::read(&first)
             .unwrap()
-            .answer_with(&pair(), [ns; 32])
+            .answer_with(&pair(), "north", "south", [ns; 32])
             .unwrap();
         (calling.keys(&pair(), &second).unwrap(), listener)
     }
@@ -425,6 +438,10 @@ mod tests {
             hex(&enc(REQUEST, &[])),
             "0000001361746d2d706565722d76312f72657175657374"
         );
+        // The lengths keep fields apart: the same bytes cut elsewhere are another encoding.
+        assert_ne!(enc("l", &[b"ab", b"c"]), enc("l", &[b"a", b"bc"]));
+        assert_ne!(enc("ab", &[b"c"]), enc("a", &[b"bc"]));
+        assert_ne!(enc("l", &[b"abc"]), enc("l", &[b"abc", b""]));
     }
 
     #[test]
@@ -468,7 +485,7 @@ mod tests {
         );
         let (second, listener) = Hello::read(&first)
             .unwrap()
-            .answer_with(&pair(), [0x22; 32])
+            .answer_with(&pair(), "north", "south", [0x22; 32])
             .unwrap();
         assert_eq!(
             String::from_utf8(second.clone()).unwrap(),
@@ -489,8 +506,14 @@ mod tests {
         let (calling, first) = Calling::new("north", "south").unwrap();
         let (again, first_again) = Calling::new("north", "south").unwrap();
         assert_ne!(first, first_again);
-        let (second, listener) = Hello::read(&first).unwrap().answer(&pair()).unwrap();
-        let (second_again, _) = Hello::read(&first).unwrap().answer(&pair()).unwrap();
+        let (second, listener) = Hello::read(&first)
+            .unwrap()
+            .answer(&pair(), "north", "south")
+            .unwrap();
+        let (second_again, _) = Hello::read(&first)
+            .unwrap()
+            .answer(&pair(), "north", "south")
+            .unwrap();
         assert_ne!(second, second_again);
         let (third, opener) = calling
             .keys(&pair(), &second)
@@ -581,7 +604,7 @@ mod tests {
         let other = PairKey::new([7; 32]);
         let (second, wrong_key) = Hello::read(&first)
             .unwrap()
-            .answer_with(&other, [0x22; 32])
+            .answer_with(&other, "north", "south", [0x22; 32])
             .unwrap();
         let (third, _) = calling
             .keys(&pair(), &second)
@@ -593,9 +616,24 @@ mod tests {
         let (_, first) = Calling::with("south", "north", [0x11; 32]).unwrap();
         let (_, reversed) = Hello::read(&first)
             .unwrap()
-            .answer_with(&pair(), [0x22; 32])
+            .answer_with(&pair(), "south", "north", [0x22; 32])
             .unwrap();
         assert_eq!(reversed.open(&third).err(), Some(Failed::Box));
+        // The listener's keys are bound to the names its settings have, whatever the first line said: a
+        // first line with other names that reaches the same settings changes nothing, and settings with
+        // another name for the peer open nothing.
+        let (_, first) = Calling::with("east", "west", [0x11; 32]).unwrap();
+        let (_, same) = Hello::read(&first)
+            .unwrap()
+            .answer_with(&pair(), "north", "south", [0x22; 32])
+            .unwrap();
+        assert!(same.open(&third).is_ok());
+        let (_, first) = Calling::with("north", "south", [0x11; 32]).unwrap();
+        let (_, renamed) = Hello::read(&first)
+            .unwrap()
+            .answer_with(&pair(), "nord", "south", [0x22; 32])
+            .unwrap();
+        assert_eq!(renamed.open(&third).err(), Some(Failed::Box));
     }
 
     fn first(text: &str) -> Result<Hello, Failed> {

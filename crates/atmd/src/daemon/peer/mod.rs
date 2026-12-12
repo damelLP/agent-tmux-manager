@@ -193,7 +193,7 @@ impl Live {
                 return PeerState::Answered {
                     agents: (rows.into_iter())
                         .map(|row| PeerAgent {
-                            id: row.id,
+                            id: row.name,
                             summary: row.summary,
                         })
                         .collect(),

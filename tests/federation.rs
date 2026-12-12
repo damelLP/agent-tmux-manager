@@ -208,6 +208,41 @@ impl Call {
         }
     }
 
+    /// Connects from `source`, another loopback address than the one every other call comes from.
+    fn from(source: Ipv4Addr, port: u16) -> Self {
+        use std::os::fd::FromRawFd;
+        let address = |ip: Ipv4Addr, port: u16| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(ip).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: a new socket, owned by `stream` from the next line on; `bind` and `connect` read one
+        // `sockaddr_in` each, which outlives the call.
+        let stream = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let stream = TcpStream::from_raw_fd(fd);
+            let local = address(source, 0);
+            let bound = libc::bind(fd, std::ptr::from_ref(&local).cast(), size);
+            assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+            let remote = address(Ipv4Addr::LOCALHOST, port);
+            let connected = libc::connect(fd, std::ptr::from_ref(&remote).cast(), size);
+            assert_eq!(connected, 0, "{}", std::io::Error::last_os_error());
+            stream
+        };
+        assert_eq!(stream.local_addr().unwrap().ip(), source);
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        Self {
+            stream,
+            received: Vec::new(),
+        }
+    }
+
     /// Sends one line. The listener may have closed already: that is for the reads to show.
     fn send(&mut self, line: &[u8]) {
         let _ = self.stream.write_all(&[line, b"\n"].concat());
@@ -257,7 +292,17 @@ impl Call {
 /// The connector's side of one exchange, with these names and this key. `Ok`: the reply that opened.
 /// `Err`: every byte the listener wrote before it closed without a reply.
 fn ask(port: u16, from: &str, to: &str, key: [u8; 32], request: &str) -> Result<Value, Vec<u8>> {
-    let mut call = Call::to(port);
+    exchange(Call::to(port), from, to, key, request)
+}
+
+/// The same on a connection that is already made.
+fn exchange(
+    mut call: Call,
+    from: &str,
+    to: &str,
+    key: [u8; 32],
+    request: &str,
+) -> Result<Value, Vec<u8>> {
     let (calling, first) = Calling::new(from, to).unwrap();
     call.send(&first);
     let Some(second) = call.line() else {
@@ -298,7 +343,7 @@ fn assert_only_a_nonce(received: &[u8], case: &str) {
     assert!(!text.contains("builder"), "{case}: {text:?}");
 }
 
-/// `north`, with the agent `builder` running, paired with `south` and `east`.
+/// `north`, with the agent `builder` running, paired with `south` at 127.0.0.1 and `east` at 127.0.0.2.
 fn north(port: u16) -> Sandbox {
     let sb = Sandbox::new();
     federate(
@@ -307,8 +352,8 @@ fn north(port: u16) -> Sandbox {
         port,
         &[
             Peer::at("south", free_port(), NORTH_SOUTH),
-            // `east` calls from an address no test calls from.
-            Peer::at("east", 1, NORTH_EAST).address("127.0.0.9:7413"),
+            // `east` calls from another address than `south`.
+            Peer::at("east", 1, NORTH_EAST).address("127.0.0.2:7413"),
         ],
     );
     launch(&sb, "builder", &[]);
@@ -326,7 +371,7 @@ fn the_right_key_and_names_get_the_list() {
     let _daemon = start(&sb, &[]);
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap(),
-        json!({"result": {"agents": [{"id": "builder", "summary": ""}]}})
+        json!({"result": {"agents": [{"name": "builder", "summary": ""}]}})
     );
 }
 
@@ -391,24 +436,47 @@ fn a_first_line_with_wrong_names_is_closed_with_nothing_written() {
 }
 
 #[test]
-fn a_call_from_an_address_that_is_no_peers_is_closed_before_a_byte_is_read() {
-    let port = free_port();
-    let sb = Sandbox::new();
-    // The only peer calls from an address this test does not call from.
-    federate(
-        &sb,
-        "north",
-        port,
-        &[Peer::at("south", 1, NORTH_SOUTH).address("127.0.0.9:7412")],
+fn the_source_address_is_checked_before_the_first_read_and_again_for_the_peer_named() {
+    let (here, second, third) = (
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(127, 0, 0, 2),
+        Ipv4Addr::new(127, 0, 0, 3),
     );
-    launch(&sb, "builder", &[]);
-    // An exchange may take ten minutes here: the close below is not the deadline's.
+    let port = free_port();
+    let sb = north(port);
+    // An exchange may take ten minutes here: no close below is the deadline's.
     let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "600000")]);
-    // Nothing is sent: a listener that waited for the first line would still be waiting.
-    assert_eq!(Call::to(port).closed(), b"");
+    listening(&sb);
+
+    // 127.0.0.3 is no peer's address. Nothing is sent: a listener that waited for the first line would
+    // still be waiting. It closes with nothing read and nothing written.
+    assert_eq!(Call::from(third, port).closed(), b"");
     // And with everything else right.
-    let received = ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap_err();
-    assert_eq!(received, b"");
+    let call = Call::from(third, port);
+    assert_eq!(
+        exchange(call, "south", "north", NORTH_SOUTH, LIST).unwrap_err(),
+        b""
+    );
+
+    // 127.0.0.2 is a peer's address, `east`'s. A call from it that names `south`, with `south`'s key, is
+    // read and closed with nothing written: `south` calls from 127.0.0.1.
+    let call = Call::from(second, port);
+    assert_eq!(
+        exchange(call, "south", "north", NORTH_SOUTH, LIST).unwrap_err(),
+        b""
+    );
+    // The other way round too.
+    let call = Call::from(here, port);
+    assert_eq!(
+        exchange(call, "east", "north", NORTH_EAST, LIST).unwrap_err(),
+        b""
+    );
+
+    // Each from its own address gets its list.
+    let call = Call::from(second, port);
+    assert!(exchange(call, "east", "north", NORTH_EAST, LIST).is_ok());
+    let call = Call::from(here, port);
+    assert!(exchange(call, "south", "north", NORTH_SOUTH, LIST).is_ok());
 }
 
 #[test]
@@ -501,9 +569,21 @@ fn a_caller_that_sends_its_first_line_and_then_nothing_is_closed_at_the_deadline
     assert_eq!(Call::to(port).closed(), b"");
 }
 
-/// The method names of the local table, read from the daemon's own dispatch.
+/// The method names of the local table and of a scoped channel's, read from the daemon's own dispatch
+/// functions, and `deliver`, which a later step gives the door.
 fn local_methods() -> Vec<String> {
-    let source = include_str!("../crates/atmd/src/daemon/mod.rs");
+    let mut methods = methods_of(include_str!("../crates/atmd/src/daemon/mod.rs"));
+    for method in methods_of(include_str!("../crates/atmd/src/daemon/channel.rs")) {
+        if !methods.contains(&method) {
+            methods.push(method);
+        }
+    }
+    methods.push("deliver".to_owned());
+    methods
+}
+
+/// The quoted names on the left of the arms of `source`'s `dispatch`.
+fn methods_of(source: &str) -> Vec<String> {
     let (_, table) = source.split_once("fn dispatch(").unwrap();
     let (table, _) = table.split_once("\n}\n").unwrap();
     let mut methods = Vec::new();
@@ -546,7 +626,16 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
     let _daemon = start(&sb, &[]);
     let methods = local_methods();
     for known in [
-        "start", "stop", "send", "send.as", "history", "status", "seat.new",
+        "start",
+        "stop",
+        "send",
+        "send.as",
+        "history",
+        "status",
+        "seat.new",
+        "peer.list",
+        "me",
+        "deliver",
     ] {
         assert!(
             methods.iter().any(|m| m == known),
@@ -572,7 +661,7 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
         let answer = ask(port, "south", "north", NORTH_SOUTH, &request).unwrap();
         if method == "list" {
             // The one request the door has, and only without parameters.
-            assert_eq!(answer["result"]["agents"][0]["id"], "builder");
+            assert_eq!(answer["result"]["agents"][0]["name"], "builder");
             continue;
         }
         assert_eq!(
@@ -587,7 +676,7 @@ fn every_method_of_the_local_table_is_unknown_at_the_door_and_changes_nothing() 
     // The door still answers, and the agent is still there.
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap(),
-        json!({"result": {"agents": [{"id": "builder", "summary": ""}]}})
+        json!({"result": {"agents": [{"name": "builder", "summary": ""}]}})
     );
 }
 
@@ -609,7 +698,7 @@ fn a_peer_sees_only_the_agents_its_reach_line_names() {
     let _daemon = start(&sb, &[]);
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap(),
-        json!({"result": {"agents": [{"id": "builder", "summary": ""}]}})
+        json!({"result": {"agents": [{"name": "builder", "summary": ""}]}})
     );
     assert_eq!(
         ask(port, "east", "north", NORTH_EAST, LIST).unwrap(),
@@ -643,7 +732,7 @@ fn a_door_whose_port_is_taken_starts_listening_once_the_port_is_free() {
         json!({"address": format!("127.0.0.1:{port}"), "listening": true})
     );
     assert_eq!(
-        ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"]["agents"][0]["id"],
+        ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"]["agents"][0]["name"],
         "builder"
     );
     let log = log_of(daemon);

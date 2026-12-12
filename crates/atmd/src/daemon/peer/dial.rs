@@ -76,7 +76,10 @@ fn rows(result: Value) -> Option<Vec<Row>> {
         return None;
     }
     let Listed { agents } = serde_json::from_value(result).ok()?;
-    agents.iter().all(|row| valid_id(&row.id)).then_some(agents)
+    agents
+        .iter()
+        .all(|row| valid_id(&row.name))
+        .then_some(agents)
 }
 
 #[cfg(test)]
@@ -84,7 +87,7 @@ mod tests {
     use super::*;
 
     fn ids(result: Value) -> Option<Vec<String>> {
-        rows(result).map(|rows| rows.into_iter().map(|row| row.id).collect())
+        rows(result).map(|rows| rows.into_iter().map(|row| row.name).collect())
     }
 
     #[test]
@@ -92,7 +95,7 @@ mod tests {
         assert_eq!(ids(json!({"agents": []})), Some(vec![]));
         assert_eq!(
             ids(
-                json!({"agents": [{"id": "builder", "summary": "Builds"}, {"id": "a.b", "summary": ""}]})
+                json!({"agents": [{"name": "builder", "summary": "Builds"}, {"name": "a.b", "summary": ""}]})
             ),
             Some(vec!["builder".to_owned(), "a.b".to_owned()])
         );
@@ -102,13 +105,14 @@ mod tests {
             json!([[]]),
             json!({"agents": {}}),
             json!({"agents": [], "more": 1}),
-            json!({"agents": [{"id": "builder"}]}),
-            json!({"agents": [{"id": "builder", "summary": "", "running": true}]}),
+            json!({"agents": [{"name": "builder"}]}),
+            json!({"agents": [{"id": "builder", "summary": ""}]}),
+            json!({"agents": [{"name": "builder", "summary": "", "running": true}]}),
             json!({"agents": [["builder", ""]]}),
-            json!({"agents": [{"id": "not a name", "summary": ""}]}),
-            json!({"agents": [{"id": "", "summary": ""}]}),
-            json!({"agents": [{"id": "builder@south", "summary": ""}]}),
-            json!({"agents": [{"id": "a\nb", "summary": ""}]}),
+            json!({"agents": [{"name": "not a name", "summary": ""}]}),
+            json!({"agents": [{"name": "", "summary": ""}]}),
+            json!({"agents": [{"name": "builder@south", "summary": ""}]}),
+            json!({"agents": [{"name": "a\nb", "summary": ""}]}),
         ] {
             assert!(rows(result.clone()).is_none(), "{result}");
         }

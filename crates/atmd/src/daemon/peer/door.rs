@@ -66,11 +66,13 @@ pub(super) struct Listed {
     pub agents: Vec<Row>,
 }
 
-/// One running agent a peer may reach.
+/// One running agent a peer may reach: its name and its summary, and nothing else. This is the door's own
+/// type, never a local one: what crosses to another install is closed by default, like the table, and a
+/// field added to the local list stays here until it is added here on purpose.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Row {
-    pub id: String,
+    pub name: String,
     pub summary: String,
 }
 
@@ -203,7 +205,8 @@ fn admit(
         return Err(Shut::PeerAddress(hello.from().to_owned()));
     }
     // The handshake's check of the peer's tailnet login belongs here. It is not built yet.
-    let (second, keys) = hello.answer(&peer.key)?;
+    // The keys are bound to the names of this install's settings, which the first line only chose.
+    let (second, keys) = hello.answer(&peer.key, peer.name.as_str(), federation.name.as_str())?;
     // The one thing written before a request opens: a nonce, which proves nothing and tells nothing.
     wire.write_line(&second)?;
     let (request, sealer) = keys.open(&wire.read_line(LINE)?)?;
@@ -247,7 +250,7 @@ fn list(d: &Daemon, peer: &Peer) -> Listed {
         .into_iter()
         .filter(|entry| entry.running && peer.reach.names(&entry.id))
         .map(|entry| Row {
-            id: entry.id,
+            name: entry.id,
             summary: entry.summary,
         })
         .collect();

@@ -121,8 +121,21 @@ pub(super) fn read(
     let Some(section) = file.federation else {
         return Ok(None);
     };
+    // An address is one address: the door listens on exactly it, and a peer is called at exactly it.
+    if section.listen.ip().is_unspecified() {
+        return Err(format!(
+            "listen is {}, which is every address; name one",
+            section.listen
+        ));
+    }
     let mut names: Vec<&ValidId> = Vec::new();
     for peer in &section.peer {
+        if peer.address.ip().is_unspecified() {
+            return Err(format!(
+                "the address of peer '{}' is {}, which is no address to call",
+                peer.name, peer.address
+            ));
+        }
         if peer.name == section.name {
             return Err(format!("peer '{}' has this install's own name", peer.name));
         }
@@ -201,8 +214,9 @@ fn load_key(path: &Path) -> Result<PairKey, String> {
     file.take(KEY_FILE_MAX)
         .read_to_string(&mut text)
         .map_err(|_| "cannot be read as text".to_owned())?;
+    // One newline at the end is how a file is written by hand. Nothing else is taken off.
     let bytes = STANDARD
-        .decode(text.trim_end())
+        .decode(text.strip_suffix('\n').unwrap_or(&text))
         .map_err(|_| "is not base64".to_owned())?;
     let length = bytes.len();
     let key: [u8; 32] = bytes
@@ -292,6 +306,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_word_all_is_every_agent_and_the_list_with_all_in_it_is_an_agent_named_all() {
+        let reach = |line: &str| {
+            let config = format!(
+                "{NORTH}\n[[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\n\
+                 reach = {line}\n"
+            );
+            let (_dir, paths) = home(&config);
+            key(&paths, "south", 1);
+            let mut federation = read(&paths, |note| panic!("{note}")).unwrap().unwrap();
+            federation.peers.remove(0).reach
+        };
+        assert_eq!(reach("\"all\""), Reach::All);
+        let named = reach("[\"all\"]");
+        assert_eq!(named, Reach::Agents(vec!["all".parse().unwrap()]));
+        assert!(named.names("all") && !named.names("builder"));
+        let nobody = reach("[]");
+        assert!(!nobody.names("all") && !nobody.names("builder"));
+    }
+
+    #[test]
     fn a_peer_with_the_installs_own_name_is_refused() {
         let config = format!("{NORTH}\n{}", peer("north", 7412));
         assert_eq!(
@@ -355,6 +389,28 @@ pub(super) mod tests {
                      reach = 3\n"
                 ),
                 "reach must be \"all\" or a list of agent names",
+            ),
+            (
+                format!(
+                    "{NORTH}\n[[federation.peer]]\nname = \"south\"\naddress = \"127.0.0.1:7412\"\n\
+                     reach = [\"builder\", \"not a name\"]\n"
+                ),
+                "reach must be \"all\" or a list of agent names",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"0.0.0.0:7411\"\n".to_owned(),
+                "listen is 0.0.0.0:7411, which is every address; name one",
+            ),
+            (
+                "[federation]\nname = \"north\"\nlisten = \"[::]:7411\"\n".to_owned(),
+                "listen is [::]:7411, which is every address; name one",
+            ),
+            (
+                format!(
+                    "{NORTH}\n[[federation.peer]]\nname = \"south\"\naddress = \"0.0.0.0:7412\"\n\
+                     reach = \"all\"\n"
+                ),
+                "the address of peer 'south' is 0.0.0.0:7412, which is no address to call",
             ),
             (
                 format!(
@@ -451,15 +507,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_key_file_may_end_with_a_newline() {
-        let (left, notes) = with_key_file(|paths| {
-            key_file(
-                paths,
-                "south",
-                &format!("{}\n", STANDARD.encode([1; 32])),
-                0o600,
-            );
-        });
+    fn a_key_file_may_end_with_one_newline_and_nothing_else() {
+        let key = STANDARD.encode([1; 32]);
+        let (left, notes) =
+            with_key_file(|paths| key_file(paths, "south", &format!("{key}\n"), 0o600));
         assert_eq!((left.len(), notes.len()), (2, 0));
+        for text in [format!("{key}\n\n"), format!("{key} \n"), format!(" {key}")] {
+            let (left, notes) = with_key_file(|paths| key_file(paths, "south", &text, 0o600));
+            assert_eq!(left, ["east"], "{text:?}");
+            assert!(notes[0].contains("is not base64"), "{notes:?}");
+        }
     }
 }

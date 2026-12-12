@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -135,15 +135,14 @@ impl Store {
         })
     }
 
-    /// Called at startup only, and only with federation configured. An empty recovered log must not
-    /// reuse an id: this store will number its next message 1 again.
+    /// Called at startup only, and only with federation configured. Refuse an unusable id, but rotate a
+    /// valid id if the recovered log is empty: the next message will be numbered 1 again.
     pub(crate) fn federation_id(&self, path: &Path) -> io::Result<StoreId> {
-        if self.last_number() != 0 {
-            match read_store_id(path) {
-                Ok(id) => return Ok(id),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
+        match read_store_id(path) {
+            Ok(id) if self.last_number() != 0 => return Ok(id),
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
         }
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(io::Error::other)?;
@@ -528,9 +527,11 @@ fn read_store_id(path: &Path) -> io::Result<StoreId> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+    // SAFETY: getuid has no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o7777 != 0o600 {
         return Err(io::Error::other(
-            "store-id must be a regular file with mode 0600",
+            "store-id must be a regular 0600 file owned by the daemon's login",
         ));
     }
     let mut text = String::new();

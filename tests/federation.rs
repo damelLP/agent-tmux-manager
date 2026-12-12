@@ -1316,6 +1316,45 @@ fn with_no_federation_section_nothing_listens_or_changes_in_the_message_store() 
     assert_eq!(actual, before_federation);
 }
 
+#[test]
+fn an_unusable_store_id_keeps_federation_off_without_stopping_local_sends() {
+    for (text, mode, symlink) in [
+        ("not a store id", 0o600, false),
+        (SENDER_STORE, 0o640, false),
+        (SENDER_STORE, 0o600, true),
+    ] {
+        let port = free_port();
+        let sb = north(port);
+        fs::create_dir_all(sb.paths.messages()).unwrap();
+        let id = sb.paths.store_id();
+        let file = if symlink {
+            let file = sb.paths.messages().join("other-id");
+            std::os::unix::fs::symlink(&file, &id).unwrap();
+            file
+        } else {
+            id.clone()
+        };
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let _daemon = start(&sb, &[]);
+        assert_eq!(
+            peer_list(&sb),
+            json!({"peers": [], "off": "the message store id could not be opened"})
+        );
+        assert_eq!(
+            sb.call("send", json!({"to": "builder", "body": "still works"}))
+                .unwrap()["id"],
+            "m1"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+        assert_eq!(fs::symlink_metadata(&id).unwrap().is_symlink(), symlink);
+    }
+}
+
 /// Stops `daemon` and gives its log.
 fn log_of(mut daemon: Atmd) -> String {
     daemon.child.kill().unwrap();

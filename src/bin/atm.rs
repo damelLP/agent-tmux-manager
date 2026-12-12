@@ -1469,6 +1469,7 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
         let shown = line_shown(&peer.name, tty);
         let clock = |since| atm_core::render::clock_time(since, zone);
         let status = match &peer.state {
+            PeerState::Asking => Some("not asked yet".to_owned()),
             PeerState::Answered { agents } => {
                 for agent in agents {
                     let mut line = format!("{:<width$}  running", name(&agent.id, &peer.name));
@@ -1536,6 +1537,9 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
     let mut lines = Vec::new();
     for peer in &peers.peers {
         match &peer.state {
+            PeerState::Asking => {
+                lines.push(serde_json::json!({"peer": peer.name, "state": "asking"}))
+            }
             PeerState::Answered { agents } => {
                 lines.extend(agents.iter().map(|agent| {
                     serde_json::json!({

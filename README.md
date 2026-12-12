@@ -164,6 +164,8 @@ other install reach your owner address directly (`@owner@south`), even if its re
 Listed people, pictures, files, edits and schedules do not cross installs. The owner's `atm status`
 shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
+`atm list` reads each peer's last result without waiting for it: `atmd` waits 15 seconds between attempts,
+and shows “not asked yet” until the first result after starting `atmd` or running `atm peer on`.
 
 For Tailscale pairings, use tailnet addresses for `listen` and the peer's `address`. On Linux, check on
 both machines that [Tailscale's netfilter mode](https://tailscale.com/docs/reference/netfilter-modes) is `on`

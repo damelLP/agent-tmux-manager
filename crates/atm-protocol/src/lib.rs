@@ -771,11 +771,13 @@ pub enum PeerHold {
     LocalFailure,
 }
 
-/// How asking a paired daemon ended. `since` is when it was first found so, in milliseconds since the Unix
-/// epoch.
+/// The current view of a paired daemon. `since` is when it was first found so, in milliseconds since the
+/// Unix epoch.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PeerState {
+    /// There is no kept answer yet.
+    Asking,
     /// Its running agents that this install may reach.
     Answered { agents: Vec<PeerAgent> },
     /// No connection could be made.

@@ -56,10 +56,15 @@ fn main() -> ExitCode {
     let repeat_floor = duration("ATM_CORE_REPEAT_FLOOR_MS", REPEAT_FLOOR);
     let retry_gap = duration("ATM_CORE_RETRY_GAP_MS", RETRY_GAP);
     // Test seams: how long an exchange with a paired daemon may take, how soon the peer door tries again to
-    // bind its address, and how long a paired daemon that did not answer is not asked again.
+    // bind its address, and how long the asker waits between attempts.
     let peer_exchange = duration("ATM_CORE_PEER_EXCHANGE_MS", daemon::peer::EXCHANGE);
     let peer_bind_again = duration("ATM_CORE_PEER_BIND_AGAIN_MS", daemon::peer::BIND_AGAIN);
     let peer_ask_again = duration("ATM_CORE_PEER_ASK_AGAIN_MS", daemon::peer::ASK_AGAIN);
+    let peer_ask_again = if peer_ask_again.is_zero() {
+        daemon::peer::ASK_AGAIN
+    } else {
+        peer_ask_again
+    };
     let limits = daemon::Limits {
         timeout,
         wait_limit,

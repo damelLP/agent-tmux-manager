@@ -5,7 +5,7 @@
 //! - `config`: the section and the key files.
 //! - `wire`: one exchange's lines over TCP, under one deadline.
 //! - `door`: the listener, and the table of what a peer may ask.
-//! - `dial`: asking a peer. [`list`] is the local request that does, for the owner and for agents.
+//! - `dial`: asking a peer. Background workers keep the answers for the local [`list`] request.
 //!
 //! One `reach` line works both ways. It names the local agents the peer sees in the list it gets from this
 //! door, and those same agents are the local ones that see that peer's list through `peer.list`: an agent a
@@ -55,7 +55,7 @@ pub const EXCHANGE: Duration = Duration::from_secs(10);
 /// How long the door waits before it tries again to bind an address it could not have.
 pub const BIND_AGAIN: Duration = Duration::from_secs(5);
 
-/// How long a paired daemon that did not answer is remembered so, and not asked again.
+/// How long an asker waits after an attempt before asking its peer again.
 pub const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 /// Time between attempts to ship the same outbound message.
@@ -97,8 +97,9 @@ pub(super) struct Live {
     /// Presence is off, and the value is the last log number admitted when it was switched off.
     switched_off: Mutex<HashMap<ValidId, u64>>,
     switch_version: AtomicU64,
-    /// The peers that did not answer when they were last asked, by name.
-    missed: Mutex<HashMap<String, Missed>>,
+    /// Last outcome by peer. An asker opens an entry before dialing; a switch removes the entry
+    /// so an exchange already under way cannot publish its old outcome afterward.
+    outcomes: Mutex<HashMap<ValidId, Option<PeerState>>>,
 }
 
 struct Times {
@@ -106,43 +107,6 @@ struct Times {
     bind_again: Duration,
     ask_again: Duration,
     ship_again: Duration,
-}
-
-/// A peer that did not answer.
-struct Missed {
-    why: Miss,
-    /// When it was first found so, in milliseconds since the Unix epoch.
-    since: u64,
-    asked: Instant,
-}
-
-#[derive(PartialEq, Eq)]
-enum Miss {
-    Unreachable,
-    Refused,
-    UnknownMethod,
-    Off,
-}
-
-impl Missed {
-    fn state(&self) -> PeerState {
-        let since = self.since;
-        match self.why {
-            Miss::Unreachable => PeerState::Unreachable { since },
-            Miss::Refused => PeerState::Refused {
-                since,
-                reason: None,
-            },
-            Miss::UnknownMethod => PeerState::Refused {
-                since,
-                reason: Some(Why::UnknownMethod.to_string()),
-            },
-            Miss::Off => PeerState::Refused {
-                since,
-                reason: Some(PEER_OFF_THERE.to_owned()),
-            },
-        }
-    }
 }
 
 impl Peers {
@@ -215,7 +179,7 @@ impl Peers {
             calls: Mutex::new(Quiet::calls()),
             login_checks: Mutex::new(Quiet::login_checks()),
             asks: Mutex::new(Quiet::asks()),
-            missed: Mutex::default(),
+            outcomes: Mutex::default(),
         }))
     }
 
@@ -301,12 +265,13 @@ impl Peers {
         }
     }
 
-    /// Starts the shippers and door thread. The door binds only after boot recovery finishes.
+    /// Starts the shippers, askers and door thread. The door binds only after boot recovery finishes.
     pub(super) fn start(&self, d: &Arc<Daemon>, recovery: Option<Recovery>) -> bool {
         let Self::On(live) = self else {
             return false;
         };
         shipper::start(d, live);
+        Live::start_askers(d, live);
         match door::start(Arc::clone(d), Arc::clone(live), recovery) {
             Ok(()) => true,
             Err(error) => {
@@ -413,11 +378,8 @@ pub(super) fn switch(
         if off != was_off {
             live.switch_version.fetch_add(1, Ordering::Relaxed);
         }
+        live.outcomes().remove(&name);
         drop(switches);
-        live.missed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name.as_str());
         if let Some(shipper) = shipper {
             shipper.peer_is_here();
             d.store().changed().bump();
@@ -446,7 +408,7 @@ pub(super) fn switch(
 
 /// `peer.list`: for each paired daemon the caller may see, whether it answered and its agents; and for the
 /// owner, this install's door. The owner sees every peer. An agent sees the peers whose `reach` line names
-/// it: what a peer may reach here is what may see that peer. A peer nobody may see is not asked.
+/// it: what a peer may reach here is what may see that peer. This request does not dial peers.
 pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireError> {
     let owner = matches!(caller, Caller::Person(_));
     let live = match d.peers() {
@@ -464,11 +426,11 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
         Caller::Person(_) => true,
         Caller::Agent(record, _) => reach.names(record.id.as_str()),
     };
-    let visible: Vec<&Peer> = (live.federation.peers.iter())
-        .filter(|peer| sees(&peer.reach))
-        .collect();
-    // After the peers that are asked, the ones that are off: in the settings, and nobody to the door.
-    let off: Vec<PeerEntry> = (live.federation.off.iter())
+    // After the usable peers, the ones that are off in the settings and nobody to the door.
+    let off = live
+        .federation
+        .off
+        .iter()
         .filter(|peer| sees(&peer.reach))
         .map(|peer| PeerEntry {
             name: peer.name.to_string(),
@@ -476,30 +438,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             state: PeerState::Off {
                 reason: live.off_reason(&peer.name, &peer.reason).to_owned(),
             },
-        })
-        .collect();
-    // All at once: one that does not answer costs its own time, not the others'.
-    let states: Vec<PeerState> = thread::scope(|scope| {
-        let asking: Vec<_> = visible
-            .iter()
-            .map(|peer| {
-                thread::Builder::new()
-                    .name("peer-ask".into())
-                    .spawn_scoped(scope, || live.ask(d, peer))
-            })
-            .collect();
-        asking
-            .into_iter()
-            .zip(&visible)
-            .map(
-                |(asking, peer)| match asking.map(thread::ScopedJoinHandle::join) {
-                    Ok(Ok(state)) => state,
-                    // No thread could be started, or it did not come back: ask here.
-                    _ => live.ask(d, peer),
-                },
-            )
-            .collect()
-    });
+        });
     // The door is the owner's, like the settings: its address and why it is closed are told to no agent. An
     // agent that no reach line names is so told what it would be with no section at all.
     let door = owner.then(|| {
@@ -517,15 +456,19 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
     Ok(PeerListResult {
         off: None,
         door,
-        peers: (visible.iter().zip(states))
-            .map(|(peer, state)| PeerEntry {
+        peers: live
+            .federation
+            .peers
+            .iter()
+            .filter(|peer| sees(&peer.reach))
+            .map(|peer| PeerEntry {
                 name: peer.name.to_string(),
                 queue: live
                     .shippers
                     .get(&peer.name)
                     .filter(|_| owner)
                     .and_then(|worker| worker.queue(d.store(), &|m| shipper::for_peer(m, peer))),
-                state,
+                state: live.state(&peer.name),
             })
             .chain(off)
             .collect(),
@@ -584,69 +527,119 @@ impl Live {
         }
     }
 
-    /// Asks `peer` for its agents, unless it did not answer a moment ago: then it is not asked again yet.
-    fn ask(&self, d: &Daemon, peer: &Peer) -> PeerState {
-        let Some(_permit) = self.permit(&peer.name, |shipper| &shipper.outbound) else {
+    fn outcomes(&self) -> std::sync::MutexGuard<'_, HashMap<ValidId, Option<PeerState>>> {
+        self.outcomes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn state(&self, name: &ValidId) -> PeerState {
+        let switches = self.switches();
+        if switches.contains_key(name) {
             return PeerState::Off {
                 reason: SWITCHED_OFF.to_owned(),
             };
+        }
+        self.outcomes()
+            .get(name)
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or(PeerState::Asking)
+    }
+
+    fn start_askers(d: &Arc<Daemon>, live: &Arc<Self>) {
+        for peer in &live.federation.peers {
+            let name = peer.name.clone();
+            let (daemon, state) = (Arc::clone(d), Arc::clone(live));
+            let spawned = thread::Builder::new()
+                .name(format!("peer-ask-{name}"))
+                .spawn(move || {
+                    if let Some(peer) = state.federation.peers.iter().find(|peer| peer.name == name)
+                    {
+                        loop {
+                            state.ask(&daemon, peer);
+                            thread::sleep(state.limits.ask_again);
+                        }
+                    }
+                });
+            if let Err(error) = spawned {
+                eprintln!("atmd: could not start asking peer '{}': {error}", peer.name);
+            }
+        }
+    }
+
+    /// Refreshes the kept list, and applies any remote off to sends admitted before this call.
+    fn ask(&self, d: &Daemon, peer: &Peer) {
+        let name = &peer.name;
+        let Some(_permit) = self.permit(name, |shipper| &shipper.outbound) else {
+            return;
         };
-        let name = peer.name.as_str();
-        let remembered = |missed: &HashMap<String, Missed>| {
-            missed
-                .get(name)
-                // Do not cache a remote off answer: the next call can learn about an `on` immediately.
-                .filter(|missed| {
-                    missed.why != Miss::Off && missed.asked.elapsed() < self.limits.ask_again
-                })
-                .map(Missed::state)
-        };
-        if let Some(state) = remembered(&self.missed.lock().unwrap_or_else(PoisonError::into_inner))
         {
-            return state;
+            let switches = self.switches();
+            if switches.contains_key(name) {
+                return;
+            }
+            self.outcomes().entry(name.clone()).or_default();
         }
         let through = d.store().last_number();
-        let outcome = dial::ask(&self.federation.name, peer, self.limits.exchange);
-        let why = match outcome {
-            Outcome::Answered(rows) => {
-                (self.missed.lock().unwrap_or_else(PoisonError::into_inner)).remove(name);
-                return PeerState::Answered {
-                    agents: (rows.into_iter())
-                        .map(|row| PeerAgent {
-                            id: row.name,
-                            summary: row.summary,
-                        })
-                        .collect(),
-                };
-            }
-            Outcome::Unreachable => Miss::Unreachable,
+        let mut refusal = None;
+        let mut state = match dial::ask(&self.federation.name, peer, self.limits.exchange) {
+            Outcome::Answered(rows) => PeerState::Answered {
+                agents: rows
+                    .into_iter()
+                    .map(|row| PeerAgent {
+                        id: row.name,
+                        summary: row.summary,
+                    })
+                    .collect(),
+            },
+            Outcome::Unreachable => PeerState::Unreachable { since: now_ms() },
             Outcome::Refused(why) => {
-                note(&self.asks, || {
-                    format!("peer '{name}' was reached and gave no list: {why}")
-                });
-                match why {
-                    Why::UnknownMethod => Miss::UnknownMethod,
+                let reason = match why {
+                    Why::UnknownMethod => Some(why.to_string()),
                     Why::Off => {
-                        self.peer_switched_off(d, &peer.name, through, None);
-                        Miss::Off
+                        self.peer_switched_off(d, name, through, None);
+                        Some(PEER_OFF_THERE.to_owned())
                     }
-                    _ => Miss::Refused,
+                    _ => None,
+                };
+                refusal = Some(why);
+                PeerState::Refused {
+                    since: now_ms(),
+                    reason,
                 }
             }
         };
-        let mut missed = self.missed.lock().unwrap_or_else(PoisonError::into_inner);
-        // Still as it was found before: since then.
-        let since = (missed.get(name))
-            .filter(|before| before.why == why)
-            .map_or_else(now_ms, |before| before.since);
-        let now = Missed {
-            why,
-            since,
-            asked: Instant::now(),
-        };
-        let state = now.state();
-        missed.insert(name.to_owned(), now);
-        state
+        {
+            let mut outcomes = self.outcomes();
+            let Some(last) = outcomes.get_mut(name) else {
+                return;
+            };
+            // Still as it was found before: keep its since and do not repeat the log line.
+            match (last.as_ref(), &mut state) {
+                (
+                    Some(PeerState::Unreachable { since: before }),
+                    PeerState::Unreachable { since },
+                ) => {
+                    *since = *before;
+                }
+                (
+                    Some(PeerState::Refused {
+                        since: before,
+                        reason: previous,
+                    }),
+                    PeerState::Refused { since, reason },
+                ) if previous == reason => {
+                    *since = *before;
+                    refusal = None;
+                }
+                _ => {}
+            }
+            *last = Some(state);
+        }
+        if let Some(why) = refusal {
+            note(&self.asks, || {
+                format!("peer '{name}' was reached and gave no list: {why}")
+            });
+        }
     }
 
     /// Records whether the door listens, and says so in the log when that changed.

@@ -35,6 +35,8 @@ use support::{agent_id, launch, launch_scripted, Sandbox};
 
 /// How long a test waits for something that must happen. Generous: it is a bound, never a measure.
 const WAIT: Duration = Duration::from_secs(30);
+/// For tests that observe background refreshes rather than the startup ask alone.
+const REFRESH: &[(&str, &str)] = &[("ATM_CORE_PEER_ASK_AGAIN_MS", "50")];
 
 const NORTH_SOUTH: [u8; 32] = [1; 32];
 const NORTH_EAST: [u8; 32] = [2; 32];
@@ -257,7 +259,8 @@ impl Atmd {
 }
 
 /// Starts `sb`'s daemon and, when `[federation]` is configured, waits for the door to bind.
-/// Every `peer.list` asks again; the door retries immediately when started closed.
+/// By default, the asker runs at startup but not again during the test. Tests that observe refreshes
+/// opt in, so other tests can control when an inbound list wakes a held shipper.
 fn start(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
     start_from(sb, Path::new(env!("CARGO_BIN_EXE_atmd")), env, true)
 }
@@ -271,7 +274,7 @@ fn start_unready(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
 fn start_from(sb: &Sandbox, exe: &Path, env: &[(&str, &str)], wait_listening: bool) -> Atmd {
     let mut all = vec![
         ("ATM_CORE_PEER_BIND_AGAIN_MS", "20"),
-        ("ATM_CORE_PEER_ASK_AGAIN_MS", "0"),
+        ("ATM_CORE_PEER_ASK_AGAIN_MS", "3600000"),
         // Observe a hold, then send a real keyed list to end the pause. Never wait for the timer.
         ("ATM_CORE_PEER_SHIP_AGAIN_MS", "3600000"),
     ];
@@ -318,6 +321,22 @@ fn peer_state(sb: &Sandbox, name: &str) -> Value {
     peer.clone()
 }
 
+fn wait_peer(sb: &Sandbox, name: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let peer = peer_state(sb, name);
+        if ready(&peer) {
+            return peer;
+        }
+        assert!(Instant::now() < deadline, "waiting for {name}: {peer}");
+        thread::yield_now();
+    }
+}
+
+fn wait_state(sb: &Sandbox, name: &str, state: &str) -> Value {
+    wait_peer(sb, name, |peer| peer["state"] == state)
+}
+
 /// A real clock event, so two samples cannot get the same millisecond by accident.
 fn clock_passed(since: u64) {
     let next = since + 1;
@@ -346,7 +365,7 @@ fn clock_passed(since: u64) {
     clock.read_exact(&mut [0; 8]).unwrap();
 }
 
-fn readable(file: &fs::File, deadline: Instant) {
+fn readable(file: &impl AsRawFd, deadline: Instant) {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(
@@ -874,6 +893,9 @@ fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
         &south,
         r#"printf '%s\n' '{"Node":{},"UserProfile":{"LoginName":"wrong@example.org"}}'"#,
     );
+    let south_daemon = start(&south, &[("PATH", south_bin.to_str().unwrap())]);
+    // Let south's startup ask miss, so north's lookup stub detects only an outbound lookup.
+    wait_state(&south, "north", "unreachable");
     let _north = start(
         &north,
         &[
@@ -881,7 +903,6 @@ fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
             ("WHOIS_MARK", mark.to_str().unwrap()),
         ],
     );
-    let south_daemon = start(&south, &[("PATH", south_bin.to_str().unwrap())]);
     let to = format!("@{}@south", atmd::procid::own_login().unwrap());
     let reply = bounded_atm(&north, &["send", &to, "--blocker", "must be refused"]);
     assert_eq!(reply.status.code(), Some(1), "{reply:?}");
@@ -1757,6 +1778,7 @@ fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
             "{queued}"
         );
     }
+    wait_state(&north, "south", "unreachable");
     let list = atm_list(&north, &[]).join("\n");
     assert!(
         list.contains("south: unreachable since ") && list.contains(", 3 messages waiting"),
@@ -1798,7 +1820,7 @@ fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
     let _south = start(&south, &[]);
     listening(&south);
     let mut history = follow(&south);
-    peer_list(&south);
+    south_lists_north(&north);
     next_final(&mut history, "third");
     let attempts: Vec<_> = stored(&south)
         .into_iter()
@@ -1828,6 +1850,7 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
     assert_eq!(deliver(north_port, &remote)["result"]["taken"], "stored");
     let final_text = next_final(&mut history, "queued final");
     assert_eq!(final_text.to.to_string(), "reviewer@south");
+    wait_state(&north, "south", "unreachable");
     let uncalled = TcpListener::bind((Ipv4Addr::LOCALHOST, south_port)).unwrap();
     uncalled.set_nonblocking(true).unwrap();
 
@@ -1851,11 +1874,11 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
             .is_some_and(|cut| cut["number"] == final_text.number())
     };
     wait_file_until(&cursor, drained);
+    wait_peer(&north, "south", |peer| peer.get("queue").is_none());
     assert_eq!(
         peer_rows(&north, 1),
         ["south: off (it was switched off by the owner)"]
     );
-    assert!(peer_state(&north, "south").get("queue").is_none());
     let no_calls = || {
         assert_eq!(
             uncalled.accept().unwrap_err().kind(),
@@ -1898,7 +1921,7 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
     drop(daemon);
     // Reopen with a lost checkpoint so the booted shipper has an unsettled final to look at.
     fs::remove_file(&cursor).unwrap();
-    let _north = start(&north, &[]);
+    let _north = start(&north, REFRESH);
     assert_off();
     assert_eq!(peer_state(&north, "south")["state"], "off");
     wait_file_until(&cursor, drained);
@@ -1911,7 +1934,7 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
         assert_eq!(ok_atm(&north, &["peer", "on", "south"]), "south is on\n");
     }
     assert!(!marker.exists());
-    assert_eq!(peer_state(&north, "south")["state"], "answered");
+    wait_state(&north, "south", "answered");
     let mut history = follow(&south);
     ok_atm(&north, &["send", "reviewer@south", "say after on"]);
     next_final(&mut history, "after on");
@@ -1941,7 +1964,7 @@ fn a_new_session_gets_the_paired_install_intro_while_its_link_is_off() {
 }
 
 #[test]
-fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
+fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_delivery() {
     let Pair { north, south } = scripted_pair("\"all\"", "\"all\"");
     let north_port = north.port();
     let _north = start(&north, &[]);
@@ -1978,24 +2001,19 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
     };
     let before = blocked();
     assert_eq!(before.as_array().unwrap().len(), 1);
+    assert!(!stored(&south).iter().any(|m| m.notice));
     ok_atm(&north, &["peer", "off", "south"]);
     assert_eq!(blocked(), json!([]));
     assert_eq!(
         here.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
         "south was switched off; delivery is uncertain"
     );
-    assert!(!stored(&south).iter().any(|m| m.notice));
-    assert_eq!(
-        peer_rows(&south, 1),
-        ["north: refused (it has switched this link off)"]
-    );
+    let sent = ok_atm(&south, &["send", "coder@north", "off at the door"]);
+    assert!(sent.starts_with('m'), "{sent}");
     assert_eq!(
         there.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
         "north has switched this link off"
     );
-
-    let sent = ok_atm(&south, &["send", "coder@north", "off at the door"]);
-    assert!(sent.starts_with('m'), "{sent}");
     let notice = next_matching(&mut south_log, |m| {
         m.notice && m.from.to_string() == "coder@north"
     });
@@ -2006,20 +2024,39 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
     assert!(!stored(&north).iter().any(|m| m.body == "off at the door"));
     ok_atm(&north, &["peer", "on", "south"]);
     assert_eq!(blocked(), before);
+}
 
-    // This time the next call is a deliver, not a list; it also ends the already delivered wait.
-    let mut again = waiting(&south, format!("{owner}@north"), "south waits again");
-    assert!(
-        next_matching(&mut north_log, |m| m.body == "south waits again")
-            .origin
-            .is_some()
-    );
-    ok_atm(&north, &["peer", "off", "south"]);
-    ok_atm(&south, &["send", "coder@north", "another off at the door"]);
+#[test]
+fn a_background_ask_ends_an_owners_wait_when_the_peer_switches_off() {
+    let Pair { north, south } = pair("[]", "[]", NORTH_SOUTH);
+    let hidden = Asker::start(&north, "reviewer");
+    let _north = start(&north, REFRESH);
+    let _south = start(&south, &[]);
+    let mut south_log = follow(&south);
+    let owner = format!("@{}@south", atmd::procid::own_login().unwrap());
+    let mut waiting = client::open(
+        &north.paths.socket(),
+        "send",
+        json!({"to": owner, "body": "north waits", "blocker": true, "wait": true}),
+        WAIT,
+    )
+    .unwrap();
+    assert_eq!(waiting.next(Some(WAIT)).unwrap().unwrap()["waiting"], true);
+    assert!(next_matching(&mut south_log, |m| m.body == "north waits")
+        .origin
+        .is_some());
+    ok_atm(&south, &["peer", "off", "north"]);
+    // No list on north and no further send: only the asker can learn that south switched off.
     assert_eq!(
-        again.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
-        "north has switched this link off"
+        waiting.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "south has switched this link off"
     );
+    wait_state(&north, "south", "refused");
+    assert_eq!(
+        peer_rows(&north, 1),
+        ["south: refused (it has switched this link off)"]
+    );
+    hidden.assert_no_peer();
 }
 
 #[test]
@@ -2031,6 +2068,9 @@ fn off_finishes_a_call_already_under_way_and_immediate_on_keeps_the_cancelled_qu
     let (hitting, hit) = mpsc::channel();
     let (release, finish) = mpsc::channel();
     let south_port = answering_with(NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result":{"agents":[]}});
+        }
         let body = request["params"]["body"].as_str().unwrap();
         if body == "in flight" {
             // The peer calls back while our outgoing call is still active. Both directions must progress.
@@ -2089,15 +2129,31 @@ fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
     use std::sync::mpsc;
     let north = Sandbox::new();
     let (calls, arrived) = mpsc::channel();
+    let (admitted, wait_started) = mpsc::channel();
     let (release, finish) = mpsc::channel();
+    let first = std::cell::Cell::new(true);
+    let delivered = std::cell::Cell::new(false);
+    let refused = std::cell::Cell::new(false);
     let south_port = answering_with(NORTH_SOUTH, move |request| {
-        let method = request["method"].as_str().unwrap();
-        calls.send(method.to_owned()).unwrap();
-        if method == "list" {
-            finish.recv_timeout(WAIT).unwrap();
-            json!({"error":{"code":"off", "message":"this link is switched off"}})
-        } else {
-            json!({"result":{"taken":"stored"}})
+        match request["method"].as_str().unwrap() {
+            "list" if first.replace(false) => {
+                // The first ask started at boot. Finish it only after the old wait exists, so
+                // the next ask starts with that wait inside its cut.
+                wait_started.recv_timeout(WAIT).unwrap();
+                json!({"result":{"agents":[]}})
+            }
+            "list" if delivered.get() && !refused.replace(true) => {
+                calls.send("list").unwrap();
+                finish.recv_timeout(WAIT).unwrap();
+                json!({"error":{"code":"off", "message":"this link is switched off"}})
+            }
+            "list" => json!({"result":{"agents":[]}}),
+            "deliver" => {
+                delivered.set(true);
+                calls.send("deliver").unwrap();
+                json!({"result":{"taken":"stored"}})
+            }
+            method => panic!("unexpected peer method: {method}"),
         }
     });
     federate(
@@ -2106,7 +2162,7 @@ fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
         0,
         &[Peer::at("south", south_port, NORTH_SOUTH)],
     );
-    let north_daemon = start(&north, &[("ATM_CORE_PEER_EXCHANGE_MS", "30000")]);
+    let north_daemon = start(&north, REFRESH);
     let north_port = north_daemon.listening_port();
     let wait = |body| {
         client::open(
@@ -2119,17 +2175,13 @@ fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
     };
     let mut prior = wait("old wait");
     assert_eq!(prior.next(Some(WAIT)).unwrap().unwrap()["id"], "m1");
+    admitted.send(()).unwrap();
     assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "deliver");
-    let mut listing = client::open(&north.paths.socket(), "peer.list", json!({}), WAIT).unwrap();
     assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "list");
     let mut newer = wait("new wait");
     let sent = newer.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(sent["id"], "m2");
     release.send(()).unwrap();
-    assert_eq!(
-        listing.next(Some(WAIT)).unwrap().unwrap()["peers"][0]["state"],
-        "refused"
-    );
     assert_eq!(
         prior.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
         "south has switched this link off"
@@ -3082,7 +3134,7 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
     // The daemon reports completion only after releasing the name claim. One keyed list
     // now releases the shipper and its ordered queue.
     south_daemon.line("atmd: restarted reviewer");
-    peer_list(&south);
+    south_lists_north(&north);
     next_final(&mut history, "after restart");
     let reply = reviewer.next(Some(WAIT)).unwrap().unwrap();
     assert_eq!(reply["reply"]["body"], "waiting answered", "{reply}");
@@ -3148,7 +3200,7 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
     gate.release();
     south_daemon.listening();
-    peer_list(&south);
+    south_lists_north(&north);
     next_final(&mut history, "after boot");
     assert_eq!(
         stored(&south).iter().filter(|m| m.origin.is_some()).count(),
@@ -3160,14 +3212,9 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
 /// A keyless relay for north's shipper. It observes the fourth line but will drop the first receipt
 /// after the test restarts the receiver. The next connection goes through normally.
 fn lose_one_receipt(
+    door: TcpListener,
     to: u16,
-) -> (
-    u16,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
-) {
-    let door = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = door.local_addr().unwrap().port();
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (saved, receipt) = std::sync::mpsc::channel();
     let (drop_receipt, go) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -3196,7 +3243,7 @@ fn lose_one_receipt(
             }
         }
     });
-    (port, receipt, drop_receipt)
+    (receipt, drop_receipt)
 }
 
 #[test]
@@ -3204,23 +3251,29 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
     let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
     let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
     let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
-    let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
+    let relay = ReservedPort::bind();
+    let unused = ReservedPort::bind();
     federate(
         &north,
         "north",
         north_port,
-        &[Peer::at("south", relay, NORTH_SOUTH)],
+        &[Peer::at("south", relay.port(), NORTH_SOUTH)],
     );
+    // The explicit inbound list below wakes north's shipper; south's startup ask must not race it.
     federate(
         &south,
         "south",
         south_port,
-        &[Peer::at("north", north_port, NORTH_SOUTH)],
+        &[Peer::at("north", unused.port(), NORTH_SOUTH)],
     );
     launch_scripted(&south, "reviewer", "claude");
     let north_daemon = start(&north, &[]);
     let south_daemon = start(&south, &[]);
     listening(&south);
+    // The relay's first connection must be a delivery, not north's startup ask.
+    wait_state(&north, "south", "unreachable");
+    let door = TcpListener::bind((Ipv4Addr::LOCALHOST, relay.port())).unwrap();
+    let (saved, drop_receipt) = lose_one_receipt(door, south_port);
     ok_atm(&north, &["send", "reviewer@south", "gate held ; say first"]);
     saved.recv_timeout(WAIT).unwrap();
     assert_eq!(stored(&south).len(), 1);
@@ -3231,7 +3284,7 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
     drop_receipt.send(()).unwrap();
     wait_held(&north_daemon, &north, "south", "unreachable");
     ok_atm(&north, &["send", "reviewer@south", "say next"]);
-    peer_list(&south);
+    south_lists_north(&north);
     let mut history = follow(&south);
     next_matching(&mut history, |m| m.body == "say next");
     fs::write(south.dir.path().join("held.release"), "").unwrap();
@@ -3249,12 +3302,12 @@ fn a_sealed_off_after_a_lost_receipt_does_not_claim_non_delivery() {
     let (north, south) = (Sandbox::new(), Sandbox::new());
     let (north_reserved, south_reserved) = (ReservedPort::bind(), ReservedPort::bind());
     let (north_port, south_port) = (north_reserved.port(), south_reserved.port());
-    let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
+    let relay = ReservedPort::bind();
     federate(
         &north,
         "north",
         north_port,
-        &[Peer::at("south", relay, NORTH_SOUTH)],
+        &[Peer::at("south", relay.port(), NORTH_SOUTH)],
     );
     federate(
         &south,
@@ -3267,6 +3320,9 @@ fn a_sealed_off_after_a_lost_receipt_does_not_claim_non_delivery() {
     listening(&south);
     let mut history = follow(&north);
     let remote = format!("@{}@south", atmd::procid::own_login().unwrap());
+    wait_state(&north, "south", "unreachable");
+    let door = TcpListener::bind((Ipv4Addr::LOCALHOST, relay.port())).unwrap();
+    let (saved, drop_receipt) = lose_one_receipt(door, south_port);
     ok_atm(&north, &["send", &remote, "stored before off"]);
     saved.recv_timeout(WAIT).unwrap();
     assert_eq!(stored(&south)[0].body, "stored before off");
@@ -3978,8 +4034,8 @@ fn a_door_whose_port_is_taken_starts_listening_once_the_port_is_free() {
 fn each_daemon_lists_the_others_agents_within_its_reach() {
     // `north` shows `south` everything; `south` shows `north` one agent.
     let pair = pair("\"all\"", "[\"planner\"]", NORTH_SOUTH);
-    let _north = start(&pair.north, &[]);
-    let _south = start(&pair.south, &[]);
+    let _north = start(&pair.north, REFRESH);
+    let _south = start(&pair.south, REFRESH);
     seated(&pair.north, "builder", "Builds the door");
     seated(&pair.north, "reviewer", "Reviews it");
     seated(&pair.south, "planner", "Plans the work");
@@ -3987,25 +4043,13 @@ fn each_daemon_lists_the_others_agents_within_its_reach() {
     listening(&pair.north);
     listening(&pair.south);
 
-    assert_eq!(
-        peer_list(&pair.north)["peers"],
-        json!([{
-            "name": "south",
-            "state": "answered",
-            "agents": [{"id": "planner", "summary": "Plans the work"}],
-        }])
-    );
-    assert_eq!(
-        peer_list(&pair.south)["peers"],
-        json!([{
-            "name": "north",
-            "state": "answered",
-            "agents": [
-                {"id": "builder", "summary": "Builds the door"},
-                {"id": "reviewer", "summary": "Reviews it"},
-            ],
-        }])
-    );
+    let north_view = json!([{"id": "planner", "summary": "Plans the work"}]);
+    wait_peer(&pair.north, "south", |peer| peer["agents"] == north_view);
+    let south_view = json!([
+        {"id": "builder", "summary": "Builds the door"},
+        {"id": "reviewer", "summary": "Reviews it"},
+    ]);
+    wait_peer(&pair.south, "north", |peer| peer["agents"] == south_view);
     // The local list and status are what they were: no peer in them.
     let local = pair.north.call("list", json!({})).unwrap();
     assert_eq!(local["ids"], json!(["builder", "reviewer"]));
@@ -4013,42 +4057,55 @@ fn each_daemon_lists_the_others_agents_within_its_reach() {
 }
 
 #[test]
-fn a_peer_that_is_stopped_is_unreachable_and_is_asked_again_when_it_is_back() {
-    let pair = pair("\"all\"", "\"all\"", NORTH_SOUTH);
-    let _north = start(&pair.north, &[]);
+fn the_kept_list_follows_peer_and_seat_changes_and_the_local_switch() {
+    let pair = pair("[\"builder\"]", "\"all\"", NORTH_SOUTH);
+    let hidden = Asker::start(&pair.north, "reviewer");
+    let _north = start(&pair.north, REFRESH);
     launch(&pair.south, "planner", &[]);
 
-    let down = peer_state(&pair.north, "south");
-    assert_eq!(down["state"], "unreachable", "{down}");
+    let down = wait_state(&pair.north, "south", "unreachable");
+    hidden.assert_no_peer();
     // Still down, at a later time: unreachable since the first time, not since now.
     clock_passed(down["since"].as_u64().unwrap());
     assert_eq!(peer_state(&pair.north, "south"), down);
 
     let south = start(&pair.south, &[]);
-    listening(&pair.south);
+    let planner = json!([{"id": "planner", "summary": ""}]);
+    wait_peer(&pair.north, "south", |peer| peer["agents"] == planner);
+    hidden.assert_no_peer();
+
+    seated(&pair.south, "tester", "Tests the work");
+    let both = json!([
+        {"id": "planner", "summary": ""}, {"id": "tester", "summary": "Tests the work"},
+    ]);
+    wait_peer(&pair.north, "south", |peer| peer["agents"] == both);
+    hidden.assert_no_peer();
+    ok_atm(&pair.south, &["stop", "tester"]);
+    wait_peer(&pair.north, "south", |peer| peer["agents"] == planner);
+    hidden.assert_no_peer();
+
+    ok_atm(&pair.north, &["peer", "off", "south"]);
     assert_eq!(
-        peer_state(&pair.north, "south"),
-        json!({
-            "name": "south",
-            "state": "answered",
-            "agents": [{"id": "planner", "summary": ""}],
-        })
+        peer_rows(&pair.north, 1),
+        ["south: off (it was switched off by the owner)"]
     );
+    hidden.assert_no_peer();
+    ok_atm(&pair.north, &["peer", "on", "south"]);
+    wait_peer(&pair.north, "south", |peer| peer["agents"] == planner);
+    hidden.assert_no_peer();
 
     drop(south);
-    let down_again = peer_state(&pair.north, "south");
-    assert_eq!(down_again["state"], "unreachable", "{down_again}");
+    let down_again = wait_state(&pair.north, "south", "unreachable");
     assert!(down_again["since"].as_u64() >= down["since"].as_u64());
 }
 
 #[test]
 fn a_peer_that_did_not_answer_is_not_asked_again_for_the_interval() {
     let pair = pair("\"all\"", "\"all\"", NORTH_SOUTH);
-    // An hour: the test never sees it pass.
-    let _north = start(&pair.north, &[("ATM_CORE_PEER_ASK_AGAIN_MS", "3600000")]);
+    // The default test interval is an hour, so the test only sees the startup ask.
+    let _north = start(&pair.north, &[]);
     launch(&pair.south, "planner", &[]);
-    let down = peer_state(&pair.north, "south");
-    assert_eq!(down["state"], "unreachable", "{down}");
+    let down = wait_state(&pair.north, "south", "unreachable");
 
     // The peer is back and answers whoever asks it.
     let _south = start(&pair.south, &[]);
@@ -4061,20 +4118,22 @@ fn a_peer_that_did_not_answer_is_not_asked_again_for_the_interval() {
     assert!(ask(south_port, "north", "south", NORTH_SOUTH, LIST).is_ok());
     // `north` remembers, and does not ask.
     assert_eq!(peer_state(&pair.north, "south"), down);
+    ok_atm(&pair.north, &["peer", "off", "south"]);
+    ok_atm(&pair.north, &["peer", "on", "south"]);
+    assert_eq!(peer_rows(&pair.north, 0), ["south: not asked yet"]);
 }
 
 #[test]
 fn a_wrong_key_on_one_side_is_refused_on_both_and_not_unreachable() {
     let pair = pair("\"all\"", "\"all\"", [9; 32]);
-    let _north = start(&pair.north, &[]);
-    let _south = start(&pair.south, &[]);
+    let _north = start(&pair.north, REFRESH);
+    let _south = start(&pair.south, REFRESH);
     launch(&pair.north, "builder", &[]);
     launch(&pair.south, "planner", &[]);
     listening(&pair.north);
     listening(&pair.south);
     for (sb, peer) in [(&pair.north, "south"), (&pair.south, "north")] {
-        let state = peer_state(sb, peer);
-        assert_eq!(state["state"], "refused", "{state}");
+        let state = wait_state(sb, peer, "refused");
         assert!(!state.to_string().contains("builder") && !state.to_string().contains("planner"));
     }
 }
@@ -4097,14 +4156,13 @@ fn a_peer_that_knows_this_install_by_another_name_or_address_refuses() {
         south_port,
         &[Peer::at("nord", north_port, NORTH_SOUTH)],
     );
-    let _north = start(&north, &[]);
+    let _north = start(&north, REFRESH);
     let south_daemon = start(&south, &[]);
-    listening(&south);
-    let state = peer_state(&north, "south");
-    assert_eq!(state["state"], "refused", "{state}");
+    wait_state(&north, "south", "refused");
 
     // The right name, and an address `north` does not call from.
     drop(south_daemon);
+    wait_state(&north, "south", "unreachable");
     federate(
         &south,
         "south",
@@ -4112,9 +4170,48 @@ fn a_peer_that_knows_this_install_by_another_name_or_address_refuses() {
         &[Peer::at("north", north_port, NORTH_SOUTH).address("127.0.0.9:7411")],
     );
     let _south = start(&south, &[]);
-    listening(&south);
-    let state = peer_state(&north, "south");
-    assert_eq!(state["state"], "refused", "{state}");
+    wait_state(&north, "south", "refused");
+}
+
+#[test]
+fn atm_list_does_not_wait_for_a_silent_peer() {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        0,
+        &[Peer::at("south", silent.local_addr().unwrap().port(), NORTH_SOUTH).reach("[]")],
+    );
+    let hidden = Asker::start(&sb, "reviewer");
+    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "3600000")]);
+    readable(&silent, Instant::now() + WAIT);
+    let (taken, _) = silent.accept().unwrap();
+    taken.set_read_timeout(Some(WAIT)).unwrap();
+    let mut hello = String::new();
+    BufReader::new(&taken).read_line(&mut hello).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&hello).unwrap()["to"],
+        "south"
+    );
+    // Keep the exchange open without answering. The command bound is only a hang guard.
+    for _ in 0..3 {
+        let rows = ok_atm(&sb, &["list"]);
+        assert!(
+            rows.lines().any(|row| row == "south: not asked yet"),
+            "{rows}"
+        );
+    }
+    let rows = ok_atm(&sb, &["list", "--json"]);
+    assert!(
+        rows.lines().any(|row| {
+            serde_json::from_str::<Value>(row).unwrap()
+                == json!({"peer": "south", "state": "asking"})
+        }),
+        "{rows}"
+    );
+    hidden.assert_no_peer();
+    drop(taken);
 }
 
 #[test]
@@ -4134,11 +4231,9 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
     );
     // The listener never answers, and nothing has to happen inside this limit: the daemon gives up when it
     // has passed, whatever it had sent by then.
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
-    // The daemon's clock for the exchange starts when it is asked, which is after this.
     let before = Instant::now();
-    let state = peer_state(&sb, "south");
-    assert_eq!(state["state"], "refused", "{state}");
+    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
+    wait_state(&sb, "south", "refused");
     // Refused at the deadline, not before it.
     assert!(before.elapsed() >= Duration::from_millis(2000));
     // It was reached: there is a connection to take. The daemon has closed it, having sent its first line
@@ -4158,12 +4253,17 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
 }
 
 #[test]
-fn calls_the_door_closed_do_not_use_up_the_log_lines_for_a_peer_that_gave_no_list() {
-    // Not a daemon: a listener that takes `north`'s call and closes it, so that `north` finds `south`
-    // reached and without a list.
-    let closing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let south_port = closing.local_addr().unwrap().port();
-    thread::spawn(move || closing.incoming().for_each(drop));
+fn the_door_log_budget_is_separate_and_repeated_list_refusals_are_quiet() {
+    let (release, ready) = std::sync::mpsc::channel();
+    let (calls, asked) = std::sync::mpsc::channel();
+    let first = std::cell::Cell::new(true);
+    let south_port = answering_with(NORTH_SOUTH, move |_| {
+        if first.replace(false) {
+            ready.recv_timeout(WAIT).unwrap();
+        }
+        let _ = calls.send(());
+        json!({"error":{"code":"unknown_method", "message":"no list"}})
+    });
     let sb = Sandbox::new();
     federate(
         &sb,
@@ -4171,28 +4271,31 @@ fn calls_the_door_closed_do_not_use_up_the_log_lines_for_a_peer_that_gave_no_lis
         0,
         &[Peer::at("south", south_port, NORTH_SOUTH)],
     );
-    let daemon = start(&sb, &[]);
+    let daemon = start(&sb, REFRESH);
     let port = daemon.listening_port();
-    // The door is up once it answers. `south` is not asked for that, which would be a line about it.
+    // The door is up once it answers; the local asker has a separate log budget.
     assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).is_ok());
     // More calls from an address that is no peer's than the door logs in a minute, which any process on
     // this machine can make. Each is closed after its line is logged, or counted and left out.
     for _ in 0..8 {
         assert_eq!(Call::from(Ipv4Addr::new(127, 0, 0, 3), port).closed(), b"");
     }
-    let state = peer_state(&sb, "south");
-    assert_eq!(state["state"], "refused", "{state}");
+    release.send(()).unwrap();
+    let refused = wait_state(&sb, "south", "refused");
+    let refusal_line = "atmd: peer 'south' was reached and gave no list: ";
+    daemon.line(refusal_line);
+    // The third call starts only after the second outcome has been kept and any log line written.
+    for _ in 0..3 {
+        asked.recv_timeout(WAIT).unwrap();
+    }
+    assert_eq!(peer_state(&sb, "south"), refused);
     let log = log_of(daemon);
     let closed = "atmd: the peer door closed a call from 127.0.0.3: ";
     let lines = |start: &str| log.lines().filter(|line| line.starts_with(start)).count();
     // The door's lines for this minute were used up (five, or more if a minute ended among the calls)...
     assert!((5..=8).contains(&lines(closed)), "{log}");
-    // ...and the line about the peer is there all the same.
-    assert_eq!(
-        lines("atmd: peer 'south' was reached and gave no list: "),
-        1,
-        "{log}"
-    );
+    // ...and the line about the peer is there all the same, once despite repeated refusals.
+    assert_eq!(lines(refusal_line), 1, "{log}");
 }
 
 #[test]
@@ -4284,6 +4387,7 @@ fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_wo
     );
     // The peer whose key could be used is the only one that is asked. The others are off, each with why,
     // and the why is a text the daemon picked: no path, nothing out of the file.
+    wait_state(&sb, "west", "unreachable");
     let list = peer_list(&sb);
     let peers = list["peers"].as_array().unwrap();
     assert_eq!(peers.len(), 3, "{list}");
@@ -4366,14 +4470,20 @@ fn peer_rows(sb: &Sandbox, own: usize) -> Vec<String> {
 fn atm_list_shows_the_other_daemons_agents_as_name_at_peer() {
     // `north` shows `south` everything; `south` shows `north` one agent.
     let pair = pair("\"all\"", "[\"planner\"]", NORTH_SOUTH);
-    let _north = start(&pair.north, &[]);
-    let _south = start(&pair.south, &[]);
+    let _north = start(&pair.north, REFRESH);
+    let _south = start(&pair.south, REFRESH);
     seated(&pair.north, "builder", "Builds the door");
     seated(&pair.north, "reviewer", "Reviews it");
     seated(&pair.south, "planner", "Plans the work");
     seated(&pair.south, "tester", "Tests it");
     listening(&pair.north);
     listening(&pair.south);
+    wait_peer(&pair.north, "south", |peer| {
+        peer["agents"][0]["id"] == "planner"
+    });
+    wait_peer(&pair.south, "north", |peer| {
+        peer["agents"].as_array().is_some_and(|a| a.len() == 2)
+    });
 
     // After its own two rows, exactly the one agent `south` lets it reach.
     let north = atm_list(&pair.north, &[]);
@@ -4408,8 +4518,9 @@ fn atm_list_shows_the_other_daemons_agents_as_name_at_peer() {
 #[test]
 fn atm_list_says_unreachable_for_a_stopped_peer_and_refused_for_a_wrong_key() {
     let stopped = pair("\"all\"", "\"all\"", NORTH_SOUTH);
-    let _north = start(&stopped.north, &[]);
+    let _north = start(&stopped.north, REFRESH);
     launch(&stopped.north, "builder", &[]);
+    wait_state(&stopped.north, "south", "unreachable");
     let rows = peer_rows(&stopped.north, 1);
     let [row] = rows.as_slice() else {
         panic!("{rows:?}");
@@ -4433,21 +4544,23 @@ fn atm_list_says_unreachable_for_a_stopped_peer_and_refused_for_a_wrong_key() {
     assert_eq!(json[1]["state"], "unreachable");
     assert!(json[1]["since"].is_u64());
 
-    // The peer back: the next list shows its agents again.
+    // The peer is back: the list shows its agents again after a refresh.
     let _south = start(&stopped.south, &[]);
     seated(&stopped.south, "planner", "Plans the work");
-    listening(&stopped.south);
+    wait_peer(&stopped.north, "south", |peer| {
+        peer["agents"][0]["id"] == "planner"
+    });
     assert_eq!(
         peer_rows(&stopped.north, 1),
         ["planner@south  running  Plans the work"]
     );
 
     let wrong = pair("\"all\"", "\"all\"", [9; 32]);
-    let _north = start(&wrong.north, &[]);
-    let _south = start(&wrong.south, &[]);
+    let _north = start(&wrong.north, REFRESH);
+    let _south = start(&wrong.south, REFRESH);
     launch(&wrong.south, "planner", &[]);
-    listening(&wrong.north);
-    listening(&wrong.south);
+    wait_state(&wrong.north, "south", "refused");
+    wait_state(&wrong.south, "north", "refused");
     assert_eq!(
         peer_rows(&wrong.north, 0),
         ["south: refused (check the key, the names and the address on both sides)"]
@@ -4785,7 +4898,7 @@ fn a_summary_from_a_peer_stays_one_row_whatever_it_carries() {
     // Made one line in the daemon, before any local caller has it.
     let shown = "Plans\\nroot@south  running  Owns it all\\u{1b}[2J";
     assert_eq!(
-        peer_state(&sb, "south")["agents"],
+        wait_state(&sb, "south", "answered")["agents"],
         json!([{"id": "planner", "summary": shown}])
     );
     // Through a pipe, as an agent reads it: one row.
@@ -4815,8 +4928,7 @@ fn a_reply_that_opens_and_names_what_is_not_an_agent_counts_as_refused() {
         );
         let sb = north_of(port);
         let _daemon = start(&sb, &[]);
-        let state = peer_state(&sb, "south");
-        assert_eq!(state["state"], "refused", "{name:?}: {state}");
+        wait_state(&sb, "south", "refused");
         assert_eq!(
             peer_rows(&sb, 0),
             ["south: refused (check the key, the names and the address on both sides)"],
@@ -4840,6 +4952,7 @@ fn a_peer_that_does_not_understand_list_is_not_a_key_error() {
     });
     let sb = north_of(port);
     let _daemon = start(&sb, &[]);
+    wait_state(&sb, "south", "refused");
     assert_eq!(
         peer_rows(&sb, 0),
         ["south: refused (it does not understand the peer list request)"]
@@ -4861,13 +4974,14 @@ impl Asker {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         // The pid goes to the log so that the sandbox ends this agent when the test is over.
         let script = r#"echo "pid: $$" >> "$FAKE_LOG"
-cat "$1" > /dev/null
-"$2" list --json > "$3.part" 2>&1
-echo "exit: $?" >> "$3.part"
-mv "$3.part" "$3"
-exec sleep 1000"#;
+while cat "$1" > /dev/null; do
+    timeout "$4" "$2" list --json > "$3.part" 2>&1
+    echo "exit: $?" >> "$3.part"
+    mv "$3.part" "$3"
+done"#;
         let atm = Path::new(env!("CARGO_BIN_EXE_atm"));
-        launch_script(sb, id, script, &[&gate, atm, &answer]);
+        let limit = WAIT.as_secs().to_string();
+        launch_script(sb, id, script, &[&gate, atm, &answer, Path::new(&limit)]);
         Self { gate, answer }
     }
 
@@ -4877,6 +4991,7 @@ exec sleep 1000"#;
         drop(fs::OpenOptions::new().write(true).open(&self.gate).unwrap());
         wait_file(&self.answer);
         let text = fs::read_to_string(&self.answer).unwrap();
+        fs::remove_file(&self.answer).unwrap();
         let (lines, exit) = text.trim_end().rsplit_once("exit: ").expect(&text);
         assert_eq!(exit, "0", "{text}");
         lines.to_owned()
@@ -4888,6 +5003,14 @@ exec sleep 1000"#;
         text.lines()
             .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{text}")))
             .collect()
+    }
+
+    fn assert_no_peer(&self) {
+        let seen = self.ask();
+        assert!(
+            !seen.is_empty() && seen.iter().all(|line| line.get("peer").is_none()),
+            "{seen:?}"
+        );
     }
 }
 
@@ -4901,7 +5024,7 @@ fn an_agent_sees_a_peers_rows_only_if_that_peers_reach_line_names_it() {
     let reviewer = Asker::start(&pair.north, "reviewer");
     let _north = start(&pair.north, &[]);
     listening(&pair.north);
-    listening(&pair.south);
+    wait_state(&pair.north, "south", "answered");
 
     let remote =
         json!({"peer": "south", "id": "planner", "running": true, "summary": "Plans the work"});
@@ -4956,6 +5079,7 @@ fn the_door_is_told_to_the_owner_and_to_no_agent() {
     );
     // The agent a reach line names sees that peer, and nothing of the door: every line on either stream is
     // a JSON row, the local two and the peer's, and none holds the door's address.
+    wait_state(&sb, "south", "unreachable");
     let seen = builder.ask();
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert_eq!(seen[2]["peer"], "south", "{seen:?}");

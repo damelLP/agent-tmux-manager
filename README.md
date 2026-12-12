@@ -68,7 +68,8 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    line to your shell startup file.
 
 5. **Create and start a seat.** A seat saves the agent's settings; starting it makes the agent appear in
-   `atm list`. Use a small folder under your home directory, not your home itself or a temp directory.
+   `atm list`. Use a small folder under your home directory, not your home itself. With the default sandbox,
+   a work folder under `/tmp` or `/var/tmp` is refused with a `forbidden mount path` error.
 
    ```sh
    mkdir -p "$HOME/atm-hello"

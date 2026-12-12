@@ -1437,7 +1437,7 @@ fn an_agent_sees_a_peers_rows_only_if_that_peers_reach_line_names_it() {
 }
 
 #[test]
-fn an_agent_that_no_reach_line_names_is_told_nothing_of_the_door() {
+fn the_door_is_told_to_the_owner_and_to_no_agent() {
     // The door cannot have its address for as long as the test runs, which `atm list` says in a line with
     // that address. `south` may reach `builder` here, and nobody else.
     let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1453,17 +1453,25 @@ fn an_agent_that_no_reach_line_names_is_told_nothing_of_the_door() {
     let reviewer = Asker::start(&sb, "reviewer");
     let _daemon = start(&sb, &[]);
     let door = format!("the peer door is not listening on 127.0.0.1:{port}: ");
-    let has_door_line = |said: &str| said.lines().any(|line| line.starts_with(&door));
 
-    // The owner is told, and so is the agent a reach line names, which sees that peer too.
+    // The owner is told.
     let owner = sb.atm(&["list", "--json"]);
+    let said = String::from_utf8_lossy(&owner.stderr);
     assert!(
-        has_door_line(&String::from_utf8_lossy(&owner.stderr)),
+        said.lines().any(|line| line.starts_with(&door)),
         "{owner:?}"
     );
-    let said = builder.said();
-    assert!(has_door_line(&said), "{said}");
-    assert!(said.contains(r#""peer":"south""#), "{said}");
+    // The agent a reach line names sees that peer, and nothing of the door: every line on either stream is
+    // a JSON row, the local two and the peer's, and none holds the door's address.
+    let seen = builder.ask();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[2]["peer"], "south", "{seen:?}");
+    assert_eq!(seen[2]["state"], "unreachable", "{seen:?}");
+    let address = format!("127.0.0.1:{port}");
+    assert!(
+        seen.iter().all(|line| !line.to_string().contains(&address)),
+        "{seen:?}"
+    );
     // The agent no reach line names gets what it would with no federation: the two local rows as JSON,
     // and no other line on either stream.
     let seen = reviewer.ask();

@@ -695,6 +695,7 @@ pub struct PeerListResult {
     /// Why federation is off, when the settings ask for it and were refused. Told to the owner only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<String>,
+    /// This daemon's own door, when federation is on. Told to the owner only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<PeerDoor>,
     #[serde(default)]

@@ -124,10 +124,9 @@ impl Peers {
     }
 }
 
-/// `peer.list`: this install's door, and for each paired daemon the caller may see, whether it answered and
-/// its agents. The owner sees every peer. An agent sees the peers whose `reach` line names it: what a peer
-/// may reach here is what may see that peer. A peer nobody may see is not asked, and an agent that sees no
-/// peer is not told of the door.
+/// `peer.list`: for each paired daemon the caller may see, whether it answered and its agents; and for the
+/// owner, this install's door. The owner sees every peer. An agent sees the peers whose `reach` line names
+/// it: what a peer may reach here is what may see that peer. A peer nobody may see is not asked.
 pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireError> {
     let owner = matches!(caller, Caller::Person(_));
     let live = match d.peers() {
@@ -158,11 +157,6 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             },
         })
         .collect();
-    // An agent that no peer's reach line names has no part in federation. It is told what it would be told
-    // with no section at all: no peer, and nothing of the door either, whose address is the owner's.
-    if !owner && visible.is_empty() && off.is_empty() {
-        return Ok(PeerListResult::default());
-    }
     // All at once: one that does not answer costs its own time, not the others'.
     let states: Vec<PeerState> = thread::scope(|scope| {
         let asking: Vec<_> = visible
@@ -185,17 +179,22 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
             )
             .collect()
     });
-    let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(PeerListResult {
-        off: None,
-        door: Some(PeerDoor {
+    // The door is the owner's, like the settings: its address and why it is closed are told to no agent. An
+    // agent that no reach line names is so told what it would be with no section at all.
+    let door = owner.then(|| {
+        let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
+        PeerDoor {
             address: live.federation.listen.to_string(),
             listening: *door == Door::Listening,
             reason: match &*door {
                 Door::Listening => None,
                 Door::Closed(why) => Some(why.clone()),
             },
-        }),
+        }
+    });
+    Ok(PeerListResult {
+        off: None,
+        door,
         peers: (visible.iter().zip(states))
             .map(|(peer, state)| PeerEntry {
                 name: peer.name.to_string(),

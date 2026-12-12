@@ -122,7 +122,8 @@ impl App {
                 _ => self.leave(),
             },
             Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
-            Mode::CreatingSeat | Mode::FinishingSeat(_) => Vec::new(),
+            // The picker's popup has the keys; one typed before it opened is not for the chat.
+            Mode::CreatingSeat | Mode::FinishingSeat(_) | Mode::Choosing => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),

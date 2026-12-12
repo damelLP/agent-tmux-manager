@@ -5,6 +5,7 @@
 //! (moving, Enter, writing), its state and its body are that part's own.
 
 use super::agents::{self, Agents, HitRows};
+use super::choices::Setting;
 use super::command::{complete, parse};
 use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
@@ -89,6 +90,8 @@ pub enum Mode {
     CreatingSeat,
     /// The start was accepted; wait for the new name in the live status before selecting it.
     FinishingSeat(SeatName),
+    /// The picker of a seat's model or effort is being read or is open in its popup; its result ends this.
+    Choosing,
     Help,
     /// The subscription usage sheet, over the agents list.
     Usage,
@@ -117,7 +120,8 @@ impl Mode {
             | Self::ConfirmSeat(..)
             | Self::Output
             | Self::NamingSeat(..)
-            | Self::CreatingSeat => true,
+            | Self::CreatingSeat
+            | Self::Choosing => true,
             Self::Normal
             | Self::Insert
             | Self::Jump(_)
@@ -159,6 +163,13 @@ pub enum Effect {
     },
     EditSeat(SeatName),
     NamePopup(u64, String),
+    /// List what this seat can be given, let him pick in a popup, and save the pick. `harness` is what its
+    /// agent runs on, for the popup's title.
+    Choose {
+        seat: SeatName,
+        setting: Setting,
+        harness: Option<String>,
+    },
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
     BriefNewSeat(SeatName),
@@ -545,6 +556,16 @@ impl App {
                 self.common.said = Some(result.map(|done| done.notice().into()));
             }
             Update::SeatNamed(request, result) => return self.seat_named(request, result),
+            Update::SeatChosen(result) => {
+                // Only the picker's own mode ends with it: it may have closed over another by now.
+                if self.common.mode == Mode::Choosing {
+                    self.common.mode = Mode::Normal;
+                }
+                // The words name their seat: the chat may show another agent by now.
+                if let Some(said) = result.transpose() {
+                    self.common.said = Some(said);
+                }
+            }
             Update::SeatDefaults(request, result) => {
                 if self.common.mode == Mode::LoadSeat(request) {
                     match result {
@@ -1134,14 +1155,35 @@ impl App {
     }
 
     fn send_draft(&mut self, hold: bool) -> Vec<Effect> {
-        match &mut self.part {
-            Part::Talk(t) => t.send(&mut self.common, hold),
-            _ => {
-                self.common.mode = Mode::Normal;
-                self.common.say("write in a talk part: atm chat talk ID");
-                Vec::new()
-            }
+        let Part::Talk(t) = &mut self.part else {
+            self.common.mode = Mode::Normal;
+            self.common.say("write in a talk part: atm chat talk ID");
+            return Vec::new();
+        };
+        match t.take_command(&mut self.common) {
+            Some(setting) => self.choose(setting),
+            None => t.send(&mut self.common, hold),
         }
+    }
+
+    /// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
+    fn choose(&mut self, setting: Setting) -> Vec<Effect> {
+        let c = &mut self.common;
+        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
+            c.say("no agent selected");
+            return Vec::new();
+        };
+        if !c.in_tmux {
+            c.say(format!("/{} needs tmux", setting.field()));
+            return Vec::new();
+        }
+        let harness = c.status().map(|agent| agent.harness.clone());
+        c.mode = Mode::Choosing;
+        vec![Effect::Choose {
+            seat,
+            setting,
+            harness,
+        }]
     }
 
     // About the window: carried out by asking tmux.
@@ -1932,6 +1974,11 @@ impl App {
             Mode::CreatingSeat => (
                 "CREATE".to_owned(),
                 "creating and starting…".to_owned(),
+                DIM,
+            ),
+            Mode::Choosing => (
+                "CHOOSE".to_owned(),
+                "j k · Enter picks · Esc closes".to_owned(),
                 DIM,
             ),
             Mode::FinishingSeat(_) => (

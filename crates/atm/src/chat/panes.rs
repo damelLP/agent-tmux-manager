@@ -14,8 +14,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Names `atm chat` keeps for itself: a program named `atm-chat-talk` does not replace the talk part.
-pub const BUILT_IN: [&str; 5] = ["agents", "talk", "trace", "profile", "focus"];
+/// Names `atm chat` keeps for itself: a program named `atm-chat-talk` does not replace the talk part. Every
+/// command of `atm chat` is here, the hidden ones the popups run (`name-seat`, `choose`) and clap's own `help`
+/// included: a test beside the commands fails when one is missing.
+pub const BUILT_IN: [&str; 8] = [
+    "agents",
+    "talk",
+    "trace",
+    "profile",
+    "focus",
+    "name-seat",
+    "choose",
+    "help",
+];
 const PREFIX: &str = "atm-chat-";
 /// How often `atm chat focus --follow` asks tmux for the selection.
 const POLL: Duration = Duration::from_millis(300);
@@ -222,6 +233,11 @@ mod tests {
         program(a.path(), "atm-chat-diff", 0o755);
         program(a.path(), "atm-chat-talk", 0o755);
         program(a.path(), "atm-chat-profile", 0o755);
+        // The popups run as `atm chat choose` and `atm chat name-seat`, and `atm chat help` is clap's: a
+        // program of such a name would never be reached.
+        program(b.path(), "atm-chat-choose", 0o755);
+        program(b.path(), "atm-chat-name-seat", 0o755);
+        program(b.path(), "atm-chat-help", 0o755);
         program(a.path(), "atm-chat-notes", 0o644);
         program(a.path(), "atm-chat-", 0o755);
         program(a.path(), "other", 0o755);

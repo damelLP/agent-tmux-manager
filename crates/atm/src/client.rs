@@ -20,7 +20,7 @@ pub enum CallError {
 }
 
 /// Opens one connection to `socket`, sends one request and returns its result.
-/// `wait` bounds each write and the wait for the reply.
+/// Each socket read or write waits at most `wait`: it is no limit on the whole request.
 pub fn call(
     socket: &Path,
     method: &str,

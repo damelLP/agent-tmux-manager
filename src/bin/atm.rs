@@ -351,6 +351,8 @@ enum ChatPart {
     },
     #[command(hide = true)]
     NameSeat { result: PathBuf },
+    #[command(hide = true)]
+    Choose { file: PathBuf },
     /// NAME: a pane of your own, the program atm-chat-NAME from PATH
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -993,6 +995,15 @@ fn run(
                 Err(e) => Err(e.to_string()),
             };
         }
+        Command::Chat {
+            part: Some(ChatPart::Choose { file }),
+        } => {
+            // The picker's list needs just its tty and the file its rows are in, as the name reader does.
+            // It ends well when the list was closed with no pick, too: only a fault is a failure.
+            return chat::choose(&file)
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(|e| e.to_string());
+        }
         Command::Chat { part } => {
             // Every public chat command, the owner's own panes included, is for people.
             chat::person_only(&paths.socket())?;
@@ -1011,7 +1022,7 @@ fn run(
                     chat::focus(paths, id, follow, json, out)?
                 }
                 Some(ChatPart::Other(args)) => chat::run_named(&args)?,
-                Some(ChatPart::NameSeat { .. }) => (),
+                Some(ChatPart::NameSeat { .. } | ChatPart::Choose { .. }) => (),
             }
         }
         Command::Web { command } => match command {
@@ -2780,6 +2791,32 @@ mod tests {
         };
         assert_eq!(args, ["diff", "--stat"]);
         assert!(Cli::parse_args(["atm", "chat", "focus", "pi-1", "--follow"]).is_err());
+    }
+
+    /// The names `atm chat` keeps are checked against the commands, not kept by hand: a command added later,
+    /// hidden or not, cannot take a name a pane of the owner's could still be offered under.
+    #[test]
+    fn every_chat_command_is_a_reserved_pane_name() {
+        let mut cli = Cli::command();
+        cli.build();
+        let chat = cli.find_subcommand("chat").unwrap();
+        let names: Vec<&str> = chat
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .collect();
+        for name in ["talk", "name-seat", "choose", "help"] {
+            assert!(names.contains(&name), "{name} is not walked: {names:?}");
+        }
+        let free: Vec<&&str> = names
+            .iter()
+            .filter(|n| !chat::BUILT_IN.contains(n))
+            .collect();
+        assert!(free.is_empty(), "not in BUILT_IN: {free:?}");
+        let stale: Vec<&&str> = chat::BUILT_IN
+            .iter()
+            .filter(|n| !names.contains(n))
+            .collect();
+        assert!(stale.is_empty(), "in BUILT_IN but no command: {stale:?}");
     }
 
     #[test]

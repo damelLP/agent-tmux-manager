@@ -214,6 +214,8 @@ pub struct Common {
     pub lost: Option<String>,
     pub mode: Mode,
     pub said: Option<Result<String, String>>,
+    /// What the start said, until the first agent is shown.
+    pub at_start: Option<String>,
     /// Rows the body had at the last draw, for half-page moves.
     pub height: usize,
 }
@@ -414,6 +416,7 @@ impl App {
                 lost: None,
                 mode: Mode::Normal,
                 said: None,
+                at_start: None,
                 height: 20,
             },
             part: match kind {
@@ -467,10 +470,27 @@ impl App {
         streams
     }
 
+    /// Says why the start could not do all it was asked. That is about no agent, so it is said again when the
+    /// first agent is shown, a moment after the start, and then goes like anything else said.
+    pub fn say_at_start(&mut self, why: String) {
+        self.common.say(why.clone());
+        self.common.at_start = Some(why);
+    }
+
+    /// Says what a layout action left for this part to say, because the keyboard came here. With no agent shown
+    /// yet that is said as at the start, so it outlasts the first one's arrival.
+    pub fn told(&mut self, why: String) {
+        if self.common.agent().is_some() {
+            self.common.say(why);
+        } else {
+            self.say_at_start(why);
+        }
+    }
+
     /// The part now shows another agent: what it held for the last one goes (its draft stays), and so does what the
     /// last action said, which was about that one.
     pub fn switched(&mut self) {
-        self.common.said = None;
+        self.common.said = self.common.at_start.take().map(Err);
         self.clear_dictation_notice();
         self.unselect();
         match &mut self.part {
@@ -3542,6 +3562,40 @@ mod tests {
             a.key(key(KeyCode::Char('j')));
             assert_eq!(a.common.said, None, "{kind:?}");
             a.common.said = Some(Ok("x".into()));
+            a.switched();
+            assert_eq!(a.common.said, None, "{kind:?}");
+        }
+        // What the start said is about no agent: it is still there once the first agent is shown.
+        let mut a = app(Kind::Talk);
+        let why = "config.toml: [chat] panes: no atm-chat-files on PATH";
+        a.say_at_start(why.into());
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        a.switched();
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        assert!(text(&a.footer(80).0).ends_with(why));
+        a.switched();
+        assert_eq!(a.common.said, None, "once");
+        // What a layout left for a part to say, because the keyboard came to it: before its first agent is
+        // shown it is said as at the start, and outlasts that agent's arrival.
+        let mut a = App::new(Kind::Agents, None, true);
+        a.told(why.into());
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        a.common.focus = Some("chief".into());
+        a.switched();
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        assert!(text(&a.footer(80).0).ends_with(why));
+        a.switched();
+        assert_eq!(a.common.said, None, "once");
+        // With an agent shown it goes like anything else said: at the next key or agent, and not again.
+        for kind in [Kind::Agents, Kind::Talk] {
+            let mut a = app(kind);
+            a.common.mode = Mode::Normal;
+            a.told(why.into());
+            assert_eq!(a.common.said, Some(Err(why.into())), "{kind:?}");
+            a.switched();
+            assert_eq!(a.common.said, None, "{kind:?}");
+            a.told(why.into());
+            a.key(key(KeyCode::Char('j')));
             a.switched();
             assert_eq!(a.common.said, None, "{kind:?}");
         }

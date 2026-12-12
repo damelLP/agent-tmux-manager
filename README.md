@@ -131,7 +131,7 @@ name. `atm seat update NAME --section TEXT` does the same.
 In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
 Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
-`w` opens the list of custom panes.
+`w` opens the list of [panes of your own](#panes-of-your-own).
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).
 To write a name itself, put a backtick straight before its colon (`` `:tada:` ``).
@@ -772,6 +772,36 @@ settings at the start of each dictation.
 
 Recording uses the microphone on the machine running `atm chat`, not the microphone on the other end of an
 SSH connection.
+
+## Panes of your own
+
+Any program named `atm-chat-NAME` on your `PATH` is a pane you can add to `atm chat`. Press `w` in any part,
+pick a name and press Enter: the program opens below the trace pane and the keyboard moves into it.
+`atm chat NAME` runs the same program in the pane you are in. The names of chat's own parts (`agents`, `talk`,
+`trace`, `profile`, `focus`) cannot be used.
+
+The program is an ordinary one. To follow the agent selected in the window it can read
+`atm chat focus --follow --json`, which prints that agent's status, with its folder, each time another agent
+is selected. The demo's `diff` pane, [`scripts/atm-chat-diff`](scripts/atm-chat-diff), shows the selected
+agent's uncommitted changes that way; `scripts/chat-demo.sh` puts it on the demo's `PATH`.
+
+To have panes open with the chat, name them under `[chat]` in
+[`~/.config/atm-core/config.toml`](#chat-channels), the file `[transcribe]` is in:
+
+```toml
+[chat]
+panes = ["diff"]
+```
+
+`panes` is a list of names, never of commands: `"diff"` stands for `atm-chat-diff` on your `PATH`, and a name
+has only letters, digits, `-` and `_`. When `atm chat` lays out its window, the named panes open below the trace
+pane, one under the other in the order named, and the keyboard stays where it is: the trace pane keeps half its
+height and the named panes share the rest. `=`, which puts the default layout back, also opens a named pane that
+is not open, in its place: below the nearest pane named before it that is open, or below the trace pane when
+there is none. If a name has no program on your `PATH`, or the setting cannot be read, the chat starts without
+that pane and the footer says why. Chat reads the setting each time it lays out the window. `panes` is the only
+key read under `[chat]`: any other key there is ignored, so a misspelt one (`pane = ["diff"]`) opens nothing and
+says nothing.
 
 ## tmux settings for `atm chat`
 

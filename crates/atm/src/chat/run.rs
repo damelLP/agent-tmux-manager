@@ -7,9 +7,9 @@ use super::command::{self, Running};
 use super::copy;
 use super::feed::{self, Feed, Stream, Update};
 use super::links::Marks;
-use super::panes::programs;
+use super::panes::{self, programs};
 use super::text::now_ms;
-use super::tmux::{classify, Launch, Tmux};
+use super::tmux::{classify, open_for, Launch, Pane, Tmux};
 use super::{name_popup, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
@@ -65,13 +65,26 @@ pub fn layout(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
         .ok()
         .and_then(|value| serde_json::from_value::<StatusLine>(value).ok());
         let list_rows = status.map_or(12, |s| agents::rows_needed(&agents::arrange(s.agents)));
-        let agents = default_layout(&tmux, launch, list_rows)?;
-        tmux.select(&agents)
+        let (agents, notice) = default_layout(&tmux, launch, list_rows, panes::named(paths))?;
+        tmux.select(&agents)?;
+        // The keyboard is in the agents part now, so that part says what could not be done. It is narrow and
+        // cuts the reason short, so the talk part says it too, whole.
+        if let Some(why) = &notice {
+            let _ = tmux.notify(&agents, why);
+        }
+        Ok(notice)
     };
     if tmux.panes()?.iter().any(|p| !p.part.is_empty()) {
-        return show_layout(&launch(paths)?);
+        // The layout was put back. What it could not do is said in the window and here, and is no failure.
+        if let Some(why) = show_layout(&launch(paths)?)? {
+            if let Some(talk) = classify(&tmux.panes()?, &tmux.pane).talk {
+                let _ = tmux.notify(&talk, &why);
+            }
+            eprintln!("atm: {why}");
+        }
+        return Ok(());
     }
-    // The caller's pane is not ours to kill, even though we lay out new ones around it.
+    // The caller's pane is not ours to kill, even though we lay out new ones around it. It is the talk part.
     run_part(paths, Kind::Talk, None, commands, show_layout)
 }
 
@@ -104,7 +117,7 @@ pub fn part(
     pinned: Option<String>,
     commands: Vec<String>,
 ) -> Result<(), String> {
-    run_part(paths, kind, pinned, commands, |_| Ok(()))
+    run_part(paths, kind, pinned, commands, |_| Ok(None))
 }
 
 fn run_part(
@@ -112,7 +125,7 @@ fn run_part(
     kind: Kind,
     pinned: Option<String>,
     commands: Vec<String>,
-    setup: impl FnOnce(&Launch) -> Result<(), String>,
+    setup: impl FnOnce(&Launch) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     if let Some(id) = &pinned {
         if !atm_core::registry::valid_id(id) {
@@ -123,18 +136,22 @@ fn run_part(
     let tmux = Tmux::here();
     let launch = launch(paths)?;
     let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use this terminal: {e}"))?;
-    if let Err(why) = (|| {
+    // What the setup could not do, though the part starts.
+    let notice = match (|| {
         if let Some(t) = &tmux {
             t.mark(kind.name(), pinned.as_deref())?;
         }
         setup(&launch)
     })() {
-        let _ = ratatui::try_restore();
-        if let Some(t) = &tmux {
-            t.unmark();
+        Ok(notice) => notice,
+        Err(why) => {
+            let _ = ratatui::try_restore();
+            if let Some(t) = &tmux {
+                t.unmark();
+            }
+            return Err(why);
         }
-        return Err(why);
-    }
+    };
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
     // Agents takes clicks, Talk takes drags, and both scroll with the wheel, as does Profile.
     let mouse = matches!(kind, Kind::Agents | Kind::Talk | Kind::Profile);
@@ -156,6 +173,9 @@ fn run_part(
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(kind, pinned, tmux.is_some());
     app.commands = commands;
+    if let Some(why) = notice {
+        app.say_at_start(why);
+    }
     if let Part::Profile(profile) = &mut app.part {
         profile.home.clone_from(&launch.home);
     }
@@ -337,6 +357,14 @@ impl Runner<'_> {
             self.app.common.focus = poll.focus;
         }
         self.app.common.shown = poll.shown;
+        if let Some(why) = poll.notice {
+            if let Some(t) = &self.tmux {
+                let _ = t.clear_notice();
+            }
+            // First the agent this poll brought, if it did: the notice is not about the one before.
+            self.follow();
+            self.app.told(why);
+        }
         if poll.insert {
             if let Some(t) = &self.tmux {
                 let _ = t.clear_insert();
@@ -596,8 +624,10 @@ impl Runner<'_> {
             Effect::SecondTalk(id) => self.arrange(|t, launch| second_talk(t, launch, &id)),
             Effect::DefaultLayout => {
                 let list_rows = agents::rows_needed(&self.app.common.agents);
+                let named = panes::named(self.paths);
                 self.arrange(|t, launch| {
-                    default_layout(t, launch, list_rows).map(|_| "default layout".into())
+                    let (_, notice) = default_layout(t, launch, list_rows, named)?;
+                    notice.map_or(Ok("default layout".into()), Err)
                 })
             }
             Effect::ListPanes => {
@@ -642,21 +672,45 @@ impl Runner<'_> {
     }
 }
 
-/// Opens `atm-chat-NAME` below the trace pane (else the talk pane, else this one), with this part's environment.
+/// `w`: opens `atm-chat-NAME` below the trace pane (else the talk pane, else this one) and moves the keyboard
+/// into it.
 fn open_pane(t: &Tmux, launch: &Launch, name: &str) -> Result<String, String> {
-    let path = launch.path.clone().unwrap_or_default();
-    let (_, exe) = programs(&path)
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .ok_or(format!("no atm-chat-{name} on PATH"))?;
     let layout = classify(&t.panes()?, &t.pane);
     let target = layout
         .trace
         .or(layout.talk)
         .unwrap_or_else(|| t.pane.clone());
-    let pane = t.split_below(&target, 50, &launch.program(&exe, &[]))?;
-    t.mark_own(&pane, name)?;
+    let pane = open_below(t, launch, &target, name)?;
+    t.select(&pane)?;
     Ok(format!("opened {name}"))
+}
+
+/// Opens `atm-chat-NAME` below `target`, at half its height and with this part's environment, leaving the
+/// keyboard where it is. Returns the new pane, marked with its name.
+fn open_below(t: &Tmux, launch: &Launch, target: &str, name: &str) -> Result<String, String> {
+    let path = launch.path.clone().unwrap_or_default();
+    let (_, exe) = programs(&path)
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .ok_or(format!("no atm-chat-{name} on PATH"))?;
+    let pane = t.split_below(target, 50, &launch.program(&exe, &[]))?;
+    marked(pane, |pane| t.mark_own(pane, name), |pane| t.close(pane))
+}
+
+/// `pane`, just opened, once `mark` has named it. One that cannot be named is closed again: unmarked, it would
+/// not count as open, and the next `=` would open a second. Returns why it could not be named.
+fn marked(
+    pane: String,
+    mark: impl FnOnce(&str) -> Result<(), String>,
+    close: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    match mark(&pane) {
+        Ok(()) => Ok(pane),
+        Err(why) => {
+            let _ = close(&pane);
+            Err(why)
+        }
+    }
 }
 
 fn toggle_trace(t: &Tmux, launch: &Launch) -> Result<String, String> {
@@ -720,26 +774,37 @@ fn go_talk(t: &Tmux, insert: bool, open: Option<&Launch>) -> Result<(), String> 
     t.select(&talk)
 }
 
-/// Agents and Profile on the left, then Talk and Trace. Extra chat parts go (the asking pane last, since
-/// it may be one); panes that are not parts stay. Returns the agents pane.
-fn default_layout(t: &Tmux, launch: &Launch, list_rows: usize) -> Result<String, String> {
+/// Agents and Profile on the left, then Talk and Trace, and below Trace the panes of his own in `named` (see
+/// [`panes::named`]) that are not open, one under the other in the order named (see [`open_in_order`]). Extra
+/// chat parts go (the asking pane last, since it may be one); panes that are not parts stay. Returns the agents
+/// pane, and why a named pane was not opened.
+fn default_layout(
+    t: &Tmux,
+    launch: &Launch,
+    list_rows: usize,
+    named: Result<Vec<String>, String>,
+) -> Result<(String, Option<String>), String> {
     t.unzoom()?;
-    let layout = classify(&t.panes()?, &t.pane);
+    let panes = t.panes()?;
+    let layout = classify(&panes, &t.pane);
     let cmd = |args: &[&str]| launch.command(args);
     let mine = layout.extra.contains(&t.pane);
     for pane in layout.extra.iter().filter(|p| **p != t.pane) {
         t.close(pane)?;
     }
-    let agents = if let (None, Some(talk), None) = (&layout.agents, &layout.talk, &layout.trace) {
+    let parts = (&layout.agents, &layout.talk, &layout.trace);
+    let (agents, trace) = if let (None, Some(talk), None) = parts {
         // Use the space the talk pane has before either split, not the whole window.
         let (agents_width, _, trace_width) = default_widths(t.rect(talk)?.width)
             .ok_or("the talk pane is too narrow to split into three parts")?;
         let agents = t.split_columns(talk, agents_width, true, &cmd(&["chat", "agents"]))?;
-        if let Err(why) = t.split_columns(talk, trace_width, false, &cmd(&["chat", "trace"])) {
-            let _ = t.close(&agents);
-            return Err(why);
+        match t.split_columns(talk, trace_width, false, &cmd(&["chat", "trace"])) {
+            Ok(trace) => (agents, trace),
+            Err(why) => {
+                let _ = t.close(&agents);
+                return Err(why);
+            }
         }
-        agents
     } else {
         let agents = match layout.agents {
             Some(a) => a,
@@ -757,7 +822,7 @@ fn default_layout(t: &Tmux, launch: &Launch, list_rows: usize) -> Result<String,
             None => t.split(&talk, 40, false, &cmd(&["chat", "trace"]))?,
         };
         fit_default_widths(t, &agents, &talk, &trace, layout.profile.as_deref())?;
-        agents
+        (agents, trace)
     };
     let a = t.rect(&agents)?;
     let profile = layout.profile.as_deref();
@@ -778,11 +843,50 @@ fn default_layout(t: &Tmux, launch: &Launch, list_rows: usize) -> Result<String,
     if let Some(profile) = replaced.filter(|p| *p != t.pane) {
         t.close(profile)?;
     }
+    // Before this pane goes, if it does: nothing after that is carried out.
+    let notice = match named {
+        Ok(named) => {
+            let faults = open_in_order(&named, &panes, &trace, |under, name| {
+                open_below(t, launch, under, name)
+            });
+            (!faults.is_empty()).then(|| panes::setting_fault(&faults.join("; ")))
+        }
+        Err(why) => Some(why),
+    };
     if mine || replaced == Some(&t.pane) {
         t.select(&agents)?;
+        // This part goes, and the keyboard is in the agents part: that one says it in its place.
+        if let Some(why) = &notice {
+            t.notify(&agents, why)?;
+        }
         t.close(&t.pane)?;
     }
-    Ok(agents)
+    Ok((agents, notice))
+}
+
+/// Opens with `open` (the pane to open it below, its name) each pane of his own in `named` that is not open among
+/// `panes`: below the nearest pane named before it that is open, one opened here counting, else below `under`.
+/// So they stand in the order named, one closed and opened again goes back to its place, and `under` gives up
+/// half its height only for one that has none open before it. Returns why any was not opened; the next goes
+/// where that one would have.
+fn open_in_order(
+    named: &[String],
+    panes: &[Pane],
+    under: &str,
+    mut open: impl FnMut(&str, &str) -> Result<String, String>,
+) -> Vec<String> {
+    let mut under = under.to_owned();
+    let mut faults = Vec::new();
+    for name in named {
+        match open_for(panes, name) {
+            Some(pane) => under = pane.to_owned(),
+            None => match open(&under, name) {
+                Ok(pane) => under = pane,
+                Err(why) => faults.push(why),
+            },
+        }
+    }
+    faults
 }
 
 fn fit_default_widths(
@@ -833,6 +937,111 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::layout::Position;
     use ratatui::Terminal;
+
+    #[test]
+    fn each_named_pane_opens_below_the_named_pane_before_it() {
+        // The window's panes of his own, as (id, name); %3 is the trace pane. Returns the pane each missing one
+        // was opened below, and why any was not opened.
+        let opened = |named: &[&str], open: &[(&str, &str)], missing: &str| {
+            let named: Vec<String> = named.iter().map(|n| (*n).to_owned()).collect();
+            let panes: Vec<Pane> = open
+                .iter()
+                .map(|(id, own)| Pane {
+                    id: (*id).to_owned(),
+                    part: String::new(),
+                    pin: String::new(),
+                    own: (*own).to_owned(),
+                })
+                .collect();
+            let mut asked: Vec<(String, String)> = Vec::new();
+            let faults = open_in_order(&named, &panes, "%3", |under, name| {
+                asked.push((under.to_owned(), name.to_owned()));
+                if name == missing {
+                    return Err(format!("no atm-chat-{name} on PATH"));
+                }
+                Ok(format!("%{}", 9 + asked.len()))
+            });
+            (asked, faults)
+        };
+        let below = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(under, name)| ((*under).to_owned(), (*name).to_owned()))
+                .collect()
+        };
+        let (asked, faults) = opened(&["files", "diff", "prs"], &[], "");
+        assert_eq!(
+            asked,
+            below(&[("%3", "files"), ("%10", "diff"), ("%11", "prs")]),
+            "only the first splits the trace pane, %3: they stand in the order named"
+        );
+        assert!(faults.is_empty());
+        // One that does not open leaves the next where it would have gone, and says why.
+        let (asked, faults) = opened(&["files", "diff", "prs"], &[], "diff");
+        assert_eq!(
+            asked,
+            below(&[("%3", "files"), ("%10", "diff"), ("%10", "prs")])
+        );
+        assert_eq!(faults, ["no atm-chat-diff on PATH"]);
+        let (asked, faults) = opened(&["files", "diff"], &[], "files");
+        assert_eq!(asked, below(&[("%3", "files"), ("%3", "diff")]));
+        assert_eq!(faults, ["no atm-chat-files on PATH"]);
+        assert!(opened(&[], &[], "").0.is_empty());
+
+        // One closed and opened again by = goes back to its place: below the named pane before it that is
+        // open, and the trace pane is left whole.
+        let (asked, _) = opened(&["files", "diff"], &[("%7", "files")], "");
+        assert_eq!(asked, below(&[("%7", "diff")]), "the lower one again");
+        let (asked, _) = opened(&["files", "diff"], &[("%8", "diff")], "");
+        assert_eq!(asked, below(&[("%3", "files")]), "the upper one again");
+        let (asked, _) = opened(
+            &["files", "diff", "prs"],
+            &[("%7", "files"), ("%9", "prs")],
+            "",
+        );
+        assert_eq!(asked, below(&[("%7", "diff")]), "the middle one again");
+        // The nearest before it, and one opened by this same = counts.
+        let (asked, _) = opened(&["files", "diff", "prs", "log"], &[("%8", "diff")], "");
+        assert_eq!(
+            asked,
+            below(&[("%3", "files"), ("%8", "prs"), ("%11", "log")])
+        );
+        // His other panes are no place for one.
+        let (asked, _) = opened(&["files", "diff"], &[("%7", "files"), ("%5", "")], "");
+        assert_eq!(asked, below(&[("%7", "diff")]));
+        assert!(
+            opened(&["files", "diff"], &[("%7", "files"), ("%8", "diff")], "")
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_pane_that_cannot_be_marked_is_closed_again() {
+        // Unmarked it would stay open and unseen, and the next = would open a second one.
+        let closed = std::cell::RefCell::new(Vec::new());
+        let close = |pane: &str| {
+            closed.borrow_mut().push(pane.to_owned());
+            Ok(())
+        };
+        let why = "tmux set-option: no such pane: %12";
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), close),
+            Err(why.into()),
+            "the footer says why it was not opened"
+        );
+        assert_eq!(*closed.borrow(), ["%12"]);
+        // The reason stays the mark's when the pane cannot be closed either (it has gone, say).
+        let gone = |_: &str| Err("tmux display-message: can't find pane: %12".to_owned());
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), gone),
+            Err(why.into())
+        );
+        // A pane that takes its mark stays.
+        closed.borrow_mut().clear();
+        assert_eq!(marked("%13".into(), |_| Ok(()), close), Ok("%13".into()));
+        assert!(closed.borrow().is_empty());
+    }
 
     #[test]
     fn layout_widths_fit_the_talk_pane_including_two_separators() {

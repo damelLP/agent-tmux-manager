@@ -786,7 +786,7 @@ fn personal_shows_a_bare_agent_the_owners_setup_and_a_seat_refuses_it() {
         ),
         ("pi", "--mode rpc"),
         ("codex", "app-server"),
-        ("freehand", "acp"),
+        ("freehand", "--model gpt-6.2-astra acp"),
     ] {
         let id = format!("{harness}-open");
         start(

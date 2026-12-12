@@ -258,6 +258,8 @@ freehand login
 atm sets no API key. A boxed agent uses your own `~/.freehand`, as a Claude agent uses `~/.claude`. Without a
 sandbox (`provider = "none"`) an agent uses your Freehand setup as it is.
 
+A Freehand agent started without `--model` runs on `gpt-6.2-astra`, not on the model your Freehand settings name.
+
 This is a first step, with limits:
 
 - A message sent while the agent is working waits for the turn to end. `atm interrupt` still stops the turn.

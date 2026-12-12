@@ -61,7 +61,23 @@ fn parsed(lines: &str) -> Vec<Value> {
 
 #[test]
 fn the_command_line_ends_with_acp() {
-    assert_eq!(argv(None, None, &[]), ["freehand", "acp"]);
+    // No model given: the default one, so a seat does not follow whatever Freehand's own settings name.
+    assert_eq!(DEFAULT_MODEL, "gpt-6.2-astra");
+    assert_eq!(
+        argv(None, None, &[]),
+        ["freehand", "--model", DEFAULT_MODEL, "acp"]
+    );
+    assert_eq!(
+        argv(None, Some("low"), &[]),
+        [
+            "freehand",
+            "--model",
+            DEFAULT_MODEL,
+            "--effort",
+            "low",
+            "acp"
+        ]
+    );
     assert_eq!(
         argv(Some("m"), Some("high"), &["--provider".into(), "x".into()]),
         [

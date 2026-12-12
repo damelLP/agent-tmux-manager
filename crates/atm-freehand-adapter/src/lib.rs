@@ -13,16 +13,25 @@ use atm_core::harness::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// The model a Freehand agent runs on when none is given. The owner's choice of 12 Dec 2026, "for now": without it
+/// Freehand would use whatever its own settings name.
+/// Seen: freehand 0.1.5 with a login, 2026-12-12, `--model gpt-6.2-astra` before `acp` starts and answers.
+pub const DEFAULT_MODEL: &str = "gpt-6.2-astra";
+
 /// The long-lived headless command line: program first, `acp` last.
 pub fn argv(model: Option<&str>, effort: Option<&str>, extra: &[String]) -> Vec<String> {
     // Captured: freehand 0.1.5, 2026-12-11. `freehand acp` stays up before any input and between turns, and ends
     // when its stdin closes.
-    // From freehand 0.1.5's docs/acp.md and `cmd_acp`, not yet run with a login: per-process overrides go before
-    // `acp` and apply to the sessions it opens; `--effort` takes none, low, medium, high, xhigh or max.
-    let model_args = model.map(|m| ["--model".into(), m.into()]);
+    // From freehand 0.1.5's docs/acp.md and `cmd_acp`: per-process overrides go before `acp` and apply to the
+    // sessions it opens (`--model` seen with a login, `--effort` not yet); `--effort` takes none, low, medium, high,
+    // xhigh or max. The caller's own options come after ours, so a `--model` among them wins over the default.
+    let model_args = [
+        "--model".to_owned(),
+        model.unwrap_or(DEFAULT_MODEL).to_owned(),
+    ];
     let effort_args = effort.map(|e| ["--effort".into(), e.into()]);
     std::iter::once("freehand".to_owned())
-        .chain(model_args.into_iter().flatten())
+        .chain(model_args)
         .chain(effort_args.into_iter().flatten())
         .chain(extra.iter().cloned())
         .chain(["acp".to_owned()])

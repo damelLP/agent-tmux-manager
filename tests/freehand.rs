@@ -255,8 +255,12 @@ fn a_seats_soul_opens_its_first_message() {
         json!({"seat": "sitter", "dir": d.sb.dir.path(), "args": ["--provider", "x"]}),
     )
     .unwrap();
-    // Freehand has no flag for it: its own options, the caller's among them, and nothing else before `acp`.
-    assert_eq!(d.sb.logged("argv"), ["--provider x acp"]);
+    // Freehand has no flag for it: its own options (the default model, as the seat names none), the caller's among
+    // them, and nothing else before `acp`.
+    assert_eq!(
+        d.sb.logged("argv"),
+        ["--model gpt-6.2-astra --provider x acp"]
+    );
     let answer = d.atm(&["send", "sitter", "--wait", "say Read."]);
     assert!(answer.ends_with("sitter: Read.\n"), "{answer}");
     let first = d.sb.logged("text").remove(0).replace("\\n", "\n");

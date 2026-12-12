@@ -43,7 +43,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod state;
 use state::DaemonConfig;
@@ -126,14 +126,70 @@ impl Reply<'_> {
             }
     }
 
+    fn result_frame(&self, value: &impl Serialize) -> io::Result<Vec<u8>> {
+        self.frame(Body::Result(serde_json::to_value(value)?))
+    }
+
+    /// Start a complete serialized response while authorization is locked, without waiting for the reader.
+    fn start_frame(&self, line: &[u8]) -> io::Result<usize> {
+        // SAFETY: line is live for the call; send only reads it and does not retain its address.
+        let n = unsafe {
+            libc::send(
+                self.stream.as_raw_fd(),
+                line.as_ptr().cast(),
+                line.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+
+    /// Wait outside the live-run lock, without extending an already-started follow-write budget.
+    fn wait_writable(&self, deadline: Instant) -> io::Result<()> {
+        let mut watch = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+            // SAFETY: watch is one writable pollfd and the stream remains open during the call.
+            match unsafe { libc::poll(&mut watch, 1, ms) } {
+                n if n > 0 => return Ok(()),
+                0 => continue,
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_frame(&mut self, line: &[u8], sent: usize) -> io::Result<()> {
+        let rest = line
+            .get(sent..)
+            .ok_or_else(|| io::Error::other("invalid frame write length"))?;
+        self.stream.write_all(rest)
+    }
+
     fn write(&mut self, body: Body) -> io::Result<()> {
+        self.stream.write_all(&self.frame(body)?)
+    }
+
+    fn frame(&self, body: Body) -> io::Result<Vec<u8>> {
         let response = Response {
             id: self.id.clone(),
             body,
         };
         let mut line = serde_json::to_vec(&response)?;
         line.push(b'\n');
-        self.stream.write_all(&line)
+        Ok(line)
     }
 }
 
@@ -305,7 +361,7 @@ fn dispatch(
 ) -> io::Result<()> {
     let Request { id, method, params } = request;
     let mut out = Reply { stream, id };
-    let caller = who::who(daemon.registry(), daemon.channels(), stream, &accepted);
+    let caller = who::who(daemon, stream, &accepted);
     drop(accepted); // Do not retain the early pidfd for a streaming reply.
 
     // `via`: how a caller with the owner's login came, which only the requests that update atm ask.
@@ -363,7 +419,7 @@ fn dispatch(
             };
             // SendParams treats an absent field like []. Check presence before decoding so agents
             // are refused even when they explicitly send an empty array.
-            if matches!(caller, Caller::Agent(_)) && fields.contains_key("images") {
+            if matches!(caller, Caller::Agent(..)) && fields.contains_key("images") {
                 return out.error(invalid_params("Only people can send images"));
             }
             return with_params(params, &mut out, |p: SendParams, out| {

@@ -285,7 +285,11 @@ fn wait_file_until(path: &Path, ready: impl Fn() -> bool) {
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         let watch = fs::File::from_raw_fd(fd);
         assert!(
-            libc::inotify_add_watch(fd, parent.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO) >= 0
+            libc::inotify_add_watch(
+                fd,
+                parent.as_ptr(),
+                libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_MODIFY
+            ) >= 0
         );
         watch
     };
@@ -1500,6 +1504,7 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
     drop(uncalled);
 
     let _south = start(&south, &[]);
+    listening(&south);
     for _ in 0..2 {
         assert_eq!(ok_atm(&north, &["peer", "on", "south"]), "south is on\n");
     }
@@ -1514,6 +1519,23 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
         .map(|m| m.body)
         .collect();
     assert_eq!(crossed, ["say after on"]);
+}
+
+#[test]
+fn a_new_session_gets_the_paired_install_intro_while_its_link_is_off() {
+    let Pair {
+        north,
+        south: _south,
+    } = scripted_pair("['coder']", "\"all\"");
+    let _north = start(&north, &[]);
+    ok_atm(&north, &["peer", "off", "south"]);
+    launch_scripted(&north, "coder", "claude");
+    ok_atm(&north, &["send", "coder", "--blocker", "say local"]);
+    let text = north.logged("text").join("\n");
+    assert!(
+        text.contains("A name written NAME@INSTALL is an agent or a person in another atm install"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1558,7 +1580,7 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
     assert_eq!(blocked(), json!([]));
     assert_eq!(
         here.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
-        "south was switched off"
+        "south was switched off; delivery is uncertain"
     );
     assert!(!stored(&south).iter().any(|m| m.notice));
     assert_eq!(
@@ -1577,7 +1599,7 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
     });
     assert_eq!(
         notice.body,
-        "north has switched this link off; delivery is uncertain"
+        "north has switched this link off; not delivered"
     );
     assert!(!stored(&north).iter().any(|m| m.body == "off at the door"));
     ok_atm(&north, &["peer", "on", "south"]);
@@ -1851,6 +1873,622 @@ mv "$2.tmp" "$2"
     assert_eq!(reason(), "its key file is missing");
 }
 
+const FENCE: &str = "this turn was started by a message from another atm install (`south`), so atm refuses managing commands in it; if your own owner or lead wants this done, they can ask you in a message of their own";
+
+/// Run the real CLI with the agent as its caller; preserve every command's output for assertions.
+fn write_probes(sb: &Sandbox, commands: Value) {
+    fs::write(sb.dir.path().join("commands.json"), commands.to_string()).unwrap();
+    fs::write(
+        sb.dir.path().join("probe.py"),
+        r#"import json, os, subprocess, sys
+results = {}
+for name, args in json.load(open("commands.json")):
+    done = subprocess.run([os.environ["ATM"], *args], capture_output=True, text=True)
+    results[name] = [done.returncode, done.stdout, done.stderr]
+with open(sys.argv[1], "w") as out:
+    json.dump(results, out)
+"#,
+    )
+    .unwrap();
+}
+
+fn probe_results(sb: &Sandbox, name: &str) -> Value {
+    serde_json::from_slice(&fs::read(sb.dir.path().join(name)).unwrap()).unwrap()
+}
+
+#[test]
+fn a_remote_turn_loses_manage_rights_and_the_same_seats_local_turn_keeps_them() {
+    let (north_port, south_port) = (free_port(), free_port());
+    let (north, south) = (Sandbox::scripted(), Sandbox::scripted());
+    let (sent_east, arriving_east) = std::sync::mpsc::channel();
+    let east_port = answering_as("east", NORTH_EAST, move |request| {
+        match request["method"].as_str() {
+            Some("list") => json!({"result":{"agents":[]}}),
+            Some("deliver") => {
+                sent_east.send(request["params"].clone()).unwrap();
+                json!({"result":{"taken":"stored"}})
+            }
+            _ => panic!("unexpected peer call: {request}"),
+        }
+    });
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[
+            Peer::at("south", south_port, NORTH_SOUTH).reach("['chief', 'rookie']"),
+            Peer::at("east", east_port, NORTH_EAST).reach("['chief', 'rookie']"),
+        ],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    let daemon = start(&north, &[]);
+    let _south = start(&south, &[]);
+    for (seat, lead, manage, launch) in [
+        ("chief", None, true, true),
+        ("rookie", None, false, true),
+        ("worker", Some("chief"), false, true),
+        ("spare", Some("chief"), false, false),
+        ("stopper", Some("chief"), false, true),
+    ] {
+        north
+            .call(
+                "seat.new",
+                json!({"name": seat, "dir": north.dir.path(), "lead": lead,
+            "harness":"claude", "manage": manage}),
+            )
+            .unwrap();
+        if launch {
+            ok_atm(&north, &["start", "--seat", seat]);
+        }
+    }
+    ok_atm(&north, &["start", "reader", "--harness", "claude"]);
+    assert_eq!(
+        deliver(north_port, &incoming("reviewer", "reader", 1))["error"]["code"],
+        "not_found"
+    );
+    ok_atm(&north, &["send", "reader", "--blocker", "say trace ready"]);
+    ok_atm(
+        &north,
+        &["schedule", "add", "worker", "--in", "1h", "say later"],
+    );
+    ok_atm(
+        &north,
+        &["send", "worker", "gate worker-busy ; say worker done"],
+    );
+    wait_file(&north.dir.path().join("worker-busy.entered"));
+
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    write_probes(
+        &north,
+        json!([
+            ["start", ["start", "--seat", "spare"]],
+            ["stop", ["stop", "stopper"]],
+            ["interrupt", ["interrupt", "worker"]],
+            ["restart", ["restart", "worker"]],
+            [
+                "seat",
+                ["seat", "new", "planned", "--summary", "child seat"]
+            ],
+            ["trace", ["trace", "reader"]],
+            ["own-trace", ["trace", "chief"]],
+            ["status", ["status", "--json"]],
+            [
+                "add-own",
+                ["schedule", "add", "--in", "1h", "--for", owner, "say later"]
+            ],
+            [
+                "add-child",
+                [
+                    "schedule",
+                    "add",
+                    "worker",
+                    "--in",
+                    "1h",
+                    "--for",
+                    owner,
+                    "say later"
+                ]
+            ],
+            ["pause-child", ["schedule", "pause", "worker"]],
+            ["resume-child", ["schedule", "resume", "worker"]],
+            ["list-child", ["schedule", "list", "worker"]],
+            ["rm-child", ["schedule", "rm", "s1"]],
+            ["list-own", ["schedule", "list", "chief"]],
+            ["list-all", ["schedule", "list"]],
+            ["third-peer", ["send", "helper@east", "say third install"]],
+            ["local", ["send", "reader", "say local"]],
+            ["list", ["list"]],
+            ["me", ["me"]],
+            ["history", ["history"]],
+            ["quiet", ["quiet", "0s"]]
+        ]),
+    );
+    let record = |id| {
+        Registry::new(north.paths.clone())
+            .get(&agent_id(id))
+            .unwrap()
+            .unwrap()
+    };
+    let chief = record("chief").launcher;
+    let worker = record("worker").launcher;
+    let mut here = follow(&north);
+    let mut there = follow(&south);
+    ok_atm(&south, &["send", "chief@north",
+        "run python3 probe.py remote.json ; run $ATM send --reply-to $ID 'explicit across the pair' ; say remote done",
+    ]);
+    next_final(&mut there, "remote done");
+    assert!(stored(&south)
+        .iter()
+        .any(|m| m.origin.is_some() && m.body == "explicit across the pair"));
+    let remote = probe_results(&north, "remote.json");
+    for name in [
+        "start",
+        "stop",
+        "interrupt",
+        "restart",
+        "seat",
+        "trace",
+        "add-own",
+        "add-child",
+        "pause-child",
+        "resume-child",
+        "list-child",
+        "list-all",
+        "rm-child",
+        "third-peer",
+    ] {
+        assert_eq!(
+            remote[name],
+            json!([1, "", format!("atm: {FENCE}\n")]),
+            "{name}"
+        );
+    }
+    for name in [
+        "own-trace",
+        "status",
+        "list-own",
+        "local",
+        "list",
+        "me",
+        "history",
+        "quiet",
+    ] {
+        assert_eq!(remote[name][0], 0, "{name}: {}", remote[name]);
+    }
+    let reader_status = |rows: &Value| {
+        let status: Value = serde_json::from_str(rows["status"][1].as_str().unwrap()).unwrap();
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "reader")
+            .unwrap_or_else(|| panic!("reader not in {status}"))
+            .clone()
+    };
+    assert!(reader_status(&remote)["dir"].is_null());
+    assert!(arriving_east.try_recv().is_err());
+    assert_eq!(record("worker").launcher, worker);
+    assert!(!north.paths.record(&agent_id("spare")).exists());
+
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "chief",
+            "--blocker",
+            "run python3 probe.py local.json ; say local done",
+        ],
+    );
+    let local = probe_results(&north, "local.json");
+    for name in [
+        "start",
+        "stop",
+        "interrupt",
+        "restart",
+        "seat",
+        "trace",
+        "own-trace",
+        "status",
+        "add-own",
+        "pause-child",
+        "resume-child",
+        "list-child",
+        "rm-child",
+        "list-own",
+        "third-peer",
+        "local",
+        "list",
+        "me",
+        "history",
+        "quiet",
+    ] {
+        assert_eq!(local[name][0], 0, "{name}: {}", local[name]);
+    }
+    assert!(local["add-child"][2]
+        .as_str()
+        .unwrap()
+        .contains("a seat adds schedules only for itself"));
+    assert_eq!(reader_status(&local)["dir"], json!(north.dir.path()));
+    assert_eq!(
+        record("chief").launcher,
+        chief,
+        "a new local turn, not a fresh run, lifts the fence"
+    );
+    assert_eq!(
+        arriving_east.recv_timeout(WAIT).unwrap()["body"],
+        "say third install"
+    );
+    daemon.line("atmd: restarted worker");
+    assert_ne!(record("worker").launcher, worker);
+
+    ok_atm(
+        &south,
+        &[
+            "send",
+            "chief@north",
+            "run $ATM restart 2>&1 ; say tried to restart myself",
+        ],
+    );
+    next_final(&mut there, "tried to restart myself");
+    assert_eq!(record("chief").launcher, chief);
+    assert!(north
+        .logged("ran")
+        .iter()
+        .any(|line| line == &format!("$ATM restart 2>&1 -> 1: atm: {FENCE}")));
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "chief",
+            "--blocker",
+            "run $ATM restart ; say local restart",
+        ],
+    );
+    daemon.line("atmd: restarted chief");
+    assert_ne!(record("chief").launcher, chief);
+
+    write_probes(
+        &north,
+        json!([
+            [
+                "add-own",
+                ["schedule", "add", "--in", "1h", "--for", owner, "say later"]
+            ],
+            [
+                "third-peer",
+                ["send", "helper@east", "say third install from rookie"]
+            ],
+            [
+                "manage",
+                ["seat", "new", "not-a-manager", "--summary", "no"]
+            ]
+        ]),
+    );
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "rookie",
+            "--blocker",
+            "run python3 probe.py rookie-local.json ; say local rookie",
+        ],
+    );
+    let rookie_local = probe_results(&north, "rookie-local.json");
+    assert_eq!(rookie_local["add-own"][0], 0);
+    assert_eq!(
+        arriving_east.recv_timeout(WAIT).unwrap()["body"],
+        "say third install from rookie"
+    );
+    ok_atm(
+        &south,
+        &[
+            "send",
+            "rookie@north",
+            "run python3 probe.py rookie-remote.json ; say remote rookie",
+        ],
+    );
+    next_final(&mut there, "remote rookie");
+    let rookie_remote = probe_results(&north, "rookie-remote.json");
+    assert_eq!(rookie_remote["manage"], rookie_local["manage"]);
+    for name in ["add-own", "third-peer"] {
+        assert_eq!(
+            rookie_remote[name],
+            json!([1, "", format!("atm: {FENCE}\n")]),
+            "{name}"
+        );
+    }
+    assert!(arriving_east.try_recv().is_err());
+    assert!(next_matching(&mut here, |m| m.body
+        == "run python3 probe.py rookie-remote.json ; say remote rookie")
+    .origin
+    .is_some());
+}
+
+fn start_managing_seat(sb: &Sandbox, name: &str) {
+    sb.call(
+        "seat.new",
+        json!({"name": name, "dir": sb.dir.path(), "manage": true}),
+    )
+    .unwrap();
+    ok_atm(sb, &["start", "--seat", name]);
+}
+
+#[test]
+fn remote_blockers_and_fyis_wait_for_a_remote_turn_but_a_local_slip_keeps_its_fence() {
+    let Pair { north, south } = scripted_pair("['chief']", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    start_managing_seat(&north, "chief");
+    let dir = north.dir.path();
+    let mut history = follow(&north);
+    ok_atm(
+        &north,
+        &["send", "chief", "gate owner-turn ; say owner turn done"],
+    );
+    wait_file(&dir.join("owner-turn.entered"));
+
+    ok_atm(
+        &south,
+        &["send", "chief@north", "--fyi", "remote fyi waits"],
+    );
+    south.call("send", json!({"to":"chief@north","blocker":true,"body":"gate remote-turn ; say remote turn done"})).unwrap();
+    next_matching(&mut history, |m| m.fyi && m.body == "remote fyi waits");
+    next_matching(&mut history, |m| m.origin.is_some() && m.blocker);
+    let busy_inputs = || {
+        north
+            .logged("in")
+            .iter()
+            .filter(|s| *s == "user busy")
+            .count()
+    };
+    let before = busy_inputs();
+    north
+        .call(
+            "send",
+            json!({"to":"chief","blocker":true,"body":"say local slip into owner turn"}),
+        )
+        .unwrap();
+    wait_file_until(&north.log, || busy_inputs() > before);
+    fs::write(dir.join("owner-turn.release"), "").unwrap();
+    wait_file(&dir.join("remote-turn.entered"));
+
+    let before = busy_inputs();
+    north
+        .call(
+            "send",
+            json!({"to":"chief","blocker":true,
+        "body":"run $ATM start denied 2>&1 ; say local slip into remote turn"}),
+        )
+        .unwrap();
+    wait_file_until(&north.log, || busy_inputs() > before);
+    fs::write(dir.join("remote-turn.release"), "").unwrap();
+    next_matching(&mut history, |m| {
+        m.final_text && m.body.contains("remote turn done")
+    });
+    let ran = north.logged("ran");
+    assert!(ran.iter().any(|line| line.ends_with(FENCE)), "{ran:?}");
+    assert!(!north.paths.record(&agent_id("denied")).exists());
+    let frames = north.logged("text");
+    let frame = |script: &str| frames.iter().find(|text| text.contains(script)).unwrap();
+    assert!(!frame("gate owner-turn").contains("remote fyi waits"));
+    let remote = frame("gate remote-turn");
+    assert!(
+        remote.contains("remote fyi waits") && remote.contains("who is waiting for your answer"),
+        "{remote}"
+    );
+    for body in [
+        "say local slip into owner turn",
+        "say local slip into remote turn",
+    ] {
+        let slip = frame(body);
+        assert!(slip.contains("who cannot go on until you answer"), "{slip}");
+    }
+    assert!(
+        frames
+            .iter()
+            .filter(|text| text.contains("remote fyi waits"))
+            .count()
+            == 1,
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn only_a_manager_capable_of_receiving_needs_a_live_handle() {
+    let disabled = [
+        ("pi", cfg!(feature = "pi")),
+        ("agy", cfg!(feature = "agy")),
+        ("freehand", cfg!(feature = "freehand")),
+    ]
+    .into_iter()
+    .find_map(|(harness, enabled)| (!enabled).then_some((harness, true, true)));
+    for (harness, fenced, reload) in [("claude", true, false), ("codex", false, false)]
+        .into_iter()
+        .chain(disabled)
+    {
+        let north = Sandbox::new();
+        let mut daemon = start(&north, &[]);
+        let dir = north.dir.path();
+        let gate = dir.join("untracked.gate");
+        let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid C string and remains live for the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let atm = Path::new(env!("CARGO_BIN_EXE_atm"));
+        let script = r#"cat "$1" > /dev/null
+"$2" status --json > untracked-status.json
+"$2" send reviewer@south forbidden 2> untracked-refusal.tmp
+printf '%s\n' "$?" >> untracked-refusal.tmp
+mv untracked-refusal.tmp untracked-refusal
+exec sleep 1000"#;
+        // Start it outside atmd after boot so the verified registry record has no router handle.
+        let mut record = launch_script(&north, "untracked", script, &[&gate, atm]);
+        record.harness = harness.into();
+        record.manage = true;
+        record.grants.manage = true;
+        let registry = Registry::new(north.paths.clone());
+        registry.put(&record).unwrap();
+        if reload {
+            // The launcher was left running by the previous daemon. The new build has no dialect for it.
+            drop(daemon);
+            daemon = start(&north, &[]);
+            assert_eq!(
+                registry.get(&record.id).unwrap().unwrap().launcher,
+                record.launcher
+            );
+        }
+        drop(fs::OpenOptions::new().write(true).open(&gate).unwrap());
+        wait_file(&dir.join("untracked-refusal"));
+        let refusal = fs::read_to_string(dir.join("untracked-refusal")).unwrap();
+        let status = probe_results(&north, "untracked-status.json");
+        let own = status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "untracked")
+            .unwrap();
+        if fenced {
+            assert_eq!(refusal, "atm: atm cannot verify this run's turn, so it refuses managing commands in it\n1\n");
+            assert!(own["dir"].is_null());
+        } else {
+            assert!(!refusal.contains("cannot verify"), "{refusal}");
+            assert_eq!(
+                own["dir"],
+                json!(dir),
+                "only a full managing view has this directory"
+            );
+        }
+        if reload {
+            ok_atm(&north, &["stop", "untracked"]);
+            assert!(registry.get(&record.id).unwrap().is_none());
+        }
+        drop(daemon);
+    }
+}
+
+#[test]
+fn a_fenced_turn_ends_a_full_status_stream_opened_during_a_local_turn() {
+    let Pair { north, south } = scripted_pair("['chief']", "\"all\"");
+    let _north = start(&north, &[]);
+    let _south = start(&south, &[]);
+    start_managing_seat(&north, "chief");
+    let dir = north.dir.path();
+    fs::write(
+        dir.join("status-follow.py"),
+        r#"import json, os, socket, sys
+old = sys.argv[1] == 'old'
+if old:
+    # Keep the parent (and its launcher ancestry) alive through the daemon's authentication.
+    read, ready = os.pipe()
+    if os.fork():
+        os.close(ready)
+        assert os.read(read, 1) == b'1'
+        sys.exit(0)
+    os.close(read)
+    with open(os.devnull, 'w') as null:
+        os.dup2(null.fileno(), 1)
+        os.dup2(null.fileno(), 2)
+
+def report(name, value):
+    with open(name + '.tmp', 'w') as out:
+        json.dump(value, out)
+    os.replace(name + '.tmp', name)
+
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect(os.environ['ATM_CORE_HOME'] + '/run/atmd.sock')
+    sock.sendall(b'{"id":"1","method":"status","params":{"follow":true}}\n')
+    with sock.makefile() as rows:
+        report(sys.argv[1] + '.json', json.loads(rows.readline()))
+        if old:
+            os.write(ready, b'1')
+            os.close(ready)
+            for line in rows:
+                reply = json.loads(line)
+                if 'error' in reply:
+                    report('closed.json', reply)
+                    break
+"#,
+    )
+    .unwrap();
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "chief",
+            "--blocker",
+            "run python3 status-follow.py old ; say local done",
+        ],
+    );
+    let chief_dir = |reply: Value| {
+        reply["result"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "chief")
+            .unwrap()["dir"]
+            .clone()
+    };
+    assert_eq!(chief_dir(probe_results(&north, "old.json")), json!(dir));
+
+    let mut there = follow(&south);
+    ok_atm(
+        &south,
+        &[
+            "send",
+            "chief@north",
+            "run python3 status-follow.py reopened ; gate status-fenced ; say remote done",
+        ],
+    );
+    wait_file(&dir.join("status-fenced.entered"));
+    wait_file(&dir.join("closed.json"));
+    assert_eq!(
+        probe_results(&north, "closed.json")["error"],
+        json!({"code":"refused", "message": FENCE})
+    );
+    assert!(chief_dir(probe_results(&north, "reopened.json")).is_null());
+    fs::write(dir.join("status-fenced.release"), "").unwrap();
+    next_final(&mut there, "remote done");
+}
+
+#[test]
+fn a_recovered_remote_starter_is_fenced_even_after_removing_the_peer() {
+    let Pair { north, south } = scripted_pair("['chief']", "\"all\"");
+    let daemon = start(&north, &[]);
+    let _south = start(&south, &[]);
+    start_managing_seat(&north, "chief");
+    ok_atm(
+        &south,
+        &[
+            "send",
+            "chief@north",
+            "gate reload-turn ; run $ATM start denied 2>&1 ; say recovered remote turn",
+        ],
+    );
+    wait_file(&north.dir.path().join("reload-turn.entered"));
+    drop(daemon);
+    fs::write(north.paths.config(), "").unwrap();
+    let _north = start(&north, &[]);
+    let mut history = follow(&north);
+    fs::write(north.dir.path().join("reload-turn.release"), "").unwrap();
+    next_final(&mut history, "recovered remote turn");
+    assert!(north.logged("ran").iter().any(|line| line.ends_with(FENCE)));
+    assert!(!north.paths.record(&agent_id("denied")).exists());
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "chief",
+            "--blocker",
+            "run $ATM start allowed ; say local after recovery",
+        ],
+    );
+    assert!(north.paths.record(&agent_id("allowed")).exists());
+}
+
 /// Gate the real launcher before it reports a replacement run. No hook in the daemon.
 struct StartupGate {
     dir: PathBuf,
@@ -1998,7 +2636,11 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         "{queued}"
     );
     let refused = ran[1].split_once(" -> 1: ").unwrap().1;
-    assert_eq!(refused, "atm: delivery to south waits behind an earlier message; send without --blocker to queue it");
+    let refusal = "an agent cannot wait for a reply from another install because the reply must start its own turn; send plainly or use --blocker --no-wait";
+    assert_eq!(refused, format!("atm: {refusal}"));
+    assert!(stored(&north)
+        .iter()
+        .all(|m| m.to.to_string() != "other@south" || !m.blocker));
     fs::write(north.dir.path().join("request.py"), RAW_REQUEST).unwrap();
     ok_atm(
         &north,
@@ -2010,12 +2652,22 @@ fn a_shipper_waits_for_a_restarting_seat_instead_of_refusing_it() {
         ],
     );
     let ran = north.logged("ran");
-    let queued: Value = serde_json::from_str(ran[2].split_once(" -> 0: ").unwrap().1).unwrap();
-    assert_eq!(queued["result"]["to"], "reviewer@south");
-    assert_eq!(queued["result"]["waiting"], true);
+    let denied: Value = serde_json::from_str(ran[2].split_once(" -> 0: ").unwrap().1).unwrap();
     assert_eq!(
-        queued["result"]["queued"],
-        "delivery to south waits behind an earlier message"
+        denied["error"],
+        json!({"code":"refused", "message":refusal})
+    );
+    assert!(stored(&north)
+        .iter()
+        .all(|m| m.to.to_string() != "reviewer@south" || m.body != "say agent answered"));
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            "run $ATM send reviewer@south --blocker --no-wait 'say agent answered' ; say queued",
+        ],
     );
     gate.release();
     // The daemon reports completion only after releasing the name claim. One keyed list
@@ -2179,6 +2831,44 @@ fn a_receipt_lost_across_receiver_death_does_not_deliver_again() {
         south.logged("script"),
         ["gate held ; say first", "say next"]
     );
+}
+
+#[test]
+fn a_sealed_off_after_a_lost_receipt_does_not_claim_non_delivery() {
+    let (north, south) = (Sandbox::new(), Sandbox::new());
+    let (north_port, south_port) = (free_port(), free_port());
+    let (relay, saved, drop_receipt) = lose_one_receipt(south_port);
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", relay, NORTH_SOUTH)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH)],
+    );
+    let north_daemon = start(&north, &[]);
+    let _south = start(&south, &[]);
+    listening(&south);
+    let mut history = follow(&north);
+    let remote = format!("@{}@south", atmd::procid::own_login().unwrap());
+    ok_atm(&north, &["send", &remote, "stored before off"]);
+    saved.recv_timeout(WAIT).unwrap();
+    assert_eq!(stored(&south)[0].body, "stored before off");
+    ok_atm(&south, &["peer", "off", "north"]);
+    drop_receipt.send(()).unwrap();
+    wait_held(&north_daemon, &north, "south", "unreachable");
+    // A keyed inbound list wakes the held shipper without waiting for its retry interval.
+    ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap();
+    let notice = next_matching(&mut history, |m| m.notice);
+    assert_eq!(
+        notice.body,
+        "south has switched this link off; delivery is uncertain"
+    );
+    assert_eq!(stored(&south).len(), 1);
 }
 
 #[test]
@@ -3439,14 +4129,31 @@ fn answering(key: [u8; 32], answer: Value) -> u16 {
 }
 
 fn answering_with(key: [u8; 32], answer: impl Fn(Value) -> Value + Send + 'static) -> u16 {
+    answering_as("south", key, answer)
+}
+
+fn answering_as(
+    name: &'static str,
+    key: [u8; 32],
+    answer: impl Fn(Value) -> Value + Send + 'static,
+) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    answer_on(listener, key, answer);
+    answer_on_as(listener, name, key, answer);
     port
 }
 
 fn answer_on(
     listener: TcpListener,
+    key: [u8; 32],
+    answer: impl Fn(Value) -> Value + Send + 'static,
+) {
+    answer_on_as(listener, "south", key, answer);
+}
+
+fn answer_on_as(
+    listener: TcpListener,
+    name: &'static str,
     key: [u8; 32],
     answer: impl Fn(Value) -> Value + Send + 'static,
 ) {
@@ -3462,7 +4169,7 @@ fn answer_on(
                 line
             };
             let hello = Hello::read(&line()).unwrap();
-            let (second, keys) = hello.answer(&PairKey::new(key), "north", "south").unwrap();
+            let (second, keys) = hello.answer(&PairKey::new(key), "north", name).unwrap();
             stream
                 .write_all(&[second.as_slice(), b"\n"].concat())
                 .unwrap();

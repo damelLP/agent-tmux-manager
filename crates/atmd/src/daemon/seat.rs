@@ -29,7 +29,7 @@ pub(crate) fn refuse_personal(sandbox: &SandboxConfig) -> Result<(), WireError> 
 
 /// A seat can edit its soul and notes on disk, but cannot change its own seat configuration.
 fn editor<'a>(from: &'a Caller, name: &SeatName) -> Result<Option<&'a Record>, WireError> {
-    if matches!(from, Caller::Agent(record) if record.seat.as_ref() == Some(name)) {
+    if matches!(from, Caller::Agent(record, _) if record.seat.as_ref() == Some(name)) {
         return Err(super::refused("a seat cannot change its own seat"));
     }
     from.manager("seats")
@@ -341,7 +341,7 @@ pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatVie
 /// from agents: MCP `args`, `env` and `headers` values, all of an MCP `url` but its scheme and host, and sandbox
 /// `env` values. A person sees them all.
 fn for_caller(from: &Caller, mut view: SeatView) -> SeatView {
-    if let Caller::Agent(_) = from {
+    if let Caller::Agent(..) = from {
         for mcp in &mut view.mcps {
             let values = match &mut mcp.server {
                 McpServer::Stdio { args, env, .. } => {
@@ -417,7 +417,7 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
             address: from.address().to_string(),
             unboxed: d.config().isolation.unboxed(None),
         }),
-        Caller::Agent(record) => match &record.seat {
+        Caller::Agent(record, _) => match &record.seat {
             Some(seat) => {
                 let store = SeatStore::new(d.config().paths.clone());
                 // Config may have changed since launch. Include only public fields as in seat.show. A read: no claim
@@ -620,27 +620,30 @@ mod tests {
             .unwrap();
         let run = ProcId { pid: 1, start: 2 };
         let id: atm_core::id::AgentId = "assistant".parse().unwrap();
-        let caller = Caller::Agent(Box::new(Record {
-            harness: "claude".into(),
-            model: None,
-            effort: None,
-            dir: home.path().into(),
-            args: vec![],
-            wrapper: vec![],
-            launcher: run,
-            agent: run,
-            input: d.config().paths.input(&id),
-            output: d.config().paths.output(&id),
-            manage: false,
-            sandbox: Default::default(),
-            unboxed: false,
-            grants: Default::default(),
-            seat: Some("assistant".parse().unwrap()),
-            started_by: None,
-            skills: Vec::new(),
-            mcps: Vec::new(),
-            id,
-        }));
+        let caller = Caller::Agent(
+            Box::new(Record {
+                harness: "claude".into(),
+                model: None,
+                effort: None,
+                dir: home.path().into(),
+                args: vec![],
+                wrapper: vec![],
+                launcher: run,
+                agent: run,
+                input: d.config().paths.input(&id),
+                output: d.config().paths.output(&id),
+                manage: false,
+                sandbox: Default::default(),
+                unboxed: false,
+                grants: Default::default(),
+                seat: Some("assistant".parse().unwrap()),
+                started_by: None,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                id,
+            }),
+            None,
+        );
         let _start = d.claim("assistant").unwrap();
         match me(&d, &caller) {
             Ok(MeResult::Seat { view, .. }) => assert_eq!(view.name, "assistant"),

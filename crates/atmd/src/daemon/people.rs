@@ -229,7 +229,7 @@ fn stored_zone(person: &str, value: Option<Value>) -> Option<String> {
 fn owner(caller: &Caller) -> Result<&ValidId, WireError> {
     match caller {
         Caller::Person(name) => Ok(name),
-        Caller::Agent(_) => Err(refused("only the owner can manage people")),
+        Caller::Agent(..) => Err(refused("only the owner can manage people")),
     }
 }
 
@@ -278,6 +278,10 @@ fn set(
     name: ValidId,
     setting: Setting,
 ) -> Result<PersonEntry, WireError> {
+    if matches!(setting, Setting::TimeZone(_)) {
+        // Changing the time zone also changes when clock-time schedules fire.
+        caller.authorize_schedule_change()?;
+    }
     let people = d.people();
     let is_owner = people.is_owner(&name);
     d.router().synchronized(|| {
@@ -289,7 +293,7 @@ fn set(
                     owner(caller)?;
                 }
                 (Setting::TimeZone(_), Caller::Person(_)) => {}
-                (Setting::TimeZone(_), Caller::Agent(agent)) => {
+                (Setting::TimeZone(_), Caller::Agent(agent, _)) => {
                     if !entries
                         .get(key)
                         .is_some_and(|entry| entry.is_assisted_by(agent))
@@ -351,7 +355,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<Vec<PersonListEntry>, 
         .iter()
         .filter(|(_, entry)| match caller {
             Caller::Person(_) => true,
-            Caller::Agent(agent) => entry.is_assisted_by(agent),
+            Caller::Agent(agent, _) => entry.is_assisted_by(agent),
         })
         .map(|(name, entry)| {
             Ok(PersonListEntry {

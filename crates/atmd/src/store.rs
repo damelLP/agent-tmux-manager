@@ -413,16 +413,20 @@ impl Store {
         state.messages.get(index).cloned()
     }
 
-    /// Whether this message starts a schedule firing. The worker polls this without copying the body.
-    pub(crate) fn is_firing(&self, id: &MessageId) -> bool {
-        let Ok(index) = usize::try_from(id.number() - 1) else {
-            return false;
-        };
+    /// The firing's message id, or the install that sent the starter, without copying its body.
+    pub(crate) fn starter_context(
+        &self,
+        id: &MessageId,
+    ) -> Option<(Option<MessageId>, Option<ValidId>)> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .messages
-            .get(index)
-            .is_some_and(|m| m.firing.is_some())
+        index(*id)
+            .and_then(|index| state.messages.get(index))
+            .map(|m| {
+                (
+                    m.firing.is_some().then_some(m.id),
+                    m.received_peer().cloned(),
+                )
+            })
     }
 
     /// Whether this still-pending message can start a turn, without copying its body.

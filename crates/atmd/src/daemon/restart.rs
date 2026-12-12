@@ -27,7 +27,7 @@ pub(super) fn restart(
             .parse()
             .map_err(|_| not_found(format!("no agent '{id}'")))?,
         None => match caller {
-            Caller::Agent(record) => record.id.clone(),
+            Caller::Agent(record, _) => record.id.clone(),
             Caller::Person(_) => {
                 return Err(invalid_params("name the seat to restart: atm restart NAME"))
             }
@@ -41,7 +41,7 @@ pub(super) fn restart(
         .get(&id)
         .map_err(internal)?
         .ok_or_else(|| not_found(format!("no agent '{id}'")))?;
-    caller.authorize_stop(d, &record)?;
+    caller.authorize_restart(d, &record)?;
     if record.seat.is_none() {
         return Err(refused(format!("{id} has no seat.toml to restart from")));
     }

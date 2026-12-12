@@ -177,6 +177,12 @@ impl Message {
         self.id.number()
     }
 
+    /// The install whose message was received. A local delivery notice has a remote routing address,
+    /// but no origin: its text came from this daemon, not from the peer.
+    pub fn received_peer(&self) -> Option<&ValidId> {
+        self.origin.as_ref().map(Origin::peer)
+    }
+
     /// Every original this answers or follows up, with the conversation anchor first.
     pub fn answer_ids(&self) -> impl Iterator<Item = &MessageId> {
         self.reply_to.iter().chain(&self.also_answers)

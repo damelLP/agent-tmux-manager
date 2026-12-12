@@ -912,12 +912,17 @@ impl Tracker {
             };
             self.hold = None;
             let command = facts.is_command(message);
+            let starter_peer = message.received_peer().cloned();
             let mut chosen = None;
             let mut fyis = Vec::new();
             for (index, (entry, message)) in waiting.into_iter().enumerate() {
                 if index == place {
                     chosen = Some(entry);
-                } else if message.fyi && !command {
+                } else if message.fyi
+                    && !command
+                    && (message.received_peer().is_none()
+                        || message.received_peer() == starter_peer.as_ref())
+                {
                     fyis.push(entry);
                 } else {
                     self.waiting.push(entry);
@@ -937,8 +942,9 @@ impl Tracker {
                 .and_then(|id| facts.message(&id))
                 .map_or(message.at, |old| old.at);
             let forced = now >= since.saturating_add(timeout_ms);
-            // A person's command is never slipped in: it is a turn of its own.
+            // A person's command or a message from another install starts its own turn.
             if urgent(&message, facts)
+                && message.received_peer().is_none()
                 && !facts.is_command(&message)
                 && !entry.again
                 && !shut
@@ -1137,6 +1143,16 @@ mod tests {
         Message {
             blocker: true,
             ..plain(number)
+        }
+    }
+
+    fn received(message: Message) -> Message {
+        Message {
+            from: Address::parse_wire("writer@south").unwrap(),
+            origin: Some(serde_json::from_value(json!({
+                "peer": "south", "store": "0123456789abcdef0123456789abcdef", "number": message.number(),
+            })).unwrap()),
+            ..message
         }
     }
 
@@ -1345,6 +1361,50 @@ mod tests {
         assert!(b.tracker.untaken().is_empty());
         assert_eq!(b.answered("wake"), ["answer m4: wake"]);
         assert_eq!(b.due(0), NOTHING);
+    }
+
+    #[test]
+    fn a_received_fyi_waits_for_a_starter_from_its_own_peer() {
+        let mut east = received(Message {
+            fyi: true,
+            ..plain(2)
+        });
+        east.origin = Some(
+            serde_json::from_value(json!({
+                "peer":"east", "store":"0123456789abcdef0123456789abcdef", "number":2,
+            }))
+            .unwrap(),
+        );
+        east.from = Address::parse_wire("writer@east").unwrap();
+        let mut later = east.clone();
+        later.id = "m5".parse().unwrap();
+        later.fyi = false;
+        let same = |n| {
+            received(Message {
+                fyi: true,
+                ..plain(n)
+            })
+        };
+        let mut b = Bench::new(vec![same(1), east, received(plain(3)), plain(4), later]);
+        for id in ["m1", "m2", "m3"] {
+            b.offer(id);
+        }
+        assert_eq!(b.due(0), ["start m3 intro"]);
+        assert_eq!(
+            b.tracker.fyis(&b.markers["m3"]).collect::<Vec<_>>(),
+            ["m1".parse().unwrap()]
+        );
+        b.taken("m3");
+        b.answered("done");
+        b.open("m4");
+        assert_eq!(b.tracker.fyis(&b.markers["m4"]).count(), 0);
+        b.answered("done");
+        b.offer("m5");
+        assert_eq!(b.due(0), ["start m5"]);
+        assert_eq!(
+            b.tracker.fyis(&b.markers["m5"]).collect::<Vec<_>>(),
+            ["m2".parse().unwrap()]
+        );
     }
 
     #[test]
@@ -1597,9 +1657,10 @@ mod tests {
 
     #[test]
     fn a_start_acknowledged_after_the_first_step_owns_the_turn_and_its_answer() {
-        for first in [plain(1), firing(1)] {
+        for first in [plain(1), firing(1), received(plain(1))] {
             let id = first.id;
             let is_firing = first.firing.is_some();
+            let peer = first.received_peer().cloned();
             let mut b = Bench::new(vec![first, plain(2)]);
             if is_firing {
                 b.offer_firing("m1");
@@ -1609,6 +1670,14 @@ mod tests {
             assert_eq!(b.due(0), ["start m1 intro"]);
             b.tracker.begin_own();
             assert_eq!(b.tracker.active_or_pending_starter(), Some(&id));
+            assert_eq!(
+                b.tracker
+                    .active_or_pending_starter()
+                    .and_then(|id| b.world.message(id))
+                    .and_then(|m| m.received_peer().cloned()),
+                peer,
+                "the peer is known before the receipt even though a step opened the turn",
+            );
             assert_eq!(
                 b.tracker.starter(),
                 None,
@@ -1621,6 +1690,53 @@ mod tests {
             b.offer("m2");
             assert_eq!(b.due(1), ["start m2"]);
         }
+    }
+
+    #[test]
+    fn a_local_failure_notice_with_a_peer_address_can_start_or_slip_without_fencing() {
+        let from = Address::parse_wire("writer@south").unwrap();
+        let local_notice = Message {
+            from: from.clone(),
+            reply_to: Some("m900".parse().unwrap()),
+            ..notice(2)
+        };
+        let mut alone = Bench::new(vec![local_notice.clone()]);
+        alone.offer("m2");
+        assert_eq!(alone.due(0), ["start m2 intro"]);
+        assert!(alone
+            .tracker
+            .active_or_pending_starter()
+            .and_then(|id| alone.world.message(id))
+            .unwrap()
+            .received_peer()
+            .is_none());
+
+        let outbound = Message {
+            to: from,
+            ..asked(true)
+        };
+        let remote_notice = received(Message {
+            id: "m3".parse().unwrap(),
+            ..local_notice.clone()
+        });
+        let mut busy = Bench::new(vec![plain(1), local_notice, remote_notice, outbound]);
+        busy.open("m1");
+        busy.offer("m2");
+        busy.offer("m3");
+        assert_eq!(busy.due(0), ["slip m2"]);
+        busy.taken("m2");
+        busy.answered("done");
+        assert_eq!(busy.due(1), ["start m3"]);
+        assert_eq!(
+            busy.tracker
+                .active_or_pending_starter()
+                .and_then(|id| busy.world.message(id))
+                .unwrap()
+                .received_peer()
+                .unwrap()
+                .as_str(),
+            "south"
+        );
     }
 
     #[test]

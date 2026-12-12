@@ -168,8 +168,18 @@ Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to m
 Only the owner can run `atm peer off south` to stop traffic both ways without removing the pairing.
 `off` waits for already-started exchanges before returning. It cannot recall traffic already sent or committed.
 The switch survives a restart, and waiting sends end with a notice (on the other install, when it next calls).
-`atm peer on south` waits for the old queue to settle before resuming. A final text discarded while off can
-be sent after `on` if the checkpoint for it was lost and the daemon then restarts.
+`atm peer on south` waits for the old queue to settle before resuming. Final texts and stop notices generated
+while off are dropped if the shipper reaches them before the link reopens; those still waiting after it
+reopens can cross. A discarded final can also cross after `on` if its checkpoint was lost and the daemon
+then restarts.
+
+An agent cannot wait for a reply from a paired install; send plainly or use `--blocker --no-wait`.
+Atm delivers a waking message from a paired install in its own turn, not as a slip into a local one.
+During that turn, commands identified as coming from the seat cannot manage or restart seats, read other
+seats' traces, see full status, change schedules, or send to a third install. A message from the seat's
+owner or lead can start a normal turn again. This is not a sandbox: an unboxed process that runs a command
+outside its launcher tree can be identified as the owner instead. Reading peer text on purpose, for example
+through `atm history` or `atm history --follow`, does not fence a turn; that text is data, like a file read.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry

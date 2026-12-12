@@ -626,12 +626,13 @@ impl Scheduler {
         caller: &Caller,
         p: ScheduleAddParams,
     ) -> Result<ScheduleView, WireError> {
+        caller.authorize_schedule_change()?;
         let from = caller.address();
         let seat = match caller {
             Caller::Person(_) => p
                 .seat
                 .ok_or_else(|| invalid_params("name the seat: atm schedule add SEAT ..."))?,
-            Caller::Agent(record) => {
+            Caller::Agent(record, _) => {
                 let own = record.seat.as_ref().ok_or_else(|| refused(THROWAWAY))?;
                 if p.seat.as_ref().is_some_and(|name| name != own.as_str()) {
                     return Err(refused(
@@ -652,7 +653,7 @@ impl Scheduler {
                 text.parse::<Address>().map_err(invalid_params)?
             },
             (None, Caller::Person(_)) => from.clone(),
-            (None, Caller::Agent(_)) => {
+            (None, Caller::Agent(..)) => {
                 return Err(invalid_params(
                     "say who the schedule is for, with --for: the person or agent who asked, as named on the \
                      line that began their message (@NAME for a person)",
@@ -818,7 +819,7 @@ impl Scheduler {
         };
         drop(claim);
         // A confirmation when a seat sets one for a person, unless during a firing's turn (goal 5's receipt).
-        let confirm = matches!(caller, Caller::Agent(_))
+        let confirm = matches!(caller, Caller::Agent(..))
             && matches!(for_, Address::Person(_))
             && !in_a_firing(d, &seat);
         if confirm {
@@ -838,10 +839,11 @@ impl Scheduler {
     }
 
     pub fn list(&self, caller: &Caller, p: ScheduleListParams) -> Result<ScheduleList, WireError> {
+        caller.authorize_schedule_list(p.seat.as_deref())?;
         let own = own_schedules(caller)?;
         if let (Some(own), Some(requested)) = (own, &p.seat) {
             if own.as_str() != requested {
-                return Err(refused("a seat sees only its own schedules"));
+                return Err(caller.other_schedules_refusal());
             }
         }
         let now = now_ms();
@@ -861,6 +863,7 @@ impl Scheduler {
         caller: &Caller,
         p: ScheduleRmParams,
     ) -> Result<ScheduleView, WireError> {
+        caller.authorize_schedule_change()?;
         let id =
             p.id.parse()
                 .map_err(|_| not_found(format!("no schedule '{}'", p.id)))?;
@@ -959,6 +962,7 @@ impl Scheduler {
         caller: &Caller,
         p: ScheduleTargetParams,
     ) -> Result<Paused, WireError> {
+        caller.authorize_schedule_change()?;
         self.change(d, caller, self.target(d, &p.target)?, |diary, ids| {
             for id in &ids {
                 if let Some(s) = diary.get_mut(*id) {
@@ -977,6 +981,7 @@ impl Scheduler {
         caller: &Caller,
         p: ScheduleTargetParams,
     ) -> Result<Resumed, WireError> {
+        caller.authorize_schedule_change()?;
         self.change(d, caller, self.target(d, &p.target)?, |diary, ids| {
             let now = now_ms();
             let mut resumed = Resumed {
@@ -1077,7 +1082,7 @@ const THROWAWAY: &str = "a throwaway agent cannot have schedules: they are for s
 
 /// The caller holds the tree lock so it can rely on this check until its mutation commits.
 fn authorize_change(d: &Daemon, caller: &Caller, name: &SeatName) -> Result<(), WireError> {
-    let Caller::Agent(record) = caller else {
+    let Caller::Agent(record, _) = caller else {
         return Ok(());
     };
     let own = record
@@ -1100,7 +1105,7 @@ fn authorize_change(d: &Daemon, caller: &Caller, name: &SeatName) -> Result<(), 
 /// For list, a non-manage seat sees only its own. People and `manage` agents still see every schedule.
 fn own_schedules(caller: &Caller) -> Result<Option<&SeatName>, WireError> {
     match caller {
-        Caller::Agent(record) if !caller.can_manage() => record
+        Caller::Agent(record, _) if !caller.can_manage() => record
             .seat
             .as_ref()
             .map(Some)
@@ -1783,27 +1788,30 @@ mod tests {
         // A seat "other", running: it changes only its own schedules.
         let run = ProcId { pid: 1, start: 2 };
         let id: atm_core::id::AgentId = "other".parse().unwrap();
-        let other = Caller::Agent(Box::new(atm_core::registry::Record {
-            harness: "claude".into(),
-            model: None,
-            effort: None,
-            dir: home.path().into(),
-            args: vec![],
-            wrapper: vec![],
-            launcher: run,
-            agent: run,
-            input: d.config().paths.input(&id),
-            output: d.config().paths.output(&id),
-            manage: false,
-            sandbox: Default::default(),
-            unboxed: false,
-            grants: Default::default(),
-            seat: Some("other".parse().unwrap()),
-            started_by: None,
-            skills: Vec::new(),
-            mcps: Vec::new(),
-            id,
-        }));
+        let other = Caller::Agent(
+            Box::new(atm_core::registry::Record {
+                harness: "claude".into(),
+                model: None,
+                effort: None,
+                dir: home.path().into(),
+                args: vec![],
+                wrapper: vec![],
+                launcher: run,
+                agent: run,
+                input: d.config().paths.input(&id),
+                output: d.config().paths.output(&id),
+                manage: false,
+                sandbox: Default::default(),
+                unboxed: false,
+                grants: Default::default(),
+                seat: Some("other".parse().unwrap()),
+                started_by: None,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                id,
+            }),
+            None,
+        );
         let person = person();
         let pause = |from: &Caller, target: &str| {
             let p = ScheduleTargetParams {

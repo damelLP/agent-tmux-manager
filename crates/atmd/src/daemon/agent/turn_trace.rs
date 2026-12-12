@@ -9,7 +9,7 @@ use crate::turn_ledger::TurnRecord;
 use crate::turns::{Mark, Trace};
 use atm_core::address::Address;
 use atm_core::harness::{Event, Harness, TurnUsage};
-use atm_core::id::MessageId;
+use atm_core::id::{MessageId, ValidId};
 use atm_core::registry::Record;
 use atm_core::step::StepKind;
 use atm_protocol::{ContextUsage, Ended};
@@ -34,6 +34,17 @@ pub struct Live {
     /// A firing written to the harness and not yet answered: the turn it starts is the firing's, from before the
     /// harness says the turn began.
     pub firing: Option<MessageId>,
+    /// From before writing the starter to the harness, through the end of the turn it owns.
+    pub origin: TurnOrigin,
+    /// Sticky across local turns, so a full status follower cannot miss an intervening fence.
+    pub last_remote_turn: Option<(u64, ValidId)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnOrigin {
+    Unknown,
+    Local,
+    Received(ValidId),
 }
 
 pub(super) struct TurnTrace {
@@ -81,17 +92,36 @@ impl TurnTrace {
     }
 
     pub(super) fn sync(&self, tracker: &Tracker, store: &Store) {
-        let firing = tracker
-            .active_or_pending_starter()
-            .copied()
-            .filter(|id| store.is_firing(id));
+        let (firing, origin) = match tracker.active_or_pending_starter() {
+            None => (None, TurnOrigin::Local),
+            Some(id) => match store.starter_context(id) {
+                Some((firing, peer)) => {
+                    (firing, peer.map_or(TurnOrigin::Local, TurnOrigin::Received))
+                }
+                None => (None, TurnOrigin::Unknown),
+            },
+        };
         let untaken = tracker.untaken();
         let hold = tracker.hold().filter(|_| !tracker.open());
         let mut live = self.lock();
-        if live.firing != firing || live.hold.as_ref() != hold || live.untaken != untaken {
+        if live.firing != firing
+            || live.hold.as_ref() != hold
+            || live.untaken != untaken
+            || live.origin != origin
+        {
             live.hold = hold.cloned();
             live.untaken = untaken;
             live.firing = firing;
+            if live.origin != origin {
+                if let TurnOrigin::Received(peer) = &origin {
+                    let epoch = live
+                        .last_remote_turn
+                        .as_ref()
+                        .map_or(1, |(n, _)| n.wrapping_add(1));
+                    live.last_remote_turn = Some((epoch, peer.clone()));
+                }
+                live.origin = origin;
+            }
             drop(live);
             self.changed.bump();
         }

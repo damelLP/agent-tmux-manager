@@ -102,6 +102,8 @@ impl Fifo {
                 untaken: Vec::new(),
                 gone: false,
                 firing: None,
+                origin: super::TurnOrigin::Unknown,
+                last_remote_turn: None,
             })),
         )
         .unwrap()
@@ -172,6 +174,63 @@ fn offer_message(w: &mut Worker, body: &str, blocker: bool, fyi: bool) -> Messag
     let actions = w.state.tracker.due(message.at, 5_000, &facts);
     w.actions(actions).unwrap();
     message.id
+}
+
+#[test]
+fn a_full_status_stream_detects_a_complete_remote_turn_between_snapshots() {
+    use super::super::auth::status_revision;
+    use crate::store::PeerAppend;
+    let fifo = Fifo::new();
+    let mut worker = fifo.worker(true);
+    let earlier = status_revision(&worker.trace.lock(), None).unwrap();
+    let origin = serde_json::from_value(serde_json::json!({
+        "peer":"south", "store":"0123456789abcdef0123456789abcdef", "number":1,
+    }))
+    .unwrap();
+    let PeerAppend::Stored(message) = worker
+        .ctx
+        .store
+        .append_peer(
+            Draft {
+                from: Address::parse_wire("@ada@south").unwrap(),
+                to: worker.me.clone(),
+                body: "quick question".into(),
+                reply_to: None,
+                blocker: false,
+                fyi: false,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            origin,
+        )
+        .unwrap()
+    else {
+        panic!("expected a stored received message")
+    };
+    worker.state.tracker.offer(&message);
+    let facts = Inbox {
+        ctx: &worker.ctx,
+        me: &worker.me,
+    };
+    let actions = worker.state.tracker.due(message.at, 5_000, &facts);
+    worker.actions(actions).unwrap();
+    let marker = worker.state.pipe.pending[0].marker.clone();
+    worker.track_event(Event::Taken { marker }).unwrap();
+    worker
+        .track_event(Event::Answered {
+            text: "quick answer".into(),
+            error: None,
+        })
+        .unwrap();
+    let live = worker.trace.lock();
+    assert_eq!(live.origin, TurnOrigin::Local);
+    assert!(status_revision(&live, Some(earlier))
+        .unwrap_err()
+        .message
+        .contains("`south`"));
+    assert_ne!(status_revision(&live, None).unwrap(), earlier);
 }
 
 #[test]

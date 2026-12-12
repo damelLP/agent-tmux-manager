@@ -271,19 +271,19 @@ impl Peers {
         }
     }
 
-    /// Whether a reach line not switched off by the owner names this agent, for its wake-up intro.
+    /// Whether a configured reach line names this agent, for its wake-up intro even while switched off.
     pub(super) fn names(&self, agent: &str) -> bool {
         match self {
             Self::On(live) => {
                 live.federation
                     .peers
                     .iter()
-                    .any(|peer| peer.reach.names(agent) && !live.is_off(&peer.name))
+                    .any(|peer| peer.reach.names(agent))
                     || live
                         .federation
                         .off
                         .iter()
-                        .any(|peer| peer.reach.names(agent) && !live.is_off(&peer.name))
+                        .any(|peer| peer.reach.names(agent))
             }
             Self::None | Self::Refused(_) => false,
         }
@@ -367,7 +367,7 @@ pub(super) fn switch(
         shipper.peer_is_here();
         if !shipper.wait_through(cut) {
             return Err(internal(format!(
-                "{name} is still off: could not settle the old queue"
+                "{name} is still off: could not settle the old queue; retry after fixing the local error; if the shipper failed to start, restart atmd"
             )));
         }
     }
@@ -413,9 +413,9 @@ pub(super) fn switch(
         d.changed().bump();
         let mut waits_ended = true;
         if off {
-            if let Err(error) =
-                route::end_peer_waits(d, &name, cut, None, &format!("{name} was switched off"))
-            {
+            // A delivery that already had an outbound permit may still complete before off returns.
+            let reason = format!("{name} was switched off; delivery is uncertain");
+            if let Err(error) = route::end_peer_waits(d, &name, cut, None, &reason) {
                 eprintln!("atmd: peer '{name}' is off, but some waits could not be ended: {error}");
                 waits_ended = false;
             }
@@ -450,7 +450,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
     };
     let sees = |reach: &config::Reach| match caller {
         Caller::Person(_) => true,
-        Caller::Agent(record) => reach.names(record.id.as_str()),
+        Caller::Agent(record, _) => reach.names(record.id.as_str()),
     };
     let visible: Vec<&Peer> = (live.federation.peers.iter())
         .filter(|peer| sees(&peer.reach))

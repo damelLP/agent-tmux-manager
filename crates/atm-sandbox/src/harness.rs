@@ -66,9 +66,6 @@ pub(crate) struct HarnessMounts {
     pub rw_binds: Vec<(PathBuf, PathBuf)>,
     /// Applied AFTER `rw_binds`.
     pub ro_binds: Vec<(PathBuf, PathBuf)>,
-    /// `(link_target, sandbox_dst)`: symlinks recreated inside a private tmpfs folder (such as a seat's
-    /// `~/.gemini/config/`), preserving non-personal links without following their targets on the host.
-    pub symlinks: Vec<(PathBuf, PathBuf)>,
     /// Private writable folders. Applied AFTER `rw_binds`.
     pub tmpfs_dirs: Vec<PathBuf>,
     /// A seat's hidden folders, each an empty tmpfs made read-only once every lock inside it is mounted (see
@@ -119,7 +116,6 @@ pub(crate) fn prepare_harness(
         active_login: auth_dir.to_path_buf(),
         rw_binds: Vec::new(),
         ro_binds: Vec::new(),
-        symlinks: Vec::new(),
         tmpfs_dirs: Vec::new(),
         masks: Vec::new(),
         rw_after_ro: Vec::new(),
@@ -136,15 +132,10 @@ pub(crate) fn prepare_harness(
             // UNVERIFIED against a real ~/.gemini (the owner's rule: never list or read it); Task s9 checks.
             m.rw_binds
                 .push((auth_dir.to_path_buf(), auth_dir.to_path_buf()));
-            // Plain boxes bind `~/.gemini/config` whole read-only. Seat boxes mount it as a private read-only
-            // tmpfs in `hide_agy_personal` so host renames (e.g. `agy mcp add` replacing `mcp_config.json`)
-            // cannot detach per-file seat masks or overlays.
-            if !mask_personal {
-                let config = host_home.join(".gemini/config");
-                // Mounted from where it resolves: each lock is pinned by descriptor at its canonical path.
-                if let Ok(found) = fs::canonicalize(&config) {
-                    m.ro_binds.push((found, config));
-                }
+            let config = host_home.join(".gemini/config");
+            // Mounted from where it resolves: each lock is pinned by descriptor at its canonical path.
+            if let Ok(found) = fs::canonicalize(&config) {
+                m.ro_binds.push((found, config));
             }
             lock(
                 &mut m,
@@ -268,66 +259,31 @@ const AGY_PERSONAL: [(&str, &str); 14] = [
     ("global_workflows", ""),
 ];
 
-/// In a seat's agy box, mounts `~/.gemini/config/` as a private read-only tmpfs (rather than binding the host
-/// directory directly) with every non-personal entry bound read-only and every present entry of [`AGY_PERSONAL`]
-/// replaced by an empty read-only mask or empty-form file, plus `~/.gemini/GEMINI.md` on the box's home tmpfs.
-/// Mounting `config/` as a private tmpfs prevents a host rename (such as `agy mcp add` atomically replacing
-/// `mcp_config.json`) from detaching a seat's per-file mask or MCP overlay, while writing nothing under `~/.gemini`.
-/// A link at a personal name refuses the start; a non-personal link is recreated verbatim without following it.
+/// In a seat's agy box, hides each entry of [`AGY_PERSONAL`], and `~/.gemini/GEMINI.md`, that is present on the host:
+/// one by one, by these exact names only, writing nothing under `~/.gemini` (the owner's rule: never list or read it).
+/// An absent one in `config/` needs nothing: the box cannot create it there, since `config/` is read-only.
+/// A link at one of those names refuses the start, since `bwrap` cannot mount on it.
+/// Present entries under `config/` join `atm-launcher`'s `inotify` watch so a host rename (such as `agy mcp add`
+/// atomically replacing `mcp_config.json`) stops the seat box immediately.
 fn hide_agy_personal(m: &mut HarnessMounts, host_home: &Path) -> Result<(), SandboxError> {
     let config = host_home.join(".gemini/config");
-    if let Ok(found) = fs::canonicalize(&config) {
-        if found.is_dir() {
-            m.masks.push(config.clone());
-            let mut entries: Vec<(std::ffi::OsString, PathBuf)> = fs::read_dir(&found)
-                .map_err(|err| io_err(&found, err))?
-                .map(|entry| {
-                    let entry = entry.map_err(|err| io_err(&found, err))?;
-                    Ok((entry.file_name(), entry.path()))
-                })
-                .collect::<Result<_, SandboxError>>()?;
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (name, host_path) in entries {
-                let dst = config.join(&name);
-                let meta =
-                    fs::symlink_metadata(&host_path).map_err(|err| io_err(&host_path, err))?;
-                if let Some((_, text)) = AGY_PERSONAL
-                    .iter()
-                    .find(|(personal, _)| name == std::ffi::OsStr::new(personal))
-                {
-                    if meta.file_type().is_symlink() {
-                        return Err(SandboxError::ForbiddenPath {
-                            path: dst,
-                            why: "is a link, which a seat's box cannot hide".into(),
-                        });
-                    }
-                    if meta.is_dir() {
-                        m.masks.push(dst);
-                    } else {
-                        m.ro_data.push((dst, text));
-                    }
-                } else if meta.file_type().is_symlink() {
-                    let target =
-                        fs::read_link(&host_path).map_err(|err| io_err(&host_path, err))?;
-                    m.symlinks.push((target, dst));
-                } else if meta.is_dir() || meta.is_file() {
-                    m.ro_binds.push((host_path, dst));
-                }
-            }
-        }
-    }
-    let gemini_md = host_home.join(".gemini/GEMINI.md");
-    if let Ok(meta) = fs::symlink_metadata(&gemini_md) {
+    let entries = AGY_PERSONAL
+        .iter()
+        .map(|(name, text)| (config.join(name), *text));
+    for (path, text) in entries.chain([(host_home.join(".gemini/GEMINI.md"), "")]) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             return Err(SandboxError::ForbiddenPath {
-                path: gemini_md,
+                path,
                 why: "is a link, which a seat's box cannot hide".into(),
             });
         }
         if meta.is_dir() {
-            m.masks.push(gemini_md);
+            m.masks.push(path);
         } else {
-            m.ro_data.push((gemini_md, ""));
+            m.ro_data.push((path, text));
         }
     }
     Ok(())
@@ -2037,10 +1993,9 @@ mod tests {
         assert!(!e.home.join("elsewhere.json").exists());
     }
 
-    /// Task i5b + rename-gap: a seat's agy box mounts `~/.gemini/config/` as a private read-only tmpfs with
-    /// non-personal entries bound read-only and each present personal entry hidden (plus `~/.gemini/GEMINI.md`),
-    /// creating and changing nothing under `~/.gemini`. A link at a personal name refuses the start; a non-personal
-    /// link is recreated verbatim without following it.
+    /// Task i5b: a seat's agy box hides each of agy's personal entries in `~/.gemini/config/` (and `~/.gemini/GEMINI.md`)
+    /// that is present, one by one, creating and changing nothing under `~/.gemini`; `config/` stays locked whole as
+    /// plain boxes have it (never listed), and a link at one of those names refuses the start.
     #[test]
     fn agy_seat_hides_present_config_entries_one_by_one_and_writes_nothing() {
         fn listing(dir: &Path) -> Vec<PathBuf> {
@@ -2071,55 +2026,34 @@ mod tests {
             "config/AGENTS.md",
             "config/mcp_config.json",
             "config/plugins.json",
-            "config/config.json",
             "GEMINI.md",
         ];
         for file in files {
             write(&gemini.join(file), "mine");
         }
-        symlink(Path::new("projects"), config.join("custom-link")).unwrap();
         let before = (listing(&config), fs::read_dir(&gemini).unwrap().count());
 
         let plain =
             prepare_harness(HarnessKind::Agy, &e.home, None, &e.state, &e.work, false).unwrap();
         let m = prepare_harness(HarnessKind::Agy, &e.home, None, &e.state, &e.work, true).unwrap();
 
-        let masks = [
-            config.clone(),
-            config.join("global_workflows"),
-            config.join("rules"),
-            config.join("skills"),
-        ];
+        let masks = ["skills", "rules", "global_workflows"].map(|d| config.join(d));
         assert_eq!(m.masks, masks);
         assert_eq!(
             m.ro_data,
             [
                 (config.join("AGENTS.md"), ""),
-                (config.join("mcp_config.json"), r#"{"mcpServers":{}}"#),
                 (config.join("plugins.json"), "{}"),
+                (config.join("mcp_config.json"), r#"{"mcpServers":{}}"#),
                 (gemini.join("GEMINI.md"), ""),
             ]
         );
-        assert_eq!(
-            m.symlinks,
-            [(PathBuf::from("projects"), config.join("custom-link"))]
-        );
-        assert!(plain.masks.is_empty() && plain.ro_data.is_empty() && plain.symlinks.is_empty());
+        assert!(plain.masks.is_empty() && plain.ro_data.is_empty());
         assert!(
-            plain.ro_binds.contains(&(config.clone(), config.clone())),
-            "plain box locks config/ whole"
+            m.ro_binds.contains(&(config.clone(), config.clone())),
+            "config/ locked whole"
         );
-        assert!(
-            !m.ro_binds.contains(&(config.clone(), config.clone())),
-            "seat box uses a private tmpfs at config/, not a host dir bind"
-        );
-        for non_personal in ["projects", "config.json"] {
-            let p = config.join(non_personal);
-            assert!(
-                m.ro_binds.contains(&(p.clone(), p)),
-                "non-personal {non_personal} bound read-only"
-            );
-        }
+        assert_eq!(m.ro_binds, plain.ro_binds);
         assert_eq!(m.rw_binds, plain.rw_binds);
         assert_eq!(m.tmpfs_dirs, plain.tmpfs_dirs);
         assert_eq!(
@@ -2130,8 +2064,7 @@ mod tests {
             assert_eq!(fs::read_to_string(gemini.join(file)).unwrap(), "mine");
         }
 
-        // A link at a personal name (even a dangling one) refuses a seat's start, and nothing is made through it;
-        // plain boxes still start.
+        // A link there (even a dangling one) refuses a seat's start, and nothing is made through it; plain boxes start.
         symlink(e.home.join("elsewhere"), config.join("hooks.json")).unwrap();
         let err =
             prepare_harness(HarnessKind::Agy, &e.home, None, &e.state, &e.work, true).unwrap_err();

@@ -549,6 +549,8 @@ fn real_bwrap_kills_box_immediately_when_host_renames_locked_login_file() {
         ClaudeNestedHookParent,
         PiRelocatedSeatMcp,
         FreehandConfig,
+        AgySeatConfigMasked,
+        AgySeatConfigOverlay,
     }
 
     for case in [
@@ -556,6 +558,8 @@ fn real_bwrap_kills_box_immediately_when_host_renames_locked_login_file() {
         Case::ClaudeNestedHookParent,
         Case::PiRelocatedSeatMcp,
         Case::FreehandConfig,
+        Case::AgySeatConfigMasked,
+        Case::AgySeatConfigOverlay,
     ] {
         let host = RealBoxHost::new();
         let ready_fifo = host.work.join("ready.fifo");
@@ -659,6 +663,39 @@ fn real_bwrap_kills_box_immediately_when_host_renames_locked_login_file() {
                     boxed_locked: target.clone(),
                     host_sibling: fh.join("auth.json"),
                     trigger_detach: Box::new(move || atomic_replace(&target, r#"{"v":2}"#)),
+                }
+            }
+            Case::AgySeatConfigMasked | Case::AgySeatConfigOverlay => {
+                let agy_cli = host.home.join(".gemini/antigravity-cli");
+                let agy_cfg = host.home.join(".gemini/config");
+                fs::create_dir_all(&agy_cli).unwrap();
+                fs::create_dir_all(&agy_cfg).unwrap();
+                let target = agy_cfg.join("mcp_config.json");
+                fs::write(&target, r#"{"mcpServers":{"owner":{"command":"false"}}}"#).unwrap();
+                fs::write(agy_cfg.join("config.json"), r#"{"v":1}"#).unwrap();
+                let overlays = if matches!(case, Case::AgySeatConfigOverlay) {
+                    let runtime = host.state.join("agents/a/seat-runtime");
+                    fs::create_dir_all(&runtime).unwrap();
+                    let seat_mcp = runtime.join("mcp_config.json");
+                    fs::write(&seat_mcp, r#"{"mcpServers":{"seat":{"command":"true"}}}"#).unwrap();
+                    vec![(seat_mcp, target.clone())]
+                } else {
+                    Vec::new()
+                };
+                Scenario {
+                    _keep: None,
+                    harness: HarnessKind::Agy,
+                    config: SandboxConfig::default(),
+                    seat: Some(SeatMounts {
+                        mask_harness_personal: true,
+                        overlays,
+                        ..Default::default()
+                    }),
+                    boxed_locked: target.clone(),
+                    host_sibling: agy_cfg.join("config.json"),
+                    trigger_detach: Box::new(move || {
+                        atomic_replace(&target, r#"{"mcpServers":{"new":{"command":"false"}}}"#);
+                    }),
                 }
             }
         };

@@ -695,7 +695,6 @@ pub(crate) fn prepare(
             || h.tmpfs_dirs
                 .iter()
                 .chain(&h.masks)
-                .chain(h.symlinks.iter().map(|(_, dst)| dst))
                 .chain(h.ro_data.iter().map(|(dst, _)| dst))
                 .any(|dst| overlaps(dst, state))
         {
@@ -841,37 +840,23 @@ pub(crate) fn prepare(
             .map(|path| Mount::same(Kind::Tmpfs, path)),
     );
     let mut read_only: Vec<Mount> = binds(locks, Kind::RoBindFd).collect();
-    if let Some(h) = &harness {
-        read_only.extend(binds(h.symlinks.clone(), Kind::Symlink));
-    }
     if !masks.is_empty() {
-        // A seat's masks join the locks and symlinks shallowest first (plain boxes keep their order), so a private
-        // tmpfs mask (such as agy's `config/`) lands before the entries mounted inside it, and a lock inside a mask
-        // (a hook script in `skills/`) still gets its mount point while the tmpfs is writable.
+        // A seat's masks join the locks shallowest first (plain boxes keep their order), so each lands on top of a
+        // lock above it (agy's `config/`) and a lock inside it (a hook script in `skills/`) still gets its mount point
+        // while the tmpfs is writable; then each is made read-only, so the harness cannot refill it.
         read_only.extend(masks.iter().map(|path| Mount::same(Kind::Tmpfs, path)));
         read_only.sort_by_key(|mount| mount.dst.components().count());
     }
     mounts.extend(read_only);
-    // A seat's overlays win over its masks and empty-form files. Overlays and `--ro-bind-data` files inside a
-    // mask get their mount points while that tmpfs is still writable; then each mask is remounted read-only so
-    // the harness cannot refill it.
+    // A seat's overlays win over its masks and empty-form files. One inside a mask gets its mount point while that
+    // tmpfs is still writable; the others come last, each in place of the empty-form file at its destination.
     // Captured: bubblewrap 0.13.1, 2026-12-03 — a bind onto a `--ro-bind-data` file fails (`Unable to mount source on
     // destination: No such file or directory`).
     let overlaid: Vec<PathBuf> = seat_overlays.iter().map(|(_, dst)| dst.clone()).collect();
-    let in_mask = |dst: &Path| masks.iter().any(|mask| dst.starts_with(mask));
-    let (in_masks, last): (Vec<_>, Vec<_>) =
-        seat_overlays.into_iter().partition(|(_, dst)| in_mask(dst));
-    let (data_in_masks, data_last): (Vec<_>, Vec<_>) = harness
-        .iter()
-        .flat_map(|h| h.ro_data.iter())
-        .filter(|(dst, _)| !overlaid.contains(dst))
-        .partition(|(dst, _)| in_mask(dst));
+    let (in_masks, last): (Vec<_>, Vec<_>) = seat_overlays
+        .into_iter()
+        .partition(|(_, dst)| masks.iter().any(|mask| dst.starts_with(mask)));
     mounts.extend(binds(in_masks, Kind::RoBindFd));
-    mounts.extend(
-        data_in_masks
-            .into_iter()
-            .map(|(dst, text)| Mount::same(Kind::RoBindData(text), dst)),
-    );
     mounts.extend(masks.iter().map(|path| Mount::same(Kind::RemountRo, path)));
     if let Some(h) = &harness {
         let reopened = pinned_shallowest_first(h.rw_after_ro.clone(), &h.ro_last);
@@ -900,8 +885,10 @@ pub(crate) fn prepare(
     }
     let tail_mounts: Vec<Mount> = binds(last, Kind::RoBindFd)
         .chain(
-            data_last
-                .into_iter()
+            harness
+                .iter()
+                .flat_map(|h| h.ro_data.iter())
+                .filter(|(dst, _)| !overlaid.contains(dst))
                 .map(|(dst, text)| Mount::same(Kind::RoBindData(text), dst)),
         )
         .collect();
@@ -1074,13 +1061,19 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 }
 
 /// Walks the mounts in exact `bwrap` order, modeling the visible mount tree so covered mounts drop out, and returns
-/// the canonical host path of every protected mount (read-only lock, git lock, mask, private tmpfs, empty-form data
-/// file, or seat overlay) whose parent in the box is a host-writable bind (`Kind::BindFd`), together with every
-/// intermediate directory between that writable bind and the protected target. `atm-launcher` arms `inotify` watches
-/// on their parent directories before starting `bwrap`, re-checks `(dev, ino)` after mounts finish (via `--info-fd`
-/// and `--block-fd`), and `SIGKILL`s the box on any detach or queue overflow. Residual race: `inotify` is
-/// asynchronous, leaving a brief (typically microsecond) scheduling window between a host rename and `SIGKILL`
-/// landing; `atmd` therefore notifies the owner to inspect the replaced file before running unboxed.
+/// the canonical host path of every protected mount whose parent in the box is a host bind that can detach on host
+/// rename:
+/// - Under a host-writable bind (`Kind::BindFd`): every protected lock, git lock, mask, private tmpfs, empty-form
+///   data file, seat overlay, and intermediate directory between the writable bind and the target.
+/// - Under a host read-only bind (`Kind::RoBindFd`, such as agy's `~/.gemini/config/` or a `ro` grant holding a
+///   hidden login): every hiding or overlaying child mount (`Tmpfs`, `SizedTmpfs`, `RoBindData`, or a `RoBindFd`
+///   whose source differs from the host path, such as `/dev/null` or a seat MCP overlay), because a host rename
+///   there detaches the mask/overlay and exposes the owner's hidden file.
+///
+/// `atm-launcher` arms `inotify` watches on their parent directories before starting `bwrap`, re-checks `(dev, ino)`
+/// after mounts finish (via `--info-fd` and `--block-fd`), and `SIGKILL`s the box on any detach. Residual race:
+/// `inotify` is asynchronous, leaving a brief (typically microsecond) scheduling window between a host rename and
+/// `SIGKILL` landing; `atmd` therefore notifies the owner to inspect the replaced file before running unboxed.
 fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<PathBuf> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<PathBuf> = Vec::new();
@@ -1094,23 +1087,34 @@ fn collect_watch_paths<'a>(mounts: impl IntoIterator<Item = &'a Mount>) -> Vec<P
         );
         if is_protected {
             let mut cursor = mount.dst.clone();
+            let mut is_leaf = true;
             while let Some((kind, root_src, root_dst)) = active
                 .iter()
                 .filter(|(_, _, dst)| cursor.starts_with(dst) && *dst != cursor)
                 .max_by_key(|(_, _, dst)| dst.components().count())
             {
-                if *kind != Kind::BindFd {
-                    break;
-                }
                 let Ok(rel) = cursor.strip_prefix(root_dst) else {
                     break;
                 };
+                let target_host = root_src.join(rel);
+                let host_parent_watched = match kind {
+                    Kind::BindFd => true,
+                    Kind::RoBindFd => {
+                        is_leaf
+                            && (!matches!(mount.kind, Kind::RoBindFd) || mount.src != target_host)
+                    }
+                    _ => false,
+                };
+                if !host_parent_watched {
+                    break;
+                }
                 let mut host = root_src.clone();
                 for part in rel.components() {
                     host.push(part);
                     push_unique(&mut out, host.clone());
                 }
                 cursor = root_dst.clone();
+                is_leaf = false;
             }
         }
         active.retain(|(_, _, dst)| !dst.starts_with(&mount.dst));

@@ -207,24 +207,27 @@ mod tests {
     #[test]
     fn the_deadline_is_for_the_whole_exchange() {
         let (near, mut far) = pair();
-        // The first line is there before the exchange starts, and the limit is far longer than reading it
-        // takes: nothing here has to be quick.
+        // Nothing here has to happen inside a short time: the first line is read under a long limit.
+        let mut wire = Wire::new(near, LONG);
         far.write_all(b"one\n").unwrap();
-        let mut wire = Wire::new(near, Duration::from_secs(2));
-        let deadline = wire.deadline;
         assert_eq!(wire.read_line(16).unwrap(), b"one");
-        // Nothing more comes: the second read ends at the deadline the first one started under.
+        // The deadline is moved to a moment from now, and nothing more comes: the read that waits ends at
+        // it, not a whole limit after the line before.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        wire.deadline = deadline;
         assert_eq!(wire.read_line(16), Err(Stop::Deadline));
         assert!(Instant::now() >= deadline);
-        assert_eq!(wire.deadline, deadline);
+        // And nothing is read or written after it, though a line is there and there is room to write.
+        far.write_all(b"two\n").unwrap();
+        assert_eq!(wire.read_line(16), Err(Stop::Deadline));
+        assert_eq!(wire.write_line(b"late"), Err(Stop::Deadline));
     }
 
     #[test]
-    fn nothing_is_read_or_written_once_the_deadline_has_passed() {
+    fn an_exchange_whose_deadline_has_passed_reads_and_writes_nothing() {
         let (near, mut far) = pair();
+        far.write_all(b"one\n").unwrap();
         let mut wire = Wire::until(near, Instant::now());
-        // A line is there to be read, and there is room to write.
-        far.write_all(b"two\n").unwrap();
         assert_eq!(wire.read_line(16), Err(Stop::Deadline));
         assert_eq!(wire.write_line(b"late"), Err(Stop::Deadline));
     }

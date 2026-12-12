@@ -278,13 +278,14 @@ function drawStatus() {
   $('[data-do="send"]').disabled = !!convo()?.sending;
 }
 
+const messageTime = m => m.origin ? m.at : (m.sent_at || m.at);
 function attachments(m) {
-  return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(m.sent_at || m.at)}`,
+  return (m.images || []).map(i => ({ key: `${m.id}/${i.number}`, label: `Image #${i.number} · ${m.from} · ${clock(messageTime(m))}`,
     url: `/api/pictures/${encodeURIComponent(m.id)}/${encodeURIComponent(i.number)}` }));
 }
 function namedFiles(m) {
   return (m.files || []).map((file, number) => {
-    const stamp = m.sent_at || m.at;
+    const stamp = messageTime(m);
     const meta = `${m.from} · ${day(stamp)} · ${clock(stamp)}`;
     const resource = `${encodeURIComponent(m.id)}?path=${encodeURIComponent(file.path)}`;
     return { ...file, key: `${m.id}/file/${number}`, meta, label: `${file.name} · ${meta}`,
@@ -337,7 +338,7 @@ function drawMessages(place = scrollPlace()) {
   const existing = new Map([...msgs.querySelectorAll('[data-pic]')].map(el => [el.dataset.pic, $('img', el)]));
   const layout = document.createElement('template');
   layout.innerHTML = all.map(m => {
-    const stamp = m.sent_at || m.at, date = day(stamp), quote = c.messages.get(m.reply_to);
+    const stamp = messageTime(m), date = day(stamp), quote = c.messages.get(m.reply_to);
     const dayline = date === lastDay ? '' : `<div class="day">${esc(date)}</div>`;
     lastDay = date;
     const mine = m.from === S.me, picked = m.id === S.picked;

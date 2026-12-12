@@ -1515,6 +1515,66 @@ for (const code of [401, 403]) {
 }
 
 #[test]
+fn crossing_messages_sit_under_the_day_they_arrived() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+const empty = { querySelector: () => null, querySelectorAll: () => [] };
+const node = () => ({ ...empty, dataset: {}, classList: { toggle() {} },
+  addEventListener() {}, setAttribute() {}, remove() {}, blur() {},
+  replaceChildren(content) { this.innerHTML = content?.html() ?? ''; },
+});
+const nodes = new Map();
+const find = selector => {
+  if (selector === '.usage-sheet') return null;
+  if (!nodes.has(selector)) nodes.set(selector, node());
+  return nodes.get(selector);
+};
+const frames = [];
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+Object.assign(globalThis, {
+  document: { body: { style: { setProperty() {} } }, querySelector: find, addEventListener() {}, createElement: () => {
+    const template = {}; template.content = { ...empty, html: () => template.innerHTML }; return template;
+  } },
+  window: {}, innerWidth: 900, innerHeight: 800, matchMedia: () => ({ matches: false }),
+  addEventListener() {}, setTimeout: () => 0, setInterval: () => 0,
+  history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
+  requestAnimationFrame(fn) { return frames.push(fn); },
+});
+const coder = { id: 'coder', state: 'idle', untaken: [] };
+const status = { me: '@ada', agents: [coder], groups: [{ ids: ['coder'] }], working: 0 };
+const arrived = Date.parse('2026-12-12T14:00:00Z'), sent = 42;
+const historyRows = [
+  { id: 'm1', from: '@ada', to: 'coder', at: arrived, sent_at: sent, html: 'local override' },
+  { id: 'm2', from: 'reviewer@south', to: 'coder', at: arrived, sent_at: sent, html: 'remote',
+    origin: { peer: 'south', store: '0123456789abcdef0123456789abcdef', number: 1 } },
+];
+const sse = (kind, rows) => ({ ok: true, body: new ReadableStream({ start(c) {
+  c.enqueue(new TextEncoder().encode(rows.map(row => `event: ${kind}\ndata: ${JSON.stringify(row)}\n\n`).join('')));
+} }) });
+globalThis.fetch = async path => path === '/api/status' ? sse('status', [status]) :
+  path.startsWith('/api/history/') ? sse('message', historyRows) : { ok: true, json: async () => true };
+await import(pathToFileURL(process.argv[1]).href);
+await new Promise(setImmediate);
+for (const frame of frames.splice(0)) frame();
+assert.ok(!find('#pair-status').textContent, find('#pair-status').textContent);
+const html = find('#msgs').innerHTML;
+const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+assert.deepEqual([...html.matchAll(/class="day">([^<]+)<\/div>[\s\S]*?data-msg="(m\d+)"/g)].map(m => m.slice(1)),
+  [[day(sent), 'm1'], [day(arrived), 'm2']]);
+"#,
+        &[&assets_dir.join("app.js")],
+    );
+}
+
+#[test]
 fn sheets_keep_keyboard_focus_until_they_close() {
     if !node_available() {
         return;

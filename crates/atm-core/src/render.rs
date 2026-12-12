@@ -27,7 +27,7 @@ pub struct View<'a> {
     pub me: &'a str,
     /// Full path of this daemon's `atm`.
     pub atm: &'a str,
-    /// The machine's local zone, for when a message was sent.
+    /// The machine's local zone, for when a message was sent or arrived.
     pub time_zone: &'a TimeZone,
     /// The sender's IANA zone, if they are a person and have one.
     pub sender_time_zone: Option<&'a TimeZone>,
@@ -82,7 +82,7 @@ pub fn shown(
     let atm = quoted(view.atm);
     let id = &message.id;
     let from = &message.from;
-    let sent = sent_time(message.sent_at.unwrap_or(message.at), view);
+    let sent = message_time(message, view);
     // A turn started by a final text or a notice answers nobody, so the agent is told.
     let nobody = if how == How::Start {
         format!(
@@ -203,23 +203,51 @@ pub fn peer_notice_attribution(message: &Message) -> Option<String> {
 
 /// The local clock time of a status change, without a date.
 pub fn clock_time(at: u64, zone: &TimeZone) -> String {
-    i64::try_from(at)
-        .ok()
-        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-        .map_or_else(
-            || "an unknown time".to_owned(),
-            |at| at.to_zoned(zone.clone()).strftime("%H:%M").to_string(),
-        )
+    timestamp(at).map_or_else(
+        || "an unknown time".to_owned(),
+        |at| at.to_zoned(zone.clone()).strftime("%H:%M").to_string(),
+    )
+}
+
+const DATE_TIME: &str = "%a %-d %b %H:%M";
+
+fn timestamp(at: u64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(i64::try_from(at).ok()?).ok()
+}
+
+fn message_time(message: &Message, view: &View) -> String {
+    let Some(origin) = &message.origin else {
+        return sent_time(message.sent_at.unwrap_or(message.at), view);
+    };
+    let Some(arrival) = timestamp(message.at) else {
+        return "unknown time".into();
+    };
+    let arrival = arrival.to_zoned(view.time_zone.clone());
+    let shown = arrival.strftime(DATE_TIME);
+    let Some(sent) = message
+        .sent_at
+        .filter(|sent| message.at.saturating_sub(*sent) > 60_000)
+        .and_then(timestamp)
+    else {
+        return shown.to_string();
+    };
+    let sent = sent.to_zoned(view.time_zone.clone());
+    let format = if sent.date() == arrival.date() {
+        "%H:%M"
+    } else {
+        "%a %-d %b %Y %H:%M"
+    };
+    format!(
+        "arrived {shown}, sent {} by {}'s clock",
+        sent.strftime(format),
+        origin.peer()
+    )
 }
 
 fn sent_time(at: u64, view: &View) -> String {
-    let Some(instant) = i64::try_from(at)
-        .ok()
-        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-    else {
+    let Some(instant) = timestamp(at) else {
         return "unknown time".into();
     };
-    const DATE_TIME: &str = "%a %-d %b %H:%M";
     let local = instant.to_zoned(view.time_zone.clone());
     let local_time = local.strftime(DATE_TIME);
     let Some((zone, name)) = view
@@ -669,6 +697,38 @@ mod tests {
             "[m17, a notice from coder@north, in another atm install, Sat 6 Dec 14:05. What you say at the end of this turn is sent to nobody; to tell someone, run: {ATM} send NAME \"text\"]\n> Is the store done?"
         ));
         assert!(show("coder@north", true, false).starts_with("[m17, a notice, Sat 6 Dec 14:05."));
+    }
+
+    #[test]
+    fn a_crossing_message_shows_arrival_and_names_a_delayed_peers_clock() {
+        let mut m = Message {
+            origin: Some(
+                serde_json::from_value(serde_json::json!({
+                    "peer": "south", "store": "0123456789abcdef0123456789abcdef", "number": 2,
+                }))
+                .unwrap(),
+            ),
+            ..message("m17", Address::parse_wire("coder@south").unwrap())
+        };
+        for (sent, time) in [
+            (Some(m.at - 30_000), "Sat 6 Dec 14:05"),
+            (Some(m.at - 60_000), "Sat 6 Dec 14:05"),
+            (Some(m.at + 3_600_000), "Sat 6 Dec 14:05"),
+            (
+                Some(m.at - 3_600_000),
+                "arrived Sat 6 Dec 14:05, sent 13:05 by south's clock",
+            ),
+            (
+                Some(86_400_000),
+                "arrived Sat 6 Dec 14:05, sent Thu 1 Jan 1970 14:00 by south's clock",
+            ),
+        ] {
+            m.sent_at = sent;
+            assert_eq!(
+                shown(&m, None, How::Start, false, &view()),
+                format!("[m17 from coder@south, an agent in another atm install, {time}]\n> Is the store done?")
+            );
+        }
     }
 
     #[test]

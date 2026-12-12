@@ -6,8 +6,9 @@ and its trace.
 
 ## Quickstart
 
-Allow about five minutes on x86_64 Linux (Ubuntu or current Arch) if you already have a Claude subscription.
-Run these commands as your normal user in a host terminal, not in a Flatpak terminal or a container.
+Allow about five minutes on x86_64 Linux (Ubuntu or current Arch) if you already have a Claude subscription,
+not counting package upgrades or AppArmor setup. Commands with `sudo` need administrator access.
+Start in a host terminal as your normal user, not in a Flatpak terminal or a container.
 
 1. **Install the dependencies.** On Ubuntu:
 
@@ -15,7 +16,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    sudo apt update && sudo apt install -y bubblewrap tmux curl ca-certificates
    ```
 
-   On Arch:
+   On Arch (this upgrades the whole system):
 
    ```sh
    sudo pacman -Syu --needed bubblewrap tmux curl ca-certificates
@@ -186,6 +187,10 @@ Check for an AppArmor namespace or capability denial for `bwrap` in the kernel l
 sudo journalctl -k -b --grep='apparmor="DENIED"'
 ```
 
+**Administrator opt-in.** This profile weakens Ubuntu's user-namespace protection for every local user who
+can run `/usr/bin/bwrap`, not just ATM. Stop if you're unsure which policy is installed or loaded, especially
+on shared or managed machines. Ask the administrator rather than replacing or adding to an existing policy.
+
 If the log confirms the denial and no AppArmor profile already attaches to `/usr/bin/bwrap`, create
 `/etc/apparmor.d/atm-bwrap` as an administrator, using
 [Ubuntu's documented per-program profile pattern](https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890#p-99950-unprivileged-user-namespace-restrictions-15):
@@ -202,17 +207,22 @@ include <tunables/global>
 Load the profile, then retry the seat as your normal user:
 
 ```sh
-sudo apparmor_parser -r /etc/apparmor.d/atm-bwrap
+sudo apparmor_parser -a /etc/apparmor.d/atm-bwrap
 atm start --seat hello
 ```
 
-This fixed the denial in an Ubuntu 24.04.5 VM with AppArmor enabled. In an Ubuntu 26.04.1 VM the shipped
+This profile fixed the denial in an Ubuntu 24.04.5 VM with AppArmor enabled. In an Ubuntu 26.04.1 VM the shipped
 `/etc/apparmor.d/bwrap-userns-restrict` profile worked without changes. If a profile already attaches to
 `/usr/bin/bwrap`, have your administrator check it rather than adding another one.
 
-This exception allows callers of the distro Bubblewrap binary to use user namespaces; it does not open them
-up for all programs or replace ATM's sandbox. See
-[Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
+To undo this local change, including **before switching to a distro profile**, unload only the profile you
+added and then remove its file:
+
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/atm-bwrap && sudo rm /etc/apparmor.d/atm-bwrap
+```
+
+See [Ubuntu's AppArmor guide](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
 Don't turn off AppArmor or ATM sandboxing to get through setup.
 
 ## Updating from a checkout

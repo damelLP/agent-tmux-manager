@@ -22,13 +22,14 @@ use crate::paths::{
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
-    SandboxSpec,
+    SandboxSpec, WatchLock,
 };
 use atm_core::paths::Paths;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
@@ -784,6 +785,7 @@ pub(crate) fn prepare(
     {
         push_unique(&mut writable, (path.clone(), path.clone()));
     }
+    let git_lock_dsts: HashSet<PathBuf> = git_locks.iter().map(|(_, dst)| dst.clone()).collect();
     let locks: Vec<(PathBuf, PathBuf)> = harness
         .iter()
         .flat_map(|h| h.ro_binds.iter().cloned())
@@ -897,9 +899,17 @@ pub(crate) fn prepare(
     if grants.offline {
         a.flags(&["--unshare-net"]);
     }
+    let tail_mounts: Vec<Mount> = binds(last, Kind::RoBindFd)
+        .chain(
+            data_last
+                .into_iter()
+                .map(|(dst, text)| Mount::same(Kind::RoBindData(text), dst)),
+        )
+        .collect();
     let mut fds = Vec::new();
+    let mut pinned = HashMap::new();
     for mount in &mounts {
-        spec.check_diagnostic(a.mount(mount, &mut fds), |_| {
+        spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
             if mount.dst == Path::new(BOX_SCRATCH) {
                 "the check's scratch folder could not be mounted"
             } else {
@@ -907,18 +917,35 @@ pub(crate) fn prepare(
             }
         })?;
     }
-    for mount in binds(last, Kind::RoBindFd) {
-        a.mount(&mount, &mut fds)?;
+    for mount in &tail_mounts {
+        spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
+            "a required mount could not be prepared for the check"
+        })?;
     }
-    for (dst, text) in data_last {
-        a.mount(&Mount::same(Kind::RoBindData(text), dst), &mut fds)?;
+    let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts), &git_lock_dsts);
+    let mut watch_locks = Vec::with_capacity(watch_paths.len());
+    for path in watch_paths {
+        let (dev, ino) = match pinned.get(&path) {
+            Some(&id) => id,
+            None => {
+                let (_fd, id) = spec.check_diagnostic(pin_with_id(&path), |_| {
+                    "a required mount could not be prepared for the check"
+                })?;
+                id
+            }
+        };
+        watch_locks.push(WatchLock { path, dev, ino });
     }
     if let Some(inbox) = agent.and_then(|agent| agent.image_inbox.as_deref()) {
         let inbox = prepare_image_inbox(state, inbox)?;
-        a.mount(&Mount::new(Kind::RoBindFd, inbox, BOX_IMAGES), &mut fds)?;
+        a.mount(
+            &Mount::new(Kind::RoBindFd, inbox, BOX_IMAGES),
+            &mut fds,
+            &mut pinned,
+        )?;
     }
     if let Some(state) = &agent_state {
-        a.mount(&Mount::same(Kind::RemountRo, state), &mut fds)?;
+        a.mount(&Mount::same(Kind::RemountRo, state), &mut fds, &mut pinned)?;
     }
     a.path("--chdir", &dir)?;
     a.flags(&["--clearenv"]);
@@ -981,6 +1008,7 @@ pub(crate) fn prepare(
         dir,
         grants,
         fds,
+        watch_locks,
     })
 }
 
@@ -1011,8 +1039,9 @@ fn add_trace_env(a: &mut Args, spec: &SandboxSpec, harness_env: &[(String, Strin
 /// Opens `path`, a checked canonical mount source, as an `O_PATH` descriptor, refusing it unless the object opened is
 /// no link and still sits at `path` (a parent swapped for a link would put it elsewhere). From here on the box gets
 /// that object, whatever is renamed or linked in at `path`. The descriptor is close-on-exec and never 0, 1 or 2, which
-/// a launcher redirects.
-fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
+/// a launcher redirects. Also returns `(st_dev, st_ino)` of the opened object so the launcher can verify that the
+/// mount point stays on the same inode.
+fn pin_with_id(path: &Path) -> Result<(OwnedFd, (u64, u64)), SandboxError> {
     let io_err = |err| SandboxError::io(path, err);
     let moved = |why: String| SandboxError::ForbiddenPath {
         path: path.to_path_buf(),
@@ -1023,19 +1052,71 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(path)
         .map_err(io_err)?;
-    if file.metadata().map_err(io_err)?.file_type().is_symlink() {
+    let meta = file.metadata().map_err(io_err)?;
+    if meta.file_type().is_symlink() {
         return Err(moved("became a link".into()));
     }
+    let id = (meta.dev(), meta.ino());
     let fd = OwnedFd::from(file);
     let at = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(io_err)?;
     if at != path {
         return Err(moved(format!("moved to {}", at.display())));
     }
     if fd.as_raw_fd() > 2 {
-        return Ok(fd);
+        return Ok((fd, id));
     }
     // A copy is close-on-exec and numbered 3 or above (`F_DUPFD_CLOEXEC` from 3).
-    fd.try_clone().map_err(io_err)
+    Ok((fd.try_clone().map_err(io_err)?, id))
+}
+
+#[cfg(test)]
+fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
+    pin_with_id(path).map(|(fd, _)| fd)
+}
+
+/// Walks the mounts in exact `bwrap` order, modeling the visible mount tree so covered mounts drop out, and returns
+/// the canonical host path of every protected mount (read-only lock, mask, private tmpfs, empty-form data file, or
+/// seat overlay) whose parent in the box is a host-writable bind (`Kind::BindFd`), together with every intermediate
+/// directory between that writable bind and the protected target.
+fn collect_watch_paths<'a>(
+    mounts: impl IntoIterator<Item = &'a Mount>,
+    skip_dsts: &HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for mount in mounts {
+        if matches!(mount.kind, Kind::RemountRo | Kind::Dir | Kind::Symlink) {
+            continue;
+        }
+        let is_protected = matches!(
+            mount.kind,
+            Kind::RoBindFd | Kind::Tmpfs | Kind::SizedTmpfs(_) | Kind::RoBindData(_)
+        ) && !skip_dsts.contains(&mount.dst);
+        if is_protected {
+            let mut cursor = mount.dst.clone();
+            while let Some((kind, root_src, root_dst)) = active
+                .iter()
+                .filter(|(_, _, dst)| cursor.starts_with(dst) && *dst != cursor)
+                .max_by_key(|(_, _, dst)| dst.components().count())
+            {
+                if *kind != Kind::BindFd {
+                    break;
+                }
+                let Ok(rel) = cursor.strip_prefix(root_dst) else {
+                    break;
+                };
+                let mut host = root_src.clone();
+                for part in rel.components() {
+                    host.push(part);
+                    push_unique(&mut out, host.clone());
+                }
+                cursor = root_dst.clone();
+            }
+        }
+        active.retain(|(_, _, dst)| !dst.starts_with(&mount.dst));
+        active.push((mount.kind, mount.src.clone(), mount.dst.clone()));
+    }
+    out
 }
 
 /// An inbox is new for each launch: a throwaway reusing an id must not see its predecessor's images.
@@ -1448,8 +1529,14 @@ impl Args {
         self.0.extend(words.iter().map(|w| (*w).to_owned()));
     }
 
-    /// Adds `mount`; for a mount by descriptor, opens the descriptor and keeps it in `fds`.
-    fn mount(&mut self, mount: &Mount, fds: &mut Vec<OwnedFd>) -> Result<(), SandboxError> {
+    /// Adds `mount`; for a mount by descriptor, opens the descriptor, records its `(dev, ino)` in `pinned`, and
+    /// keeps the descriptor in `fds`.
+    fn mount(
+        &mut self,
+        mount: &Mount,
+        fds: &mut Vec<OwnedFd>,
+        pinned: &mut HashMap<PathBuf, (u64, u64)>,
+    ) -> Result<(), SandboxError> {
         if let Kind::RoBindData(text) = mount.kind {
             return self.data(&mount.dst, text, fds);
         }
@@ -1461,7 +1548,17 @@ impl Args {
             Kind::Bind | Kind::RoBind | Kind::Symlink => self.0.push(arg(&mount.src)?),
             Kind::BindFd | Kind::RoBindFd => {
                 // One descriptor per mount: `bwrap` closes each once it has used it.
-                let fd = pin(&mount.src)?;
+                let (fd, id) = pin_with_id(&mount.src)?;
+                if let Some(&prev) = pinned.get(&mount.src) {
+                    if prev != id {
+                        return Err(SandboxError::ForbiddenPath {
+                            path: mount.src.clone(),
+                            why: "changed while mounts were being prepared".into(),
+                        });
+                    }
+                } else {
+                    pinned.insert(mount.src.clone(), id);
+                }
                 self.0.push(fd.as_raw_fd().to_string());
                 fds.push(fd);
             }

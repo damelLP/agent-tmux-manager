@@ -2652,3 +2652,200 @@ if {{ echo x > new_file; }} 2>/dev/null; then exit 19; fi
         fs::remove_file(config.join("created_later.json")).unwrap();
     }
 }
+
+/// Every lock, mask, private tmpfs, empty-form file, seat overlay, and intermediate directory
+/// whose mount point inside the box sits below a host-writable bind appears in `watch_locks` with
+/// its host backing path and exact `(dev, ino)`. Mounts inside a private tmpfs (such as a seat's
+/// `~/.gemini/config/` or a skill overlay inside Codex's `skills/` mask) do not.
+#[test]
+fn watch_locks_covers_all_harness_locks_under_host_rw_parents_and_skips_private_tmpfs() {
+    use std::os::unix::fs::MetadataExt;
+
+    let host = Host::new();
+    let dir = host.work("proj");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+
+    let assert_watched =
+        |prepared: &PreparedSandbox, expected: &[PathBuf], excluded: &[PathBuf]| {
+            for path in expected {
+                let found = prepared
+                    .watch_locks
+                    .iter()
+                    .find(|w| &w.path == path)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing watch lock {} in {:?}",
+                            path.display(),
+                            prepared.watch_locks
+                        )
+                    });
+                let meta = fs::symlink_metadata(path).unwrap();
+                assert_eq!(
+                    (found.dev, found.ino),
+                    (meta.dev(), meta.ino()),
+                    "inode mismatch for {}",
+                    path.display()
+                );
+            }
+            for path in excluded {
+                assert!(
+                    !prepared.watch_locks.iter().any(|w| &w.path == path),
+                    "unexpected watch lock {} in {:?}",
+                    path.display(),
+                    prepared.watch_locks
+                );
+            }
+        };
+
+    // 1. Claude: settings, nested hook script + its intermediate dir, shell-snapshots, projects,
+    //    and projects/<own>/memory; git locks are not yet watched in this commit.
+    let claude = host.home.join(".claude");
+    fs::create_dir_all(claude.join("bin")).unwrap();
+    fs::write(claude.join("bin/guard"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
+    )
+    .unwrap();
+    let encoded: String = dir
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut spec = host.spec(&dir, "true", SandboxConfig::default());
+    spec.harness = HarnessKind::Claude;
+    let prepared = prepare(&spec).unwrap();
+    assert_watched(
+        &prepared,
+        &[
+            claude.join("settings.json"),
+            claude.join("bin"),
+            claude.join("bin/guard"),
+            claude.join("shell-snapshots"),
+            claude.join("session-env"),
+            claude.join("projects"),
+            claude.join("projects").join(&encoded).join("memory"),
+        ],
+        &[
+            claude.clone(),
+            claude.join(".credentials.json"),
+            dir.join(".git/config"),
+        ],
+    );
+
+    // 2. Pi with relocated auth_dir + seat personal masks + seat mcp.json overlay:
+    //    watch paths must be the host backing paths under `pi_auth`, not `~/.pi`.
+    //    Custom login roots cannot sit under /tmp, even inside a fake home.
+    let pi_accounts = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let pi_auth = fs::canonicalize(pi_accounts.path()).unwrap().join("pi-b");
+    fs::create_dir_all(pi_auth.join("agent")).unwrap();
+    let runtime = host.state.join("agents/a/seat-runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let seat_mcp = runtime.join("mcp.json");
+    fs::write(&seat_mcp, r#"{"mcpServers":{"s":{"command":"true"}}}"#).unwrap();
+    let mut spec = host.spec(
+        &dir,
+        "true",
+        SandboxConfig {
+            auth_dir: Some(pi_auth.clone()),
+            ..Default::default()
+        },
+    );
+    spec.harness = HarnessKind::Pi;
+    spec.seat = Some(SeatMounts {
+        mask_harness_personal: true,
+        overlays: vec![(seat_mcp, host.home.join(".pi/agent/mcp.json"))],
+        ..Default::default()
+    });
+    let prepared = prepare(&spec).unwrap();
+    assert_watched(
+        &prepared,
+        &[
+            pi_auth.join("agent"),
+            pi_auth.join("agent/settings.json"),
+            pi_auth.join("agent/AGENTS.md"),
+            pi_auth.join("agent/skills"),
+            pi_auth.join("agent/mcp.json"),
+        ],
+        &[
+            host.home.join(".pi/agent/settings.json"),
+            host.home.join(".pi/agent/mcp.json"),
+        ],
+    );
+
+    // 3. Codex seat: config.toml, shell_snapshots, and skills mask watched; skill overlay inside
+    //    the private `skills/` tmpfs is not watched.
+    let codex = host.home.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let skill_dir = host.state.join("skills/s1");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let mut spec = host.spec(&dir, "true", SandboxConfig::default());
+    spec.harness = HarnessKind::Codex;
+    spec.seat = Some(SeatMounts {
+        mask_harness_personal: true,
+        overlays: vec![(skill_dir, codex.join("skills/s1"))],
+        ..Default::default()
+    });
+    let prepared = prepare(&spec).unwrap();
+    assert_watched(
+        &prepared,
+        &[
+            codex.join("config.toml"),
+            codex.join("hooks.json"),
+            codex.join("shell_snapshots"),
+            codex.join("skills"),
+            codex.join("AGENTS.md"),
+        ],
+        &[codex.join("skills/s1")],
+    );
+
+    // 4. Freehand: config.json, AGENTS.md, hooks, and nested hook script + parent dir watched.
+    let freehand = host.home.join(".freehand");
+    fs::create_dir_all(freehand.join("scripts")).unwrap();
+    fs::write(freehand.join("scripts/hook.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        freehand.join("config.json"),
+        r#"{"hooks":{"pre_tool":["$FREEHAND_HOME/scripts/hook.sh"]}}"#,
+    )
+    .unwrap();
+    let mut spec = host.spec(&dir, "true", SandboxConfig::default());
+    spec.harness = HarnessKind::Freehand;
+    let prepared = prepare(&spec).unwrap();
+    assert_watched(
+        &prepared,
+        &[
+            freehand.join("config.json"),
+            freehand.join("AGENTS.md"),
+            freehand.join("hooks"),
+            freehand.join("scripts"),
+            freehand.join("scripts/hook.sh"),
+        ],
+        &[freehand.join("auth.json")],
+    );
+
+    // 5. Agy seat: antigravity-cli locks are watched; `~/.gemini/config/` and everything inside
+    //    it sit on a private tmpfs and are not watched.
+    let agy_cli = host.home.join(".gemini/antigravity-cli");
+    let agy_cfg = host.home.join(".gemini/config");
+    fs::create_dir_all(&agy_cli).unwrap();
+    fs::create_dir_all(&agy_cfg).unwrap();
+    fs::write(agy_cfg.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+    fs::write(agy_cfg.join("config.json"), "{}").unwrap();
+    let mut spec = host.spec(&dir, "true", SandboxConfig::default());
+    spec.harness = HarnessKind::Agy;
+    spec.seat = Some(SeatMounts {
+        mask_harness_personal: true,
+        ..Default::default()
+    });
+    let prepared = prepare(&spec).unwrap();
+    assert_watched(
+        &prepared,
+        &[agy_cli.join("settings.json"), agy_cli.join("skills")],
+        &[
+            agy_cfg.clone(),
+            agy_cfg.join("mcp_config.json"),
+            agy_cfg.join("config.json"),
+        ],
+    );
+}

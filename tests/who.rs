@@ -85,6 +85,8 @@ impl Desk {
             grace_ms: 300,
             replacement: None,
             fds: Vec::new(),
+            watch_locks: Vec::new(),
+            bwrap_mount_sync: false,
         };
         let mut child = Command::new(env!("CARGO_BIN_EXE_atm-launcher"))
             .env("ATM_CORE_HOME", &sb.paths.root)

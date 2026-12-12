@@ -15,8 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
-use atmd::launcher::{Report, Spec};
+use atm_sandbox::{HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
+use atmd::launcher::{Report, Spec, WatchLock};
 use atmd::procid::{stat, Held, ProcIdExt};
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-harness");
@@ -50,6 +52,8 @@ fn launch_holding(env: &[(&str, &str)], held: &[RawFd], edit: impl FnOnce(&mut S
         grace_ms: 300,
         replacement: None,
         fds: Vec::new(),
+        watch_locks: Vec::new(),
+        bwrap_mount_sync: false,
     };
     edit(&mut spec);
     let json = serde_json::to_string(&spec).unwrap();
@@ -394,4 +398,498 @@ fn bad_spec_is_refused() {
         assert_eq!(ran.1, Some(2));
     }
     assert!(!tmp.path().join("in").exists() && !tmp.path().join("out").exists());
+}
+
+struct RealBoxHost {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    atm: PathBuf,
+    work: PathBuf,
+}
+
+impl RealBoxHost {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let state = root.join("state");
+        let work = home.join("work");
+        let atm = root.join("bin/atm");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(state.join("run")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(atm.parent().unwrap()).unwrap();
+        fs::write(&atm, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&atm, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            _tmp: tmp,
+            home,
+            state,
+            atm,
+            work,
+        }
+    }
+
+    fn sandbox_spec(
+        &self,
+        harness: HarnessKind,
+        script: &str,
+        config: SandboxConfig,
+        seat: Option<SeatMounts>,
+    ) -> SandboxSpec {
+        SandboxSpec {
+            bwrap_program: "/usr/bin/bwrap".into(),
+            host_home: self.home.clone(),
+            paths: Paths::at(&self.state),
+            state_run: self.state.join("run"),
+            scratch_dir: self.state.join("agents/a/scratch"),
+            image_inbox: None,
+            atm_bin: self.atm.clone(),
+            harness,
+            harness_bin: "/usr/bin/sh".into(),
+            dir: self.work.clone(),
+            wrapper: Vec::new(),
+            harness_argv: vec!["/usr/bin/sh".into(), "-c".into(), script.into()],
+            manage: false,
+            config,
+            known_logins: Vec::new(),
+            login_masks: Vec::new(),
+            agent: None,
+            seat,
+        }
+    }
+}
+
+/// Ensures a launched real-bwrap test process is always cleaned up even if an assertion panics.
+struct Guarded(Option<Held>);
+
+impl Guarded {
+    fn hold(id: ProcId) -> Self {
+        Self(Held::open(id).unwrap())
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        if let Some(held) = &self.0 {
+            let _ = held.signal(libc::SIGCONT);
+            let _ = held.signal(libc::SIGKILL);
+        }
+    }
+}
+
+fn make_fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(
+        unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn launch_real_box(
+    host: &RealBoxHost,
+    prepared: atm_sandbox::PreparedSandbox,
+    grace_ms: u64,
+) -> (Spec, Report, ChildStdout) {
+    let run_dir = host.state.join("agents/a");
+    fs::create_dir_all(&run_dir).unwrap();
+    let watch_locks: Vec<WatchLock> = prepared
+        .watch_locks
+        .into_iter()
+        .map(|w| WatchLock {
+            path: w.path,
+            dev: w.dev,
+            ino: w.ino,
+        })
+        .collect();
+    let fds: Vec<i32> = prepared.fds.iter().map(AsRawFd::as_raw_fd).collect();
+    let spec = Spec {
+        dir: prepared.dir,
+        argv: prepared.argv,
+        atm_core_home: None,
+        input: run_dir.join("in"),
+        output: run_dir.join("out"),
+        grace_ms,
+        replacement: None,
+        fds: fds.clone(),
+        watch_locks,
+        bwrap_mount_sync: true,
+    };
+    let json = serde_json::to_string(&spec).unwrap();
+    let (report, ran, report_pipe) = run_launcher(&json, &run_dir.join("log"), &[], fds);
+    drop(prepared.fds);
+    assert_eq!(ran.1, Some(0));
+    (spec, report, report_pipe)
+}
+
+fn atomic_replace(target: &Path, body: &str) {
+    let tmp = target.with_file_name(format!(
+        ".{}.replace.tmp",
+        target.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::write(&tmp, body).unwrap();
+    fs::rename(&tmp, target).unwrap();
+}
+
+/// Real `bwrap` + real `atm-launcher`: unrelated sibling renames and boxed `EBUSY` rename/rm
+/// attempts keep the box alive, while a host atomic rename over a locked login file (or moving an
+/// intermediate parent folder of a nested lock) immediately `SIGKILL`s the box with no grace delay.
+#[test]
+fn real_bwrap_kills_box_immediately_when_host_renames_locked_login_file() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        ClaudeSettings,
+        ClaudeNestedHookParent,
+        PiRelocatedSeatMcp,
+        FreehandConfig,
+    }
+
+    for case in [
+        Case::ClaudeSettings,
+        Case::ClaudeNestedHookParent,
+        Case::PiRelocatedSeatMcp,
+        Case::FreehandConfig,
+    ] {
+        let host = RealBoxHost::new();
+        let ready_fifo = host.work.join("ready.fifo");
+        make_fifo(&ready_fifo);
+        // Open O_RDWR in parent so writes inside the box never block waiting for a reader.
+        let ready_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ready_fifo)
+            .unwrap();
+        let mut ready = BufReader::new(ready_file);
+
+        struct Scenario {
+            _keep: Option<tempfile::TempDir>,
+            harness: HarnessKind,
+            config: SandboxConfig,
+            seat: Option<SeatMounts>,
+            boxed_locked: PathBuf,
+            host_sibling: PathBuf,
+            trigger_detach: Box<dyn FnOnce()>,
+        }
+        let scenario = match case {
+            Case::ClaudeSettings => {
+                let claude = host.home.join(".claude");
+                fs::write(claude.join("settings.json"), r#"{"v":1}"#).unwrap();
+                fs::write(claude.join(".credentials.json"), "tok1").unwrap();
+                let target = claude.join("settings.json");
+                Scenario {
+                    _keep: None,
+                    harness: HarnessKind::Claude,
+                    config: SandboxConfig::default(),
+                    seat: None,
+                    boxed_locked: target.clone(),
+                    host_sibling: claude.join(".credentials.json"),
+                    trigger_detach: Box::new(move || atomic_replace(&target, r#"{"v":2}"#)),
+                }
+            }
+            Case::ClaudeNestedHookParent => {
+                let claude = host.home.join(".claude");
+                fs::create_dir_all(claude.join("bin")).unwrap();
+                fs::write(claude.join("bin/guard"), "#!/bin/sh\n").unwrap();
+                fs::write(
+                    claude.join("settings.json"),
+                    r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
+                )
+                .unwrap();
+                let bin_dir = claude.join("bin");
+                Scenario {
+                    _keep: None,
+                    harness: HarnessKind::Claude,
+                    config: SandboxConfig::default(),
+                    seat: None,
+                    boxed_locked: bin_dir.join("guard"),
+                    host_sibling: claude.join(".credentials.json"),
+                    trigger_detach: Box::new(move || {
+                        fs::rename(&bin_dir, bin_dir.with_file_name("bin.old")).unwrap();
+                        fs::create_dir(&bin_dir).unwrap();
+                    }),
+                }
+            }
+            Case::PiRelocatedSeatMcp => {
+                // Custom login roots cannot sit under /tmp, even inside a fake home.
+                let accounts = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let pi_auth = fs::canonicalize(accounts.path()).unwrap().join("pi-b");
+                fs::create_dir_all(pi_auth.join("agent")).unwrap();
+                let runtime = host.state.join("agents/a/seat-runtime");
+                fs::create_dir_all(&runtime).unwrap();
+                let seat_mcp = runtime.join("mcp.json");
+                fs::write(&seat_mcp, r#"{"mcpServers":{"seat":{"command":"true"}}}"#).unwrap();
+                let host_mcp = pi_auth.join("agent/mcp.json");
+                Scenario {
+                    _keep: Some(accounts),
+                    harness: HarnessKind::Pi,
+                    config: SandboxConfig {
+                        auth_dir: Some(pi_auth.clone()),
+                        ..Default::default()
+                    },
+                    seat: Some(SeatMounts {
+                        mask_harness_personal: true,
+                        overlays: vec![(seat_mcp, host.home.join(".pi/agent/mcp.json"))],
+                        ..Default::default()
+                    }),
+                    boxed_locked: host.home.join(".pi/agent/mcp.json"),
+                    host_sibling: pi_auth.join("agent/auth.json"),
+                    trigger_detach: Box::new(move || {
+                        atomic_replace(&host_mcp, r#"{"mcpServers":{}}"#);
+                    }),
+                }
+            }
+            Case::FreehandConfig => {
+                let fh = host.home.join(".freehand");
+                fs::create_dir_all(&fh).unwrap();
+                fs::write(fh.join("config.json"), r#"{"v":1}"#).unwrap();
+                fs::write(fh.join("auth.json"), "tok1").unwrap();
+                let target = fh.join("config.json");
+                Scenario {
+                    _keep: None,
+                    harness: HarnessKind::Freehand,
+                    config: SandboxConfig::default(),
+                    seat: None,
+                    boxed_locked: target.clone(),
+                    host_sibling: fh.join("auth.json"),
+                    trigger_detach: Box::new(move || atomic_replace(&target, r#"{"v":2}"#)),
+                }
+            }
+        };
+        let Scenario {
+            _keep,
+            harness,
+            config,
+            seat,
+            boxed_locked,
+            host_sibling,
+            trigger_detach,
+        } = scenario;
+
+        // Ignore SIGTERM so only an immediate SIGKILL (not a 30s graceful shutdown) can stop us fast.
+        let script = format!(
+            r#"trap '' TERM
+fds="$(ls /proc/self/fd | tr '\n' ' ')"
+printf 'READY %s\n' "$fds" > '{ready}'
+while IFS= read -r cmd; do
+  case "$cmd" in
+    ping) printf 'PONG\n' > '{ready}' ;;
+    try_ebusy)
+      tmp="$(dirname '{locked}')/.box-try.tmp"
+      printf 'x' > "$tmp"
+      if mv "$tmp" '{locked}' 2>/dev/null; then printf 'BAD_MV\n' > '{ready}'; exit 20; fi
+      rm -f "$tmp"
+      if rm '{locked}' 2>/dev/null; then printf 'BAD_RM\n' > '{ready}'; exit 21; fi
+      printf 'EBUSY_OK\n' > '{ready}'
+      ;;
+  esac
+done
+"#,
+            ready = ready_fifo.display(),
+            locked = boxed_locked.display(),
+        );
+        let prepared =
+            atm_sandbox::prepare(&host.sandbox_spec(harness, &script, config, seat)).unwrap();
+        let (spec, report, _report_pipe) = launch_real_box(&host, prepared, 30_000);
+        let (launcher, agent) = match report {
+            Report::Started { launcher, agent } => (launcher, agent),
+            Report::Failed { error } => panic!("launch failed: {error}"),
+        };
+        let guard_launcher = Guarded::hold(launcher);
+        let guard_agent = Guarded::hold(agent);
+
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        assert!(
+            line.starts_with("READY "),
+            "unexpected startup line: {line:?}"
+        );
+        // Only stdin/stdout/stderr plus `ls`'s directory fd (3) may be open inside the box.
+        let open_fds: Vec<&str> = line
+            .trim()
+            .strip_prefix("READY ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(open_fds, ["0", "1", "2", "3"], "leaked fds: {open_fds:?}");
+
+        let send_cmd = |cmd: &str| {
+            let mut pipe = fs::OpenOptions::new()
+                .write(true)
+                .open(&spec.input)
+                .unwrap();
+            writeln!(pipe, "{cmd}").unwrap();
+        };
+
+        // 1. Unrelated sibling atomic rename on the host must keep the box alive.
+        atomic_replace(&host_sibling, "tok2");
+        send_cmd("ping");
+        line.clear();
+        ready.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "PONG");
+
+        // 2. Failed EBUSY rename/unlink by the boxed process itself must not kill the box.
+        send_cmd("try_ebusy");
+        line.clear();
+        ready.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "EBUSY_OK");
+
+        // 3. Host rename over the locked file (or moving its parent) kills the box immediately.
+        let started_kill = Instant::now();
+        trigger_detach();
+        assert!(
+            guard_launcher
+                .0
+                .as_ref()
+                .unwrap()
+                .exited(Duration::from_secs(10))
+                .unwrap(),
+            "launcher did not exit promptly on lock detach"
+        );
+        assert!(
+            guard_agent
+                .0
+                .as_ref()
+                .unwrap()
+                .exited(Duration::from_secs(10))
+                .unwrap(),
+            "boxed agent did not die promptly on lock detach"
+        );
+        assert!(
+            started_kill.elapsed() < Duration::from_secs(10),
+            "kill waited for grace period instead of immediate SIGKILL"
+        );
+    }
+}
+
+/// Replacing a locked login file between `atm_sandbox::prepare` and `bwrap` completing mounts
+/// causes `atm-launcher` to kill `bwrap` while paused on `--block-fd` and return `Report::Failed`
+/// before the boxed command ever executes.
+#[test]
+fn real_bwrap_refuses_start_when_lock_replaced_before_mounts_finish() {
+    let host = RealBoxHost::new();
+    let claude = host.home.join(".claude");
+    let settings = claude.join("settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+    let marker = host.work.join("boxed-ran");
+
+    let script = format!("echo ran > '{}'\n", marker.display());
+    let prepared = atm_sandbox::prepare(&host.sandbox_spec(
+        HarnessKind::Claude,
+        &script,
+        SandboxConfig::default(),
+        None,
+    ))
+    .unwrap();
+
+    // Host replaces settings.json after prepare() recorded its (dev, ino), before launcher arms.
+    atomic_replace(&settings, r#"{"v":2}"#);
+
+    let (_spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+    match report {
+        Report::Failed { error } => {
+            assert!(
+                error.contains("detached") && error.contains("settings.json"),
+                "unexpected failure: {error}"
+            );
+        }
+        Report::Started { launcher, .. } => {
+            let _g = Guarded::hold(launcher);
+            panic!("launcher started a box whose lock was replaced before mounts finished");
+        }
+    }
+    assert!(
+        !marker.exists(),
+        "boxed command must never execute when post-mount verification fails"
+    );
+}
+
+/// Real kernel `IN_Q_OVERFLOW` fails closed and immediately `SIGKILL`s the running box.
+#[test]
+fn real_bwrap_overflow_fails_closed_and_kills_box() {
+    let max_events: usize = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let host = RealBoxHost::new();
+    let claude = host.home.join(".claude");
+    fs::write(claude.join("settings.json"), r#"{"v":1}"#).unwrap();
+    let ready_fifo = host.work.join("ready.fifo");
+    make_fifo(&ready_fifo);
+    let ready_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&ready_fifo)
+        .unwrap();
+    let mut ready = BufReader::new(ready_file);
+
+    let script = format!(
+        "trap '' TERM\necho READY > '{}'\ncat >/dev/null\n",
+        ready_fifo.display()
+    );
+    let prepared = atm_sandbox::prepare(&host.sandbox_spec(
+        HarnessKind::Claude,
+        &script,
+        SandboxConfig::default(),
+        None,
+    ))
+    .unwrap();
+    let (_spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+    let (launcher, agent) = match report {
+        Report::Started { launcher, agent } => (launcher, agent),
+        Report::Failed { error } => panic!("launch failed: {error}"),
+    };
+    let guard_launcher = Guarded::hold(launcher);
+    let guard_agent = Guarded::hold(agent);
+
+    let mut line = String::new();
+    ready.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "READY");
+
+    // Pause the launcher momentarily so the kernel queues sibling renames past max_queued_events,
+    // guaranteeing a genuine kernel IN_Q_OVERFLOW without races or sleeps.
+    let held_launcher = guard_launcher.0.as_ref().unwrap();
+    held_launcher.signal(libc::SIGSTOP).unwrap();
+    let stat_path = format!("/proc/{}/stat", launcher.pid);
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < stop_deadline {
+        let content = fs::read_to_string(&stat_path).unwrap();
+        if let Some(after) = content.rsplit_once(") ").map(|(_, rest)| rest) {
+            if after.starts_with('T') {
+                break;
+            }
+        }
+        std::hint::spin_loop();
+    }
+
+    let a = claude.join(".overflow-a");
+    let b = claude.join(".overflow-b");
+    fs::write(&a, "x").unwrap();
+    // Each rename emits IN_MOVED_FROM + IN_MOVED_TO (2 events); exceed max_queued_events cleanly.
+    let pairs = max_events / 2 + 512;
+    for _ in 0..pairs {
+        fs::rename(&a, &b).unwrap();
+        fs::rename(&b, &a).unwrap();
+    }
+
+    held_launcher.signal(libc::SIGCONT).unwrap();
+    assert!(
+        held_launcher.exited(Duration::from_secs(10)).unwrap(),
+        "launcher did not fail closed on IN_Q_OVERFLOW"
+    );
+    assert!(
+        guard_agent
+            .0
+            .as_ref()
+            .unwrap()
+            .exited(Duration::from_secs(10))
+            .unwrap(),
+        "boxed agent did not die promptly on IN_Q_OVERFLOW"
+    );
 }

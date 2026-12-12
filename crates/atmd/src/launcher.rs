@@ -4,7 +4,7 @@
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -20,6 +20,8 @@ use atm_core::procid::ProcId;
 
 mod ticket;
 pub use ticket::Ticket;
+mod watch;
+pub use watch::WatchLock;
 
 /// What to launch, read as one JSON object from the launcher's stdin.
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +45,15 @@ pub struct Spec {
     /// holds its own copies, and closes them before it runs the box.
     #[serde(default)]
     pub fds: Vec<i32>,
+    /// Host paths whose mount points inside the box sit below a host-writable bind. When non-empty,
+    /// the launcher watches their parent directories with `inotify` before spawning the agent and
+    /// `SIGKILL`s the box if any watched lock detaches or the event queue overflows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_locks: Vec<WatchLock>,
+    /// True when `argv[0]` is `bwrap` (or its test stand-in) and accepts `--info-fd` and `--block-fd`
+    /// so the launcher can re-verify `watch_locks` after mounts finish and before the boxed command runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bwrap_mount_sync: bool,
 }
 
 /// The launcher's one line of reply on its stdout.
@@ -95,13 +106,21 @@ pub fn run() -> i32 {
         return fail(&mut report, "cannot read own /proc stat".to_string(), 1);
     };
     let signals = block_signals();
+    let sig_fd = match open_signalfd(&signals) {
+        Ok(fd) => fd,
+        Err(error) => return fail(&mut report, error, 1),
+    };
     if let Some(ticket) = &spec.replacement {
         if let Err(e) = ticket.register(me) {
             return fail(&mut report, e.to_string(), 1);
         }
     }
+    let watch = match watch::LockWatch::arm(&spec.watch_locks) {
+        Ok(watch) => watch,
+        Err(error) => return fail(&mut report, error, 1),
+    };
     // `_input` is held until we exit: the pipe stays open even if the agent closes its own end.
-    let (agent, _input) = match start(&spec) {
+    let (agent, _input, watch_active) = match start(&spec, watch.as_ref()) {
         Ok(started) => started,
         Err(error) => {
             let code = fail(&mut report, error, 1);
@@ -119,8 +138,9 @@ pub fn run() -> i32 {
         serde_json::to_string(&started).unwrap_or_default()
     );
     drop(report);
-    wait_for_end(
-        &signals,
+    let _end = wait_for_end(
+        &sig_fd,
+        watch_active.then_some(watch.as_ref()).flatten(),
         agent.pid as libc::pid_t,
         Duration::from_millis(spec.grace_ms),
     );
@@ -163,9 +183,10 @@ fn block_signals() -> libc::sigset_t {
     }
 }
 
-/// Steps 3 to 7: our own fds, the subreaper flag, the pipe, the agent. Returns the agent, not yet reaped, and
-/// our own hold on its input pipe.
-fn start(spec: &Spec) -> Result<(ProcId, File), String> {
+/// Steps 3 to 7: our own fds, the subreaper flag, the pipe, the agent, and (when watching a `bwrap`
+/// box) the post-mount `(dev, ino)` handshake via `--info-fd` and `--block-fd`. Returns the agent,
+/// not yet reaped, our hold on its input pipe, and whether the runtime lock watch should stay active.
+fn start(spec: &Spec, watch: Option<&watch::LockWatch>) -> Result<(ProcId, File, bool), String> {
     let named = |what: &str, path: &Path, err: io::Error| {
         format!("cannot {what} {}: {err}", path.display())
     };
@@ -202,10 +223,39 @@ fn start(spec: &Spec) -> Result<(ProcId, File), String> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err("the spec has an empty argv".to_owned());
     };
+    if let Some(w) = watch.filter(|_| !spec.bwrap_mount_sync) {
+        w.drain_check()
+            .and_then(|()| w.verify_all())
+            .map_err(|detach| format!("locked path detached before start: {detach}"))?;
+    }
+    let sync = if watch.is_some() && spec.bwrap_mount_sync {
+        let (info_r, info_w) =
+            io::pipe().map_err(|err| format!("cannot open bwrap info pipe: {err}"))?;
+        let (block_r, block_w) =
+            io::pipe().map_err(|err| format!("cannot open bwrap block pipe: {err}"))?;
+        let info_w = above_stdio(OwnedFd::from(info_w))
+            .map_err(|err| format!("cannot keep bwrap info pipe: {err}"))?;
+        let block_r = above_stdio(OwnedFd::from(block_r))
+            .map_err(|err| format!("cannot keep bwrap block pipe: {err}"))?;
+        Some((info_r, info_w, block_r, block_w))
+    } else {
+        None
+    };
+
     let mut command = Command::new(program);
     let stdin = input
         .try_clone()
         .map_err(|err| named("share", &spec.input, err))?;
+    let sync_fds = sync
+        .as_ref()
+        .map(|(_, info_w, block_r, _)| (info_w.as_raw_fd(), block_r.as_raw_fd()));
+    if let Some((info_w_fd, block_r_fd)) = sync_fds {
+        command
+            .arg("--info-fd")
+            .arg(info_w_fd.to_string())
+            .arg("--block-fd")
+            .arg(block_r_fd.to_string());
+    }
     command.args(args).current_dir(&spec.dir).stdin(stdin);
     if let Some(root) = &spec.atm_core_home {
         command.env("ATM_CORE_HOME", root);
@@ -216,6 +266,14 @@ fn start(spec: &Spec) -> Result<(ProcId, File), String> {
             let mut none: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut none);
             libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            if let Some((info_w_fd, block_r_fd)) = sync_fds {
+                for fd in [info_w_fd, block_r_fd] {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -235,13 +293,78 @@ fn start(spec: &Spec) -> Result<(ProcId, File), String> {
     }
     // Not `ProcId::of`: an agent that has already exited is an unreaped zombie and still has a start time.
     let found = procid::stat(child.id()).ok_or("cannot read the agent's start time")?;
-    Ok((
-        ProcId {
-            pid: child.id(),
-            start: found.start,
-        },
-        input,
-    ))
+    let agent = ProcId {
+        pid: child.id(),
+        start: found.start,
+    };
+
+    let Some((info_r, info_w, block_r, mut block_w)) = sync else {
+        return Ok((agent, input, watch.is_some()));
+    };
+    // Drop the child's pipe ends so `info_r` reaches EOF as soon as `bwrap` finishes mounting or exits.
+    drop(info_w);
+    drop(block_r);
+
+    const INFO_LIMIT: u64 = 16 * 1024;
+    let mut info = Vec::new();
+    if let Err(err) = info_r.take(INFO_LIMIT).read_to_end(&mut info) {
+        // SAFETY: `child` is our unreaped child process.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        drop(block_w);
+        return Err(format!("cannot read bwrap mount info: {err}"));
+    }
+    if info.is_empty() {
+        // `bwrap` exited (or failed) before finishing mounts and writing `--info-fd`. Keep `Report::Started`
+        // so `atmd` preserves `spec.output` (e.g. `bwrap`'s stderr) and reports the immediate exit, while
+        // ensuring nothing that merely closed `--info-fd` can continue running.
+        drop(block_w);
+        // SAFETY: `child` is our unreaped child process (or zombie, where SIGKILL is a no-op).
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+        return Ok((agent, input, false));
+    }
+    if let Some(w) = watch {
+        if let Err(detach) = w.drain_check().and_then(|()| w.verify_all()) {
+            // Kill `bwrap` while it is still blocked on `--block-fd` so the boxed command never execs.
+            // SAFETY: `child` is our unreaped child process.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+            drop(block_w);
+            return Err(format!(
+                "locked path detached during sandbox startup: {detach}"
+            ));
+        }
+    }
+    if let Err(err) = block_w.write_all(b"\n") {
+        if err.kind() != io::ErrorKind::BrokenPipe {
+            // SAFETY: `child` is our unreaped child process.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+            drop(block_w);
+            return Err(format!("cannot release bwrap after mount check: {err}"));
+        }
+    }
+    drop(block_w);
+    Ok((agent, input, true))
+}
+
+fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > 2 {
+        Ok(fd)
+    } else {
+        // `try_clone` uses `F_DUPFD_CLOEXEC` from fd 3.
+        fd.try_clone()
+    }
+}
+
+fn open_signalfd(signals: &libc::sigset_t) -> Result<OwnedFd, String> {
+    // SAFETY: `signals` was initialized by `block_signals()`.
+    let raw = unsafe { libc::signalfd(-1, signals, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(format!(
+            "cannot open signalfd: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw` is a fresh descriptor returned by `signalfd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 /// Lets `command` inherit only stdio and `fds`. Leave the flags unchanged in `atmd`, which may start
@@ -323,52 +446,154 @@ fn open_pipe(path: &Path) -> Result<File, String> {
     }
 }
 
-/// Step 8. Returns when the agent has been reaped, or when it was asked to stop and its grace is over.
-fn wait_for_end(signals: &libc::sigset_t, agent: libc::pid_t, grace: Duration) {
-    let mut deadline = None;
+#[allow(dead_code)]
+enum EndReason {
+    Normal,
+    LockDetach(watch::Detach),
+}
+
+/// Step 8. Returns when the agent has been reaped, when it was asked to stop and its grace is over,
+/// or immediately after `SIGKILL`ing the agent when a watched sandbox lock detaches (or the inotify
+/// queue overflows).
+fn wait_for_end(
+    sig_fd: &OwnedFd,
+    watch: Option<&watch::LockWatch>,
+    agent: libc::pid_t,
+    grace: Duration,
+) -> EndReason {
+    let mut deadline: Option<Instant> = None;
     let mut asked = false;
     loop {
-        match next_signal(signals, deadline) {
-            Some(libc::SIGCHLD) => {
-                if reap(agent).agent {
-                    return;
+        if let Some(w) = watch {
+            if let Err(detach) = w.drain_check() {
+                // SAFETY: the agent is our unreaped child, so this pid is still its own.
+                unsafe { libc::kill(agent, libc::SIGKILL) };
+                return EndReason::LockDetach(detach);
+            }
+        }
+        let timeout_ms: libc::c_int = match deadline {
+            None => -1,
+            Some(limit) => {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return EndReason::Normal;
+                }
+                left.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int
+            }
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd: sig_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: watch.map_or(-1, watch::LockWatch::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if watch.is_some() { 2 } else { 1 };
+        // SAFETY: `fds` has at least `nfds` initialized `pollfd` entries.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if watch.is_some() {
+                // SAFETY: the agent is our unreaped child, so this pid is still its own.
+                unsafe { libc::kill(agent, libc::SIGKILL) };
+                return EndReason::LockDetach(watch::Detach::WatchError(format!(
+                    "poll failed: {err}"
+                )));
+            }
+            return EndReason::Normal;
+        }
+        if ready == 0 {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return EndReason::Normal;
+            }
+            continue;
+        }
+        let [sig_pfd, watch_pfd] = fds;
+        // Check lock events BEFORE `SIGCHLD`: if a box saw a detached file and exited right away,
+        // we still report the detach rather than treating it as a normal exit.
+        if let Some(w) = watch {
+            if watch_pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                // SAFETY: the agent is our unreaped child, so this pid is still its own.
+                unsafe { libc::kill(agent, libc::SIGKILL) };
+                return EndReason::LockDetach(watch::Detach::WatchError(format!(
+                    "inotify poll error ({:#x})",
+                    watch_pfd.revents
+                )));
+            }
+            if watch_pfd.revents & libc::POLLIN != 0 {
+                if let Err(detach) = w.drain_check() {
+                    // SAFETY: the agent is our unreaped child, so this pid is still its own.
+                    unsafe { libc::kill(agent, libc::SIGKILL) };
+                    return EndReason::LockDetach(detach);
                 }
             }
-            Some(_) if !asked => {
-                // SAFETY: the agent is our child and not yet reaped, so this pid is still its own.
-                unsafe { libc::kill(agent, libc::SIGTERM) };
-                // A grace too long to add to the clock is no deadline: wait for the agent itself.
-                deadline = Instant::now().checked_add(grace);
-                asked = true;
+        }
+        if sig_pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return EndReason::Normal;
+        }
+        if sig_pfd.revents & libc::POLLIN != 0 {
+            loop {
+                match read_signal(sig_fd) {
+                    Ok(Some(signo)) if signo == libc::SIGCHLD as u32 => {
+                        if reap(agent).agent {
+                            return EndReason::Normal;
+                        }
+                    }
+                    Ok(Some(_)) if !asked => {
+                        // SAFETY: the agent is our child and not yet reaped, so this pid is still its own.
+                        unsafe { libc::kill(agent, libc::SIGTERM) };
+                        // A grace too long to add to the clock is no deadline: wait for the agent itself.
+                        deadline = Instant::now().checked_add(grace);
+                        asked = true;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return EndReason::Normal,
+                }
             }
-            Some(_) => {}
-            None => return,
         }
     }
 }
 
-/// Takes the next pending blocked signal. `None` when `deadline` passes first, or the wait itself fails.
-fn next_signal(signals: &libc::sigset_t, deadline: Option<Instant>) -> Option<i32> {
+/// Reads one pending signal from `sig_fd` without blocking. `Ok(None)` when drained (`EAGAIN`).
+fn read_signal(sig_fd: &OwnedFd) -> io::Result<Option<u32>> {
+    // SAFETY: `signalfd_siginfo` is a plain C struct; zero-initialization is valid.
+    let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::signalfd_siginfo>();
     loop {
-        let signal = match deadline {
-            // SAFETY: a valid set and a null siginfo, which the call allows.
-            None => unsafe { libc::sigwaitinfo(signals, std::ptr::null_mut()) },
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let limit = libc::timespec {
-                    tv_sec: left.as_secs() as libc::time_t,
-                    tv_nsec: left.subsec_nanos() as libc::c_long,
-                };
-                // SAFETY: a valid set, a null siginfo and a timespec that lives past the call.
-                unsafe { libc::sigtimedwait(signals, std::ptr::null_mut(), &limit) }
-            }
+        // SAFETY: `sig_fd` is a valid non-blocking signalfd and `info` has `size` writable bytes.
+        let n = unsafe {
+            libc::read(
+                sig_fd.as_raw_fd(),
+                (&mut info as *mut libc::signalfd_siginfo).cast(),
+                size,
+            )
         };
-        if signal > 0 {
-            return Some(signal);
+        if n == size as isize {
+            return Ok(Some(info.ssi_signo));
         }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return None;
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err);
         }
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("short read from signalfd ({n} bytes)"),
+        ));
     }
 }
 

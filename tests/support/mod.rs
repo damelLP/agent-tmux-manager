@@ -302,6 +302,8 @@ fn launch_with(sb: &Sandbox, id: &str, harness: &str, env: &[(&str, &str)]) -> R
         grace_ms: 300,
         replacement: None,
         fds: Vec::new(),
+        watch_locks: Vec::new(),
+        bwrap_mount_sync: false,
     };
     let mut command = Command::new(env!("CARGO_BIN_EXE_atm-launcher"));
     command

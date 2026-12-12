@@ -356,6 +356,7 @@ mod tests {
             dir: dir.to_owned(),
             grants: Default::default(),
             fds: Vec::new(),
+            watch_locks: Vec::new(),
             isolation: Isolation::None,
         }
     }
@@ -390,6 +391,7 @@ mod tests {
             dir: dir.to_owned(),
             grants: Default::default(),
             fds: Vec::new(),
+            watch_locks: Vec::new(),
             isolation: Isolation::Bwrap,
         }
     }

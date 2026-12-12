@@ -13,6 +13,7 @@ VALUES = {
     "--die-with-parent": 0, "--new-session": 0, "--unshare-pid": 0, "--unshare-ipc": 0, "--unshare-net": 0,
     "--clearenv": 0,
     "--tmpfs": 1, "--remount-ro": 1, "--dev": 1, "--proc": 1, "--chdir": 1,
+    "--info-fd": 1, "--block-fd": 1,
     "--ro-bind": 2, "--bind": 2, "--ro-bind-fd": 2, "--bind-fd": 2, "--ro-bind-data": 2, "--symlink": 2,
     "--setenv": 2,
 }
@@ -20,6 +21,8 @@ VALUES = {
 args = sys.argv[1:]
 env = dict(os.environ)
 folder = None
+info_fd = None
+block_fd = None
 at = 0
 while at < len(args) and args[at] != "--":
     flag = args[at]
@@ -33,6 +36,10 @@ while at < len(args) and args[at] != "--":
         env[values[0]] = values[1]
     elif flag == "--chdir":
         folder = values[0]
+    elif flag == "--info-fd":
+        info_fd = int(values[0])
+    elif flag == "--block-fd":
+        block_fd = int(values[0])
     elif flag in ("--ro-bind-fd", "--bind-fd", "--ro-bind-data"):
         # The descriptor must have come through the launcher open. Like bwrap, close it before the box runs.
         try:
@@ -44,6 +51,13 @@ while at < len(args) and args[at] != "--":
 inner = args[at + 1:]
 if not inner:
     sys.exit("fake-bwrap: no command")
+
+if info_fd is not None:
+    os.write(info_fd, b"{}\n")
+    os.close(info_fd)
+if block_fd is not None:
+    os.read(block_fd, 1)
+    os.close(block_fd)
 
 if path := env.get("FAKE_LOG"):
     with open(path, "a", encoding="utf-8") as out:

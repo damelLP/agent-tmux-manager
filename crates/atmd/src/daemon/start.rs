@@ -553,6 +553,17 @@ fn launch_prepared(
         internal(error)
     })?;
 
+    let boxed = prepared.boxed();
+    let watch_locks: Vec<launcher::WatchLock> = prepared
+        .watch_locks
+        .into_iter()
+        .map(|lock| launcher::WatchLock {
+            path: lock.path,
+            dev: lock.dev,
+            ino: lock.ino,
+        })
+        .collect();
+    let bwrap_mount_sync = boxed && !watch_locks.is_empty();
     let spec = Spec {
         dir: prepared.dir,
         argv: prepared.argv,
@@ -565,6 +576,8 @@ fn launch_prepared(
             .transpose()
             .map_err(internal)?,
         fds: prepared.fds.iter().map(|fd| fd.as_raw_fd()).collect(),
+        watch_locks,
+        bwrap_mount_sync,
     };
     let report = launch(&d.config().launcher_exe, &folder, &spec);
     // The launcher has its own copies now, and `bwrap` gets them from it on boxed starts.

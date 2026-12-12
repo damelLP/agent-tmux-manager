@@ -11,7 +11,7 @@ use atm_core::{
 use atm_protocol::WireError;
 use atm_sandbox::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
-    SandboxSpec, SeatMounts,
+    SandboxSpec, SeatMounts, WatchLock,
 };
 use serde::Deserialize;
 use std::{
@@ -86,6 +86,8 @@ pub(super) struct Ready {
     pub grants: EffectiveGrants,
     /// What `argv` must inherit: see [`PreparedSandbox::fds`].
     pub fds: Vec<OwnedFd>,
+    /// Host paths watched by `atm-launcher` so a host rename cannot detach a box lock silently.
+    pub watch_locks: Vec<WatchLock>,
     pub isolation: Isolation,
 }
 
@@ -146,6 +148,7 @@ impl Isolation {
                 dir: atm_core::paths::expand_tilde(&check.dir, &d.config().host_home),
                 grants: EffectiveGrants::default(),
                 fds: Vec::new(),
+                watch_locks: Vec::new(),
                 isolation: self,
             }),
         }
@@ -157,6 +160,7 @@ impl Isolation {
             dir: prepared.dir,
             grants: prepared.grants,
             fds: prepared.fds,
+            watch_locks: prepared.watch_locks,
             isolation: self,
         }
     }
@@ -211,6 +215,7 @@ fn direct_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErr
             ..EffectiveGrants::default()
         },
         fds: Vec::new(),
+        watch_locks: Vec::new(),
     })
 }
 

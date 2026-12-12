@@ -737,8 +737,14 @@ pub struct PeerQueue {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PeerHold {
-    Unreachable { since: u64 },
-    Starting { recipient: String },
+    Unreachable {
+        since: u64,
+    },
+    Starting {
+        recipient: String,
+    },
+    /// The peer answered, but cannot complete the delivery yet.
+    AtPeer,
     Unsupported,
     LocalFailure,
 }
@@ -976,6 +982,9 @@ pub struct StatusLine {
     /// Owner only: unread messages and open blockers, keyed by full remote sender address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_owed: BTreeMap<String, PeerOwed>,
+    /// Owner only: outbound queues whose head is held, keyed by peer install name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_holds: BTreeMap<String, PeerHold>,
     /// The machine starts agents unboxed, or an unboxed run is still alive after reconfiguration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unboxed: bool,

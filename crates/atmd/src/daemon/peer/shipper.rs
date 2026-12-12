@@ -96,6 +96,7 @@ impl Shipper {
             Hold::Starting => PeerHold::Starting {
                 recipient: message.to.to_string(),
             },
+            Hold::AtPeer => PeerHold::AtPeer,
             Hold::Unsupported => PeerHold::Unsupported,
             Hold::LocalFailure => PeerHold::LocalFailure,
         };
@@ -104,11 +105,14 @@ impl Shipper {
         changed
     }
 
-    fn settle(&self, live: &Live, peer: &Peer, store: StoreId, number: NonZeroU64) {
-        {
+    fn settle(&self, d: &Daemon, live: &Live, peer: &Peer, store: StoreId, number: NonZeroU64) {
+        let was_held = {
             let mut progress = self.progress();
             progress.number = number.get();
-            progress.held = None;
+            progress.held.take().is_some()
+        };
+        if was_held {
+            d.changed().bump();
         }
         let cursor = Cursor { store, number };
         let result = serde_json::to_vec(&cursor)
@@ -165,6 +169,7 @@ impl Shipper {
                 Attempt::Retry(why) => why,
             };
             if self.hold(hold, message) {
+                d.changed().bump();
                 note(&live.hold_notes, || {
                     format!(
                         "peer '{}' delivery held: {} ({})",
@@ -176,7 +181,7 @@ impl Shipper {
             }
             self.retry.wait(seen, live.limits.ship_again);
         }
-        self.settle(live, peer, store_id, number);
+        self.settle(d, live, peer, store_id, number);
     }
 }
 
@@ -197,6 +202,7 @@ pub(super) fn start(d: &Arc<Daemon>, live: &Arc<Live>) {
         if let Err(error) = spawned {
             if let Some(worker) = live.shippers.get(&peer.name) {
                 worker.progress().held = Some(PeerHold::LocalFailure);
+                d.changed().bump();
             }
             note(&live.shipping_notes, || {
                 format!("could not start shipping to '{}': {error}", peer.name)
@@ -240,6 +246,7 @@ fn for_peer(message: &Message, peer: &Peer) -> bool {
 enum Hold {
     NoAnswer,
     Starting,
+    AtPeer,
     Unsupported,
     LocalFailure,
 }
@@ -249,6 +256,7 @@ impl Hold {
         match self {
             Self::NoAnswer => "unreachable",
             Self::Starting => "starting",
+            Self::AtPeer => "at_peer",
             Self::Unsupported => "unsupported",
             Self::LocalFailure => "local failure",
         }
@@ -351,7 +359,8 @@ fn attempt(
                 }
                 code::CONFLICT => Attempt::Retry(Hold::Starting),
                 code::UNKNOWN_METHOD => Attempt::Retry(Hold::Unsupported),
-                _ => Attempt::Retry(Hold::NoAnswer),
+                // An authenticated error is an answer. It holds the head without calling the peer unreachable.
+                _ => Attempt::Retry(Hold::AtPeer),
             }
         }
         Err(Why::RequestTooLong) => refused("it is too long to cross to another install"),

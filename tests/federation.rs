@@ -2899,6 +2899,78 @@ fn answer_on(
 }
 
 #[test]
+fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let recovered = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&recovered);
+    let (sent, attempted) = std::sync::mpsc::channel();
+    let port = answering_with(NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        assert_eq!(request["method"], "deliver");
+        sent.send(request["params"]["number"].as_u64().unwrap())
+            .unwrap();
+        if ready.load(Ordering::Relaxed) {
+            json!({"result": {"taken": "stored"}})
+        } else {
+            json!({"error": {"code": "internal", "message": "peer diagnostic, not for the owner"}})
+        }
+    });
+    let sb = north_of(port);
+    let daemon = start(&sb, &[]);
+    let mut status =
+        client::open(&sb.paths.socket(), "status", json!({"follow":true}), WAIT).unwrap();
+    assert!(status
+        .next(Some(WAIT))
+        .unwrap()
+        .unwrap()
+        .get("peer_holds")
+        .is_none());
+    ok_atm(&sb, &["send", "reviewer@south", "first"]);
+    wait_held(&daemon, &sb, "south", "at_peer");
+    assert_eq!(
+        status.next(Some(WAIT)).unwrap().unwrap()["peer_holds"]["south"],
+        json!({"kind":"at_peer"})
+    );
+    let shown = ok_atm(&sb, &["status"]);
+    assert!(
+        shown.contains("south: delivery held at the peer"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("unreachable") && !shown.contains("peer diagnostic"),
+        "{shown}"
+    );
+
+    let sent = ok_atm(&sb, &["send", "other@south", "second"]);
+    assert_eq!(
+        sent,
+        "m2 queued for other@south: delivery to south is held at the peer\n"
+    );
+    assert_eq!(
+        peer_rows(&sb, 0),
+        ["south: 2 messages waiting: delivery is held at the peer"]
+    );
+    assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 1);
+    assert!(matches!(
+        attempted.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    recovered.store(true, Ordering::Relaxed);
+    south_lists_north(&sb);
+    assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 1);
+    assert_eq!(attempted.recv_timeout(WAIT).unwrap(), 2);
+    assert!(status
+        .next(Some(WAIT))
+        .unwrap()
+        .unwrap()
+        .get("peer_holds")
+        .is_none());
+}
+
+#[test]
 fn an_old_peer_holds_the_head_and_the_retry_accepts_result_extensions() {
     let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let now = std::sync::Arc::clone(&ready);

@@ -37,7 +37,7 @@ pub use panes::{focus, run_named, BUILT_IN};
 pub use run::{layout, part, person_only};
 pub use text::{clock, elapsed, messages, now_ms, size};
 
-use atm_protocol::{StatusLine, Work};
+use atm_protocol::{PeerHold, StatusLine, Work};
 
 /// `atm status`'s line for a tmux status bar: `◐ 3 working  ● 1 blocked on you`.
 pub fn status_line(status: &StatusLine) -> String {
@@ -63,6 +63,16 @@ pub fn status_line(status: &StatusLine) -> String {
         } else if !owed.blocked.is_empty() {
             line.push_str(&format!("  {from}: waiting on you"));
         }
+    }
+    for (peer, hold) in &status.peer_holds {
+        let reason = match hold {
+            PeerHold::Starting { recipient } => format!("{recipient} is being started"),
+            PeerHold::AtPeer => "delivery held at the peer".to_owned(),
+            PeerHold::Unreachable { .. } => "unreachable".to_owned(),
+            PeerHold::Unsupported => "does not take messages yet".to_owned(),
+            PeerHold::LocalFailure => "delivery held by a local error".to_owned(),
+        };
+        line.push_str(&format!("  {peer}: {reason}"));
     }
     line
 }

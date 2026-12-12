@@ -36,7 +36,7 @@ use config::{Federation, Peer};
 use dial::{Outcome, Why};
 use door::{Door, Quiet, Refusals};
 use shipper::Shipper;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -211,6 +211,17 @@ impl Peers {
             .iter()
             .find(|p| p.name.as_str() == name && sees(&p.reach))
             .map_or(Outbound::Hidden, |peer| Outbound::Off(peer.reason.clone()))
+    }
+
+    /// Only for owner status. This copies current holds, without scanning the log or asking peers.
+    pub(super) fn holds(&self) -> BTreeMap<String, PeerHold> {
+        let Self::On(live) = self else {
+            return BTreeMap::new();
+        };
+        live.shippers
+            .iter()
+            .filter_map(|(name, shipper)| Some((name.to_string(), shipper.held()?)))
+            .collect()
     }
 
     /// Whether some configured reach line names this agent, for its wake-up intro.

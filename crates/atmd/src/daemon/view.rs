@@ -248,9 +248,15 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
             Some((name.to_string(), section))
         })
         .collect();
+    let peer_holds = if matches!(from, Address::Person(name) if d.people().is_owner(name)) {
+        d.peers().holds()
+    } else {
+        BTreeMap::new()
+    };
     StatusLine {
         agents,
         peer_owed: owed.peer_owed.clone(),
+        peer_holds,
         unboxed,
         section_names,
     }

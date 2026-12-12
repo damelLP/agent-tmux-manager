@@ -1468,6 +1468,7 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 Some(PeerHold::Starting { recipient }) => {
                     format!("{waiting}: {} is being started", line_shown(recipient, tty))
                 }
+                Some(PeerHold::AtPeer) => format!("{waiting}: delivery is held at the peer"),
                 Some(PeerHold::Unsupported) => {
                     format!("{waiting}: it runs an atm that does not take messages yet")
                 }

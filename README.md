@@ -174,8 +174,9 @@ number with different content or a missing number below its saved mark. This can
 store's numbers pass the peer's mark. To start afresh, give the restored install a new name in its settings
 and in every peer's settings.
 
-A large message on a link too slow for the exchange deadline stays queued and holds up later messages for
-that peer.
+A held message holds up every later message to that peer until it clears. This can happen when a recipient
+is starting, the peer returns an internal error, or a large message hits the exchange deadline on a slow
+link. `atm status` shows the hold; `atm list` also shows how many messages are waiting.
 
 ## Install
 

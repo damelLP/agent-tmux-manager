@@ -800,6 +800,7 @@ fn hold_reason(peer: &str, hold: PeerHold) -> String {
             render::clock_time(since, &jiff::tz::TimeZone::system())
         ),
         PeerHold::Starting { recipient } => format!("{recipient} is being started"),
+        PeerHold::AtPeer => format!("delivery to {peer} is held at the peer"),
         PeerHold::Unsupported => format!("{peer} runs an atm that does not take messages yet"),
         PeerHold::LocalFailure => format!("delivery to {peer} is held by a local error"),
     }

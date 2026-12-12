@@ -27,7 +27,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The only version there is. A connector never lowers it by itself.
@@ -172,6 +172,15 @@ struct Boxed {
     sealed: String,
 }
 
+/// Reads one line strictly: a JSON object with exactly the fields of `T`. A derived decoder would also take
+/// an array of the values in order, which is not a line of this exchange.
+pub(super) fn strict<T: DeserializeOwned>(line: &[u8]) -> Result<T, Failed> {
+    if line.first() != Some(&b'{') {
+        return Err(Failed::Line);
+    }
+    serde_json::from_slice(line).map_err(|_| Failed::Line)
+}
+
 fn line(value: &impl Serialize) -> Result<Vec<u8>, Failed> {
     serde_json::to_vec(value).map_err(|_| Failed::Line)
 }
@@ -188,7 +197,7 @@ fn boxed(sealed: &[u8]) -> Result<Vec<u8>, Failed> {
 }
 
 fn unboxed(line: &[u8]) -> Result<Vec<u8>, Failed> {
-    let Boxed { sealed } = serde_json::from_slice(line).map_err(|_| Failed::Line)?;
+    let Boxed { sealed } = strict(line)?;
     STANDARD.decode(sealed).map_err(|_| Failed::Line)
 }
 
@@ -225,7 +234,7 @@ impl Calling {
 
     /// Takes the listener's line (its nonce) and derives this exchange's keys.
     pub fn keys(self, pair: &PairKey, second: &[u8]) -> Result<ConnectorKeys, Failed> {
-        let Second { ns } = serde_json::from_slice(second).map_err(|_| Failed::Line)?;
+        let Second { ns } = strict(second)?;
         let session = Session {
             from: self.from,
             to: self.to,
@@ -278,7 +287,7 @@ pub struct Hello {
 impl Hello {
     /// Reads the first line strictly: the version is 1, both names are names, and they differ.
     pub fn read(first: &[u8]) -> Result<Self, Failed> {
-        let First { v, from, to, nc } = serde_json::from_slice(first).map_err(|_| Failed::Line)?;
+        let First { v, from, to, nc } = strict(first)?;
         if v != VERSION {
             return Err(Failed::Version);
         }
@@ -615,6 +624,8 @@ mod tests {
                 Failed::Line,
             ),
             (format!("{good} {good}"), Failed::Line),
+            (format!(" {good}"), Failed::Line),
+            (format!(r#"[1,"north","south","{nc}"]"#), Failed::Line),
             (
                 format!(r#"{{"v":"1","from":"north","to":"south","nc":"{nc}"}}"#),
                 Failed::Line,
@@ -667,6 +678,7 @@ mod tests {
         for (line, why) in [
             (format!(r#"{{"ns":"{ns}","x":1}}"#), Failed::Line),
             ("{}".to_owned(), Failed::Line),
+            (format!(r#"["{ns}"]"#), Failed::Line),
             (format!(r#"{{"ns":"{short}"}}"#), Failed::Nonce),
         ] {
             assert_eq!(
@@ -675,7 +687,12 @@ mod tests {
                 "{line}"
             );
         }
-        for line in [r#"{"box":"AAAA","x":1}"#, "{}", r#"{"box":"not base64"}"#] {
+        for line in [
+            r#"{"box":"AAAA","x":1}"#,
+            "{}",
+            r#"["AAAA"]"#,
+            r#"{"box":"not base64"}"#,
+        ] {
             let (_, listener) = exchange(0x11, 0x22);
             assert_eq!(listener.open(line.as_bytes()).err(), Some(Failed::Line));
         }

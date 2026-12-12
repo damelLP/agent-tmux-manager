@@ -1,13 +1,14 @@
 //! Watches the host parent directories of locked sandbox mount points with `inotify` and
-//! re-verifies `(dev, ino)` after `bwrap` finishes mounting so a host rename over a locked file
-//! cannot silently leave a running box with writable access to the replacement.
+//! re-verifies `(dev, ino)` before releasing `bwrap` so a host rename over a locked file cannot
+//! silently leave a running box with writable access to the replacement.
 //!
 //! Residual race: `inotify` is delivered asynchronously after the host `rename()` completes.
 //! Between the kernel detaching the child mount on the host rename and `atm-launcher` waking from
 //! `poll()` and delivering `SIGKILL`, there is a brief scheduling window (typically microseconds,
 //! longer under heavy CPU load) in which a box polling that path could write to the replacement
-//! file. `atm-launcher` therefore records the killed run and detached path in `lock-kill.json` so
-//! `atmd` always notifies the owner to inspect the file before running unboxed.
+//! file. `atm-launcher` therefore records the killed run and detached path in `lock-kill.json`
+//! (backed by the pre-created `lock-watch.running` / `lock-watch.killed` markers if writing the
+//! report fails) so `atmd` always notifies the owner to inspect the file before running unboxed.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -26,8 +27,9 @@ use atm_core::sandbox::WatchLock;
 use crate::procid;
 
 /// Identifies PID 1 inside a `bwrap` box and its mount namespace, captured from `bwrap --info-fd`
-/// after mounts finish. Used to inspect `/proc/<child_pid>/mountinfo` on `IN_Q_OVERFLOW` without
-/// being fooled by PID reuse or a namespace change.
+/// while paused on `--block-fd`. Used to inspect `/proc/<child_pid>/mountinfo` through one pinned
+/// `/proc/<child_pid>` directory fd on `IN_Q_OVERFLOW` without being fooled by PID reuse or a
+/// namespace change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BoxMountNs {
     pub(crate) child: ProcId,
@@ -349,8 +351,8 @@ impl LockWatch {
     }
 
     /// Re-verifies every watched lock via `O_PATH | O_NOFOLLOW`, `/proc/self/fd`, and `(dev, ino)`.
-    /// Called after `bwrap` reports mounts complete (while paused on `--block-fd`), closing the
-    /// gap between `atm-sandbox::prepare` and `inotify` arming as well as during mount setup.
+    /// Called while `bwrap` is paused on `--block-fd` (before releasing it to finish setup and exec),
+    /// closing the gap between `atm-sandbox::prepare` and `inotify` arming.
     pub(crate) fn verify_all(&self) -> Result<(), Detach> {
         for lock in &self.locks {
             verify_one(lock)?;

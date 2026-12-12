@@ -64,17 +64,19 @@ pub struct Spec {
     /// holds its own copies, and closes them before it runs the box.
     #[serde(default)]
     pub fds: Vec<i32>,
-    /// Host paths whose mount points inside the box sit below a host-writable bind. When non-empty,
-    /// the launcher watches their parent directories with `inotify` before spawning the agent and
-    /// `SIGKILL`s the box if any watched lock detaches or the event queue overflows.
+    /// Host paths whose mount points inside the box sit below a host bind (writable or read-only).
+    /// When non-empty, the launcher watches their parent directories with `inotify` before spawning
+    /// the agent and `SIGKILL`s the box if any watched lock detaches (or an `inotify` queue overflow
+    /// cannot be verified via `/proc/<child_pid>/mountinfo`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_locks: Vec<WatchLock>,
     /// True when `argv[0]` is `bwrap` (or its test stand-in) and accepts `--info-fd` and `--block-fd`
-    /// so the launcher can re-verify `watch_locks` after mounts finish and before the boxed command runs.
+    /// so the launcher can capture the box child's mount namespace and re-verify `watch_locks`
+    /// before releasing `bwrap`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bwrap_mount_sync: bool,
     /// Where the launcher writes a [`LockKillReport`] (mode `0600`) after `SIGKILL`ing the box for
-    /// a detached lock or `inotify` overflow, before exiting so `atmd`'s exit watcher can read it.
+    /// a detached lock (or an unverifiable `inotify` overflow), before exiting so `atmd` can read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_kill_report: Option<PathBuf>,
     /// Pre-created marker files in `<state>/agents/<id>/` used to signal a lock-detach kill even
@@ -84,7 +86,7 @@ pub struct Spec {
 }
 
 /// Written atomically by `atm-launcher` after killing a box whose watched read-only lock detached
-/// (or whose `inotify` queue overflowed), so `atmd` can notify the owner.
+/// (or whose `inotify` queue overflow could not be verified), so `atmd` can notify the owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockKillReport {
     /// The launcher process that killed the box, verified against the agent record so a stale
@@ -635,8 +637,8 @@ enum EndReason {
 }
 
 /// Step 8. Returns when the agent has been reaped, when it was asked to stop and its grace is over,
-/// or immediately after `SIGKILL`ing the agent when a watched sandbox lock detaches (or the inotify
-/// queue overflows).
+/// or immediately after `SIGKILL`ing the agent when a watched sandbox lock detaches (or an `inotify`
+/// queue overflow cannot be verified via `/proc/<child_pid>/mountinfo`).
 fn wait_for_end(
     sig_fd: &OwnedFd,
     watch: Option<&watch::LockWatch>,

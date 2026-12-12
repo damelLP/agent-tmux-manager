@@ -420,14 +420,26 @@ login or repository folder by rename (for example Claude saving `settings.json`,
 replacing `~/.gemini/config/mcp_config.json`, or host `git config --local` rewriting `.git/config`), Linux detaches
 the box's bind mount on that file. To cover this:
 
-- `atm-launcher` watches the parent directories of every host-mounted lock, mask, and overlay with `inotify`, verifies
-  every lock's inode before releasing `bwrap`, and immediately `SIGKILL`s the box on any detach. If the `inotify`
-  queue overflows (for example from a sibling box renaming its own temp files), `atm-launcher` checks the box's
-  `/proc/<child_pid>/mountinfo` and kills the box only if a lock mount is actually gone or `mountinfo` cannot be
-  verified. `atmd` then sends you a notice naming the stopped seat or agent and the replaced file so you can check it
-  before running unboxed, and will not auto-restart that seat.
+- `atm-launcher` watches the parent directories of every lock, mask, and overlay under a host bind (writable or
+  read-only) with `inotify`, re-verifies every lock's inode before releasing `bwrap`, and immediately `SIGKILL`s the
+  box on any detach.
+- If the `inotify` queue overflows (for example from a sibling box renaming its own temp files), `atm-launcher` opens
+  `/proc/<child_pid>` once as a directory descriptor and checks only the real protected lock mount points in
+  `mountinfo`, killing the box only if a lock mount is actually gone or `mountinfo` cannot be verified. Non-mount
+  intermediate directories such as `<repo>/.git` or `~/.claude/bin` are not required to appear in `mountinfo` (moving
+  them moves their leaf mounts, which is caught).
+- `atm-launcher` pre-creates two marker files (`lock-watch.running` and `lock-watch.killed`) in the agent's masked
+  state folder at start. A normal exit unlinks both (`unlink` needs no free disk space); a lock kill writes
+  `lock-kill.json` best-effort and unlinks only `lock-watch.running`, leaving `lock-watch.killed` behind so `atmd`
+  still notifies you and refuses auto-restart even if disk space or quota blocks `lock-kill.json` and across `atmd`
+  restarts. A crash (`SIGKILL`) or power cut leaves both markers intact so boot recovery keeps restarting seats.
 - Running `git config`, `git push -u`, `gh pr checkout`, or Claude `/model` outside a box rewrites locked files by
   rename and will stop running boxes that share that repository or login.
+- **Known shared-folder cost:** a box with write access to a shared repository or login folder can deliberately stop
+  every box sharing that folder — for example by running `mv .git .gx; mv .gx .git`, or a plain Pi box renaming
+  personal files that a Pi seat masks on the same login folder. Moving a watched directory trips `inotify` directly
+  (`IN_MOVED_FROM` / `IN_MOVE_SELF`) and kills every box watching that folder, including the box that did it; the
+  `mountinfo` overflow check does not prevent deliberate folder moves.
 - Each boxed agent uses one `inotify` instance (and one watch per unique locked parent folder); if the kernel's
   per-user `fs.inotify.max_user_instances` or `fs.inotify.max_user_watches` limit is exhausted, boxed starts fail
   closed rather than running unwatched.

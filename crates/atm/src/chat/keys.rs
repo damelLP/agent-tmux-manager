@@ -75,7 +75,15 @@ impl App {
                 KeyCode::Esc => self.cancel_dictation(),
                 _ => Vec::new(),
             },
-            // Any key closes the help.
+            // Any key closes the help; one too long for the body scrolls first, as a `:` command's output does. Only
+            // these six keys scroll, each with exactly its own modifier: held with another, they close it too.
+            Mode::Help if self.help_last > 0 => match (key.code, key.modifiers) {
+                (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.half_down(),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.half_up(),
+                (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => self.down(),
+                (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => self.up(),
+                _ => self.leave(),
+            },
             Mode::Help => self.leave(),
             Mode::Usage if !ctrl && !alt && key.code == KeyCode::Char('r') => self.read_usage(),
             Mode::Usage => self.leave(),

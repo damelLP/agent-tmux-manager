@@ -388,6 +388,10 @@ pub struct App {
     seat_editing: bool,
     seat_requests: u64,
     usage: Usage,
+    /// The key help's first row shown.
+    help_top: usize,
+    /// The largest `help_top` at the last draw: the help's rows the body had no room for, 0 when it fits.
+    pub(super) help_last: usize,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
     /// The draft the transcript went into, when its box was not opened.
@@ -440,6 +444,8 @@ impl App {
             seat_editing: false,
             seat_requests: 0,
             usage: Usage::default(),
+            help_top: 0,
+            help_last: 0,
             dictations: 0,
             dictated_for: None,
             last_space: None,
@@ -1452,9 +1458,13 @@ impl App {
         (self.common.height / 2).max(1) as isize
     }
 
-    /// Down (`by` > 0) or up: the output's scroll, the choice of panes, or the part's own.
+    /// Down (`by` > 0) or up: the help's or the output's scroll, the choice of panes, or the part's own.
     fn move_by(&mut self, by: isize) -> Vec<Effect> {
         match &mut self.common.mode {
+            Mode::Help => {
+                self.help_top = self.help_top.saturating_add_signed(by).min(self.help_last);
+                Vec::new()
+            }
             Mode::Output => {
                 if let Some(r) = &mut self.ran {
                     // Its scroll counts rows up from the newest.
@@ -1522,9 +1532,10 @@ impl App {
         }
     }
 
-    /// Shows the keys.
+    /// Shows the keys, from the first. Whether they fit is known once they are drawn.
     pub fn help(&mut self) -> Vec<Effect> {
         self.common.mode = Mode::Help;
+        (self.help_top, self.help_last) = (0, 0);
         Vec::new()
     }
 
@@ -2001,6 +2012,10 @@ impl App {
                     _ => (tag.to_owned(), format!("{enter} · {keys}"), DIM),
                 }
             }
+            // Any other key closes it too: the words name one, to fit the narrow parts.
+            Mode::Help if self.help_last > 0 => {
+                ("HELP".to_owned(), "j k scroll · Esc closes".to_owned(), DIM)
+            }
             Mode::Help => ("HELP".to_owned(), "any key closes".to_owned(), DIM),
             Mode::Usage => (
                 "USAGE".to_owned(),
@@ -2253,7 +2268,14 @@ pub(super) fn inset(area: Rect) -> Rect {
 /// Draws the key help, the panes to open or a `:` command's output over a part's body; false when none is open.
 fn overlay(app: &mut App, frame: &mut Frame, body: Rect) -> bool {
     match app.common.mode {
-        Mode::Help => frame.render_widget(Paragraph::new(app.help_body(body.width as usize)), body),
+        Mode::Help => {
+            let rows = app.help_body(body.width as usize);
+            // A body that grew, or a help that got shorter, leaves no blank rows under the last key.
+            app.help_last = rows.len().saturating_sub(body.height as usize);
+            app.help_top = app.help_top.min(app.help_last);
+            let shown: Vec<Line> = rows.into_iter().skip(app.help_top).collect();
+            frame.render_widget(Paragraph::new(shown), body);
+        }
         Mode::Usage => {
             let rows = app.usage.body(body.width as usize, &jiff::Zoned::now());
             frame.render_widget(Paragraph::new(rows), body);
@@ -2493,6 +2515,208 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    /// The screen's rows after a draw, without the margins.
+    fn shown(a: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| draw(a, frame)).unwrap();
+        let buffer = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim().to_owned()
+            })
+            .collect()
+    }
+
+    /// The help's rows at this screen width, as `shown` gives them.
+    fn help_rows(a: &App, width: u16) -> Vec<String> {
+        let inner = usize::from(width) - 2 * margin(usize::from(width));
+        let text = |line: Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        a.help_body(inner)
+            .into_iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect()
+    }
+
+    /// The help rows the body shows: the first and the last, as their places in the whole help. Under the help's
+    /// last row the body is blank. The whole body is matched, so two help rows alike cannot hide a wrong place.
+    fn help_window(a: &mut App, width: u16, height: u16) -> (usize, usize) {
+        let screen = shown(a, width, height);
+        let all = help_rows(a, width);
+        let body = screen.get(1..1 + a.common.height).unwrap();
+        let rows_from = |top: usize| body.len().min(all.len() - top);
+        let tops: Vec<usize> = (0..all.len())
+            .filter(|&top| {
+                let rows = rows_from(top);
+                body[..rows] == all[top..top + rows] && body[rows..].iter().all(String::is_empty)
+            })
+            .collect();
+        let [top] = tops[..] else {
+            panic!("the body is not one place in the help, but {tops:?}: {body:?}")
+        };
+        (top, top + rows_from(top) - 1)
+    }
+
+    const KINDS: [Kind; 4] = [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile];
+    const SCROLLS: &str = "HELP  j k scroll · Esc closes";
+
+    #[test]
+    fn a_help_longer_than_the_body_scrolls_to_its_last_row_and_no_further() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for kind in KINDS {
+            let mut a = app(kind);
+            a.help();
+            let (width, height) = (60, 12);
+            assert_eq!(help_window(&mut a, width, height).0, 0, "{kind:?}");
+            assert_eq!(shown(&mut a, width, height).last().unwrap(), SCROLLS);
+            // The words fit the narrowest part, where the help is the one that scrolls.
+            assert_eq!(shown(&mut a, 33, height).last().unwrap(), SCROLLS);
+            assert_eq!(help_window(&mut a, width, height).0, 0);
+            let half = (a.common.height / 2).max(1);
+            let last = help_rows(&a, width).len() - 1;
+            assert!(
+                last >= a.common.height + half + 2,
+                "{kind:?}: a help worth scrolling"
+            );
+            for (code, top) in [
+                (key(KeyCode::Char('j')), 1),
+                (key(KeyCode::Down), 2),
+                (key(KeyCode::Char('k')), 1),
+                (key(KeyCode::Up), 0),
+                (key(KeyCode::Char('k')), 0),
+                (ctrl('u'), 0),
+                (ctrl('d'), half),
+                (key(KeyCode::Char('j')), half + 1),
+                (ctrl('u'), 1),
+            ] {
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Help, "{kind:?} {code:?}");
+                assert_eq!(
+                    help_window(&mut a, width, height).0,
+                    top,
+                    "{kind:?} {code:?}"
+                );
+            }
+            // To the end: the last key is drawn in the body's last row, and nothing moves past it.
+            for code in [ctrl('d'), key(KeyCode::Char('j')), key(KeyCode::Down)] {
+                for _ in 0..last {
+                    a.key(code);
+                }
+                assert_eq!(
+                    help_window(&mut a, width, height).1,
+                    last,
+                    "{kind:?} {code:?}"
+                );
+                assert_eq!(a.common.mode, Mode::Help);
+            }
+            // One row back from the end is one row back: the keys past the end were not counted.
+            a.key(key(KeyCode::Char('k')));
+            assert_eq!(help_window(&mut a, width, height).1, last - 1, "{kind:?}");
+            assert_eq!(shown(&mut a, width, height).last().unwrap(), SCROLLS);
+            // Any other key closes it, and `?` opens it at the top again.
+            assert!(a.key(key(KeyCode::Char('g'))).is_empty());
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+            a.help();
+            assert_eq!(help_window(&mut a, width, height).0, 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_scrolling_keys_held_with_another_modifier_close_the_help() {
+        let with = |code, modifiers| KeyEvent::new(code, modifiers);
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for kind in KINDS {
+            for code in [
+                with(KeyCode::Char('d'), ctrl_alt),
+                with(KeyCode::Char('u'), ctrl_alt),
+                with(
+                    KeyCode::Char('d'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                with(KeyCode::Down, KeyModifiers::SHIFT),
+                with(KeyCode::Up, KeyModifiers::SHIFT),
+                with(KeyCode::Char('j'), KeyModifiers::SHIFT),
+                with(KeyCode::Char('k'), KeyModifiers::ALT),
+                with(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('d')),
+            ] {
+                let mut a = app(kind);
+                a.help();
+                assert_eq!(shown(&mut a, 60, 12).last().unwrap(), SCROLLS);
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal, "{kind:?} {code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_help_that_fits_closes_on_any_key_as_before() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for kind in KINDS {
+            for code in [
+                key(KeyCode::Char('j')),
+                key(KeyCode::Up),
+                ctrl('d'),
+                key(KeyCode::Char('x')),
+            ] {
+                let mut a = app(kind);
+                a.help();
+                let (width, height) = (60, 80);
+                let rows = help_rows(&a, width).len();
+                assert_eq!(help_window(&mut a, width, height), (0, rows - 1));
+                assert!(rows <= a.common.height, "{kind:?}: it fits");
+                assert_eq!(
+                    shown(&mut a, width, height).last().unwrap(),
+                    "HELP  any key closes"
+                );
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal, "{kind:?} {code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_scrolled_help_full_and_one_that_now_fits_closes_on_any_key() {
+        for kind in KINDS {
+            let mut a = app(kind);
+            a.help();
+            let last = help_rows(&a, 60).len() - 1;
+            shown(&mut a, 60, 12);
+            for _ in 0..last {
+                a.key(key(KeyCode::Char('j')));
+            }
+            assert_eq!(help_window(&mut a, 60, 12).1, last);
+            // Taller, and still too short for all of it: no blank rows under the last key.
+            assert_eq!(help_window(&mut a, 60, 20).1, last, "{kind:?}");
+            // Tall enough for all of it: the whole help, the old words, and j closes it.
+            assert_eq!(help_window(&mut a, 60, 80).0, 0, "{kind:?}");
+            assert_eq!(
+                shown(&mut a, 60, 80).last().unwrap(),
+                "HELP  any key closes"
+            );
+            a.key(key(KeyCode::Char('j')));
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_talk_parts_help_and_not_the_messages_under_it() {
+        let mut a = app(Kind::Talk);
+        a.help();
+        shown(&mut a, 60, 12);
+        assert!(a.mouse(mouse(MouseEventKind::ScrollDown, 5, 3)).is_empty());
+        assert_eq!(help_window(&mut a, 60, 12).0, WHEEL_ROWS as usize);
+        assert!(a.mouse(mouse(MouseEventKind::ScrollUp, 5, 3)).is_empty());
+        assert!(a.mouse(mouse(MouseEventKind::ScrollUp, 5, 3)).is_empty());
+        assert_eq!(help_window(&mut a, 60, 12).0, 0);
+        assert_eq!(a.common.mode, Mode::Help);
     }
 
     #[test]

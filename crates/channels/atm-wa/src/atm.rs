@@ -255,7 +255,20 @@ impl MessageId {
 pub struct Reply {
     pub id: MessageId,
     pub reply_to: Option<MessageId>,
-    text: String,
+    pub also_answers: Vec<MessageId>,
+    pub text: String,
+}
+
+#[cfg(test)]
+impl Reply {
+    pub fn new(id: MessageId, reply_to: Option<MessageId>, text: impl Into<String>) -> Self {
+        Self {
+            id,
+            reply_to,
+            also_answers: Vec::new(),
+            text: text.into(),
+        }
+    }
 }
 
 pub fn seed_cursor(path: &Path, baseline: MessageId) -> Result<()> {
@@ -320,17 +333,18 @@ impl ReplyCursor {
     pub async fn deliver<G>(
         &mut self,
         reply: Reply,
-        send: impl AsyncFnOnce(String) -> Result<()>,
+        send: impl AsyncFnOnce(Reply) -> Result<()>,
         lock_checkpoint: impl FnOnce() -> Result<G>,
     ) -> Result<bool> {
-        send(reply.text).await?;
+        let id = reply.id;
+        send(reply).await?;
         // An administrator can invalidate this cursor while the send is in flight.
         let _guard = lock_checkpoint()?;
         if !self.is_current()? {
             return Ok(false);
         }
-        save_cursor(&self.path, reply.id).context("save delivered ATM reply id")?;
-        self.last = reply.id;
+        save_cursor(&self.path, id).context("save delivered ATM reply id")?;
+        self.last = id;
         Ok(true)
     }
 }
@@ -450,6 +464,8 @@ struct HistoryLine {
     to: String,
     body: String,
     reply_to: Option<String>,
+    #[serde(default)]
+    also_answers: Vec<String>,
 }
 
 fn thread_reply(line: &str, agent: &str, recipient: &str) -> Result<Option<Reply>> {
@@ -459,6 +475,7 @@ fn thread_reply(line: &str, agent: &str, recipient: &str) -> Result<Option<Reply
         to,
         body,
         reply_to,
+        also_answers,
     } = serde_json::from_str(line).map_err(|_| anyhow::anyhow!("invalid JSON record"))?;
     let id = MessageId::parse(&id)?;
     if from == agent && to == recipient {
@@ -467,9 +484,15 @@ fn thread_reply(line: &str, agent: &str, recipient: &str) -> Result<Option<Reply
             .map(MessageId::parse)
             .transpose()
             .context("invalid ATM reply target")?;
+        let also_answers = also_answers
+            .iter()
+            .map(|id| MessageId::parse(id))
+            .collect::<Result<Vec<_>>>()
+            .context("invalid ATM additional answer target")?;
         Ok(Some(Reply {
             id,
             reply_to,
+            also_answers,
             text: body,
         }))
     } else {
@@ -492,11 +515,7 @@ mod tests {
 
     #[test]
     fn history_keeps_only_agent_to_person_messages_and_retains_reply_to() {
-        let reply = Reply {
-            id: MessageId(2),
-            reply_to: Some(MessageId(1)),
-            text: "line one\nline two".into(),
-        };
+        let reply = Reply::new(MessageId(2), Some(MessageId(1)), "line one\nline two");
         for (from, to, expected) in [
             ("helper", "@owner", Some(reply)),
             ("@owner", "helper", None),
@@ -511,11 +530,7 @@ mod tests {
             r#"{"id":"m2","from":"helper","to":"@owner","body":"a reminder","reply_to":null}"#;
         assert_eq!(
             thread_reply(standalone, "helper", "@owner").unwrap(),
-            Some(Reply {
-                id: MessageId(2),
-                reply_to: None,
-                text: "a reminder".into()
-            })
+            Some(Reply::new(MessageId(2), None, "a reminder"))
         );
         assert!(thread_reply("not JSON", "helper", "@owner").is_err());
     }
@@ -880,8 +895,8 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
             cursor
                 .deliver(
                     rx.try_recv().unwrap(),
-                    async |text| {
-                        assert_eq!(text, expected);
+                    async |reply| {
+                        assert_eq!(reply.text, expected);
                         Ok(())
                     },
                     || Ok(()),
@@ -973,13 +988,13 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
                 assert_ne!((from, to), ("helper", "@owner"));
                 continue;
             };
-            let (id, reply_to) = (reply.id, reply.reply_to);
+            let id = reply.id;
             assert!(
                 cursor
                     .deliver(
                         reply,
-                        async |text| {
-                            echo.deliver(&replies, &route, id, reply_to, text, async |reply| {
+                        async |reply| {
+                            echo.deliver(&replies, &route, reply, async |reply| {
                                 assert!(reply.items.is_empty());
                                 texts.push(reply.text);
                                 Ok(())
@@ -997,6 +1012,50 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
     }
 
     #[tokio::test]
+    async fn grouped_stop_notices_echo_if_any_answer_targets_whatsapp() {
+        use crate::{call::Replies, config::Route, echo::EchoBook};
+
+        let dir = tempfile::tempdir().unwrap();
+        let route = Route {
+            number: "200".into(),
+            address: "@owner".into(),
+            agent: "helper".into(),
+            guest: false,
+        };
+        let echo = EchoBook::new(dir.path().to_path_buf()).thread(&route);
+        echo.record_send(std::future::ready(Ok(MessageId(1))))
+            .await
+            .unwrap();
+        let calls = Replies::default();
+        for (reply_to, also_answers, expected) in [
+            ("m2", Some(&["m3", "m1"][..]), true),
+            ("m2", Some(&["m3", "m4"][..]), false),
+            ("m1", None, true),
+            ("m2", None, false),
+        ] {
+            let mut line = serde_json::json!({
+                "id": "m5", "from": route.agent, "to": route.address,
+                "body": "Seat stopped", "notice": true, "reply_to": reply_to,
+            });
+            if let Some(ids) = also_answers {
+                line["also_answers"] = serde_json::json!(ids);
+            }
+            let reply = thread_reply(&line.to_string(), &route.agent, &route.address)
+                .unwrap()
+                .unwrap();
+            let mut sent = false;
+            echo.deliver(&calls, &route, reply, async |outbound| {
+                assert_eq!(outbound.text, "Seat stopped");
+                sent = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(sent, expected, "{line}");
+        }
+    }
+
+    #[tokio::test]
     async fn checkpoint_cannot_resurrect_or_overwrite_a_rebound_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.friend.300.cursor");
@@ -1005,11 +1064,7 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
             let mut cursor = ReplyCursor::open(path.clone()).unwrap();
             let saved = cursor
                 .deliver(
-                    Reply {
-                        id: MessageId(11),
-                        reply_to: None,
-                        text: "in flight".into(),
-                    },
+                    Reply::new(MessageId(11), None, "in flight"),
                     async |_| {
                         fs::remove_file(&path)?;
                         if let Some(new_baseline) = new_baseline {
@@ -1036,11 +1091,7 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
         fs::write(&path, "m99\n").unwrap();
         let mut cursor = ReplyCursor::open(path.clone()).unwrap();
         assert_eq!(cursor.last(), MessageId(99));
-        let reply = || Reply {
-            id: MessageId(100),
-            reply_to: None,
-            text: "backlog".into(),
-        };
+        let reply = || Reply::new(MessageId(100), None, "backlog");
         let error = cursor
             .deliver(reply(), async |_| anyhow::bail!("send failed"), || Ok(()))
             .await
@@ -1053,8 +1104,8 @@ printf '%s\n' '{"id":"m46","from":"outside","to":"@friend","body":"not from the 
         cursor
             .deliver(
                 reply(),
-                async |text| {
-                    assert_eq!(text, "backlog");
+                async |reply| {
+                    assert_eq!(reply.text, "backlog");
                     assert_eq!(fs::read_to_string(&path).unwrap(), "m99\n");
                     Ok(())
                 },

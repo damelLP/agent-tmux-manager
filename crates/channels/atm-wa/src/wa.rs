@@ -945,10 +945,10 @@ async fn forward_thread(
                     }
                 }
                 check_linked_number(client, &config.bot_number)?;
-                let (id, reply_to) = (reply.id, reply.reply_to);
+                let id = reply.id;
                 // Don't advance past a failure: restart will replay from the cursor.
-                if !cursor.deliver(reply, async |text| {
-                    echo.deliver(call_replies, route, id, reply_to, text, async |reply| {
+                if !cursor.deliver(reply, async |reply| {
+                    echo.deliver(call_replies, route, reply, async |reply| {
                         reply.send(
                             id,
                             || atm::seat_dir(&config.atm, &route.agent),
@@ -1425,9 +1425,11 @@ m106\nstill flowing\n",
                     .deliver(
                         &call::Replies::default(),
                         &route,
-                        atm::MessageId::parse("m108").unwrap(),
-                        Some(parent),
-                        "reply to file".into(),
+                        atm::Reply::new(
+                            atm::MessageId::parse("m108").unwrap(),
+                            Some(parent),
+                            "reply to file",
+                        ),
                         async |reply| {
                             echoed = true;
                             assert_eq!(reply.text, "reply to file");
@@ -2194,8 +2196,8 @@ esac
                     result = async {
                         while let Some(reply) = rx.recv().await {
                             let mut delivered = String::new();
-                            if !cursor.deliver(reply, async |text| {
-                                delivered = text;
+                            if !cursor.deliver(reply, async |reply| {
+                                delivered = reply.text;
                                 Ok(())
                             }, || state::lock_routes(&config.state_dir)).await? {
                                 return Ok(());

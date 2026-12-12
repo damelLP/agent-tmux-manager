@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::{
-    atm::MessageId, attachment::outbound, call::Replies, config::Route, state::write_atomic,
+    atm::{MessageId, Reply},
+    attachment::outbound,
+    call::Replies,
+    config::Route,
+    state::write_atomic,
 };
 
 // Bound the recorded WhatsApp send IDs per route.
@@ -130,11 +134,15 @@ impl ThreadEcho {
         &self,
         calls: &Replies,
         route: &Route,
-        id: MessageId,
-        reply_to: Option<MessageId>,
-        text: String,
+        reply: Reply,
         send_chat: impl AsyncFnOnce(outbound::Reply) -> Result<()>,
     ) -> Result<()> {
+        let Reply {
+            id,
+            reply_to,
+            also_answers,
+            text,
+        } = reply;
         let is_tag = |line: &str| line.trim() == "[whatsapp]";
         let tagged = text.lines().any(is_tag);
         let text = if tagged {
@@ -152,27 +160,35 @@ impl ThreadEcho {
         if reply.text.trim().is_empty() && reply.items.is_empty() {
             return Ok(());
         }
-        if !tagged && !self.should_echo(reply_to).await {
+        if !tagged && !self.should_echo(reply_to, &also_answers).await {
             eprintln!("atm-wa: skipping WhatsApp echo for {id}");
             return Ok(()); // Consumed, not a send failure to replay at restart.
         }
         send_chat(reply).await
     }
 
+    #[cfg(test)]
     pub(super) fn has_sent(&self, id: MessageId) -> bool {
         self.ledger().sent.contains(&id)
     }
 
-    async fn should_echo(&self, reply_to: Option<MessageId>) -> bool {
-        let Some(id) = reply_to else {
+    async fn should_echo(&self, reply_to: Option<MessageId>, also_answers: &[MessageId]) -> bool {
+        if reply_to.is_none() && also_answers.is_empty() {
             return false;
-        };
-        // ATM can publish a reply before `atm send` prints the parent's id.
+        }
+        // ATM can publish a reply before `atm send` prints an answered id.
         // Wait for possible attribution without serializing inbound sends.
         let mut in_flight = self.sends_in_flight.subscribe();
         loop {
             let pending = *in_flight.borrow_and_update();
-            if self.has_sent(id) {
+            let matched = {
+                let ledger = self.ledger();
+                reply_to
+                    .iter()
+                    .chain(also_answers)
+                    .any(|id| ledger.sent.contains(id))
+            };
+            if matched {
                 return true;
             }
             if pending == 0 || in_flight.changed().await.is_err() {
@@ -244,10 +260,15 @@ mod tests {
         ] {
             let mut sent = None;
             thread
-                .deliver(&calls, &route, id(3), parent, body.into(), async |reply| {
-                    sent = Some((reply.text, reply.items));
-                    Ok(())
-                })
+                .deliver(
+                    &calls,
+                    &route,
+                    Reply::new(id(3), parent, body),
+                    async |reply| {
+                        sent = Some((reply.text, reply.items));
+                        Ok(())
+                    },
+                )
                 .await
                 .unwrap();
             assert_eq!(
@@ -264,16 +285,16 @@ mod tests {
         let path = dir.path().to_path_buf();
         let route = route();
         let thread = EchoBook::new(path.clone()).thread(&route);
-        assert!(!thread.should_echo(None).await);
-        assert!(!thread.should_echo(Some(id(2))).await);
+        assert!(!thread.should_echo(None, &[]).await);
+        assert!(!thread.should_echo(Some(id(2)), &[]).await);
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
         drop(thread);
 
         let reopened = EchoBook::new(path);
         let thread = reopened.thread(&route);
-        assert!(thread.should_echo(Some(id(2))).await);
-        assert!(!thread.should_echo(None).await);
-        assert!(!thread.should_echo(Some(id(3))).await);
+        assert!(thread.should_echo(Some(id(2)), &[]).await);
+        assert!(!thread.should_echo(None, &[]).await);
+        assert!(!thread.should_echo(Some(id(3)), &[]).await);
         for other in [
             Route {
                 number: "301".into(),
@@ -289,7 +310,8 @@ mod tests {
             },
         ] {
             let thread = reopened.thread(&other);
-            assert!(!thread.should_echo(Some(id(2))).await);
+            assert!(!thread.should_echo(Some(id(2)), &[]).await);
+            assert!(!thread.should_echo(Some(id(3)), &[id(2)]).await);
         }
     }
 
@@ -301,12 +323,12 @@ mod tests {
         let path = book.path(&route);
         fs::write(&path, b"broken JSON").unwrap();
         let thread = book.thread(&route);
-        assert!(!thread.should_echo(None).await);
-        assert!(!thread.should_echo(Some(id(1))).await);
+        assert!(!thread.should_echo(None, &[]).await);
+        assert!(!thread.should_echo(Some(id(1)), &[]).await);
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
         drop(thread);
         let reopened = book.thread(&route);
-        assert!(reopened.should_echo(Some(id(2))).await);
+        assert!(reopened.should_echo(Some(id(2)), &[]).await);
     }
 
     #[tokio::test]
@@ -321,9 +343,9 @@ mod tests {
         ] {
             fs::write(&path, legacy).unwrap();
             let thread = book.thread(&route);
-            assert!(thread.should_echo(Some(id(1))).await);
-            assert!(!thread.should_echo(Some(id(2))).await);
-            assert!(!thread.should_echo(None).await);
+            assert!(thread.should_echo(Some(id(1)), &[]).await);
+            assert!(!thread.should_echo(Some(id(2)), &[]).await);
+            assert!(!thread.should_echo(None, &[]).await);
             thread.record_send(ready(Ok(id(3)))).await.unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"sent":[1,3]}"#);
         }
@@ -342,13 +364,13 @@ mod tests {
             .await
             .expect("ATM success must not be reported as a failed forward");
         assert!(path.is_dir());
-        assert!(thread.should_echo(Some(id(3))).await);
+        assert!(thread.should_echo(Some(id(3)), &[]).await);
         fs::remove_dir(path).unwrap();
         thread.record_send(ready(Ok(id(4)))).await.unwrap();
         drop(thread);
         let reopened = book.thread(&route);
-        assert!(reopened.should_echo(Some(id(3))).await);
-        assert!(reopened.should_echo(Some(id(4))).await);
+        assert!(reopened.should_echo(Some(id(3)), &[]).await);
+        assert!(reopened.should_echo(Some(id(4)), &[]).await);
     }
 
     #[tokio::test]
@@ -371,15 +393,16 @@ mod tests {
         in_flight.await.unwrap();
         // A second inbound send, e.g. text while a call sends, need not wait.
         thread.record_send(ready(Ok(id(2)))).await.unwrap();
-        let echo = thread.should_echo(Some(id(1)));
+        let also_answers = [id(1)];
+        let echo = thread.should_echo(Some(id(3)), &also_answers);
         tokio::pin!(echo);
         tokio::select! {
             biased;
             result = &mut echo => panic!("classified without seeing atm send stdout: {result:?}"),
             () = tokio::task::yield_now() => (),
         }
-        assert!(thread.should_echo(Some(id(2))).await);
-        assert!(!thread.should_echo(None).await);
+        assert!(thread.should_echo(Some(id(2)), &[]).await);
+        assert!(!thread.should_echo(None, &[]).await);
         finish.send(id(1)).unwrap();
         post.await.unwrap().unwrap();
         assert!(echo.await);
@@ -406,7 +429,7 @@ mod tests {
         in_flight.await.unwrap();
         post.abort();
         assert!(post.await.unwrap_err().is_cancelled());
-        assert!(!thread.should_echo(Some(id(1))).await);
+        assert!(!thread.should_echo(Some(id(1)), &[]).await);
         thread
             .ledger
             .lock()
@@ -419,7 +442,7 @@ mod tests {
             .unwrap();
         let reloaded = EchoBook::new(dir.path().to_path_buf()).thread(&route);
         assert_eq!(reloaded.ledger.lock().unwrap().sent.len(), MAX_SENT_IDS);
-        assert!(!reloaded.should_echo(Some(id(2))).await);
-        assert!(reloaded.should_echo(Some(id(MAX_SENT_IDS + 2))).await);
+        assert!(!reloaded.should_echo(Some(id(2)), &[]).await);
+        assert!(reloaded.should_echo(Some(id(MAX_SENT_IDS + 2)), &[]).await);
     }
 }

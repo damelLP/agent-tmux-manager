@@ -514,7 +514,10 @@ mod tests {
 
     #[tokio::test]
     async fn live_speech_does_not_use_the_whatsapp_text_echo_filter() {
-        use crate::{atm::MessageId, echo::EchoBook};
+        use crate::{
+            atm::{MessageId, Reply},
+            echo::EchoBook,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let book = EchoBook::new(dir.path().to_path_buf());
@@ -533,9 +536,7 @@ mod tests {
                 echo.deliver(
                     &replies,
                     &route,
-                    MessageId::parse("m2").unwrap(),
-                    reply_to,
-                    "speech".into(),
+                    Reply::new(MessageId::parse("m2").unwrap(), reply_to, "speech"),
                     async |_| panic!("unexpected WhatsApp text")
                 ),
                 async {
@@ -550,9 +551,7 @@ mod tests {
         echo.deliver(
             &replies,
             &route,
-            MessageId::parse("m3").unwrap(),
-            Some(chat_id),
-            "local only".into(),
+            Reply::new(MessageId::parse("m3").unwrap(), Some(chat_id), "local only"),
             async |_| panic!("ATM-only reply escaped after hangup"),
         )
         .await
@@ -561,7 +560,12 @@ mod tests {
 
     #[tokio::test]
     async fn active_call_strips_directives_but_still_delivers_echo_eligible_files_and_polls() {
-        use crate::{atm::MessageId, attachment::outbound::Item, echo::EchoBook, poll::Definition};
+        use crate::{
+            atm::{MessageId, Reply},
+            attachment::outbound::Item,
+            echo::EchoBook,
+            poll::Definition,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let id = |n: u8| MessageId::parse(&format!("m{n}")).unwrap();
@@ -587,11 +591,9 @@ mod tests {
                 echo.deliver(
                     &router,
                     &route,
-                    id(3),
-                    parent,
-                    format!(
+                    Reply::new(id(3), parent, format!(
                         "{tag}hello\n[file] ~/folder/private.pdf\n[poll] Pick one\n- A\n- B\nfinish"
-                    ),
+                    )),
                     async |reply| {
                         assert_eq!(
                             reply.items,
@@ -628,9 +630,7 @@ mod tests {
             echo.deliver(
                 &router,
                 &route,
-                id(4),
-                Some(id(1)),
-                "[file] ~/only.pdf".into(),
+                Reply::new(id(4), Some(id(1)), "[file] ~/only.pdf"),
                 async |reply| {
                     assert_eq!(reply.items, [Item::File("~/only.pdf".into())]);
                     assert!(reply.text.is_empty());
@@ -645,9 +645,7 @@ mod tests {
         echo.deliver(
             &router,
             &route,
-            id(5),
-            Some(id(2)),
-            "[poll] Not for chat\n- A\n- B".into(),
+            Reply::new(id(5), Some(id(2)), "[poll] Not for chat\n- A\n- B"),
             async |_| panic!("ATM-only poll passed the WhatsApp echo gate"),
         )
         .await

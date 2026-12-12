@@ -205,9 +205,9 @@ pub fn run() -> i32 {
         agent.pid as libc::pid_t,
         Duration::from_millis(spec.grace_ms),
     );
-    let code = sweep();
-    // Finalize markers and report after `sweep()` and before exit: `atmd` wakes on this launcher's
-    // pidfd, so the on-disk state is settled by the time `atmd` cleans up the dead run.
+    // Finalize lock-detach state before `sweep()` (and fsync both the report and agent folder) so
+    // a power cut during `sweep()` does not lose the lock kill; `atmd` only inspects these files
+    // after this launcher exits.
     match end {
         EndReason::LockDetach(detach) => {
             if let Some(report_path) = &spec.lock_kill_report {
@@ -218,15 +218,19 @@ pub fn run() -> i32 {
                         path: detach.path().map(Path::to_path_buf),
                         reason: detach.to_string(),
                     },
+                    true,
                 );
             }
             if let Some(markers) = active_markers {
                 // Unlink only `running` (needs zero free space), leaving `killed` behind.
                 let _ = std::fs::remove_file(&markers.running);
+                sync_parent_dir(&markers.running);
             }
+            let _ = sweep();
             1
         }
         EndReason::Normal => {
+            let code = sweep();
             if let Some(markers) = active_markers {
                 remove_markers_normal(markers);
             }
@@ -587,9 +591,9 @@ fn open_pipe(path: &Path) -> Result<File, String> {
 
 fn create_lock_watch_markers(markers: &LockWatchMarkers, launcher: ProcId) -> Result<(), String> {
     let payload = LockWatchMarker { launcher };
-    write_private_json(&markers.running, &payload)
+    write_private_json(&markers.running, &payload, false)
         .map_err(|err| format!("cannot create {}: {err}", markers.running.display()))?;
-    if let Err(err) = write_private_json(&markers.killed, &payload) {
+    if let Err(err) = write_private_json(&markers.killed, &payload, false) {
         let _ = std::fs::remove_file(&markers.running);
         return Err(format!("cannot create {}: {err}", markers.killed.display()));
     }
@@ -603,7 +607,15 @@ fn remove_markers_normal(markers: &LockWatchMarkers) {
     let _ = std::fs::remove_file(&markers.running);
 }
 
-fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T, sync: bool) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     let mut tmp_name = path
         .file_name()
@@ -623,10 +635,20 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    if sync {
+        if let Err(err) = file.sync_all() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
     drop(file);
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
+    }
+    if sync {
+        sync_parent_dir(path);
     }
     Ok(())
 }

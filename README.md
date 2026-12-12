@@ -427,12 +427,15 @@ the box's bind mount on that file. To cover this:
   `/proc/<child_pid>` once as a directory descriptor and checks only the real protected lock mount points in
   `mountinfo`, killing the box only if a lock mount is actually gone or `mountinfo` cannot be verified. Non-mount
   intermediate directories such as `<repo>/.git` or `~/.claude/bin` are not required to appear in `mountinfo` (moving
-  them moves their leaf mounts, which is caught).
+  them moves their leaf mounts, which is caught). On distributions where `bwrap` is installed setuid-root, a
+  non-dumpable box init process may deny `/proc/<child_pid>/ns/mnt` reads, in which case overflows fail closed.
 - `atm-launcher` pre-creates two marker files (`lock-watch.running` and `lock-watch.killed`) in the agent's masked
-  state folder at start. A normal exit unlinks both (`unlink` needs no free disk space); a lock kill writes
-  `lock-kill.json` best-effort and unlinks only `lock-watch.running`, leaving `lock-watch.killed` behind so `atmd`
-  still notifies you and refuses auto-restart even if disk space or quota blocks `lock-kill.json` and across `atmd`
-  restarts. A crash (`SIGKILL`) or power cut leaves both markers intact so boot recovery keeps restarting seats.
+  state folder at start. A normal exit unlinks both (`unlink` needs no free disk space); a lock kill writes and
+  `fsync`s `lock-kill.json` best-effort, unlinks only `lock-watch.running`, and `fsync`s the agent folder before
+  sweeping children, leaving `lock-watch.killed` behind so `atmd` still notifies you and refuses auto-restart even if
+  disk space or quota blocks `lock-kill.json` and across `atmd` restarts. A crash (`SIGKILL`) or power cut leaves both
+  markers intact so boot recovery keeps restarting seats (a power cut within seconds of a lock kill, before the report
+  and marker unlink reach durable storage, may still be treated as a crash on reboot).
 - Running `git config`, `git push -u`, `gh pr checkout`, or Claude `/model` outside a box rewrites locked files by
   rename and will stop running boxes that share that repository or login.
 - **Known shared-folder cost:** a box with write access to a shared repository or login folder can deliberately stop

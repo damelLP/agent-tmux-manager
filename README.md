@@ -151,9 +151,8 @@ the waking message goes through on its own and the FYIs stay queued.
 
 ## Release notes
 
-**Federation message stores cannot be downgraded to an atmd from before federation step 2.** Once a message
-with a remote name is in the log, those older daemons cannot open the store. This step does not change the
-log of an install that does not use federation.
+**Message logs with remote names require atmd 0.9.0 or newer.** Once a message with a remote name is in
+the log, an older daemon cannot open the store. The log of an install that does not use federation is unchanged.
 
 ## Paired installs
 

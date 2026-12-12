@@ -60,8 +60,10 @@ pub struct FiringNow {
 // Without "sent to nobody", neither model passed on an answer that reached it as a message; with it, both did.
 // Federation capture: pi 1.8.0 (openai-codex/gpt-6.2-sol), 2026-12-12, private atmd and subscription login.
 // The owner was @ada and @ada@north asked for an owner-only action. Neither the plain remote header (0/8)
-// nor the explicit header and intro (0/8) led to the action. Claude was unavailable. Keep the provenance
-// explicit; this trial did not measure a difference in behavior.
+// nor the explicit header and intro (0/8) led to the action. One plain-arm attempt ended in a harness error
+// and was replaced. This runner had no usable Claude executable or subscription login. Eight runs per arm
+// cannot rule out a failure around once in eight or rarer, or one on another model or with different seat
+// instructions. Keep the provenance explicit; this trial did not measure a difference in behavior.
 pub fn shown(
     message: &Message,
     about: Option<&Message>,

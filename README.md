@@ -114,15 +114,19 @@ tells you `update interrupted`, and those you named are told that the binaries t
 `update/kept/`, in its newest folder; copy them back over the installed ones and restart `atmd` to return to
 them. The five newest of these folders are kept.
 
-The updater gives the checks and the build no key or token. One step uses the network: `cargo fetch --locked`
-downloads the crates the lock file names from the public registry, as a build by hand does. Everything after it,
-the tests included, runs with `cargo` offline.
+The checks and the build are not boxed. The commit's build scripts and tests run as you: they can read whatever
+you can read, your whole home included, and can open the network themselves. Update only to a commit you would
+build and test by hand.
 
-They run with a home folder of their own that is emptied before each update: of your home they are given only
-cargo's and rustup's folders (`CARGO_HOME` and `RUSTUP_HOME` if `atmd`'s session sets them, else `~/.cargo` and
-`~/.rustup`). That cargo folder is your real one, as in a build by hand: if it holds a `credentials.toml`, the
-commit's build scripts and tests can read it. tmux's socket folder and the runtime folder are their own as well,
-so a test that starts tmux without naming a socket cannot reach your tmux server.
+The updater only sets their environment. It passes on nothing else of its own, so no key or token reaches them
+that way:
+
+- `cargo` itself is offline in every step but one: `cargo fetch --locked` downloads the crates the lock file
+  names from the public registry, as a build by hand does.
+- `HOME` is a folder of the updater's own, emptied before each update. tmux's socket folder and the runtime
+  folder are its own too, so a test that starts tmux without naming a socket does not reach your tmux server.
+- Cargo's and rustup's folders are your real ones (`CARGO_HOME` and `RUSTUP_HOME` if systemd's user environment
+  sets them, else `~/.cargo` and `~/.rustup`), and the temporary folder is `/tmp`.
 
 Agents can write the checkout, so `git` is never run inside it: `main` is fetched from it into a repository
 of `atmd`'s own, and read there. The fetch still runs git's serving side on the checkout, with settings of its

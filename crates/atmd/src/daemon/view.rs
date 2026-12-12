@@ -123,11 +123,15 @@ pub fn status(
     }
     out.follow(d.config().limits.follow_write)?;
     let mut sent = None;
-    // What the caller is owed changes only with the store and the seen positions.
+    // The owner stops being owed a peer's blockers while the link is switched off.
     let mut owing = None;
     loop {
         let count = d.changed().count();
-        let key = (d.store().last_number(), d.seen().version());
+        let key = (
+            d.store().last_number(),
+            d.seen().version(),
+            d.peers().switch_version(),
+        );
         let owed = match owing.take() {
             Some((at, owed)) if at == key => owed,
             _ => owed(d, &from),

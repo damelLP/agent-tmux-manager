@@ -18,7 +18,7 @@ use std::io::{self, Read};
 use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread;
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +36,11 @@ struct Progress {
 pub(super) struct Shipper {
     path: PathBuf,
     progress: Mutex<Progress>,
+    advanced: Condvar,
     retry: Pulse,
+    pub(super) outbound: RwLock<()>,
+    pub(super) inbound: RwLock<()>,
+    pub(super) switch: Mutex<()>,
 }
 
 impl Shipper {
@@ -60,7 +64,11 @@ impl Shipper {
         Self {
             path,
             progress: Mutex::new(Progress { number, held: None }),
+            advanced: Condvar::new(),
             retry: Pulse::default(),
+            outbound: RwLock::new(()),
+            inbound: RwLock::new(()),
+            switch: Mutex::new(()),
         }
     }
 
@@ -70,6 +78,28 @@ impl Shipper {
 
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Once the off bit is set, no new exchange can get a permit for payloads. Do not hold the routing gate,
+    /// or one direction's lock while waiting for the other: the peer may be calling us back.
+    pub(super) fn finish_exchanges(&self) {
+        drop(
+            self.outbound
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        drop(self.inbound.write().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The frozen off cut is settled, including all typed notices, before new sends can be admitted.
+    pub(super) fn wait_through(&self, cut: u64) -> bool {
+        let progress = self
+            .advanced
+            .wait_while(self.progress(), |p| {
+                p.number < cut && p.held != Some(PeerHold::LocalFailure)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        progress.number >= cut
     }
 
     pub(super) fn held(&self) -> Option<PeerHold> {
@@ -106,18 +136,13 @@ impl Shipper {
         };
         let changed = progress.held.as_ref() != Some(&held);
         progress.held = Some(held);
+        if changed {
+            self.advanced.notify_all();
+        }
         changed
     }
 
     fn settle(&self, d: &Daemon, live: &Live, peer: &Peer, store: StoreId, number: NonZeroU64) {
-        let was_held = {
-            let mut progress = self.progress();
-            progress.number = number.get();
-            progress.held.take().is_some()
-        };
-        if was_held {
-            d.changed().bump();
-        }
         let cursor = Cursor { store, number };
         let result = serde_json::to_vec(&cursor)
             .map_err(io::Error::other)
@@ -126,6 +151,17 @@ impl Shipper {
             note(&live.shipping_notes, || {
                 format!("could not save the cursor for '{}': {error}", peer.name)
             });
+        }
+        // Typed notices are in the log, but a discarded final is only settled in the cursor. If that cursor
+        // is lost and the link is on at the next startup, the final may be sent then, just like a refused final.
+        let was_held = {
+            let mut progress = self.progress();
+            progress.number = number.get();
+            self.advanced.notify_all();
+            progress.held.take().is_some()
+        };
+        if was_held {
+            d.changed().bump();
         }
     }
 
@@ -152,6 +188,7 @@ impl Shipper {
             let head = messages.into_iter().next();
             // Skip unrelated messages for both the next scan and the queue count. Include an unsettled head.
             self.progress().number = head.as_ref().map_or(next, |m| m.number().saturating_sub(1));
+            self.advanced.notify_all();
             if head.is_some() {
                 return head;
             }
@@ -165,6 +202,7 @@ impl Shipper {
             (NonZeroU64::new(message.number()), d.store().identity())
         else {
             // The scan still points at this head. Do not spin if its required store metadata is missing.
+            self.hold(Hold::LocalFailure, message);
             self.retry.wait(seen, live.limits.ship_again);
             return;
         };
@@ -176,18 +214,34 @@ impl Shipper {
             } else {
                 attempt(d, live, peer, message, &store_id, number)
             };
-            let hold = match attempt {
+            let post = |notice: io::Result<bool>| {
+                notice.map_err(|error| {
+                    note(&live.shipping_notes, || {
+                        format!("could not store a notice for {}: {error}", message.id)
+                    });
+                    Hold::LocalFailure
+                })
+            };
+            let outcome = match attempt {
                 Attempt::Settled => break,
-                Attempt::Notice(body) => match route::peer_notice(d, message, body) {
-                    Ok(()) => break,
-                    Err(error) => {
-                        note(&live.shipping_notes, || {
-                            format!("could not store a notice for {}: {error}", message.id)
-                        });
-                        Hold::LocalFailure
+                Attempt::Retry(why) => Err(why),
+                Attempt::Notice(body) => post(route::peer_notice(d, message, body).map(|()| true)),
+                Attempt::SwitchedOff => post(d.router().synchronized(|| {
+                    if !live.is_off(&peer.name) {
+                        return Ok(false);
                     }
-                },
-                Attempt::Retry(why) => why,
+                    route::peer_notice_under_gate(
+                        d,
+                        message,
+                        format!("{} is switched off", peer.name),
+                    )
+                    .map(|()| true)
+                })),
+            };
+            let hold = match outcome {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(why) => why,
             };
             if self.hold(hold, message) {
                 d.changed().bump();
@@ -223,6 +277,7 @@ pub(super) fn start(d: &Arc<Daemon>, live: &Arc<Live>) {
         if let Err(error) = spawned {
             if let Some(worker) = live.shippers.get(&peer.name) {
                 worker.progress().held = Some(PeerHold::LocalFailure);
+                worker.advanced.notify_all();
                 d.changed().bump();
             }
             note(&live.shipping_notes, || {
@@ -286,6 +341,7 @@ impl Hold {
 
 enum Attempt {
     Settled,
+    SwitchedOff,
     Notice(String),
     Retry(Hold),
 }
@@ -298,9 +354,8 @@ fn attempt(
     store_id: &StoreId,
     number: NonZeroU64,
 ) -> Attempt {
-    let off = || Attempt::Notice(format!("{} is switched off", peer.name));
     if live.is_off(&peer.name) {
-        return off();
+        return Attempt::SwitchedOff;
     }
     let Address::Remote(remote) = &message.to else {
         return Attempt::Settled;
@@ -318,7 +373,7 @@ fn attempt(
         && route::authorize_pair(d, &message.from, &message.to).is_err()
     {
         return if live.is_off(&peer.name) {
-            off()
+            Attempt::SwitchedOff
         } else {
             refused("the sender is no longer allowed to reach this peer")
         };
@@ -353,9 +408,10 @@ fn attempt(
         sent_at: message.sent_at.unwrap_or(message.at),
         reply_to: reference,
     };
-    if live.is_off(&peer.name) {
-        return off();
-    }
+    let Some(_permit) = live.permit(&peer.name, |shipper| &shipper.outbound) else {
+        return Attempt::SwitchedOff;
+    };
+    let through = d.store().last_number();
     match dial::exchange(
         live.federation.name.as_str(),
         peer,
@@ -386,7 +442,13 @@ fn attempt(
                     format!("no agent '{}' is running", message.to)
                 }),
                 code::REFUSED => refused("the other install refused the message"),
-                code::PEER_OFF => Attempt::Notice(live.peer_switched_off(d, &peer.name)),
+                code::PEER_OFF => {
+                    live.peer_switched_off(d, &peer.name, through, Some(message.id));
+                    Attempt::Notice(format!(
+                        "{} has switched this link off; delivery is uncertain",
+                        peer.name
+                    ))
+                }
                 code::INVALID_PARAMS => {
                     refused("the other install did not accept the message format")
                 }

@@ -16,11 +16,11 @@ use atm_core::step::StepKind;
 use atm_protocol::{
     AgentStatus, Answer, ContextUsage, Ended, HistoryLine, HistoryParams, InterruptParams,
     Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState,
-    PeerSwitchParams, PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams,
-    PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult, SeatNewParams,
-    SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult,
-    SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams,
-    StopResult, TraceLine, TraceParams, Work,
+    PeerSwitchParams, PeerSwitchResult, PersonAssistantParams, PersonEntry, PersonListEntry,
+    PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult,
+    SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams,
+    SeenResult, SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody, StepBodyParams,
+    StopParams, StopResult, TraceLine, TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
@@ -1113,12 +1113,24 @@ fn run(
                 PeerCommand::On { name } => (name, false),
             };
             let method = if off { "peer.off" } else { "peer.on" };
-            let line = if off {
-                format!("{name} is off: nothing crosses until `atm peer on {name}`")
+            let mut reply = open(
+                paths,
+                method,
+                &PeerSwitchParams { name: name.clone() },
+                FIRST_LINE_WAIT,
+            )?;
+            let result: PeerSwitchResult = next(&mut reply, None)?;
+            let mut line = if result.off {
+                format!("{name} is off: nothing more crosses until `atm peer on {name}`; already committed traffic cannot be recalled")
             } else {
                 format!("{name} is on")
             };
-            let _: () = call(paths, method, &PeerSwitchParams { name }, FIRST_LINE_WAIT)?;
+            if !result.waits_ended {
+                line.push_str("; some waits not ended");
+            }
+            if !result.durable {
+                line.push_str("; switch durability across restart is uncertain");
+            }
             say(out, line)?;
         }
         Command::Seat(SeatCommand::Rm { name }) => {
@@ -1486,15 +1498,10 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 "messages"
             };
             let waiting = format!("{} {noun} waiting", queue.waiting);
-            // An explicit list refusal can be newer than a hold on the shipper's last delivery.
-            let state_explains = matches!(
-                peer.state,
-                PeerState::Off { .. }
-                    | PeerState::Refused {
-                        reason: Some(_),
-                        ..
-                    }
-            );
+            // A switch can be newer than the shipper's previous delivery hold.
+            let state_explains = matches!(&peer.state, PeerState::Off { .. })
+                || matches!(&peer.state, PeerState::Refused { reason: Some(reason), .. }
+                    if reason == atm_protocol::PEER_OFF_THERE);
             Some(match queue.held.as_ref().filter(|_| !state_explains) {
                 Some(PeerHold::Unreachable { since }) => {
                     format!("unreachable since {}, {waiting}", clock(*since))

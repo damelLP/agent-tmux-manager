@@ -566,7 +566,8 @@ pub(super) fn peer_notice(d: &Daemon, asked: &Message, body: String) -> io::Resu
         .synchronized(|| peer_notice_under_gate(d, asked, body))
 }
 
-fn peer_notice_under_gate(d: &Daemon, asked: &Message, body: String) -> io::Result<()> {
+/// Call only under the routing gate.
+pub(super) fn peer_notice_under_gate(d: &Daemon, asked: &Message, body: String) -> io::Result<()> {
     if !(asked.wants_answer() || asked.fyi) {
         return Ok(());
     }
@@ -591,7 +592,13 @@ fn peer_notice_under_gate(d: &Daemon, asked: &Message, body: String) -> io::Resu
 
 /// End the waits for a switched-off link. The caller holds the routing gate, so no new waiter or answer
 /// overtakes these notices. Drop the waiter map lock before routing notices back through it.
-pub(super) fn end_peer_waits(d: &Daemon, peer: &ValidId, body: &str) -> io::Result<()> {
+pub(super) fn end_peer_waits(
+    d: &Daemon,
+    peer: &ValidId,
+    through: u64,
+    except: Option<MessageId>,
+    body: &str,
+) -> io::Result<()> {
     let mut ids: Vec<_> = d
         .router()
         .waiters
@@ -599,6 +606,7 @@ pub(super) fn end_peer_waits(d: &Daemon, peer: &ValidId, body: &str) -> io::Resu
         .unwrap_or_else(PoisonError::into_inner)
         .keys()
         .copied()
+        .filter(|id| id.number() <= through && Some(*id) != except)
         .collect();
     ids.sort_unstable();
     let mut result = Ok(());

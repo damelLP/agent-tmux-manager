@@ -29,19 +29,21 @@ use super::{
     internal, invalid_params, not_found, refused, route, watch::Recovery, Caller, Daemon, Limits,
 };
 use crate::store::Store;
-use atm_core::id::ValidId;
+use atm_core::id::{MessageId, ValidId};
 use atm_core::paths::Paths;
 use atm_protocol::{
     PeerAgent, PeerDoor, PeerEntry, PeerHold, PeerListResult, PeerState, PeerSwitchParams,
-    WireError,
+    PeerSwitchResult, WireError, PEER_OFF_THERE,
 };
 use config::{Federation, Peer};
 use dial::{Outcome, Why};
 use door::{Door, Quiet, Refusals};
 use serde_json::Value;
 use shipper::Shipper;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{fs, io};
@@ -89,7 +91,9 @@ pub(super) struct Live {
     hold_notes: Mutex<Quiet>,
     peer_errors: Mutex<Quiet>,
     shippers: HashMap<ValidId, Shipper>,
-    switched_off: Mutex<HashSet<ValidId>>,
+    /// Presence is off, and the value is the last log number admitted when it was switched off.
+    switched_off: Mutex<HashMap<ValidId, u64>>,
+    switch_version: AtomicU64,
     /// The peers that did not answer when they were last asked, by name.
     missed: Mutex<HashMap<String, Missed>>,
 }
@@ -132,7 +136,7 @@ impl Missed {
             },
             Miss::Off => PeerState::Refused {
                 since,
-                reason: Some(Why::Off.to_string()),
+                reason: Some(PEER_OFF_THERE.to_owned()),
             },
         }
     }
@@ -179,12 +183,13 @@ impl Peers {
             .map(|p| &p.name)
             .chain(federation.off.iter().map(|p| &p.name))
             .filter(|name| marker_present(paths, name))
-            .cloned()
+            .map(|name| (name.clone(), last))
             .collect();
         Self::On(Arc::new(Live {
             federation,
             shippers,
             switched_off: Mutex::new(switched_off),
+            switch_version: AtomicU64::default(),
             shipping_notes: Mutex::new(Quiet::shipping()),
             hold_notes: Mutex::new(Quiet::shipping_holds()),
             peer_errors: Mutex::new(Quiet::peer_errors()),
@@ -254,24 +259,31 @@ impl Peers {
         let off = live.switches();
         live.shippers
             .iter()
-            .filter(|(name, _)| !off.contains(*name))
+            .filter(|(name, _)| !off.contains_key(*name))
             .filter_map(|(name, shipper)| Some((name.to_string(), shipper.held()?)))
             .collect()
     }
 
-    /// Whether some configured reach line names this agent, for its wake-up intro.
+    pub(super) fn switch_version(&self) -> u64 {
+        match self {
+            Self::On(live) => live.switch_version.load(Ordering::Relaxed),
+            Self::None | Self::Refused(_) => 0,
+        }
+    }
+
+    /// Whether a reach line not switched off by the owner names this agent, for its wake-up intro.
     pub(super) fn names(&self, agent: &str) -> bool {
         match self {
             Self::On(live) => {
                 live.federation
                     .peers
                     .iter()
-                    .any(|peer| peer.reach.names(agent))
+                    .any(|peer| peer.reach.names(agent) && !live.is_off(&peer.name))
                     || live
                         .federation
                         .off
                         .iter()
-                        .any(|peer| peer.reach.names(agent))
+                        .any(|peer| peer.reach.names(agent) && !live.is_off(&peer.name))
             }
             Self::None | Self::Refused(_) => false,
         }
@@ -304,6 +316,23 @@ fn marker_present(paths: &Paths, name: &ValidId) -> bool {
     }
 }
 
+fn remove_marker(path: &Path) -> io::Result<()> {
+    let removed = match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("switch needs a parent directory"))?;
+    // Even a retry after an unlink which failed to sync must confirm the on state on disk.
+    match fs::File::open(parent) {
+        Ok(directory) => directory.sync_all(),
+        Err(error) if !removed && error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn switch_refused() -> WireError {
     refused("only the owner can switch a peer off or on")
 }
@@ -313,7 +342,7 @@ pub(super) fn switch(
     caller: &Caller,
     params: Value,
     off: bool,
-) -> Result<(), WireError> {
+) -> Result<PeerSwitchResult, WireError> {
     if !matches!(caller, Caller::Person(name) if d.people().is_owner(name)) {
         return Err(switch_refused());
     }
@@ -327,39 +356,80 @@ pub(super) fn switch(
     {
         return Err(unknown());
     }
-    let path = d.config().paths.peer_off(&name);
-    d.router().synchronized(|| {
-        if off {
-            crate::fs_atomic::write_private(&path, b"").map_err(internal)?;
-            live.switches().insert(name.clone());
-        } else {
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    if let Some(parent) = path.parent() {
-                        fs::File::open(parent)
-                            .and_then(|dir| dir.sync_all())
-                            .map_err(internal)?;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(internal(error)),
-            }
-            live.switches().remove(&name);
+    let shipper = live.shippers.get(&name);
+    let _switch = shipper.map(|s| s.switch.lock().unwrap_or_else(PoisonError::into_inner));
+    let cut = if off {
+        None
+    } else {
+        live.switches().get(&name).copied()
+    };
+    if let (Some(cut), Some(shipper)) = (cut, shipper) {
+        shipper.peer_is_here();
+        if !shipper.wait_through(cut) {
+            return Err(internal(format!(
+                "{name} is still off: could not settle the old queue"
+            )));
         }
+    }
+    let path = d.config().paths.peer_off(&name);
+    let result = d.router().synchronized(|| {
+        let saved = if off {
+            crate::fs_atomic::write_private(&path, b"")
+        } else {
+            remove_marker(&path)
+        };
+        let durable = saved.is_ok();
+        if let Err(error) = saved {
+            eprintln!("atmd: peer '{name}' switch durability is uncertain: {error}");
+            // A rename or unlink can have happened before its directory sync failed. Close in memory,
+            // and for a failed `on` also try to put the marker back for the next restart.
+            if !off {
+                if let Err(error) = crate::fs_atomic::write_private(&path, b"") {
+                    eprintln!("atmd: could not restore the off marker for '{name}': {error}");
+                }
+            }
+        }
+        let off = off || !durable;
+        let cut = d.store().last_number();
+        let mut switches = live.switches();
+        let was_off = switches.contains_key(&name);
+        if off {
+            switches.entry(name.clone()).or_insert(cut);
+        } else {
+            switches.remove(&name);
+        }
+        if off != was_off {
+            live.switch_version.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(switches);
         live.missed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(name.as_str());
-        if let Some(shipper) = live.shippers.get(&name) {
+        if let Some(shipper) = shipper {
             shipper.peer_is_here();
+            d.store().changed().bump();
         }
         d.changed().bump();
+        let mut waits_ended = true;
         if off {
-            route::end_peer_waits(d, &name, &format!("{name} was switched off"))
-                .map_err(internal)?;
+            if let Err(error) =
+                route::end_peer_waits(d, &name, cut, None, &format!("{name} was switched off"))
+            {
+                eprintln!("atmd: peer '{name}' is off, but some waits could not be ended: {error}");
+                waits_ended = false;
+            }
         }
-        Ok(())
-    })
+        PeerSwitchResult {
+            off,
+            durable,
+            waits_ended,
+        }
+    });
+    if let Some(shipper) = shipper.filter(|_| result.off) {
+        shipper.finish_exchanges();
+    }
+    Ok(result)
 }
 
 /// `peer.list`: for each paired daemon the caller may see, whether it answered and its agents; and for the
@@ -450,14 +520,29 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
 }
 
 impl Live {
-    fn switches(&self) -> std::sync::MutexGuard<'_, HashSet<ValidId>> {
+    fn switches(&self) -> std::sync::MutexGuard<'_, HashMap<ValidId, u64>> {
         self.switched_off
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn is_off(&self, name: &ValidId) -> bool {
-        self.switches().contains(name)
+        self.switches().contains_key(name)
+    }
+
+    /// A payload exchange already admitted under this guard may finish before `off` returns.
+    fn permit(
+        &self,
+        name: &ValidId,
+        lane: fn(&Shipper) -> &RwLock<()>,
+    ) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.is_off(name) {
+            return None;
+        }
+        let guard = lane(self.shippers.get(name)?)
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (!self.is_off(name)).then_some(guard)
     }
 
     fn off_reason<'a>(&self, name: &ValidId, otherwise: &'a str) -> &'a str {
@@ -468,30 +553,36 @@ impl Live {
         }
     }
 
-    fn peer_switched_off(&self, d: &Daemon, name: &ValidId) -> String {
+    fn peer_switched_off(
+        &self,
+        d: &Daemon,
+        name: &ValidId,
+        through: u64,
+        except: Option<MessageId>,
+    ) {
         let reason = format!("{name} has switched this link off");
         if let Err(error) = d
             .router()
-            .synchronized(|| route::end_peer_waits(d, name, &reason))
+            .synchronized(|| route::end_peer_waits(d, name, through, except, &reason))
         {
             note(&self.shipping_notes, || {
                 format!("could not end waits for peer '{name}': {error}")
             });
         }
-        reason
     }
 
     /// Asks `peer` for its agents, unless it did not answer a moment ago: then it is not asked again yet.
     fn ask(&self, d: &Daemon, peer: &Peer) -> PeerState {
-        if self.is_off(&peer.name) {
+        let Some(_permit) = self.permit(&peer.name, |shipper| &shipper.outbound) else {
             return PeerState::Off {
                 reason: SWITCHED_OFF.to_owned(),
             };
-        }
+        };
         let name = peer.name.as_str();
         let remembered = |missed: &HashMap<String, Missed>| {
             missed
                 .get(name)
+                // Do not cache a remote off answer: the next call can learn about an `on` immediately.
                 .filter(|missed| {
                     missed.why != Miss::Off && missed.asked.elapsed() < self.limits.ask_again
                 })
@@ -501,6 +592,7 @@ impl Live {
         {
             return state;
         }
+        let through = d.store().last_number();
         let outcome = dial::ask(&self.federation.name, peer, self.limits.exchange);
         let why = match outcome {
             Outcome::Answered(rows) => {
@@ -522,7 +614,7 @@ impl Live {
                 match why {
                     Why::UnknownMethod => Miss::UnknownMethod,
                     Why::Off => {
-                        self.peer_switched_off(d, &peer.name);
+                        self.peer_switched_off(d, &peer.name, through, None);
                         Miss::Off
                     }
                     _ => Miss::Refused,

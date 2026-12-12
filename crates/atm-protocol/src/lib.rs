@@ -699,6 +699,17 @@ pub struct PeerSwitchParams {
     pub name: ValidId,
 }
 
+/// The switch as it is now, even if the durability or all waiter notices could not be confirmed.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PeerSwitchResult {
+    pub off: bool,
+    pub durable: bool,
+    pub waits_ended: bool,
+}
+
+/// The fixed `peer.list` reason for a sealed off reply from the other install.
+pub const PEER_OFF_THERE: &str = "it has switched this link off";
+
 /// The result of `peer.list`: this daemon's own door, and what each paired daemon the caller may see said.
 /// With no `[federation]` in the daemon's settings, both are empty.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

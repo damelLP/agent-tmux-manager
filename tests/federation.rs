@@ -1428,7 +1428,7 @@ fn a_local_switch_drains_the_queue_without_dialling_and_survives_restart() {
     for _ in 0..2 {
         assert_eq!(
             ok_atm(&north, &["peer", "off", "south"]),
-            "south is off: nothing crosses until `atm peer on south`\n"
+            "south is off: nothing more crosses until `atm peer on south`; already committed traffic cannot be recalled\n"
         );
     }
     let name = "south".parse().unwrap();
@@ -1575,7 +1575,10 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
     let notice = next_matching(&mut south_log, |m| {
         m.notice && m.from.to_string() == "coder@north"
     });
-    assert_eq!(notice.body, "north has switched this link off");
+    assert_eq!(
+        notice.body,
+        "north has switched this link off; delivery is uncertain"
+    );
     assert!(!stored(&north).iter().any(|m| m.body == "off at the door"));
     ok_atm(&north, &["peer", "on", "south"]);
     assert_eq!(blocked(), before);
@@ -1593,6 +1596,184 @@ fn switching_off_ends_waiting_sends_here_and_on_the_peers_next_call() {
         again.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
         "north has switched this link off"
     );
+}
+
+#[test]
+fn off_finishes_a_call_already_under_way_and_immediate_on_keeps_the_cancelled_queue() {
+    use std::sync::mpsc;
+    let north = Sandbox::new();
+    let north_port = free_port();
+    let (hitting, hit) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let south_port = answering_with(NORTH_SOUTH, move |request| {
+        let body = request["params"]["body"].as_str().unwrap();
+        if body == "in flight" {
+            // The peer calls back while our outgoing call is still active. Both directions must progress.
+            assert!(
+                ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object()
+            );
+            hitting.send(body.to_owned()).unwrap();
+            finish.recv_timeout(WAIT).unwrap();
+            let reply = ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap();
+            assert_eq!(reply["error"]["code"], "off");
+        } else {
+            hitting.send(body.to_owned()).unwrap();
+        }
+        json!({"result":{"taken":"stored"}})
+    });
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    let _north = start(&north, &[("ATM_CORE_PEER_EXCHANGE_MS", "30000")]);
+    ok_atm(&north, &["send", "reviewer@south", "in flight"]);
+    assert_eq!(hit.recv_timeout(WAIT).unwrap(), "in flight");
+    ok_atm(&north, &["send", "reviewer@south", "behind the cut"]);
+    let marker = north.paths.peer_off(&"south".parse().unwrap());
+    thread::scope(|scope| {
+        let (returned, off) = mpsc::channel();
+        let sandbox = &north;
+        scope.spawn(move || {
+            returned
+                .send(sandbox.call("peer.off", json!({"name":"south"})).unwrap())
+                .unwrap();
+        });
+        wait_file(&marker);
+        let new_send = bounded_atm(&north, &["send", "reviewer@south", "not admitted"]);
+        assert!(!new_send.status.success());
+        assert!(matches!(off.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        assert_eq!(off.recv_timeout(WAIT).unwrap()["off"], true);
+    });
+
+    // Ask immediately; no test observation of the queue or cursor is interposed.
+    ok_atm(&north, &["peer", "on", "south"]);
+    let messages = stored(&north);
+    let notices: Vec<_> = messages.iter().filter(|m| m.notice).collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].reply_to.unwrap().number(), 2);
+    assert_eq!(notices[0].body, "south is switched off");
+    ok_atm(&north, &["send", "reviewer@south", "after on"]);
+    assert_eq!(hit.recv_timeout(WAIT).unwrap(), "after on");
+}
+
+#[test]
+fn a_delayed_sealed_off_does_not_end_a_send_admitted_after_that_call_started() {
+    use std::sync::mpsc;
+    let north = Sandbox::new();
+    let north_port = free_port();
+    let (calls, arrived) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let south_port = answering_with(NORTH_SOUTH, move |request| {
+        let method = request["method"].as_str().unwrap();
+        calls.send(method.to_owned()).unwrap();
+        if method == "list" {
+            finish.recv_timeout(WAIT).unwrap();
+            json!({"error":{"code":"off", "message":"this link is switched off"}})
+        } else {
+            json!({"result":{"taken":"stored"}})
+        }
+    });
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    let _north = start(&north, &[("ATM_CORE_PEER_EXCHANGE_MS", "30000")]);
+    let wait = |body| {
+        client::open(
+            &north.paths.socket(),
+            "send",
+            json!({"to":"reviewer@south", "body":body, "blocker":true, "wait":true}),
+            WAIT,
+        )
+        .unwrap()
+    };
+    let mut prior = wait("old wait");
+    assert_eq!(prior.next(Some(WAIT)).unwrap().unwrap()["id"], "m1");
+    assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "deliver");
+    let mut listing = client::open(&north.paths.socket(), "peer.list", json!({}), WAIT).unwrap();
+    assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "list");
+    let mut newer = wait("new wait");
+    let sent = newer.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(sent["id"], "m2");
+    release.send(()).unwrap();
+    assert_eq!(
+        listing.next(Some(WAIT)).unwrap().unwrap()["peers"][0]["state"],
+        "refused"
+    );
+    assert_eq!(
+        prior.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "south has switched this link off"
+    );
+    assert_eq!(arrived.recv_timeout(WAIT).unwrap(), "deliver");
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut final_text = incoming("reviewer", &owner, 1);
+    final_text["final_text"] = json!(true);
+    final_text["body"] = json!("new answer");
+    final_text["reply_to"] = json!({"install":"north", "store":store_id(&north), "number":2});
+    assert_eq!(
+        deliver(north_port, &final_text)["result"]["taken"],
+        "stored"
+    );
+    assert_eq!(
+        newer.next(Some(WAIT)).unwrap().unwrap()["reply"]["body"],
+        "new answer"
+    );
+}
+
+#[test]
+fn an_owner_status_follow_recounts_blockers_without_an_append_at_either_switch() {
+    let port = free_port();
+    let north = north(port);
+    let _north = start(&north, &[]);
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut params = incoming("reviewer", &owner, 1);
+    params["blocker"] = json!(true);
+    assert_eq!(deliver(port, &params)["result"]["taken"], "stored");
+    let mut follow = client::open(
+        &north.paths.socket(),
+        "status",
+        json!({"follow":true}),
+        WAIT,
+    )
+    .unwrap();
+    let mut owed = || {
+        follow.next(Some(WAIT)).unwrap().unwrap()["peer_owed"]["reviewer@south"]["blocked"].clone()
+    };
+    assert_eq!(owed(), json!(["m1"]));
+    ok_atm(&north, &["peer", "off", "south"]);
+    assert_eq!(owed(), json!([]));
+    ok_atm(&north, &["peer", "on", "south"]);
+    assert_eq!(owed(), json!(["m1"]));
+    assert_eq!(stored(&north).len(), 1);
+}
+
+#[test]
+fn an_unusable_off_marker_leaves_the_link_off_and_reports_uncertain_durability() {
+    let port = free_port();
+    let north = north(port);
+    let _north = start(&north, &[]);
+    let marker = north.paths.peer_off(&"south".parse().unwrap());
+    fs::create_dir(&marker).unwrap();
+    for action in ["off", "on"] {
+        let shown = ok_atm(&north, &["peer", action, "south"]);
+        assert!(
+            shown.starts_with("south is off:")
+                && shown.contains("durability across restart is uncertain"),
+            "{shown}"
+        );
+        assert_eq!(
+            ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["error"]["code"],
+            "off"
+        );
+    }
+    fs::remove_dir(&marker).unwrap();
+    assert_eq!(ok_atm(&north, &["peer", "on", "south"]), "south is on\n");
+    assert!(ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
 }
 
 #[test]

@@ -167,8 +167,10 @@ shows unseen peer messages and peer agents waiting for an answer, by their full 
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
 
 Only the owner can run `atm peer off south` to stop traffic both ways without removing the pairing.
+`off` waits for already-started exchanges before returning. It cannot recall traffic already sent or committed.
 The switch survives a restart, and waiting sends end with a notice (on the other install, when it next calls).
-`atm peer on south` resumes the link without resending anything already settled.
+`atm peer on south` waits for the old queue to settle before resuming. A final text discarded while off can
+be sent after `on` if the checkpoint for it was lost and the daemon then restarts.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry

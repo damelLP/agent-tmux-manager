@@ -369,26 +369,26 @@ fn serve(
 ) -> Result<(), Shut> {
     let (mut wire, peer, request, sealer) = admit(&live.federation, stream, source.ip(), limit)?;
     // The request opened under this peer's key. From here on: one answer, one seal, one write.
-    let reply = d.router().synchronized(|| {
-        if live.is_off(&peer.name) {
-            return encode(&Answer::Error(WireError::new(
-                code::PEER_OFF,
-                "this link is switched off",
-            )));
-        }
+    // Once admitted for payload, keep the permit until the write finishes. A switch to off sets the
+    // bit before waiting for any such answers: they can finish, but none can cross after off returns.
+    let permit = live.permit(&peer.name, |shipper| &shipper.inbound);
+    let reply = if permit.is_some() {
         answer(
             d,
             &live.federation.name,
             peer,
             &live.refusals,
             &request,
+            || live.is_off(&peer.name),
             || {
                 if let Some(shipper) = live.shippers.get(&peer.name) {
                     shipper.peer_is_here();
                 }
             },
         )
-    });
+    } else {
+        encode(&off_answer())
+    };
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
     Ok(())
@@ -433,16 +433,31 @@ fn answer(
     peer: &Peer,
     refusals: &Refusals,
     request: &[u8],
+    is_off: impl FnOnce() -> bool,
     on_list: impl FnOnce(),
 ) -> Vec<u8> {
     let answer = match strict::<Asked>(request) {
-        Ok(asked) => match table(d, own, peer, refusals, &asked.method, asked.params, on_list) {
-            Ok(result) => Answer::Result(result),
-            Err(error) => Answer::Error(error),
-        },
+        Ok(asked) => {
+            let delivers = asked.method == "deliver";
+            let dispatch =
+                || match table(d, own, peer, refusals, &asked.method, asked.params, on_list) {
+                    Ok(result) => Answer::Result(result),
+                    Err(error) => Answer::Error(error),
+                };
+            if delivers {
+                d.router()
+                    .synchronized(|| if is_off() { off_answer() } else { dispatch() })
+            } else {
+                dispatch()
+            }
+        }
         Err(_) => Answer::Error(WireError::new(code::INVALID_PARAMS, "not a request")),
     };
     encode(&answer)
+}
+
+fn off_answer() -> Answer {
+    Answer::Error(WireError::new(code::PEER_OFF, "this link is switched off"))
 }
 
 fn encode(answer: &Answer) -> Vec<u8> {
@@ -759,6 +774,7 @@ mod tests {
             &south(),
             &Refusals::default(),
             request.as_bytes(),
+            || false,
             || {},
         ))
         .unwrap()

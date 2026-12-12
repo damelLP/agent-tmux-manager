@@ -106,9 +106,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
   the agent if running (`atm stop hello`) and run `atm start --seat hello`.
 - **`bwrap: Unknown option --ro-bind-fd`:** the daemon started, but the agent's Bubblewrap is too old. Check
   the flags in step 1 and restart `atmd` after fixing the binary. For a namespace permission error, run from
-  a host terminal. On Ubuntu, check the
-  [AppArmor policy](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions)
-  rather than turning off sandboxing.
+  a host terminal and see [Ubuntu AppArmor and Bubblewrap](#ubuntu-apparmor-and-bubblewrap).
 
 ## More chat keys
 
@@ -164,6 +162,28 @@ Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process tha
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
+
+### Ubuntu AppArmor and Bubblewrap
+
+On Ubuntu 24.04, prefer the updated distro `/usr/bin/bwrap`. From a host terminal, as your normal user, run:
+
+```sh
+/usr/bin/bwrap --unshare-user --ro-bind / / -- /bin/true
+```
+
+Success prints nothing. If AppArmor denies namespace creation, Ubuntu ships an optional profile for this
+exact binary in `apparmor-profiles`. On a machine you administer, install and load it (don't overwrite an
+existing local profile):
+
+```sh
+sudo apt install -y apparmor-profiles
+sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict \
+  /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Repeat the test as your normal user. The profile files were checked, but this activation step has not been
+verified on a live Ubuntu 24.04 host. Don't disable AppArmor or turn off sandboxing.
 
 ### Build a newer Bubblewrap on Ubuntu
 

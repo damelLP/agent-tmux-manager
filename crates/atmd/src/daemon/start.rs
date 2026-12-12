@@ -553,16 +553,17 @@ fn launch_prepared(
         internal(error)
     })?;
 
-    if let Some(old) = replacement {
-        if let Some(report) = super::watch::take_lock_kill(d, old, None) {
-            super::watch::notify_lock_kill(d, old, &report);
-        }
-    }
     let _ = fs::remove_file(paths.lock_kill(&id));
+    let _ = fs::remove_file(paths.lock_watch_running(&id));
+    let _ = fs::remove_file(paths.lock_watch_killed(&id));
     let boxed = prepared.boxed();
     let watch_locks = prepared.watch_locks;
     let bwrap_mount_sync = boxed && !watch_locks.is_empty();
     let lock_kill_report = (!watch_locks.is_empty()).then(|| paths.lock_kill(&id));
+    let lock_watch_markers = (!watch_locks.is_empty()).then(|| launcher::LockWatchMarkers {
+        running: paths.lock_watch_running(&id),
+        killed: paths.lock_watch_killed(&id),
+    });
     let spec = Spec {
         dir: prepared.dir,
         argv: prepared.argv,
@@ -578,6 +579,7 @@ fn launch_prepared(
         watch_locks,
         bwrap_mount_sync,
         lock_kill_report,
+        lock_watch_markers,
     };
     let report = launch(&d.config().launcher_exe, &folder, &spec);
     // The launcher has its own copies now, and `bwrap` gets them from it on boxed starts.

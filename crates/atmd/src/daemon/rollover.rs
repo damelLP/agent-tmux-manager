@@ -191,8 +191,8 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
     }
     crate::launcher::Ticket::revoke(&d.config().paths.agent(&source.id), source.launcher)
         .map_err(internal)?;
-    let (_, exit_code) = stop::terminate(source).map_err(internal)?;
-    if let Some(report) = super::watch::take_lock_kill(d, source, exit_code) {
+    let _ = stop::terminate(source).map_err(internal)?;
+    if let Some(report) = super::watch::take_lock_kill(d, source) {
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(&source.id));
         let _ = crate::seat_runtime::clean_runtime(&d.config().paths.seat_runtime(&source.id));
         let _ = d.registry().remove(&source.id);

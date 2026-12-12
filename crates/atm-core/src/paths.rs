@@ -128,6 +128,20 @@ impl Paths {
         self.agent(id).join("lock-kill.json")
     }
 
+    /// Marker pre-created by `atm-launcher` at start and unlinked on both normal exit and
+    /// lock-detach kill. If still present alongside [`Paths::lock_watch_killed`] after launcher
+    /// exit, the launcher crashed (`SIGKILL` / power loss) rather than ending on a lock detach.
+    pub fn lock_watch_running(&self, id: &AgentId) -> PathBuf {
+        self.agent(id).join("lock-watch.running")
+    }
+
+    /// Marker pre-created by `atm-launcher` at start and unlinked only on normal exit. If still
+    /// present after launcher exit while [`Paths::lock_watch_running`] is gone, the launcher
+    /// stopped the box for a lock detach even if `lock-kill.json` could not be written.
+    pub fn lock_watch_killed(&self, id: &AgentId) -> PathBuf {
+        self.agent(id).join("lock-watch.killed")
+    }
+
     /// Every seat's folder.
     pub fn seats(&self) -> PathBuf {
         self.root.join("seats")
@@ -281,6 +295,18 @@ mod tests {
         assert_eq!(
             p.scratch(&"x".parse().unwrap()),
             Path::new("/r/agents/x/scratch")
+        );
+        assert_eq!(
+            p.lock_kill(&"x".parse().unwrap()),
+            Path::new("/r/agents/x/lock-kill.json")
+        );
+        assert_eq!(
+            p.lock_watch_running(&"x".parse().unwrap()),
+            Path::new("/r/agents/x/lock-watch.running")
+        );
+        assert_eq!(
+            p.lock_watch_killed(&"x".parse().unwrap()),
+            Path::new("/r/agents/x/lock-watch.killed")
         );
     }
 

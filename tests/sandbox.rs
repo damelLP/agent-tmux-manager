@@ -1167,10 +1167,13 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
 }
 
 /// Even when `atm-launcher` cannot write `lock-kill.json` (for example disk full, quota, or a
-/// blocked path), its distinct `LOCK_KILL_EXIT_CODE` still causes `atmd` to notify the owner.
+/// blocked path), the pre-created two-marker protocol still signals a lock-detach kill (unlinking
+/// `lock-watch.running` needs no free space, leaving `lock-watch.killed` behind) — both while
+/// `atmd` is running and across an `atmd` restart — while preventing a box from creating, removing,
+/// or renaming either marker.
 #[test]
-fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_written() {
-    let desk = Desk::new();
+fn real_bwrap_lock_kill_notifies_owner_via_marker_when_report_cannot_be_written() {
+    let mut desk = Desk::new();
     let settings = desk.home.join(".claude/settings.json");
     fs::write(&settings, r#"{"v":1}"#).unwrap();
 
@@ -1178,12 +1181,36 @@ fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_writt
     let seat_dir = desk.work.to_str().unwrap();
     desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
     desk.atm(&["start", "--seat", "reviewer"]);
-    let rec = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let id = agent_id("reviewer");
+    let rec = desk.registry().get(&id).unwrap().unwrap();
     let held = Held::open(rec.launcher).unwrap().unwrap();
 
-    // Block `lock-kill.json` with a non-empty directory so atomic rename in `atm-launcher` fails
-    // with EISDIR, simulating an unwritable report file without blocking `record.json` cleanup.
-    let report_blocker = desk.paths.lock_kill(&agent_id("reviewer"));
+    let running_marker = desk.paths.lock_watch_running(&id);
+    let killed_marker = desk.paths.lock_watch_killed(&id);
+    assert!(running_marker.is_file() && killed_marker.is_file());
+
+    // The boxed process must not be able to create, read, remove, or rename either marker or the
+    // report in `<state>/agents/<id>/` (the state root is masked and remounted read-only).
+    let probe_script = format!(
+        r#"for p in "{r}" "{k}" "{j}"; do
+  [ ! -e "$p" ]
+  ! rm "$p" 2>/dev/null
+  ! touch "$p" 2>/dev/null
+  ! mv "$p" "$p.x" 2>/dev/null
+done
+! mkdir "{dir}/probe" 2>/dev/null"#,
+        r = running_marker.display(),
+        k = killed_marker.display(),
+        j = desk.paths.lock_kill(&id).display(),
+        dir = desk.paths.agent(&id).display(),
+    );
+    desk.probe("reviewer", &desk.work, &probe_script, "sealed");
+    assert!(running_marker.is_file() && killed_marker.is_file());
+
+    // Case 1 (atmd running): block `lock-kill.json` with a non-empty directory so atomic rename in
+    // `atm-launcher` fails with EISDIR. `lock-watch.killed` without `lock-watch.running` still
+    // notifies the owner and cleans up both markers.
+    let report_blocker = desk.paths.lock_kill(&id);
     fs::create_dir_all(report_blocker.join("occupied")).unwrap();
 
     let mut history = client::open(
@@ -1199,11 +1226,10 @@ fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_writt
     fs::rename(&tmp_settings, &settings).unwrap();
 
     assert!(held.exited(WAIT).unwrap());
-    assert_eq!(held.exit_code(), Some(atmd::launcher::LOCK_KILL_EXIT_CODE));
 
-    let notice = loop {
+    let next_notice = |stream: &mut client::Lines| loop {
         let line: HistoryLine = serde_json::from_value(
-            history
+            stream
                 .next(Some(WAIT))
                 .unwrap()
                 .expect("history stream closed before owner notice"),
@@ -1211,22 +1237,140 @@ fn real_bwrap_lock_kill_notifies_owner_via_exit_code_when_report_cannot_be_writt
         .unwrap();
         if let HistoryLine::Message(msg) = line {
             if msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into()) {
-                break msg;
+                return msg;
             }
         }
     };
+
+    let notice = next_notice(&mut history);
     assert!(
         notice.body.contains("seat reviewer")
-            && notice.body.contains("code 77")
+            && notice.body.contains("lock-kill marker")
             && notice.body.contains("Check "),
         "unexpected fallback lock-kill notice: {}",
         notice.body
     );
-    assert!(desk
+    assert!(desk.registry().get(&id).unwrap().is_none());
+    assert!(!running_marker.exists() && !killed_marker.exists());
+    drop(history);
+
+    // Case 2 (atmd stopped -> reload): remove the blocker, start again, re-block `lock-kill.json`,
+    // stop `atmd`, then detach `settings.json`. Only `lock-watch.killed` remains on disk; on
+    // reload `atmd` notifies the owner, does NOT auto-restart, and removes `lock-watch.killed`.
+    fs::remove_dir_all(&report_blocker).unwrap();
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec2 = desk.registry().get(&id).unwrap().unwrap();
+    let held2 = Held::open(rec2.launcher).unwrap().unwrap();
+    fs::create_dir_all(report_blocker.join("occupied")).unwrap();
+    let seen_before = notice.id.to_string();
+
+    desk.daemon = None;
+    fs::write(&tmp_settings, r#"{"v":3}"#).unwrap();
+    fs::rename(&tmp_settings, &settings).unwrap();
+    assert!(held2.exited(WAIT).unwrap());
+    assert!(
+        !running_marker.exists() && killed_marker.is_file(),
+        "report-blocked lock kill must unlink only running marker, keeping killed marker"
+    );
+
+    desk.restart();
+    let mut after_reload = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"after": seen_before, "follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let notice2 = next_notice(&mut after_reload);
+    assert!(
+        notice2.body.contains("seat reviewer") && notice2.body.contains("lock-kill marker"),
+        "unexpected reload fallback lock-kill notice: {}",
+        notice2.body
+    );
+    assert!(
+        desk.registry().get(&id).unwrap().is_none(),
+        "seat killed without report file must not auto-restart on reload"
+    );
+    assert!(!running_marker.exists() && !killed_marker.exists());
+}
+
+/// Normal `atm stop` unlinks both markers, while a `SIGKILL`ed launcher (simulating crash or power
+/// loss) leaves both `lock-watch.running` and `lock-watch.killed` behind so `atmd` reload keeps
+/// normal boot recovery and restarts the seat without a false lock-kill notice.
+#[test]
+fn real_bwrap_sigkilled_launcher_leaves_both_markers_and_restarts_on_reload() {
+    let mut desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, r#"{"v":1}"#).unwrap();
+
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let seat_dir = desk.work.to_str().unwrap();
+    desk.atm(&["seat", "new", "reviewer", "--dir", seat_dir]);
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let id = agent_id("reviewer");
+    let running_marker = desk.paths.lock_watch_running(&id);
+    let killed_marker = desk.paths.lock_watch_killed(&id);
+    assert!(running_marker.is_file() && killed_marker.is_file());
+
+    // Normal stop unlinks both markers cleanly.
+    desk.atm(&["stop", "reviewer"]);
+    assert!(!running_marker.exists() && !killed_marker.exists());
+
+    // Start again, stop `atmd`, then `SIGKILL` the launcher so both markers remain on disk.
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let old = desk.registry().get(&id).unwrap().unwrap();
+    let held = Held::open(old.launcher).unwrap().unwrap();
+    assert!(running_marker.is_file() && killed_marker.is_file());
+
+    desk.daemon = None;
+    held.signal(libc::SIGKILL).unwrap();
+    assert!(held.exited(WAIT).unwrap());
+    assert!(
+        running_marker.is_file() && killed_marker.is_file(),
+        "SIGKILLed launcher must leave both lock-watch markers intact"
+    );
+
+    // Restart `atmd`: reload sees both markers -> crash, not lock kill -> restarts `reviewer`.
+    desk.restart();
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let restarted_notice = loop {
+        let line: HistoryLine = serde_json::from_value(
+            history
+                .next(Some(WAIT))
+                .unwrap()
+                .expect("history stream closed before reload restart notice"),
+        )
+        .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            assert!(
+                !(msg.notice && msg.to == owner && msg.from == Address::Agent("reviewer".into())),
+                "SIGKILLed launcher must not emit a false lock-kill notice: {}",
+                msg.body
+            );
+            if msg.notice
+                && msg.to == Address::Agent("reviewer".into())
+                && msg.body.contains("Fresh start after atmd restarted:")
+            {
+                break msg;
+            }
+        }
+    };
+    assert!(restarted_notice
+        .body
+        .contains("Fresh start after atmd restarted:"));
+    let new = desk
         .registry()
-        .get(&agent_id("reviewer"))
+        .get(&id)
         .unwrap()
-        .is_none());
+        .expect("SIGKILLed seat should have restarted on reload");
+    assert_ne!(new.launcher, old.launcher);
+    assert!(running_marker.is_file() && killed_marker.is_file());
 }
 
 fn make_sandbox_fifo(path: &Path) {

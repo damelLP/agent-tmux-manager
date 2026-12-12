@@ -2861,6 +2861,7 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
         watch_locks: Vec::new(),
         bwrap_mount_sync: false,
         lock_kill_report: None,
+        lock_watch_markers: None,
     };
     let mut child = Command::new(env!("CARGO_BIN_EXE_atm-launcher"))
         .env("ATM_CORE_HOME", &sb.paths.root)

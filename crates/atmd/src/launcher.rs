@@ -23,10 +23,24 @@ pub use ticket::Ticket;
 mod watch;
 pub use atm_core::sandbox::WatchLock;
 
-/// Distinct exit code returned by `atm-launcher` after killing a box because a watched read-only
-/// lock detached (or `inotify` overflow could not be verified). Allows `atmd` to detect a lock kill
-/// via `PIDFD_GET_INFO` (`PIDFD_INFO_EXIT`) even if writing `lock-kill.json` failed (e.g. disk full).
-pub const LOCK_KILL_EXIT_CODE: i32 = 77;
+/// Pre-created marker paths in `<state>/agents/<id>/` that let `atmd` distinguish a lock-detach
+/// kill from a normal exit or crash (`SIGKILL` / power loss) without allocating disk space on
+/// exit (`unlink` needs no free space) and across `atmd` restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockWatchMarkers {
+    /// Unlinked on both normal exit and lock-detach kill; stays on `SIGKILL` / power loss.
+    pub running: PathBuf,
+    /// Unlinked on normal exit only (before `running`); stays on lock-detach kill (with `running`
+    /// gone) and on `SIGKILL` / power loss (with `running` still present).
+    pub killed: PathBuf,
+}
+
+/// Content written into each lock-watch marker at launcher start so `atmd` verifies it belongs to
+/// the exiting launcher generation and ignores stale files from earlier runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockWatchMarker {
+    pub launcher: ProcId,
+}
 
 /// What to launch, read as one JSON object from the launcher's stdin.
 #[derive(Debug, Serialize, Deserialize)]
@@ -63,6 +77,10 @@ pub struct Spec {
     /// a detached lock or `inotify` overflow, before exiting so `atmd`'s exit watcher can read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_kill_report: Option<PathBuf>,
+    /// Pre-created marker files in `<state>/agents/<id>/` used to signal a lock-detach kill even
+    /// if writing `lock_kill_report` fails (disk full / quota) and across `atmd` restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_watch_markers: Option<LockWatchMarkers>,
 }
 
 /// Written atomically by `atm-launcher` after killing a box whose watched read-only lock detached
@@ -142,10 +160,27 @@ pub fn run() -> i32 {
         Ok(watch) => watch,
         Err(error) => return fail(&mut report, error, 1),
     };
+    // Pre-create both markers before spawning the box so a lock-detach kill needs zero free disk
+    // space on exit (it only unlinks `running`, leaving `killed` in place).
+    let active_markers = if watch.is_some() {
+        if let Some(markers) = &spec.lock_watch_markers {
+            if let Err(error) = create_lock_watch_markers(markers, me) {
+                return fail(&mut report, error, 1);
+            }
+            Some(markers)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // `_input` is held until we exit: the pipe stays open even if the agent closes its own end.
     let (agent, _input, watch_active, box_ns) = match start(&spec, watch.as_ref()) {
         Ok(started) => started,
         Err(error) => {
+            if let Some(markers) = active_markers {
+                remove_markers_normal(markers);
+            }
             let code = fail(&mut report, error, 1);
             sweep();
             return code;
@@ -169,23 +204,33 @@ pub fn run() -> i32 {
         Duration::from_millis(spec.grace_ms),
     );
     let code = sweep();
-    // Write after `sweep()` and before exit: `atmd` wakes on this launcher's pidfd, so the report
-    // is guaranteed to be atomically in place by the time `atmd` cleans up the dead run. Also exit
-    // with `LOCK_KILL_EXIT_CODE` so `atmd` still treats this as a lock kill if writing the file fails.
-    if let EndReason::LockDetach(detach) = end {
-        if let Some(report_path) = &spec.lock_kill_report {
-            write_lock_kill_report(
-                report_path,
-                &LockKillReport {
-                    launcher: me,
-                    path: detach.path().map(Path::to_path_buf),
-                    reason: detach.to_string(),
-                },
-            );
+    // Finalize markers and report after `sweep()` and before exit: `atmd` wakes on this launcher's
+    // pidfd, so the on-disk state is settled by the time `atmd` cleans up the dead run.
+    match end {
+        EndReason::LockDetach(detach) => {
+            if let Some(report_path) = &spec.lock_kill_report {
+                let _ = write_private_json(
+                    report_path,
+                    &LockKillReport {
+                        launcher: me,
+                        path: detach.path().map(Path::to_path_buf),
+                        reason: detach.to_string(),
+                    },
+                );
+            }
+            if let Some(markers) = active_markers {
+                // Unlink only `running` (needs zero free space), leaving `killed` behind.
+                let _ = std::fs::remove_file(&markers.running);
+            }
+            1
         }
-        return LOCK_KILL_EXIT_CODE;
+        EndReason::Normal => {
+            if let Some(markers) = active_markers {
+                remove_markers_normal(markers);
+            }
+            code
+        }
     }
-    code
 }
 
 fn read_spec() -> Result<Spec, String> {
@@ -538,30 +583,50 @@ fn open_pipe(path: &Path) -> Result<File, String> {
     }
 }
 
-fn write_lock_kill_report(path: &Path, report: &LockKillReport) {
-    let Ok(bytes) = serde_json::to_vec(report) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+fn create_lock_watch_markers(markers: &LockWatchMarkers, launcher: ProcId) -> Result<(), String> {
+    let payload = LockWatchMarker { launcher };
+    write_private_json(&markers.running, &payload)
+        .map_err(|err| format!("cannot create {}: {err}", markers.running.display()))?;
+    if let Err(err) = write_private_json(&markers.killed, &payload) {
+        let _ = std::fs::remove_file(&markers.running);
+        return Err(format!("cannot create {}: {err}", markers.killed.display()));
+    }
+    Ok(())
+}
+
+/// Unlinks `killed` first, then `running`, so an abrupt `SIGKILL` or power cut between the two
+/// unlinks can never leave the lock-kill state (`killed` present without `running`).
+fn remove_markers_normal(markers: &LockWatchMarkers) {
+    let _ = std::fs::remove_file(&markers.killed);
+    let _ = std::fs::remove_file(&markers.running);
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing file name"))?
+        .to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
     let _ = std::fs::remove_file(&tmp);
-    let Ok(mut file) = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(&tmp)
-    else {
-        return;
-    };
-    if file.write_all(&bytes).is_err() {
+        .open(&tmp)?;
+    if let Err(err) = file.write_all(&bytes) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return;
+        return Err(err);
     }
     drop(file);
-    if std::fs::rename(&tmp, path).is_err() {
+    if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
+    Ok(())
 }
 
 enum EndReason {

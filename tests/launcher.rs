@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_sandbox::{HarnessKind, SandboxConfig, SandboxSpec, SeatMounts};
-use atmd::launcher::{LockKillReport, Report, Spec, WatchLock, LOCK_KILL_EXIT_CODE};
+use atmd::launcher::{LockKillReport, LockWatchMarker, LockWatchMarkers, Report, Spec, WatchLock};
 use atmd::procid::{stat, Held, ProcIdExt};
 
 const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-harness");
@@ -55,6 +55,7 @@ fn launch_holding(env: &[(&str, &str)], held: &[RawFd], edit: impl FnOnce(&mut S
         watch_locks: Vec::new(),
         bwrap_mount_sync: false,
         lock_kill_report: None,
+        lock_watch_markers: None,
     };
     edit(&mut spec);
     let json = serde_json::to_string(&spec).unwrap();
@@ -512,6 +513,10 @@ fn launch_real_box(
         watch_locks: prepared.watch_locks,
         bwrap_mount_sync: true,
         lock_kill_report: Some(run_dir.join("lock-kill.json")),
+        lock_watch_markers: Some(LockWatchMarkers {
+            running: run_dir.join("lock-watch.running"),
+            killed: run_dir.join("lock-watch.killed"),
+        }),
     };
     let json = serde_json::to_string(&spec).unwrap();
     let (report, ran, report_pipe) = run_launcher(&json, &run_dir.join("log"), &[], fds);
@@ -762,6 +767,14 @@ done
         ready.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "PONG");
 
+        // While running, both pre-created lock-watch markers exist for this launcher.
+        let markers = spec.lock_watch_markers.as_ref().unwrap();
+        for marker_path in [&markers.running, &markers.killed] {
+            let marker: LockWatchMarker =
+                serde_json::from_slice(&fs::read(marker_path).unwrap()).unwrap();
+            assert_eq!(marker.launcher, launcher);
+        }
+
         // 2. Failed EBUSY rename/unlink by the boxed process itself must not kill the box.
         send_cmd("try_ebusy");
         line.clear();
@@ -780,10 +793,15 @@ done
                 .unwrap(),
             "launcher did not exit promptly on lock detach"
         );
+        assert!(
+            !markers.running.exists(),
+            "running marker must be unlinked on lock detach"
+        );
+        let killed_marker: LockWatchMarker =
+            serde_json::from_slice(&fs::read(&markers.killed).unwrap()).unwrap();
         assert_eq!(
-            guard_launcher.0.as_ref().unwrap().exit_code(),
-            Some(LOCK_KILL_EXIT_CODE),
-            "launcher must exit with LOCK_KILL_EXIT_CODE on lock detach"
+            killed_marker.launcher, launcher,
+            "killed marker must remain with this launcher id on lock detach"
         );
         assert!(
             guard_agent
@@ -832,7 +850,7 @@ fn real_bwrap_refuses_start_when_lock_replaced_before_mounts_finish() {
     // Host replaces settings.json after prepare() recorded its (dev, ino), before launcher arms.
     atomic_replace(&settings, r#"{"v":2}"#);
 
-    let (_spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
+    let (spec, report, _pipe) = launch_real_box(&host, prepared, 30_000);
     match report {
         Report::Failed { error } => {
             assert!(
@@ -845,6 +863,11 @@ fn real_bwrap_refuses_start_when_lock_replaced_before_mounts_finish() {
             panic!("launcher started a box whose lock was replaced before mounts finished");
         }
     }
+    let markers = spec.lock_watch_markers.as_ref().unwrap();
+    assert!(
+        !markers.running.exists() && !markers.killed.exists(),
+        "failed start must clean up both pre-created lock-watch markers"
+    );
     assert!(
         !marker.exists(),
         "boxed command must never execute when post-mount verification fails"
@@ -1247,6 +1270,7 @@ fn overflow_fails_closed_when_mountinfo_cannot_be_verified() {
         }],
         bwrap_mount_sync: false,
         lock_kill_report: Some(report_path.clone()),
+        lock_watch_markers: None,
     };
     let json = serde_json::to_string(&spec).unwrap();
     let (report, ran, _pipe) = run_launcher(&json, &root.join("log"), &[], Vec::new());

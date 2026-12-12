@@ -1,7 +1,7 @@
 //! Exit watcher and reload.
 
 use super::{restart, route, stop::cleanup, Daemon};
-use crate::launcher::{LockKillReport, LOCK_KILL_EXIT_CODE};
+use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
 use crate::seat_runtime;
 use atm_core::address::Address;
@@ -12,6 +12,7 @@ use atm_core::registry::Record;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -27,12 +28,7 @@ fn watch_launcher(d: &Arc<Daemon>, record: &Record, held: io::Result<Option<Held
     if let Err(error) = thread::Builder::new().spawn(move || {
         let result = wait_for_exit(held)
             .map_err(|error| error.to_string())
-            .and_then(|exit_code| {
-                if exit_code == Some(LOCK_KILL_EXIT_CODE) {
-                    d.note_lock_killed(&id, launcher);
-                }
-                clean_exit(&d, &id, launcher, exit_code, false)
-            });
+            .and_then(|()| clean_exit(&d, &id, launcher, false));
         if let Err(error) = result {
             eprintln!("atmd: watch {id}: {error}");
         }
@@ -41,19 +37,17 @@ fn watch_launcher(d: &Arc<Daemon>, record: &Record, held: io::Result<Option<Held
     }
 }
 
-fn wait_for_exit(held: io::Result<Option<Held>>) -> io::Result<Option<i32>> {
+fn wait_for_exit(held: io::Result<Option<Held>>) -> io::Result<()> {
     if let Some(held) = held? {
         while !held.exited(Duration::from_secs(3600))? {}
-        return Ok(held.exit_code());
     }
-    Ok(None)
+    Ok(())
 }
 
 fn clean_exit(
     d: &Arc<Daemon>,
     id: &AgentId,
     launcher: ProcId,
-    exit_code: Option<i32>,
     restore: bool,
 ) -> Result<Option<restart::BootFailure>, String> {
     let io_error = |error: io::Error| error.to_string();
@@ -74,7 +68,7 @@ fn clean_exit(
         };
         // Check lock-detach kills BEFORE yielding to a pending restart or returning early for a
         // parked rollover run: a lock-killed seat must always be announced and never auto-restarted.
-        let lock_kill = take_lock_kill(d, &record, exit_code);
+        let lock_kill = take_lock_kill(d, &record);
         if lock_kill.is_none() {
             let restarting = d.router().agent(id.as_str()).filter(|run| {
                 record.seat.is_some()
@@ -98,7 +92,10 @@ fn clean_exit(
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
         d.registry().remove(id).map_err(io_error)?;
-        route::detach(d, id, false);
+        // Pass `stopped = true` on lock kill so open scheduled firings close rather than retrying
+        // and restarting the seat automatically. `detach` still halts the delivery worker and reads
+        // any final output before exiting.
+        route::detach(d, id, lock_kill.is_some());
         let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
         if let Some(report) = lock_kill {
             notify_lock_kill(d, &record, &report);
@@ -114,54 +111,95 @@ fn clean_exit(
     }
 }
 
-/// Reads and removes `<state>/agents/<id>/lock-kill.json` if it was written by `record.launcher`,
-/// falling back to a synthetic report when the launcher exited with [`LOCK_KILL_EXIT_CODE`] (for
-/// example when writing `lock-kill.json` failed due to disk full or quota).
-pub(super) fn take_lock_kill(
-    d: &Daemon,
-    record: &Record,
-    exit_code: Option<i32>,
-) -> Option<LockKillReport> {
-    let noted = d.take_lock_killed(&record.id, record.launcher);
-    let exit_marked = exit_code == Some(LOCK_KILL_EXIT_CODE) || noted;
-    let fallback = || {
-        exit_marked.then(|| LockKillReport {
+/// Reads and removes `<state>/agents/<id>/lock-kill.json` and the two pre-created lock-watch
+/// markers (`lock-watch.running` and `lock-watch.killed`) for `record.launcher`.
+///
+/// `lock-kill.json` is the primary signal. If it is absent (e.g. disk full or quota blocked the
+/// write), the markers decide without having needed free disk space on exit:
+/// - `lock-watch.killed` present for `record.launcher` while `lock-watch.running` is absent:
+///   lock-detach kill -> returns a synthetic fallback report (no restart, owner notified).
+/// - Both present for `record.launcher`: abrupt crash (`SIGKILL` / power loss) -> returns `None`
+///   so normal boot recovery still restarts seats.
+/// - Both absent (or belonging to another launcher): normal exit -> returns `None`.
+pub(super) fn take_lock_kill(d: &Daemon, record: &Record) -> Option<LockKillReport> {
+    let paths = &d.config().paths;
+    let running_matched = take_marker(&paths.lock_watch_running(&record.id), record.launcher);
+    let killed_matched = take_marker(&paths.lock_watch_killed(&record.id), record.launcher);
+    if let Some(report) = take_report(&paths.lock_kill(&record.id), record.launcher) {
+        return Some(report);
+    }
+    if killed_matched && !running_matched {
+        return Some(LockKillReport {
             launcher: record.launcher,
             path: None,
-            reason: format!(
-                "read-only box lock detached (launcher exited with code {LOCK_KILL_EXIT_CODE} without writing a report file)"
-            ),
-        })
-    };
-    let path = d.config().paths.lock_kill(&record.id);
+            reason: "read-only box lock detached (lock-kill marker remained without a report file)"
+                .into(),
+        });
+    }
+    None
+}
+
+fn take_marker(path: &Path, expected: ProcId) -> bool {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
     {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return fallback(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
         Err(err) => {
             eprintln!("atmd: cannot read {}: {err}", path.display());
-            let _ = fs::remove_file(&path);
-            return fallback();
+            let _ = fs::remove_file(path);
+            return false;
         }
     };
     let mut buf = Vec::new();
-    let read = file.take(64 * 1024).read_to_end(&mut buf);
-    let _ = fs::remove_file(&path);
+    let read = file.take(4 * 1024).read_to_end(&mut buf);
+    let _ = fs::remove_file(path);
     match read {
-        Ok(_) => match serde_json::from_slice::<LockKillReport>(&buf) {
-            Ok(report) if report.launcher == record.launcher => Some(report),
-            Ok(_) => fallback(),
+        Ok(_) => match serde_json::from_slice::<LockWatchMarker>(&buf) {
+            Ok(marker) => marker.launcher == expected,
             Err(err) => {
                 eprintln!("atmd: invalid {}: {err}", path.display());
-                fallback()
+                false
             }
         },
         Err(err) => {
             eprintln!("atmd: cannot read {}: {err}", path.display());
-            fallback()
+            false
+        }
+    }
+}
+
+fn take_report(path: &Path, expected: ProcId) -> Option<LockKillReport> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            eprintln!("atmd: cannot read {}: {err}", path.display());
+            let _ = fs::remove_file(path);
+            return None;
+        }
+    };
+    let mut buf = Vec::new();
+    let read = file.take(64 * 1024).read_to_end(&mut buf);
+    let _ = fs::remove_file(path);
+    match read {
+        Ok(_) => match serde_json::from_slice::<LockKillReport>(&buf) {
+            Ok(report) if report.launcher == expected => Some(report),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("atmd: invalid {}: {err}", path.display());
+                None
+            }
+        },
+        Err(err) => {
+            eprintln!("atmd: cannot read {}: {err}", path.display());
+            None
         }
     }
 }
@@ -283,7 +321,7 @@ pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
 fn restore_dead(d: &Arc<Daemon>, dead: Vec<(AgentId, ProcId)>) {
     let mut failures = Vec::new();
     for (id, launcher) in dead {
-        match clean_exit(d, &id, launcher, None, true) {
+        match clean_exit(d, &id, launcher, true) {
             Ok(Some(failure)) => failures.push(failure),
             Ok(None) => (),
             Err(error) => eprintln!("atmd: watch {id}: {error}"),

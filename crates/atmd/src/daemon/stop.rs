@@ -48,8 +48,8 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutco
     let id = &record.id;
     crate::launcher::Ticket::revoke(&d.config().paths.agent(id), record.launcher)
         .map_err(|e| stop_error(id, e))?;
-    let (was_running, exit_code) = terminate(record).map_err(|e| stop_error(id, e))?;
-    let lock_kill = watch::take_lock_kill(d, record, exit_code);
+    let was_running = terminate(record).map_err(|e| stop_error(id, e))?;
+    let lock_kill = watch::take_lock_kill(d, record);
     // Before the entry, so the folder can go with it; the outputs stay, and so does a seat's own folder.
     let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
     let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
@@ -69,17 +69,14 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutco
 }
 
 /// Stop just the recorded process generation. Delivery and schedule obligations are not process resources.
-/// Returns `(was_running, exit_code)` where `exit_code` is read from the launcher's pidfd when available.
-pub(super) fn terminate(record: &Record) -> Result<(bool, Option<i32>), String> {
+pub(super) fn terminate(record: &Record) -> Result<bool, String> {
     let launcher = Held::open(record.launcher).map_err(|e| e.to_string())?;
-    let mut exit_code = None;
     if let Some(held) = &launcher {
         held.signal(libc::SIGTERM)
             .and_then(|()| held.exited(LAUNCHER_WAIT))
             .map_err(|e| e.to_string())?;
-        exit_code = held.exit_code();
     }
-    Ok((cleanup(record)? || launcher.is_some(), exit_code))
+    Ok(cleanup(record)? || launcher.is_some())
 }
 
 /// Kills what is left of an agent whose launcher did not clean up: the launcher's session, then the agent if

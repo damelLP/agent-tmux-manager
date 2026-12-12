@@ -149,17 +149,7 @@ pub(super) fn install(
     // updater, and an updater that dies before it wrote anything has still left an update to tell of.
     let last = Outcome::load(&layout).ok().flatten();
     (Outcome::queued(&job, log.clone()).save(&layout)).map_err(internal)?;
-    if let Err(error) = start(&job) {
-        // Nothing is on its way: what the last update left stands again.
-        let put_back = match last {
-            Some(last) => last.save(&layout),
-            None => fs::remove_file(layout.outcome()),
-        };
-        if let Err(error) = put_back {
-            eprintln!("atmd: cannot put back the last update's outcome: {error}");
-        }
-        return Err(error);
-    }
+    not_started(&layout, last, start(&job))?;
     Ok(UpdateStarted {
         commit: job.commit.to_string(),
         unit: UNIT.to_owned(),
@@ -169,6 +159,30 @@ pub(super) fn install(
 
 fn running() -> WireError {
     WireError::new(code::CONFLICT, "an update is already running")
+}
+
+/// After the mark of an update on its way was written and the unit was asked for: if the unit was not
+/// started, nothing is on its way, and what the last update left (`last`) stands again. A systemd that gave
+/// no answer may have started it all the same: then the mark stays, for the updater to write over or to grow
+/// old, since putting the old outcome back could write over what that updater has written by now.
+fn not_started(
+    layout: &Layout,
+    last: Option<Outcome>,
+    started: Result<(), WireError>,
+) -> Result<(), WireError> {
+    let Err(error) = started else {
+        return Ok(());
+    };
+    if error.code != code::TIMEOUT {
+        let put_back = match last {
+            Some(last) => last.save(layout),
+            None => fs::remove_file(layout.outcome()),
+        };
+        if let Err(error) = put_back {
+            eprintln!("atmd: cannot put back the last update's outcome: {error}");
+        }
+    }
+    Err(error)
 }
 
 /// Someone to send the outcome to: an agent or a person.
@@ -546,10 +560,7 @@ fn start(job: &Job) -> Result<(), WireError> {
     }
     command.arg("--").args(run);
     command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let ran = answer(command, ANSWER_WITHIN).map_err(|error| {
-        // Not known to have started or not: the log of this commit, or a second try, says which.
-        internal(format!("cannot run systemd-run: {error}"))
-    })?;
+    let ran = answer(command, ANSWER_WITHIN).map_err(unanswered)?;
     if ran.status.success() {
         return Ok(());
     }
@@ -566,6 +577,20 @@ fn start(job: &Job) -> Result<(), WireError> {
         kind,
         format!("cannot start the updater: {why}"),
     ))
+}
+
+/// Why systemd-run gave no exit status. One that did not end in its time was killed, and the unit is not known
+/// to have started or not: that is said apart from every failure that started nothing.
+fn unanswered(error: io::Error) -> WireError {
+    match error.kind() {
+        io::ErrorKind::TimedOut => WireError::new(
+            code::TIMEOUT,
+            format!(
+                "systemd-run: {error}; the updater may have started all the same, the status says"
+            ),
+        ),
+        _ => internal(format!("cannot run systemd-run: {error}")),
+    }
 }
 
 /// `update.report`: the updater has ended and asks the daemon to say so.
@@ -888,6 +913,13 @@ mod tests {
             look(&layout, &checkout, None).unwrap_err(),
             "main of the checkout does not name a commit"
         );
+        // A fetch that was killed can leave the locks it held on main and on the packed names behind: they
+        // do not keep the next look from main.
+        git(&checkout, &["reset", "--quiet", "--hard", &third]);
+        for lock in ["refs/update/main.lock", "packed-refs.lock"] {
+            fs::write(layout.dir().join("repo.git").join(lock), "").unwrap();
+        }
+        assert_eq!(look(&layout, &checkout, None).unwrap().commit, third);
         // A checkout that is none says so in git's words.
         let none = look(&layout, dir.path(), None).unwrap_err();
         assert!(
@@ -960,6 +992,46 @@ mod tests {
             "Z\u{300}\u{301}a\u{e49}\u{e49}!"
         );
         assert_eq!(clean("e\u{301}tude"), "e\u{301}tude");
+    }
+
+    /// A unit that was not started leaves no update on its way; a systemd that gave no answer may have
+    /// started it, and what its updater may have written by now is not written over.
+    #[test]
+    fn only_a_start_that_clearly_failed_puts_the_last_outcome_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        let mut queued = outcome(State::Started);
+        queued.step = QUEUED.to_owned();
+        let mut last = outcome(State::RolledBack);
+        last.told = true;
+        let loaded = || Outcome::load(&layout).unwrap();
+
+        let gave_none = unanswered(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no answer within 10 s",
+        ));
+        assert_eq!(gave_none.code, code::TIMEOUT);
+        assert_eq!(
+            gave_none.message,
+            "systemd-run: no answer within 10 s; the updater may have started all the same, the status says"
+        );
+        let missing = unanswered(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+        assert_eq!(missing.code, code::INTERNAL);
+        assert_eq!(missing.message, "cannot run systemd-run: no such file");
+
+        queued.save(&layout).unwrap();
+        assert!(not_started(&layout, Some(last.clone()), Ok(())).is_ok());
+        assert_eq!(loaded(), Some(queued.clone()));
+        let said = not_started(&layout, Some(last.clone()), Err(gave_none.clone())).unwrap_err();
+        assert_eq!(said.code, code::TIMEOUT);
+        assert_eq!(loaded(), Some(queued.clone()), "the mark stays");
+        let said = not_started(&layout, Some(last.clone()), Err(missing.clone())).unwrap_err();
+        assert_eq!(said.code, code::INTERNAL);
+        assert_eq!(loaded(), Some(last));
+        // With no update before it, the mark just goes.
+        queued.save(&layout).unwrap();
+        not_started(&layout, None, Err(running())).unwrap_err();
+        assert_eq!(loaded(), None);
     }
 
     /// Between the daemon starting the unit and the updater taking the lock, the update is at work all the

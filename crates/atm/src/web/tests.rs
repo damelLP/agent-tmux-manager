@@ -479,6 +479,28 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
             400,
         ),
         ("POST", install, tap.clone(), "{}", 400),
+        // A browser that says the request is not from this site's own page.
+        (
+            "GET",
+            "/api/update",
+            format!("{owner}Sec-Fetch-Site: cross-site\r\n"),
+            "",
+            403,
+        ),
+        (
+            "GET",
+            "/api/update/status",
+            format!("{owner}Sec-Fetch-Site: same-site\r\n"),
+            "",
+            403,
+        ),
+        (
+            "POST",
+            install,
+            format!("{tap}Sec-Fetch-Site: cross-site\r\n"),
+            &commit,
+            403,
+        ),
     ] {
         let got = h.raw(method, path, HOST, &headers, body);
         assert!(
@@ -503,8 +525,10 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         json!({"error": {"code": "conflict", "message": moved}}),
         json!({"error": {"code": "refused", "message": unmarked}}),
         json!({"error": {"code": "internal", "message": no_bus}}),
+        json!({"result": started}),
     ];
     let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
+    let app = Arc::clone(&h.app);
     let fake = thread::spawn(move || {
         let receive = || {
             let (stream, _) = daemon.accept().unwrap();
@@ -514,12 +538,17 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
             (stream, request)
         };
         let mut asked = Vec::new();
-        for mut reply in replies {
+        let last = replies.len() - 1;
+        for (nth, mut reply) in replies.into_iter().enumerate() {
             let (mut me, request) = receive();
             assert_eq!(request.method, "me");
             let person = json!({"kind":"person", "address":"@fixture"});
             writeln!(me, "{}", json!({"id": request.id, "result": person})).unwrap();
             let (mut stream, request) = receive();
+            if nth == last {
+                // Every device is unpaired while the daemon starts the last update.
+                app.pairing.clear().unwrap();
+            }
             reply["id"] = json!(request.id);
             writeln!(stream, "{reply}").unwrap();
             asked.push((request.method, request.params));
@@ -536,8 +565,10 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
             serde_json::from_str::<serde_json::Value>(body).unwrap(),
         )
     };
+    // As a browser asks from this site's own page.
+    let own_page = format!("{owner}Sec-Fetch-Site: same-origin\r\n");
     assert_eq!(
-        answer("GET", "/api/update", &owner, ""),
+        answer("GET", "/api/update", &own_page, ""),
         ("200".to_owned(), candidate)
     );
     assert_eq!(
@@ -545,8 +576,13 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         ("200".to_owned(), status)
     );
     assert_eq!(
-        answer("POST", install, &tap, &commit),
-        ("200".to_owned(), started)
+        answer(
+            "POST",
+            install,
+            &format!("{tap}Sec-Fetch-Site: same-origin\r\n"),
+            &commit
+        ),
+        ("200".to_owned(), started.clone())
     );
     // What the daemon refuses reaches the page in the daemon's words.
     for (code, words) in [("409", moved), ("403", unmarked), ("502", no_bus)] {
@@ -555,6 +591,15 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
             (code.to_owned(), json!({"error": words}))
         );
     }
+    // An update that was started is running, whoever hears of it: a browser that was unpaired while the
+    // daemon started it is still told so.
+    assert_eq!(
+        answer("POST", install, &tap, &commit),
+        ("200".to_owned(), started)
+    );
+    assert!(h
+        .raw("GET", "/api/update/status", HOST, &owner, "")
+        .starts_with("HTTP/1.1 401"));
     let tapped = (
         "update.install".to_owned(),
         json!({"commit": ID, "head": true}),
@@ -564,6 +609,7 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         [
             ("update.candidate".to_owned(), json!({})),
             ("update.status".to_owned(), json!({})),
+            tapped.clone(),
             tapped.clone(),
             tapped.clone(),
             tapped.clone(),

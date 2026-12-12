@@ -258,6 +258,12 @@ impl App {
             if !self.policy.is_owner(login) {
                 return Err(Fault(403, "only the owner can update atm".into()));
             }
+            // A browser says where a request comes from: only this site's own page asks for these. One
+            // that says nothing is held to the checks above, and a POST to its origin, alone.
+            if header(request, "Sec-Fetch-Site")?.is_some_and(|site| site != "same-origin") {
+                return Err(Fault(403, "request is not from this site's page".into()));
+            }
+            let install = path == "/api/update/install";
             let answer = match path {
                 // atmd fetches main of the owner's checkout before it answers.
                 "/api/update" => self.daemon.action("update.candidate", json!({}), UPDATE),
@@ -279,7 +285,9 @@ impl App {
                     self.daemon.action("update.install", json!(params), UPDATE)
                 }
             };
-            if !self.pairing.valid(cookie.as_deref()) {
+            // What was read is not handed to a browser that was unpaired meanwhile. An update that was
+            // started is running whoever hears of it: that answer is given.
+            if !install && !self.pairing.valid(cookie.as_deref()) {
                 return Err(Fault(401, "device not paired".into()));
             }
             return Ok(Reply::Body(json_response(200, answer?)));

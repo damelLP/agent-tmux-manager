@@ -136,10 +136,15 @@ impl Mirror {
         option
     }
 
-    /// Removes what a fetch that did not end left half-written: the pack or the object it was receiving.
-    /// Nothing else writes this repository while its caller holds the update's lock.
+    /// Removes what a fetch that did not end left behind: the pack or the object it was receiving, and the
+    /// locks it held on main and on the packed names, which would refuse every later fetch. Nothing else
+    /// writes this repository while its caller holds the update's lock.
     pub fn sweep(&self) {
-        let objects = self.layout.repo().join("objects");
+        let repo = self.layout.repo();
+        for lock in [format!("{MAIN}.lock"), "packed-refs.lock".to_owned()] {
+            let _ = fs::remove_file(repo.join(lock));
+        }
+        let objects = repo.join("objects");
         let Ok(folders) = fs::read_dir(&objects) else {
             return;
         };
@@ -272,29 +277,37 @@ mod tests {
     }
 
     #[test]
-    fn what_a_fetch_that_was_killed_left_half_written_is_removed() {
+    fn what_a_fetch_that_was_killed_left_behind_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let layout = private_layout(dir.path());
-        let objects = layout.repo().join("objects");
-        let files = ["pack/tmp_pack_Ab12", "pack/tmp_idx_Cd34", "ab/tmp_obj_Ef56"];
+        let repo = layout.repo();
+        let files = [
+            "objects/pack/tmp_pack_Ab12",
+            "objects/pack/tmp_idx_Cd34",
+            "objects/ab/tmp_obj_Ef56",
+            "refs/update/main.lock",
+            "packed-refs.lock",
+        ];
         let kept = [
-            "pack/pack-1.pack",
-            "pack/pack-1.idx",
-            "ab/cdef",
-            "info/packs",
+            "objects/pack/pack-1.pack",
+            "objects/pack/pack-1.idx",
+            "objects/ab/cdef",
+            "objects/info/packs",
+            "refs/update/main",
+            "packed-refs",
         ];
         for file in files.iter().chain(&kept) {
-            let file = objects.join(file);
+            let file = repo.join(file);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "x").unwrap();
         }
         let mirror = Mirror::new("/usr/bin/git".into(), "/usr/bin".into(), layout);
         mirror.sweep();
         for file in files {
-            assert!(!objects.join(file).exists(), "{file}");
+            assert!(!repo.join(file).exists(), "{file}");
         }
         for file in kept {
-            assert!(objects.join(file).exists(), "{file}");
+            assert!(repo.join(file).exists(), "{file}");
         }
     }
 

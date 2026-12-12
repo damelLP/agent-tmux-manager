@@ -181,7 +181,8 @@ pub struct UpdateEnded {
     pub reason: Option<String>,
     pub log: String,
     /// When this was written, in milliseconds since 1970: it tells a second try of the same commit from the
-    /// first. Zero if the time cannot be read.
+    /// first. Zero if the time cannot be read, or if a daemon that does not give it yet is the one answering.
+    #[serde(default)]
     pub at: u64,
 }
 

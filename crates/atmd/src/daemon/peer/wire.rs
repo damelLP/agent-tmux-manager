@@ -34,9 +34,14 @@ pub(super) struct Wire {
 impl Wire {
     /// The exchange on `stream` must end within `limit` from now.
     pub(super) fn new(stream: TcpStream, limit: Duration) -> Self {
+        Self::until(stream, Instant::now() + limit)
+    }
+
+    /// The exchange on `stream` must end by `deadline`, which may have started before the connection.
+    pub(super) fn until(stream: TcpStream, deadline: Instant) -> Self {
         Self {
             stream,
-            deadline: Instant::now() + limit,
+            deadline,
             held: Vec::new(),
         }
     }

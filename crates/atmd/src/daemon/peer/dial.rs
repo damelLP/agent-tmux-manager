@@ -13,7 +13,7 @@ use super::wire::{Stop, Wire};
 use atm_core::registry::valid_id;
 use serde_json::{json, Value};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a connection to a peer may take to be made.
 pub(super) const CONNECT: Duration = Duration::from_secs(2);
@@ -38,13 +38,15 @@ pub(super) enum Why {
     NotAList,
 }
 
-/// Asks `peer` for the agents this install, `own`, may reach there.
+/// Asks `peer` for the agents this install, `own`, may reach there. All of it, the connection included,
+/// ends within `exchange`.
 pub(super) fn ask(own: &str, peer: &Peer, exchange: Duration) -> Outcome {
+    let deadline = Instant::now() + exchange;
     // Exactly the address the config has for the peer.
-    let Ok(stream) = TcpStream::connect_timeout(&peer.address, CONNECT) else {
+    let Ok(stream) = TcpStream::connect_timeout(&peer.address, CONNECT.min(exchange)) else {
         return Outcome::Unreachable;
     };
-    match list(own, peer, Wire::new(stream, exchange)) {
+    match list(own, peer, Wire::until(stream, deadline)) {
         Ok(rows) => Outcome::Answered(rows),
         Err(why) => Outcome::Refused(why),
     }

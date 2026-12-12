@@ -151,8 +151,9 @@ the waking message goes through on its own and the FYIs stay queued.
 
 ## Release notes
 
-**Message logs with remote names require atmd 0.9.0 or newer.** Once a message with a remote name is in
-the log, an older daemon cannot open the store. The log of an install that does not use federation is unchanged.
+**The atmd 0.9.0 release and older releases cannot open message logs with remote names.** Once a message
+with a remote name is in the log, do not downgrade to those releases. The log of an install that does not
+use federation is unchanged.
 
 ## Paired installs
 

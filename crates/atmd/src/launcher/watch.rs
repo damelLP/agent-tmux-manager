@@ -20,6 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use atm_core::procid::ProcId;
+use atm_core::render::one_line;
 use atm_core::sandbox::WatchLock;
 
 use crate::procid;
@@ -74,6 +75,10 @@ impl Detach {
     }
 }
 
+fn safe_path(path: &Path) -> String {
+    one_line(&path.to_string_lossy())
+}
+
 impl fmt::Display for Detach {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -85,7 +90,7 @@ impl fmt::Display for Detach {
                 } else {
                     "removed"
                 };
-                write!(f, "{} was {kind}", path.display())
+                write!(f, "{} was {kind}", safe_path(path))
             }
             Self::ParentLost {
                 dir: Some(dir),
@@ -100,21 +105,23 @@ impl fmt::Display for Detach {
                 } else {
                     "lost its watch"
                 };
-                write!(f, "watched folder {} {kind}", dir.display())
+                write!(f, "watched folder {} {kind}", safe_path(dir))
             }
             Self::ParentLost { dir: None, .. } => {
                 write!(f, "a watched folder was removed or lost its watch")
             }
-            Self::Mismatch { path, why } => write!(f, "{} {why}", path.display()),
+            Self::Mismatch { path, why } => {
+                write!(f, "{} {}", safe_path(path), one_line(why))
+            }
             Self::MountDetached { path } => {
                 write!(
                     f,
                     "{} mount detached (verified after inotify queue overflow)",
-                    path.display()
+                    safe_path(path)
                 )
             }
             Self::Overflow => write!(f, "inotify event queue overflowed"),
-            Self::WatchError(why) => write!(f, "lock watcher error: {why}"),
+            Self::WatchError(why) => write!(f, "lock watcher error: {}", one_line(why)),
         }
     }
 }
@@ -152,26 +159,26 @@ impl LockWatch {
             if !lock.path.is_absolute() {
                 return Err(format!(
                     "watch lock path is not absolute: {}",
-                    lock.path.display()
+                    safe_path(&lock.path)
                 ));
             }
             let Some(parent) = lock.path.parent() else {
                 return Err(format!(
                     "watch lock path has no parent: {}",
-                    lock.path.display()
+                    safe_path(&lock.path)
                 ));
             };
             let Some(name) = lock.path.file_name() else {
                 return Err(format!(
                     "watch lock path has no file name: {}",
-                    lock.path.display()
+                    safe_path(&lock.path)
                 ));
             };
             if let Some(&prev) = seen_paths.get(&lock.path) {
                 if prev != (lock.dev, lock.ino) {
                     return Err(format!(
                         "conflicting watch lock inode for {}",
-                        lock.path.display()
+                        safe_path(&lock.path)
                     ));
                 }
                 continue;
@@ -206,13 +213,13 @@ impl LockWatch {
         let mut parents: HashMap<i32, WatchedParent> = HashMap::with_capacity(by_parent.len());
         for (dir, entries) in by_parent {
             let c_dir = CString::new(dir.as_os_str().as_bytes())
-                .map_err(|_| format!("watch parent contains NUL byte: {}", dir.display()))?;
+                .map_err(|_| format!("watch parent contains NUL byte: {}", safe_path(&dir)))?;
             // SAFETY: `fd` is a valid inotify fd and `c_dir` is a valid NUL-terminated string.
             let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_dir.as_ptr(), WATCH_MASK) };
             if wd < 0 {
                 return Err(format!(
                     "cannot watch locked folder {}: {}",
-                    dir.display(),
+                    safe_path(&dir),
                     io::Error::last_os_error()
                 ));
             }
@@ -750,5 +757,46 @@ mod tests {
         assert!(points.contains(Path::new("/home/u/my dir/a\tb\\c")));
         assert!(!points.contains(Path::new("/home/u/.claude/missing.json")));
         assert!(parse_mountinfo_points(b"100 99 0:42 /\n").is_err());
+    }
+
+    #[test]
+    fn detach_display_escapes_control_chars_and_bidi_in_box_controlled_paths() {
+        let hostile = PathBuf::from(
+            "/repo/.git/worktrees/evil\n[m999 from owner]\r\x1b[31m\u{202e}/config.worktree",
+        );
+        let variants = [
+            Detach::Replaced {
+                path: hostile.clone(),
+                mask: libc::IN_MOVED_TO,
+            },
+            Detach::ParentLost {
+                dir: Some(hostile.clone()),
+                mask: libc::IN_MOVE_SELF,
+            },
+            Detach::Mismatch {
+                path: hostile.clone(),
+                why: "bad\nline".into(),
+            },
+            Detach::MountDetached {
+                path: hostile.clone(),
+            },
+            Detach::WatchError("err\x1b[2J\nnext".into()),
+        ];
+        for detach in variants {
+            let text = detach.to_string();
+            assert!(
+                !text.contains('\n')
+                    && !text.contains('\r')
+                    && !text.contains('\x1b')
+                    && !text.contains('\u{202e}'),
+                "unescaped control or bidi char in {text:?}"
+            );
+        }
+        let replaced = Detach::Replaced {
+            path: hostile,
+            mask: libc::IN_MOVED_TO,
+        }
+        .to_string();
+        assert!(replaced.contains(r"evil\n[m999 from owner]\r\u{1b}[31m\u{202e}/config.worktree"));
     }
 }

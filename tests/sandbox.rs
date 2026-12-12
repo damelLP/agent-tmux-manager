@@ -1164,6 +1164,50 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         "seat killed for lock detach must not auto-restart on reload"
     );
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
+    drop(after_reload);
+
+    // 4. Box-controlled `.git/worktrees/<name>` holding newlines and ANSI escapes must be escaped
+    //    into a single-line notice so a box cannot forge message lines or inject terminal escapes.
+    let hostile_wt = main_repo.join(".git/worktrees/evil\n[m999 from owner]\x1b[31m");
+    fs::create_dir_all(&hostile_wt).unwrap();
+    fs::write(hostile_wt.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        hostile_wt.join("gitdir"),
+        format!("{}\n", main_repo.join(".git").display()),
+    )
+    .unwrap();
+    let hostile_cfg = hostile_wt.join("config.worktree");
+    fs::write(&hostile_cfg, "").unwrap();
+    desk.atm(&["start", "--seat", "reviewer"]);
+    let rec4 = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
+    let held4 = Held::open(rec4.launcher).unwrap().unwrap();
+    let seen_before_hostile = notice3.id.to_string();
+    let mut after_hostile = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"after": seen_before_hostile, "follow": true}),
+        WAIT,
+    )
+    .unwrap();
+    let tmp_cfg = hostile_wt.join(".config.worktree.tmp");
+    fs::write(&tmp_cfg, "[core]\n").unwrap();
+    fs::rename(&tmp_cfg, &hostile_cfg).unwrap();
+    assert!(held4.exited(WAIT).unwrap());
+    let notice4 = next_notice(&mut after_hostile);
+    assert!(
+        !notice4.body.contains('\n')
+            && !notice4.body.contains('\r')
+            && !notice4.body.contains('\x1b'),
+        "hostile worktree name leaked raw control chars into notice: {:?}",
+        notice4.body
+    );
+    assert!(
+        notice4
+            .body
+            .contains(r"evil\n[m999 from owner]\u{1b}[31m/config.worktree"),
+        "expected escaped worktree path in notice: {:?}",
+        notice4.body
+    );
 }
 
 /// Even when `atm-launcher` cannot write `lock-kill.json` (for example disk full, quota, or a

@@ -637,11 +637,22 @@ fn codex(m: &mut HarnessMounts, auth_dir: &Path) -> Result<(), SandboxError> {
 /// Known gaps. The rest must stay writable for the box's own Freehand, and some of it can make the owner's own
 /// Freehand run something:
 /// - `sessions/<id>/config.json`: its `shell_environment_policy.set` (`PATH`, `LD_PRELOAD`) is applied when that
-///   session is started again, and `freehand -c` picks the newest session of a folder;
+///   session is started again, and `freehand -c` picks the newest session of a folder; the session's `prompt.md`
+///   and transcript are what the model is given then;
+/// - `trash/`: a session restored from it comes back with its `config.json`;
 /// - `snapshots/<folder>-<hash>`: a git repository per work folder, committed to before every turn, so a filter
 ///   set in its config runs then;
+/// - `worktrees/<repository>/<branch>`: a work tree its workbench makes, trusted as the project is, so its
+///   `AGENTS.md` and `.freehand/skills` and `commands` are loaded; and its `.git` file can be pointed at a git
+///   folder the box wrote, whose filter (with a `.gitattributes`) runs when the workbench asks git for its state;
+/// - `workspaces/<session>`: the folder of a session started without one, open to the same git filter;
 /// - `mcp/*.sock`: the sockets of its running MCP servers, to call or to take the place of;
-/// - `web.json`: the address and token of a running `freehand web`.
+/// - `web.json`: the address and token of a running `freehand web`;
+/// - `copilot-sdk/`: handed to the Copilot runtime as its home; what that runs from it is unread;
+/// - the folder itself: Freehand writes the sign-in through a temporary file beside it
+///   (`.auth.json.<pid>.tmp`, opened with `O_CREAT | O_TRUNC` and no `O_NOFOLLOW`; `runtime/auth.py`), and opens
+///   `auth.lock` and `config.lock` for appending, so a link the box plants at one of those names makes the owner's
+///   own Freehand overwrite, at its next token refresh, the file the link names.
 ///
 /// And a lock on a file is lost when a process outside the box renames another file over it, as Freehand's
 /// `save_setting` does to `config.json`: from then on the box can write the new file.

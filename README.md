@@ -255,13 +255,27 @@ This is a first step, with limits:
 - A seat's skills are not passed on, and a seat with MCPs does not start.
 - The trace shows no steps, and `atm usage` and the context count show nothing for Freehand.
 - A seat's soul opens its first message, since Freehand has no option for it.
-- In a box, `config.json`, `AGENTS.md`, `skills`, `commands` and `hooks` in `~/.freehand` are read-only, with the
-  scripts in that folder that your hooks, MCP servers and project scripts name. atm creates the five empty if they
-  are missing. The rest stays writable and is not kept apart yet: an agent can read your sessions and other
-  agents', and could make your own Freehand or another agent's run a command through the sessions and undo
-  snapshots kept there. A lock on a file also stops holding once Freehand outside the box saves that file again
-  (`config.json`, when you change a setting) until the agent is restarted. Until that is closed, give a Freehand
-  agent only work you would trust with your own Freehand.
+- In a box, `config.json`, `AGENTS.md`, `skills`, `commands` and `hooks` in `~/.freehand` are read-only, with what
+  your hooks, MCP servers and project scripts name in that folder. atm creates the five empty if they are missing.
+
+The rest of `~/.freehand` stays writable in a box, because Freehand itself writes there. An agent that turns
+against you can read your sessions and other agents', and can use that folder to make your own Freehand, run
+outside atm, run a command or overwrite a file:
+
+- Sessions, and sessions in the trash: one it wrote can change the commands' environment and what the model is told
+  when you resume or restore it.
+- Undo snapshots, and the work trees and workspaces the workbench keeps there: git settings it wrote can run a
+  command the next time Freehand asks git about that folder. A work tree's `AGENTS.md`, skills and commands are
+  trusted as the project's are.
+- The sockets of your running MCP servers, and the address and token of a running `freehand web`.
+- `copilot-sdk`, the folder Freehand gives the Copilot runtime.
+- A bug in Freehand 0.1.5: it writes your sign-in through a temporary file in that folder and follows a link put
+  at that name, so a link an agent plants there makes your own Freehand overwrite the file the link names, anywhere
+  you can write (`~/.bashrc`, say), at its next token refresh.
+- A lock on a file stops holding once Freehand outside the box saves that file again (`config.json`, when you
+  change a setting), until the agent is restarted.
+
+Until these are closed, give a Freehand agent only work you would trust with your own account.
 
 ## Subscription usage
 

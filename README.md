@@ -55,7 +55,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
    claude auth status
    ```
 
-   For other harnesses, see `atm seat new --help` and [Freehand agents](#freehand-agents).
+   `atm seat new --help` lists the harnesses in your build. See also [Freehand agents](#freehand-agents).
 
 4. **Start the daemon.** Use that same terminal so it can find Claude on `PATH`:
 
@@ -75,11 +75,11 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
 
    ```sh
    export PATH="$HOME/.local/bin:$PATH"
-   atm version
+   atm list
    ```
 
-   You should see both `atm` and `atmd` versions. To keep finding the commands in new shells, add that `export`
-   line to your shell startup file.
+   The list is empty before you start an agent. As long as the command does not report an error, the daemon is
+   ready. To keep finding the commands in new shells, add that `export` line to your shell startup file.
 
 5. **Create and start a seat.** A seat saves the agent's settings; starting it makes the agent appear in
    `atm list`. Use a small folder under your home directory, not your home itself. With the default sandbox,
@@ -105,7 +105,7 @@ Run these commands as your normal user in a host terminal, not in a Flatpak term
 - **`atm`, `atmd` or `claude` not found:** `command -v atm atmd claude` should print all three paths. Export the
   `PATH` above in each terminal. If `atmd` was already running, press `Ctrl-C` in its terminal and run it again.
 - **`atmd is not running`:** look at the daemon terminal for an error, then run `atmd` there and leave it running.
-  `atm version` in the chat terminal should show both versions before you continue.
+  In the chat terminal, `atm list` should finish without an error before you continue.
 - **Claude asks you to log in, or ATM says `turn ended without an answer (success)`:** run `claude auth status`
   as the same user who runs `atmd`. If it shows `"loggedIn": false`, run `claude auth login --claudeai`, then
   stop the agent if running (`atm stop hello`) and run `atm start --seat hello`.

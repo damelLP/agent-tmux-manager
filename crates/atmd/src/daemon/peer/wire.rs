@@ -207,13 +207,23 @@ mod tests {
     #[test]
     fn the_deadline_is_for_the_whole_exchange() {
         let (near, mut far) = pair();
-        let mut wire = Wire::new(near, Duration::from_millis(50));
+        // The first line is there before the exchange starts, and the limit is far longer than reading it
+        // takes: nothing here has to be quick.
         far.write_all(b"one\n").unwrap();
+        let mut wire = Wire::new(near, Duration::from_secs(2));
+        let deadline = wire.deadline;
         assert_eq!(wire.read_line(16).unwrap(), b"one");
         // Nothing more comes: the second read ends at the deadline the first one started under.
         assert_eq!(wire.read_line(16), Err(Stop::Deadline));
-        assert!(Instant::now() >= wire.deadline);
-        // And nothing is read or written after it.
+        assert!(Instant::now() >= deadline);
+        assert_eq!(wire.deadline, deadline);
+    }
+
+    #[test]
+    fn nothing_is_read_or_written_once_the_deadline_has_passed() {
+        let (near, mut far) = pair();
+        let mut wire = Wire::until(near, Instant::now());
+        // A line is there to be read, and there is room to write.
         far.write_all(b"two\n").unwrap();
         assert_eq!(wire.read_line(16), Err(Stop::Deadline));
         assert_eq!(wire.write_line(b"late"), Err(Stop::Deadline));

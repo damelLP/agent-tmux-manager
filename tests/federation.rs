@@ -557,16 +557,20 @@ fn a_first_line_over_four_kib_is_closed_with_nothing_written() {
 fn a_caller_that_sends_its_first_line_and_then_nothing_is_closed_at_the_deadline() {
     let port = free_port();
     let sb = north(port);
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "300")]);
+    // The limit is far longer than a first line and a nonce take, and nothing here has to be quick: the
+    // test waits for the door to close, however long that is.
+    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
+    // The door's clock for a call starts when it takes the call, which is after this.
+    let before = Instant::now();
+    let silent = Call::to(port);
     let mut call = Call::to(port);
-    let sent = Instant::now();
     call.send(first_line("south", "north").as_bytes());
     // Nothing more is sent. The listener closes by itself, and not before its deadline.
     assert_only_a_nonce(&call.closed(), "silence after the first line");
-    assert!(sent.elapsed() >= Duration::from_millis(300));
+    assert!(before.elapsed() >= Duration::from_millis(2000));
 
     // A caller that sends nothing at all is closed too, with nothing written.
-    assert_eq!(Call::to(port).closed(), b"");
+    assert_eq!(silent.closed(), b"");
 }
 
 /// The method names of the local table and of a scoped channel's, read from the daemon's own dispatch
@@ -900,7 +904,9 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
             NORTH_SOUTH,
         )],
     );
-    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "300")]);
+    // Long enough that the connection and the first line are well inside it; the listener never answers,
+    // so nothing has to be quick.
+    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
     let state = peer_state(&sb, "south");
     assert_eq!(state["state"], "refused", "{state}");
     // It was reached: the first line arrived.

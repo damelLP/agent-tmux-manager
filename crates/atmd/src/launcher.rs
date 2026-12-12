@@ -603,9 +603,15 @@ fn create_lock_watch_markers(markers: &LockWatchMarkers, launcher: ProcId) -> Re
 }
 
 /// Unlinks `killed` first, then `running`, so an abrupt `SIGKILL` or power cut between the two
-/// unlinks can never leave the lock-kill state (`killed` present without `running`).
+/// unlinks can never leave the lock-kill state (`killed` present without `running`). If removing
+/// `killed` fails with anything other than `NotFound`, keeps `running` so the exit reads as a
+/// crash rather than a false lock kill.
 fn remove_markers_normal(markers: &LockWatchMarkers) {
-    let _ = std::fs::remove_file(&markers.killed);
+    match std::fs::remove_file(&markers.killed) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
     let _ = std::fs::remove_file(&markers.running);
 }
 
@@ -890,4 +896,42 @@ pub fn page_size() -> usize {
     // SAFETY: sysconf takes an integer and touches no memory of ours.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(size).unwrap_or(4096)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn remove_markers_normal_keeps_running_when_killed_unlink_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let markers = LockWatchMarkers {
+            running: dir.path().join("lock-watch.running"),
+            killed: dir.path().join("lock-watch.killed"),
+        };
+
+        // 1. Normal case: both markers exist and both are removed.
+        std::fs::write(&markers.running, "{}").unwrap();
+        std::fs::write(&markers.killed, "{}").unwrap();
+        remove_markers_normal(&markers);
+        assert!(!markers.killed.exists() && !markers.running.exists());
+
+        // 2. `killed` already absent (`NotFound`): `running` is still removed.
+        std::fs::write(&markers.running, "{}").unwrap();
+        remove_markers_normal(&markers);
+        assert!(!markers.running.exists());
+
+        // 3. Removing `killed` fails with a non-NotFound error (EISDIR on every uid):
+        //    `running` must stay so the exit reads as a crash rather than a false lock kill.
+        std::fs::write(&markers.running, "{}").unwrap();
+        std::fs::create_dir_all(markers.killed.join("occupied")).unwrap();
+        remove_markers_normal(&markers);
+        assert!(markers.killed.exists());
+        assert!(
+            markers.running.is_file(),
+            "running marker must be kept if unlinking killed marker fails"
+        );
+    }
 }

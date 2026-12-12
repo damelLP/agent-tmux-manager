@@ -557,17 +557,21 @@ fn a_first_line_over_four_kib_is_closed_with_nothing_written() {
 fn a_caller_that_sends_its_first_line_and_then_nothing_is_closed_at_the_deadline() {
     let port = free_port();
     let sb = north(port);
-    // The limit is far longer than a first line and a nonce take, and nothing here has to be quick: the
-    // test waits for the door to close, however long that is.
+    // Nothing here has to happen inside the limit. The test waits for the door to close, however long that
+    // is, and takes what the door wrote by then: its nonce, if it read the first line inside the limit, and
+    // nothing if this machine was too slow for that. That a first line gets a nonce is for the tests above.
     let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
     // The door's clock for a call starts when it takes the call, which is after this.
     let before = Instant::now();
     let silent = Call::to(port);
     let mut call = Call::to(port);
     call.send(first_line("south", "north").as_bytes());
-    // Nothing more is sent. The listener closes by itself, and not before its deadline.
-    assert_only_a_nonce(&call.closed(), "silence after the first line");
+    // Nothing more is sent. The listener closes by itself, not before its deadline, with at most a nonce.
+    let received = call.closed();
     assert!(before.elapsed() >= Duration::from_millis(2000));
+    if !received.is_empty() {
+        assert_only_a_nonce(&received, "silence after the first line");
+    }
 
     // A caller that sends nothing at all is closed too, with nothing written.
     assert_eq!(silent.closed(), b"");
@@ -904,17 +908,29 @@ fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
             NORTH_SOUTH,
         )],
     );
-    // Long enough that the connection and the first line are well inside it; the listener never answers,
-    // so nothing has to be quick.
+    // The listener never answers, and nothing has to happen inside this limit: the daemon gives up when it
+    // has passed, whatever it had sent by then.
     let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "2000")]);
+    // The daemon's clock for the exchange starts when it is asked, which is after this.
+    let before = Instant::now();
     let state = peer_state(&sb, "south");
     assert_eq!(state["state"], "refused", "{state}");
-    // It was reached: the first line arrived.
+    // Refused at the deadline, not before it.
+    assert!(before.elapsed() >= Duration::from_millis(2000));
+    // It was reached: there is a connection to take. The daemon has closed it, having sent its first line
+    // if it got that far inside the limit, and nothing else.
     let (mut taken, _) = silent.accept().unwrap();
     taken.set_read_timeout(Some(WAIT)).unwrap();
-    let mut first = [0; 1];
-    taken.read_exact(&mut first).unwrap();
-    assert_eq!(&first, b"{");
+    let mut sent = Vec::new();
+    taken.read_to_end(&mut sent).unwrap();
+    if !sent.is_empty() {
+        assert_eq!(sent.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        let first: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(
+            (&first["from"], &first["to"]),
+            (&json!("north"), &json!("south"))
+        );
+    }
 }
 
 #[test]

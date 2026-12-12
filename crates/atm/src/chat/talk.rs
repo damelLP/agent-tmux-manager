@@ -36,7 +36,7 @@ pub const PAGE: usize = 200;
 
 /// The keys of this part alone: first in its help, then last.
 pub const HELP: &[(&str, &str)] = &[
-    ("j k", "pick a message; G newest"),
+    ("j k ↓ ↑", "pick a message; G newest"),
     ("Space", "dictate: hold to talk, or tap to start and stop"),
     ("r", "reply to the picked message"),
     (
@@ -2428,8 +2428,8 @@ mod tests {
             ));
         }
         on_screen(&mut a, 15);
-        a.key(key(KeyCode::Up));
-        assert_eq!(talk(&a).scroll, 1);
+        mouse(&mut a, MouseEventKind::ScrollUp, (5, 5));
+        assert_eq!(talk(&a).scroll, 3);
         assert_eq!(talk(&a).picked(), None);
         a.key(key(KeyCode::Char('g')));
         on_screen(&mut a, 15);
@@ -2455,6 +2455,75 @@ mod tests {
         a.common.focus = Some("reviewer".into());
         a.switched();
         assert_eq!(talk(&a).picked(), None);
+    }
+
+    #[test]
+    fn the_arrows_pick_messages_as_j_and_k_do() {
+        let keys = [
+            (KeyCode::Char('j'), KeyCode::Char('k')),
+            (KeyCode::Down, KeyCode::Up),
+        ];
+        for (down, up) in keys {
+            let mut a = app(Kind::Talk);
+            for id in ["m1", "m2", "m3"] {
+                a.update(Update::Message(
+                    "chief".into(),
+                    message(id, "chief", "@me", "text"),
+                ));
+            }
+            on_screen(&mut a, 15);
+            let picks = |a: &mut App, presses: &[KeyCode]| {
+                for &code in presses {
+                    a.key(key(code));
+                }
+                (talk(a).picked().map(|id| id.to_string()), talk(a).scroll)
+            };
+            assert_eq!(picks(&mut a, &[up]), (Some("m3".into()), 0), "{up:?}");
+            assert_eq!(picks(&mut a, &[up]), (Some("m2".into()), 0), "{up:?}");
+            assert_eq!(picks(&mut a, &[down]), (Some("m3".into()), 0), "{down:?}");
+            // A number before the key repeats it.
+            let two = KeyCode::Char('2');
+            assert_eq!(picks(&mut a, &[two, up]), (Some("m1".into()), 0), "{up:?}");
+            assert_eq!(
+                picks(&mut a, &[two, down]),
+                (Some("m3".into()), 0),
+                "{down:?}"
+            );
+            // Rows are scrolled by Ctrl-U and Ctrl-D (and the wheel), which pick nothing else.
+            a.key(ctrl('u'));
+            assert!(talk(&a).scroll > 0);
+            a.key(ctrl('d'));
+            assert_eq!(picks(&mut a, &[]), (Some("m3".into()), 0));
+        }
+    }
+
+    #[test]
+    fn down_at_the_newest_message_enters_the_vim_box_as_j_does() {
+        for down in [KeyCode::Char('j'), KeyCode::Down] {
+            let Some(mut a) = vim_app() else { return };
+            for id in ["m1", "m2"] {
+                a.update(Update::Message(
+                    "chief".into(),
+                    message(id, "chief", "@me", "text"),
+                ));
+            }
+            on_screen(&mut a, 15);
+            a.key(key(KeyCode::Up));
+            a.key(key(KeyCode::Up));
+            assert_eq!(talk(&a).picked(), "m1".parse().ok(), "{down:?}");
+            a.key(key(down));
+            assert_eq!(
+                (talk(&a).picked(), a.common.mode.clone()),
+                ("m2".parse().ok(), Mode::Normal),
+                "{down:?}"
+            );
+            a.key(key(down));
+            assert_eq!(
+                (talk(&a).picked(), a.common.mode.clone(), a.vim_mode()),
+                (None, Mode::Insert, Some("n")),
+                "{down:?}"
+            );
+        }
     }
 
     /// Draws the part `rows` high and reads the frame's text under each link it reports, with the link's target.

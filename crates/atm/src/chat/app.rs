@@ -2759,6 +2759,22 @@ mod tests {
     }
 
     #[test]
+    fn the_arrows_move_the_agents_list_as_j_and_k_do() {
+        for (down, up) in [
+            (KeyCode::Char('j'), KeyCode::Char('k')),
+            (KeyCode::Down, KeyCode::Up),
+        ] {
+            let mut a = app(Kind::Agents);
+            assert_eq!(a.key(key(down)), [Effect::Focus("designer3".into())]);
+            a.common.focus = Some("designer3".into());
+            assert_eq!(a.key(key(up)), [Effect::Focus("chief".into())]);
+            a.common.focus = Some("chief".into());
+            a.key(key(KeyCode::Char('2')));
+            assert_eq!(a.key(key(down)), [Effect::Focus("reviewer".into())]);
+        }
+    }
+
+    #[test]
     fn up_and_down_recall_earlier_lines_and_tab_completes() {
         let mut a = app(Kind::Agents);
         a.commands = vec!["send".into(), "status".into(), "history".into()];

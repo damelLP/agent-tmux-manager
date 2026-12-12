@@ -95,6 +95,22 @@ impl Cache {
             .read("claude", login, None, || subscription::decode(response));
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_claude_probe(&self, login: &Path) {
+        let entry = self
+            .claude
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&("claude", login.to_owned()))
+            .cloned();
+        // The per-login mutex covers Probe::drop (including the child wait). Any worker
+        // that hasn't got this far when the refusal budget expires will skip the probe.
+        if let Some(entry) = entry {
+            drop(entry.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
     fn claude(
         &self,
         login: &Path,

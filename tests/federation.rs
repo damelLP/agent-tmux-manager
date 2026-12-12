@@ -16,6 +16,7 @@ use atm_core::message::Message;
 use atm_core::registry::Record;
 use atmd::daemon::peer::handshake::{Calling, Hello, PairKey};
 use atmd::launcher::{Report, Spec};
+use atmd::procid::{self, Held};
 use atmd::registry::Registry;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -4592,7 +4593,7 @@ fn atm_list_says_that_the_door_is_not_listening_until_its_port_is_free() {
 }
 
 /// Starts the agent `id` of `sb` as this shell script, with `atm` reaching `sb`'s daemon from below its
-/// launcher. Like `support::launch`, for an agent that is not a stand-in harness.
+/// launcher. The caller owns the returned run and publishes its record.
 fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record {
     fs::create_dir_all(sb.paths.agent(&agent_id(id))).unwrap();
     let mut argv = vec![
@@ -4634,7 +4635,7 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
     let Ok(Report::Started { launcher, agent }) = serde_json::from_str(&line) else {
         panic!("launch of {id} failed: {line}");
     };
-    let record = Record {
+    Record {
         id: id.parse().unwrap(),
         harness: "claude".to_owned(),
         model: None,
@@ -4654,9 +4655,7 @@ fn launch_script(sb: &Sandbox, id: &str, script: &str, args: &[&Path]) -> Record
         started_by: None,
         skills: Vec::new(),
         mcps: Vec::new(),
-    };
-    Registry::new(sb.paths.clone()).put(&record).unwrap();
-    record
+    }
 }
 
 /// Not a daemon: a listener that holds `key` as `south` and seals `answer` to every `list` from `north`.
@@ -4961,8 +4960,9 @@ fn a_peer_that_does_not_understand_list_is_not_a_key_error() {
 
 /// An agent that, once the test opens its gate, runs `atm list --json` as itself and leaves what it printed.
 struct Asker {
-    gate: PathBuf,
+    gate: fs::File,
     answer: PathBuf,
+    run: Option<Record>,
 }
 
 impl Asker {
@@ -4972,23 +4972,37 @@ impl Asker {
         let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).unwrap();
         // SAFETY: `path` is a valid C string that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        // The pid goes to the log so that the sandbox ends this agent when the test is over.
+        // Use a shell builtin: a forked FIFO reader can outlive the agent that was waiting on it.
         let script = r#"echo "pid: $$" >> "$FAKE_LOG"
-while cat "$1" > /dev/null; do
+while IFS= read -r request < "$1" && [ "$request" = ask ]; do
     timeout "$4" "$2" list --json > "$3.part" 2>&1
     echo "exit: $?" >> "$3.part"
     mv "$3.part" "$3"
 done"#;
         let atm = Path::new(env!("CARGO_BIN_EXE_atm"));
         let limit = WAIT.as_secs().to_string();
-        launch_script(sb, id, script, &[&gate, atm, &answer, Path::new(&limit)]);
-        Self { gate, answer }
+        let mut asker = Self {
+            gate: fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&gate)
+                .unwrap(),
+            answer,
+            run: None,
+        };
+        let run = asker.run.insert(launch_script(
+            sb,
+            id,
+            script,
+            &[&gate, atm, &asker.answer, Path::new(&limit)],
+        ));
+        Registry::new(sb.paths.clone()).put(run).unwrap();
+        asker
     }
 
-    /// Opens the gate and gives what the agent's `atm list --json` printed, on both streams.
+    /// Asks at the gate and gives what the agent's `atm list --json` printed, on both streams.
     fn said(&self) -> String {
-        // Opening the gate for writing waits for the agent to be at it; closing it lets the agent go on.
-        drop(fs::OpenOptions::new().write(true).open(&self.gate).unwrap());
+        (&self.gate).write_all(b"ask\n").unwrap();
         wait_file(&self.answer);
         let text = fs::read_to_string(&self.answer).unwrap();
         fs::remove_file(&self.answer).unwrap();
@@ -5011,6 +5025,24 @@ done"#;
             !seen.is_empty() && seen.iter().all(|line| line.get("peer").is_none()),
             "{seen:?}"
         );
+    }
+}
+
+impl Drop for Asker {
+    fn drop(&mut self) {
+        // Keep the FIFO open on both ends through shutdown, so the stop survives even if
+        // the shell is still running its last command or hasn't reached its first read.
+        let _ = self.gate.write_all(b"stop\n");
+        if let Some(run) = &self.run {
+            let launcher = Held::open(run.launcher).ok().flatten();
+            if !launcher.as_ref().is_some_and(|held| {
+                held.exited(Duration::from_mins(2))
+                    .is_ok_and(|exited| exited)
+            }) {
+                // Don't leave the fixture's tree behind on failure, even if it never reads stop.
+                let _ = procid::kill_session(run.launcher, run.agent);
+            }
+        }
     }
 }
 

@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{Atmd, Sandbox};
@@ -360,12 +359,12 @@ fn alive(id: ProcId) -> bool {
 fn shutdown(daemon: &mut Atmd, timeout: Duration) {
     let held = Held::open_pid(daemon.child.id()).unwrap().unwrap();
     held.signal(libc::SIGTERM).unwrap();
-    let mut status: Option<ExitStatus> = None;
-    until("daemon shutdown", timeout, || {
-        status = daemon.child.try_wait().unwrap();
-        status.is_some()
-    });
-    assert!(status.unwrap().success(), "{}", daemon.stderr());
+    assert!(held.exited(timeout).unwrap(), "timed out: daemon shutdown");
+    assert!(
+        daemon.child.wait().unwrap().success(),
+        "{}",
+        daemon.stderr()
+    );
 }
 
 #[test]
@@ -1152,6 +1151,9 @@ fn config_rejects_bad_names_commands_and_duplicates_without_breaking_daemon() {
 
 #[test]
 fn xdg_config_replaces_state_fallback_but_not_channels_toml() {
+    // This tests config, not shutdown latency. Wait for exit while the keepers drain their
+    // bridges (which can include the TERM grace and /proc sweeps); only bound a real hang.
+    const WATCHDOG: Duration = Duration::from_mins(2);
     let mut d = Desk::new();
     let home = d.0.user_home();
     let xdg = home.join("xdg");
@@ -1191,7 +1193,7 @@ fn xdg_config_replaces_state_fallback_but_not_channels_toml() {
     assert!(String::from_utf8_lossy(&output.stderr).contains(config.to_str().unwrap()));
     d.atm(&["channel", "start", "new"]);
     d.ready("new", "from XDG config");
-    shutdown(&mut daemon, Duration::from_secs(3));
+    shutdown(&mut daemon, WATCHDOG);
     assert_eq!(
         daemon.stderr(),
         format!(
@@ -1203,11 +1205,19 @@ fn xdg_config_replaces_state_fallback_but_not_channels_toml() {
 
     let mut daemon = d.0.atmd(&env);
     until(
-        "only XDG and channels.toml channels",
-        Duration::from_secs(5),
-        || d.atm(&["channel", "list"]) == "legacy: running\nnew: running\n",
+        "only XDG and channels.toml channels, both ready",
+        WATCHDOG,
+        || {
+            // The list can say running before the replacement bridges have started. Logs append.
+            d.log("legacy")
+                .matches("ready from channels.toml\n")
+                .count()
+                >= 2
+                && d.log("new").matches("ready from XDG config\n").count() >= 2
+                && d.atm(&["channel", "list"]) == "legacy: running\nnew: running\n"
+        },
     );
-    shutdown(&mut daemon, Duration::from_secs(3));
+    shutdown(&mut daemon, WATCHDOG);
     assert!(daemon.stderr().is_empty());
 }
 

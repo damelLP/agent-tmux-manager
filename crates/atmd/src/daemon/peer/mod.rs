@@ -5,17 +5,24 @@
 //! - `config`: the section and the key files.
 //! - `wire`: one exchange's lines over TCP, under one deadline.
 //! - `door`: the listener, and the table of what a peer may ask.
+//! - `dial`: asking a peer. [`list`] is the local request that does, for the owner and for agents.
 
 mod config;
+mod dial;
 mod door;
 pub mod handshake;
 mod wire;
 
-use super::{Daemon, Limits};
+use super::agent::now_ms;
+use super::{Caller, Daemon, Limits};
 use atm_core::paths::Paths;
-use config::Federation;
+use atm_protocol::{PeerAgent, PeerDoor, PeerEntry, PeerListResult, PeerState, WireError};
+use config::{Federation, Peer};
+use dial::Outcome;
 use door::{Door, Quiet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long one exchange may take, from the first byte to the last.
@@ -23,6 +30,9 @@ pub const EXCHANGE: Duration = Duration::from_secs(10);
 
 /// How long the door waits before it tries again to bind an address it could not have.
 pub const BIND_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long a paired daemon that did not answer is remembered so, and not asked again.
+pub const ASK_AGAIN: Duration = Duration::from_secs(15);
 
 /// This daemon's federation, if it has one.
 pub(super) struct Peers(Option<Arc<Live>>);
@@ -33,11 +43,33 @@ struct Live {
     limits: Times,
     door: Mutex<Door>,
     quiet: Mutex<Quiet>,
+    /// The peers that did not answer when they were last asked, by name.
+    missed: Mutex<HashMap<String, Missed>>,
 }
 
 struct Times {
     exchange: Duration,
     bind_again: Duration,
+    ask_again: Duration,
+}
+
+/// A peer that did not answer.
+struct Missed {
+    /// Reached, and no reply opened. Otherwise: not reached.
+    refused: bool,
+    /// When it was first found so, in milliseconds since the Unix epoch.
+    since: u64,
+    asked: Instant,
+}
+
+impl Missed {
+    fn state(&self) -> PeerState {
+        if self.refused {
+            PeerState::Refused { since: self.since }
+        } else {
+            PeerState::Unreachable { since: self.since }
+        }
+    }
 }
 
 impl Peers {
@@ -56,9 +88,11 @@ impl Peers {
                 limits: Times {
                     exchange: limits.peer_exchange,
                     bind_again: limits.peer_bind_again,
+                    ask_again: limits.peer_ask_again,
                 },
                 door: Mutex::new(Door::Closed("it has not started".to_owned())),
                 quiet: Mutex::new(Quiet::new()),
+                missed: Mutex::default(),
             }))),
             Ok(None) => Self(None),
             Err(why) => {
@@ -84,7 +118,108 @@ impl Peers {
     }
 }
 
+/// `peer.list`: this install's door, and for each paired daemon the caller may see, whether it answered and
+/// its agents. The owner sees every peer. An agent sees the peers whose `reach` line names it: what a peer
+/// may reach here is what may see that peer. A peer nobody may see is not asked.
+pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireError> {
+    let Some(live) = &d.peers().0 else {
+        return Ok(PeerListResult::default());
+    };
+    let visible: Vec<&Peer> = (live.federation.peers.iter())
+        .filter(|peer| match caller {
+            Caller::Person(_) => true,
+            Caller::Agent(record) => peer.reach.names(record.id.as_str()),
+        })
+        .collect();
+    // All at once: one that does not answer costs its own time, not the others'.
+    let states: Vec<PeerState> = thread::scope(|scope| {
+        let asking: Vec<_> = visible
+            .iter()
+            .map(|peer| {
+                thread::Builder::new()
+                    .name("peer-ask".into())
+                    .spawn_scoped(scope, || live.ask(peer))
+            })
+            .collect();
+        asking
+            .into_iter()
+            .zip(&visible)
+            .map(
+                |(asking, peer)| match asking.map(thread::ScopedJoinHandle::join) {
+                    Ok(Ok(state)) => state,
+                    // No thread could be started, or it did not come back: ask here.
+                    _ => live.ask(peer),
+                },
+            )
+            .collect()
+    });
+    let door = live.door.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(PeerListResult {
+        door: Some(PeerDoor {
+            address: live.federation.listen.to_string(),
+            listening: *door == Door::Listening,
+            reason: match &*door {
+                Door::Listening => None,
+                Door::Closed(why) => Some(why.clone()),
+            },
+        }),
+        peers: (visible.iter().zip(states))
+            .map(|(peer, state)| PeerEntry {
+                name: peer.name.to_string(),
+                state,
+            })
+            .collect(),
+    })
+}
+
 impl Live {
+    /// Asks `peer` for its agents, unless it did not answer a moment ago: then it is not asked again yet.
+    fn ask(&self, peer: &Peer) -> PeerState {
+        let name = peer.name.as_str();
+        let remembered = |missed: &HashMap<String, Missed>| {
+            missed
+                .get(name)
+                .filter(|missed| missed.asked.elapsed() < self.limits.ask_again)
+                .map(Missed::state)
+        };
+        if let Some(state) = remembered(&self.missed.lock().unwrap_or_else(PoisonError::into_inner))
+        {
+            return state;
+        }
+        let outcome = dial::ask(&self.federation.name, peer, self.limits.exchange);
+        let refused = match outcome {
+            Outcome::Answered(rows) => {
+                (self.missed.lock().unwrap_or_else(PoisonError::into_inner)).remove(name);
+                return PeerState::Answered {
+                    agents: (rows.into_iter())
+                        .map(|row| PeerAgent {
+                            id: row.id,
+                            summary: row.summary,
+                        })
+                        .collect(),
+                };
+            }
+            Outcome::Unreachable => false,
+            Outcome::Refused(why) => {
+                self.note_refused(|| format!("peer '{name}' was reached and gave no list: {why}"));
+                true
+            }
+        };
+        let mut missed = self.missed.lock().unwrap_or_else(PoisonError::into_inner);
+        // Still as it was found before: since then.
+        let since = (missed.get(name))
+            .filter(|before| before.refused == refused)
+            .map_or_else(now_ms, |before| before.since);
+        let now = Missed {
+            refused,
+            since,
+            asked: Instant::now(),
+        };
+        let state = now.state();
+        missed.insert(name.to_owned(), now);
+        state
+    }
+
     /// Records whether the door listens, and says so in the log when that changed.
     fn set_door(&self, door: Door) {
         let mut current = self.door.lock().unwrap_or_else(PoisonError::into_inner);
@@ -128,6 +263,7 @@ mod tests {
             retry_gap: atm_core::limits::RETRY_GAP,
             peer_exchange: EXCHANGE,
             peer_bind_again: BIND_AGAIN,
+            peer_ask_again: ASK_AGAIN,
         }
     }
 

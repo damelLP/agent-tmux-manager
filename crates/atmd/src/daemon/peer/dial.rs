@@ -1,0 +1,116 @@
+//! Asking a paired daemon: the connector's side of the exchange.
+//!
+//! The owner must be able to tell two failures apart. *Unreachable*: no connection could be made. *Refused*:
+//! a connection was made and no reply opened, because the peer closed before its nonce, closed after it
+//! with no reply, sent a reply that did not open, or the deadline passed: a wrong key, name or address on
+//! either side. After a refusal that came once the request was sent, the connector does not know whether the
+//! request was carried out. `list` changes nothing at the peer, so here that does not matter.
+
+use super::config::Peer;
+use super::door::{Answer, Asked, Listed, Row};
+use super::handshake::{strict, Calling, Failed, LINE};
+use super::wire::{Stop, Wire};
+use atm_core::registry::valid_id;
+use serde_json::{json, Value};
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// How long a connection to a peer may take to be made.
+pub(super) const CONNECT: Duration = Duration::from_secs(2);
+
+/// How asking a peer ended.
+pub(super) enum Outcome {
+    Answered(Vec<Row>),
+    Unreachable,
+    Refused(Why),
+}
+
+/// Why a peer that was reached gave no list. For the local log: it holds nothing the peer sent.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Why {
+    #[error("{0}")]
+    Handshake(#[from] Failed),
+    #[error("{0}")]
+    Wire(#[from] Stop),
+    #[error("its reply opened and was an error")]
+    Error,
+    #[error("its reply opened and was not a list")]
+    NotAList,
+}
+
+/// Asks `peer` for the agents this install, `own`, may reach there.
+pub(super) fn ask(own: &str, peer: &Peer, exchange: Duration) -> Outcome {
+    // Exactly the address the config has for the peer.
+    let Ok(stream) = TcpStream::connect_timeout(&peer.address, CONNECT) else {
+        return Outcome::Unreachable;
+    };
+    match list(own, peer, Wire::new(stream, exchange)) {
+        Ok(rows) => Outcome::Answered(rows),
+        Err(why) => Outcome::Refused(why),
+    }
+}
+
+fn list(own: &str, peer: &Peer, mut wire: Wire) -> Result<Vec<Row>, Why> {
+    let (calling, first) = Calling::new(own, peer.name.as_str())?;
+    wire.write_line(&first)?;
+    let keys = calling.keys(&peer.key, &wire.read_line(LINE)?)?;
+    let request = serde_json::to_vec(&Asked {
+        method: "list".to_owned(),
+        params: json!({}),
+    })
+    .map_err(|_| Failed::Seal)?;
+    let (third, opener) = keys.seal(&request)?;
+    wire.write_line(&third)?;
+    let reply = opener.open(&wire.read_line(LINE)?)?;
+    match strict::<Answer>(&reply)? {
+        Answer::Result(result) => rows(result).ok_or(Why::NotAList),
+        Answer::Error(_) => Err(Why::Error),
+    }
+}
+
+/// The rows of a `list` result, read strictly: objects with exactly their fields, and ids that are names.
+/// The peer holds the pair's key, and is still another machine: what it says is checked before it is shown.
+fn rows(result: Value) -> Option<Vec<Row>> {
+    let agents = result.as_object()?.get("agents")?.as_array()?;
+    if !agents.iter().all(Value::is_object) {
+        return None;
+    }
+    let Listed { agents } = serde_json::from_value(result).ok()?;
+    agents.iter().all(|row| valid_id(&row.id)).then_some(agents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(result: Value) -> Option<Vec<String>> {
+        rows(result).map(|rows| rows.into_iter().map(|row| row.id).collect())
+    }
+
+    #[test]
+    fn the_rows_of_a_reply_are_read_strictly() {
+        assert_eq!(ids(json!({"agents": []})), Some(vec![]));
+        assert_eq!(
+            ids(
+                json!({"agents": [{"id": "builder", "summary": "Builds"}, {"id": "a.b", "summary": ""}]})
+            ),
+            Some(vec!["builder".to_owned(), "a.b".to_owned()])
+        );
+        for result in [
+            json!({}),
+            json!([]),
+            json!([[]]),
+            json!({"agents": {}}),
+            json!({"agents": [], "more": 1}),
+            json!({"agents": [{"id": "builder"}]}),
+            json!({"agents": [{"id": "builder", "summary": "", "running": true}]}),
+            json!({"agents": [["builder", ""]]}),
+            json!({"agents": [{"id": "not a name", "summary": ""}]}),
+            json!({"agents": [{"id": "", "summary": ""}]}),
+            json!({"agents": [{"id": "builder@south", "summary": ""}]}),
+            json!({"agents": [{"id": "a\nb", "summary": ""}]}),
+        ] {
+            assert!(rows(result.clone()).is_none(), "{result}");
+        }
+    }
+}

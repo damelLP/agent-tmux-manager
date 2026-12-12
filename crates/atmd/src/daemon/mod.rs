@@ -72,6 +72,8 @@ pub struct Limits {
     pub peer_exchange: Duration,
     /// How long the peer door waits before it tries again to bind its address.
     pub peer_bind_again: Duration,
+    /// How long a paired daemon that did not answer is not asked again.
+    pub peer_ask_again: Duration,
 }
 
 /// Writes a request's reply lines.
@@ -341,6 +343,7 @@ fn dispatch(
         "update.candidate" => to_value(update::candidate(daemon, &caller, &via)),
         "update.status" => to_value(update::status(daemon, &caller, &via)),
         "usage" => to_value(usage::list(daemon, &caller)),
+        "peer.list" => to_value(peer::list(daemon, &caller)),
         // What this daemon was built from. Nothing about the machine, so every local caller may ask.
         "version" => to_value(Ok(VersionResult {
             version: atm_core::build::VERSION.to_owned(),

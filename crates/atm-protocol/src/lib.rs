@@ -688,6 +688,54 @@ pub struct ListResult {
     pub entries: Vec<ListEntry>,
 }
 
+/// The result of `peer.list`: this daemon's own door, and what each paired daemon the caller may see said.
+/// With no `[federation]` in the daemon's settings, both are empty.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<PeerDoor>,
+    #[serde(default)]
+    pub peers: Vec<PeerEntry>,
+}
+
+/// The door paired daemons call this one through.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PeerDoor {
+    /// The address it listens on, or should.
+    pub address: String,
+    pub listening: bool,
+    /// Why it is not listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PeerEntry {
+    pub name: String,
+    #[serde(flatten)]
+    pub state: PeerState,
+}
+
+/// How asking a paired daemon ended. `since` is when it was first found so, in milliseconds since the Unix
+/// epoch.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PeerState {
+    /// Its running agents that this install may reach.
+    Answered { agents: Vec<PeerAgent> },
+    /// No connection could be made.
+    Unreachable { since: u64 },
+    /// It was reached and gave no reply that opened: a wrong key, name or address on either side.
+    Refused { since: u64 },
+}
+
+/// A running agent of a paired daemon.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PeerAgent {
+    pub id: String,
+    pub summary: String,
+}
+
 /// Parameters of `seat.new`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SeatNewParams {
@@ -1419,6 +1467,62 @@ mod tests {
         let back: ListResult = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
         assert_eq!(back.ids, r.ids);
         assert_eq!(back.entries, r.entries);
+    }
+
+    #[test]
+    fn peer_list_shapes() {
+        // No federation: nothing on the wire but an empty list, and a reply without it reads the same.
+        let off = PeerListResult::default();
+        assert_eq!(serde_json::to_value(&off).unwrap(), json!({"peers": []}));
+        assert_eq!(serde_json::from_str::<PeerListResult>("{}").unwrap(), off);
+
+        let result = PeerListResult {
+            door: Some(PeerDoor {
+                address: "127.0.0.1:7411".into(),
+                listening: false,
+                reason: Some("Address already in use (os error 98)".into()),
+            }),
+            peers: vec![
+                PeerEntry {
+                    name: "south".into(),
+                    state: PeerState::Answered {
+                        agents: vec![PeerAgent {
+                            id: "builder".into(),
+                            summary: "Builds".into(),
+                        }],
+                    },
+                },
+                PeerEntry {
+                    name: "east".into(),
+                    state: PeerState::Unreachable { since: 7 },
+                },
+                PeerEntry {
+                    name: "west".into(),
+                    state: PeerState::Refused { since: 9 },
+                },
+            ],
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "door": {
+                    "address": "127.0.0.1:7411",
+                    "listening": false,
+                    "reason": "Address already in use (os error 98)",
+                },
+                "peers": [
+                    {"name": "south", "state": "answered",
+                     "agents": [{"id": "builder", "summary": "Builds"}]},
+                    {"name": "east", "state": "unreachable", "since": 7},
+                    {"name": "west", "state": "refused", "since": 9},
+                ],
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<PeerListResult>(value).unwrap(),
+            result
+        );
     }
 
     fn round_trip(me: &MeResult) -> serde_json::Value {

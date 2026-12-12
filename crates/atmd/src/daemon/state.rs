@@ -104,6 +104,7 @@ impl Daemon {
                     retry_gap: atm_core::limits::RETRY_GAP,
                     peer_exchange: super::peer::EXCHANGE,
                     peer_bind_again: super::peer::BIND_AGAIN,
+                    peer_ask_again: super::peer::ASK_AGAIN,
                 },
             },
         }

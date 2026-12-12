@@ -86,11 +86,93 @@ fn write_key(sb: &Sandbox, peer: &str, text: &str, mode: u32) {
     fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Starts `sb`'s daemon with a door that retries its address at once.
+/// Starts `sb`'s daemon with a door that retries its address at once, and with no memory of a peer that did
+/// not answer: every `peer.list` asks.
 fn start(sb: &Sandbox, env: &[(&str, &str)]) -> Atmd {
-    let mut all = vec![("ATM_CORE_PEER_BIND_AGAIN_MS", "20")];
+    let mut all = vec![
+        ("ATM_CORE_PEER_BIND_AGAIN_MS", "20"),
+        ("ATM_CORE_PEER_ASK_AGAIN_MS", "0"),
+    ];
     all.extend_from_slice(env);
     sb.atmd(&all)
+}
+
+/// `peer.list`, as the owner.
+fn peer_list(sb: &Sandbox) -> Value {
+    sb.call("peer.list", json!({})).unwrap()
+}
+
+/// Waits until `sb`'s own door listens.
+fn listening(sb: &Sandbox) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let door = &peer_list(sb)["door"];
+        if door["listening"] == true {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the door does not listen: {door}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What `peer.list` says of the one peer `name`.
+fn peer_state(sb: &Sandbox, name: &str) -> Value {
+    let list = peer_list(sb);
+    let peers = list["peers"].as_array().unwrap();
+    let mut found = peers.iter().filter(|peer| peer["name"] == name);
+    let peer = found
+        .next()
+        .unwrap_or_else(|| panic!("no {name} in {list}"));
+    assert!(found.next().is_none(), "{list}");
+    peer.clone()
+}
+
+/// Waits until the clock reads later than `since`, a time in milliseconds since the Unix epoch.
+fn clock_passed(since: u64) {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    while now() <= u128::from(since) {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A seat with a summary and an agent running in it.
+fn seated(sb: &Sandbox, name: &str, summary: &str) {
+    sb.call("seat.new", json!({"name": name, "summary": summary}))
+        .unwrap();
+    launch(sb, name, &[]);
+}
+
+/// Two installs paired with each other, not started. `north` lets `south` reach what `north_reach` says,
+/// and the other way round.
+struct Pair {
+    north: Sandbox,
+    south: Sandbox,
+}
+
+fn pair(north_reach: &str, south_reach: &str, south_key: [u8; 32]) -> Pair {
+    let (north, south) = (Sandbox::new(), Sandbox::new());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH).reach(north_reach)],
+    );
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, south_key).reach(south_reach)],
+    );
+    Pair { north, south }
 }
 
 /// One raw connection to a door: what the test sends, and every byte the listener wrote.
@@ -534,24 +616,296 @@ fn a_door_whose_port_is_taken_starts_listening_once_the_port_is_free() {
     let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = holder.local_addr().unwrap().port();
     let sb = north(port);
-    let mut daemon = start(&sb, &[]);
+    let daemon = start(&sb, &[]);
     // The daemon is up and answers locally while another process has its door's port.
     assert!(sb.atm(&["list"]).status.success());
+    let door = peer_list(&sb)["door"].clone();
+    assert_eq!(door["address"], format!("127.0.0.1:{port}"));
+    assert_eq!(door["listening"], false);
+    assert!(
+        door["reason"].as_str().unwrap().contains("in use"),
+        "{door}"
+    );
     // Calls reach the holder, not the daemon.
     let caller = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     let (held, _) = holder.accept().unwrap();
     drop((caller, held));
     drop(holder);
+    listening(&sb);
+    assert_eq!(
+        peer_list(&sb)["door"],
+        json!({"address": format!("127.0.0.1:{port}"), "listening": true})
+    );
     assert_eq!(
         ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"]["agents"][0]["id"],
         "builder"
     );
-    daemon.child.kill().unwrap();
-    daemon.child.wait().unwrap();
-    let log = daemon.stderr();
+    let log = log_of(daemon);
     let not_listening = format!("atmd: the peer door is not listening on 127.0.0.1:{port}: ");
     let listens = format!("atmd: the peer door listens on 127.0.0.1:{port}");
     let (before, after) = log.split_once(&listens).expect(&log);
     assert_eq!(before.matches(&not_listening).count(), 1, "{log}");
     assert!(!after.contains(&not_listening), "{log}");
+}
+
+#[test]
+fn each_daemon_lists_the_others_agents_within_its_reach() {
+    // `north` shows `south` everything; `south` shows `north` one agent.
+    let pair = pair("\"all\"", "[\"planner\"]", NORTH_SOUTH);
+    let _north = start(&pair.north, &[]);
+    let _south = start(&pair.south, &[]);
+    seated(&pair.north, "builder", "Builds the door");
+    seated(&pair.north, "reviewer", "Reviews it");
+    seated(&pair.south, "planner", "Plans the work");
+    seated(&pair.south, "tester", "Tests it");
+    listening(&pair.north);
+    listening(&pair.south);
+
+    assert_eq!(
+        peer_list(&pair.north)["peers"],
+        json!([{
+            "name": "south",
+            "state": "answered",
+            "agents": [{"id": "planner", "summary": "Plans the work"}],
+        }])
+    );
+    assert_eq!(
+        peer_list(&pair.south)["peers"],
+        json!([{
+            "name": "north",
+            "state": "answered",
+            "agents": [
+                {"id": "builder", "summary": "Builds the door"},
+                {"id": "reviewer", "summary": "Reviews it"},
+            ],
+        }])
+    );
+    // The local list and status are what they were: no peer in them.
+    let local = pair.north.call("list", json!({})).unwrap();
+    assert_eq!(local["ids"], json!(["builder", "reviewer"]));
+    assert!(!local.to_string().contains("planner"));
+}
+
+#[test]
+fn a_peer_that_is_stopped_is_unreachable_and_is_asked_again_when_it_is_back() {
+    let pair = pair("\"all\"", "\"all\"", NORTH_SOUTH);
+    let _north = start(&pair.north, &[]);
+    launch(&pair.south, "planner", &[]);
+
+    let down = peer_state(&pair.north, "south");
+    assert_eq!(down["state"], "unreachable", "{down}");
+    // Still down, at a later time: unreachable since the first time, not since now.
+    clock_passed(down["since"].as_u64().unwrap());
+    assert_eq!(peer_state(&pair.north, "south"), down);
+
+    let south = start(&pair.south, &[]);
+    listening(&pair.south);
+    assert_eq!(
+        peer_state(&pair.north, "south"),
+        json!({
+            "name": "south",
+            "state": "answered",
+            "agents": [{"id": "planner", "summary": ""}],
+        })
+    );
+
+    drop(south);
+    let down_again = peer_state(&pair.north, "south");
+    assert_eq!(down_again["state"], "unreachable", "{down_again}");
+    assert!(down_again["since"].as_u64() >= down["since"].as_u64());
+}
+
+#[test]
+fn a_peer_that_did_not_answer_is_not_asked_again_for_the_interval() {
+    let pair = pair("\"all\"", "\"all\"", NORTH_SOUTH);
+    // An hour: the test never sees it pass.
+    let _north = start(&pair.north, &[("ATM_CORE_PEER_ASK_AGAIN_MS", "3600000")]);
+    launch(&pair.south, "planner", &[]);
+    let down = peer_state(&pair.north, "south");
+    assert_eq!(down["state"], "unreachable", "{down}");
+
+    // The peer is back and answers whoever asks it.
+    let _south = start(&pair.south, &[]);
+    listening(&pair.south);
+    let south_port = peer_list(&pair.south)["door"]["address"]
+        .as_str()
+        .and_then(|address| address.rsplit(':').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap();
+    assert!(ask(south_port, "north", "south", NORTH_SOUTH, LIST).is_ok());
+    // `north` remembers, and does not ask.
+    assert_eq!(peer_state(&pair.north, "south"), down);
+}
+
+#[test]
+fn a_wrong_key_on_one_side_is_refused_on_both_and_not_unreachable() {
+    let pair = pair("\"all\"", "\"all\"", [9; 32]);
+    let _north = start(&pair.north, &[]);
+    let _south = start(&pair.south, &[]);
+    launch(&pair.north, "builder", &[]);
+    launch(&pair.south, "planner", &[]);
+    listening(&pair.north);
+    listening(&pair.south);
+    for (sb, peer) in [(&pair.north, "south"), (&pair.south, "north")] {
+        let state = peer_state(sb, peer);
+        assert_eq!(state["state"], "refused", "{state}");
+        assert!(!state.to_string().contains("builder") && !state.to_string().contains("planner"));
+    }
+}
+
+#[test]
+fn a_peer_that_knows_this_install_by_another_name_or_address_refuses() {
+    let (north, south) = (Sandbox::new(), Sandbox::new());
+    let (north_port, south_port) = (free_port(), free_port());
+    federate(
+        &north,
+        "north",
+        north_port,
+        &[Peer::at("south", south_port, NORTH_SOUTH)],
+    );
+    // `south` is paired with `nord`, not `north`.
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("nord", north_port, NORTH_SOUTH)],
+    );
+    let _north = start(&north, &[]);
+    let south_daemon = start(&south, &[]);
+    listening(&south);
+    let state = peer_state(&north, "south");
+    assert_eq!(state["state"], "refused", "{state}");
+
+    // The right name, and an address `north` does not call from.
+    drop(south_daemon);
+    federate(
+        &south,
+        "south",
+        south_port,
+        &[Peer::at("north", north_port, NORTH_SOUTH).address("127.0.0.9:7411")],
+    );
+    let _south = start(&south, &[]);
+    listening(&south);
+    let state = peer_state(&north, "south");
+    assert_eq!(state["state"], "refused", "{state}");
+}
+
+#[test]
+fn a_peer_that_accepts_and_says_nothing_is_refused_at_the_deadline() {
+    // Not a daemon: a listener that takes the call and never answers.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sb = Sandbox::new();
+    federate(
+        &sb,
+        "north",
+        free_port(),
+        &[Peer::at(
+            "south",
+            silent.local_addr().unwrap().port(),
+            NORTH_SOUTH,
+        )],
+    );
+    let _daemon = start(&sb, &[("ATM_CORE_PEER_EXCHANGE_MS", "300")]);
+    let state = peer_state(&sb, "south");
+    assert_eq!(state["state"], "refused", "{state}");
+    // It was reached: the first line arrived.
+    let (mut taken, _) = silent.accept().unwrap();
+    taken.set_read_timeout(Some(WAIT)).unwrap();
+    let mut first = [0; 1];
+    taken.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"{");
+}
+
+#[test]
+fn with_no_federation_section_peer_list_is_empty_and_nothing_listens() {
+    let sb = Sandbox::new();
+    let _daemon = start(&sb, &[]);
+    assert_eq!(peer_list(&sb), json!({"peers": []}));
+}
+
+/// Stops `daemon` and gives its log.
+fn log_of(mut daemon: Atmd) -> String {
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    daemon.stderr()
+}
+
+#[test]
+fn a_bad_section_turns_federation_off_and_the_daemon_runs_on() {
+    let sb = Sandbox::new();
+    let port = free_port();
+    fs::create_dir_all(&sb.paths.root).unwrap();
+    fs::write(
+        sb.paths.config(),
+        format!("[federation]\nname = \"north\"\nlisten = \"127.0.0.1:{port}\"\nextra = 1\n"),
+    )
+    .unwrap();
+    let daemon = start(&sb, &[]);
+    launch(&sb, "builder", &[]);
+    assert_eq!(
+        sb.call("list", json!({})).unwrap()["ids"],
+        json!(["builder"])
+    );
+    assert_eq!(peer_list(&sb), json!({"peers": []}));
+    // Nothing listens where the section said.
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    let log = log_of(daemon);
+    assert!(log.contains("atmd: federation is off: "), "{log}");
+    assert!(log.contains("unknown field `extra`"), "{log}");
+}
+
+#[test]
+fn a_peer_whose_key_file_is_missing_or_readable_by_others_is_off_and_the_rest_works() {
+    let sb = Sandbox::new();
+    let port = free_port();
+    let mut missing = Peer::at("south", free_port(), NORTH_SOUTH);
+    missing.key = None;
+    federate(
+        &sb,
+        "north",
+        port,
+        &[
+            missing,
+            Peer::at("east", free_port(), NORTH_EAST),
+            Peer::at("west", free_port(), [3; 32]),
+        ],
+    );
+    write_key(&sb, "east", &STANDARD.encode(NORTH_EAST), 0o644);
+    launch(&sb, "builder", &[]);
+    let daemon = start(&sb, &[]);
+    listening(&sb);
+    assert_eq!(
+        sb.call("list", json!({})).unwrap()["ids"],
+        json!(["builder"])
+    );
+    // The peer whose key could be used is the only one there is.
+    let list = peer_list(&sb);
+    let names: Vec<&str> = (list["peers"].as_array().unwrap().iter())
+        .map(|peer| peer["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["west"]);
+    // And the only one the door knows: the others' keys open nothing.
+    assert_eq!(
+        ask(port, "south", "north", NORTH_SOUTH, LIST).unwrap_err(),
+        b""
+    );
+    assert_eq!(
+        ask(port, "east", "north", NORTH_EAST, LIST).unwrap_err(),
+        b""
+    );
+    assert!(ask(port, "west", "north", [3; 32], LIST).is_ok());
+    let log = log_of(daemon);
+    let said = |peer: &str, why: &str| {
+        log.lines().any(|line| {
+            line.starts_with(&format!(
+                "atmd: federation: peer '{peer}' is off: its key file "
+            )) && line.ends_with(why)
+        })
+    };
+    assert!(said("south", "south.key is missing"), "{log}");
+    assert!(
+        said("east", "east.key has mode 0644; it must be 0600"),
+        "{log}"
+    );
+    assert!(!log.contains(&STANDARD.encode(NORTH_EAST)), "{log}");
 }

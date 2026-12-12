@@ -222,7 +222,9 @@ pub fn run() -> i32 {
                 );
             }
             if let Some(markers) = active_markers {
-                // Unlink only `running` (needs zero free space), leaving `killed` behind.
+                // Ensure `killed` is durable, then unlink only `running` (needs zero free space)
+                // and fsync the agent folder, leaving `killed` behind.
+                sync_file(&markers.killed);
                 let _ = std::fs::remove_file(&markers.running);
                 sync_parent_dir(&markers.running);
             }
@@ -605,6 +607,16 @@ fn create_lock_watch_markers(markers: &LockWatchMarkers, launcher: ProcId) -> Re
 fn remove_markers_normal(markers: &LockWatchMarkers) {
     let _ = std::fs::remove_file(&markers.killed);
     let _ = std::fs::remove_file(&markers.running);
+}
+
+fn sync_file(path: &Path) {
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = file.sync_all();
+    }
 }
 
 fn sync_parent_dir(path: &Path) {

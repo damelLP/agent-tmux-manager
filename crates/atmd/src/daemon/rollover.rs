@@ -196,10 +196,10 @@ pub(super) fn replace(d: &Arc<Daemon>, source: &Record, target: &Path) -> Result
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(&source.id));
         let _ = crate::seat_runtime::clean_runtime(&d.config().paths.seat_runtime(&source.id));
         d.registry().remove(&source.id).map_err(internal)?;
-        super::watch::clear_lock_kill_files(d, &source.id);
         super::route::detach(d, &source.id, true);
         let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(&source.id));
         super::watch::notify_lock_kill(d, source, &report);
+        super::watch::clear_lock_kill_files(d, &source.id);
         return Err(super::refused(
             "a read-only box lock detached; inspect the replaced file before starting again",
         ));

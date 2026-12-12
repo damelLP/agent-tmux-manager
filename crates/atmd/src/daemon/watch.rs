@@ -95,7 +95,6 @@ fn clean_exit(
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
         d.registry().remove(id).map_err(io_error)?;
-        clear_lock_kill_files(d, id);
         // Pass `stopped = true` on lock kill so open scheduled firings close rather than retrying
         // and restarting the seat automatically. `detach` still halts the delivery worker and reads
         // any final output before exiting.
@@ -103,10 +102,12 @@ fn clean_exit(
         let _ = atm_sandbox::clean_scratch(&d.config().paths.image_inbox(id));
         if let Some(report) = lock_kill {
             notify_lock_kill(d, &record, &report);
+            clear_lock_kill_files(d, id);
             // Never silently auto-restart a seat killed for lock detach: the owner should inspect
             // the replaced file before starting it again.
             return Ok(None);
         }
+        clear_lock_kill_files(d, id);
         return Ok(if restore {
             restart::after_reload(d, &record)
         } else {
@@ -145,13 +146,15 @@ pub(super) fn peek_lock_kill(d: &Daemon, record: &Record) -> Option<LockKillRepo
     None
 }
 
-/// Removes `lock-kill.json`, `lock-watch.running`, and `lock-watch.killed` for `id` after cleanup
-/// and registry removal have succeeded.
+/// Removes `lock-kill.json`, `lock-watch.running`, and `lock-watch.killed` for `id` after cleanup,
+/// registry removal, and any owner notice have finished, then removes `agents/<id>` if it is now
+/// empty (leaving output files intact).
 pub(super) fn clear_lock_kill_files(d: &Daemon, id: &AgentId) {
     let paths = &d.config().paths;
     let _ = fs::remove_file(paths.lock_kill(id));
     let _ = fs::remove_file(paths.lock_watch_running(id));
     let _ = fs::remove_file(paths.lock_watch_killed(id));
+    let _ = fs::remove_dir(paths.agent(id));
 }
 
 fn read_marker(path: &Path, expected: ProcId) -> bool {
@@ -487,9 +490,10 @@ mod tests {
         assert!(peek_lock_kill(&d, &record).is_some());
         assert!(killed_path.is_file());
 
-        // Clearing removes remaining files.
+        // Clearing removes remaining files and the now-empty agents/<id> directory.
         clear_lock_kill_files(&d, &record.id);
         assert!(!report_path.exists() && !killed_path.exists());
+        assert!(!paths.agent(&record.id).exists());
         assert_eq!(peek_lock_kill(&d, &record), None);
     }
 }

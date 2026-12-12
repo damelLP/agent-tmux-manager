@@ -1343,6 +1343,42 @@ fn a_down_peer_queues_in_order_and_a_waiting_send_is_refused() {
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("send without --blocker to queue it"));
     assert_eq!(stored(&north).len(), 3);
+    let owner = peer_state(&north, "south");
+    assert_eq!(owner["queue"]["waiting"], 3, "{owner}");
+    assert_eq!(owner["queue"]["held"]["kind"], "unreachable", "{owner}");
+    fs::write(
+        north.dir.path().join("request.py"),
+        r#"import os, socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect(os.environ["ATM_CORE_HOME"] + "/run/atmd.sock")
+    params = sys.argv[2] if len(sys.argv) > 2 else "{}"
+    sock.sendall(('{"id":"1","method":"%s","params":%s}\n' % (sys.argv[1], params)).encode())
+    print(sock.makefile().readline().strip())
+"#,
+    )
+    .unwrap();
+    ok_atm(
+        &north,
+        &[
+            "send",
+            "coder",
+            "--blocker",
+            "run python3 request.py peer.list ; run $ATM list | grep '^south:' ; say checked",
+        ],
+    );
+    let ran = north.logged("ran");
+    let reply: Value = serde_json::from_str(ran[0].split_once(" -> 0: ").unwrap().1).unwrap();
+    let row = &reply["result"]["peers"][0];
+    assert_eq!(row["name"], "south", "{reply}");
+    assert_eq!(row["state"], "unreachable", "{reply}");
+    assert!(row.get("queue").is_none(), "{row}");
+    let cli_row = ran[1].split_once(" -> 0: ").unwrap().1;
+    assert!(
+        cli_row.starts_with("south: unreachable since "),
+        "{cli_row}"
+    );
+    assert!(!cli_row.contains("waiting"), "{cli_row}");
+
     let _south = start(&south, &[]);
     listening(&south);
     let mut history = follow(&south);

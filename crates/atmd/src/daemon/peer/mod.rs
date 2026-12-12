@@ -341,6 +341,7 @@ pub(super) fn list(d: &Daemon, caller: &Caller) -> Result<PeerListResult, WireEr
                 queue: live
                     .shippers
                     .get(&peer.name)
+                    .filter(|_| owner)
                     .and_then(|worker| worker.queue(peer, d.store())),
                 state,
             })

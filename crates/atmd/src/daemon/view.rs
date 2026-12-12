@@ -8,8 +8,8 @@
 //! A following connection holds no lock while it writes: it copies what changed, lets go, then writes, so a slow
 //! client never holds up an agent's thread or another client.
 
-use super::{agent, internal, invalid_params, not_found, refused, Daemon, Reply};
-use super::{agent::INTERRUPT_WAIT, Caller};
+use super::{agent, internal, invalid_params, not_found, refused, update, Daemon, Reply};
+use super::{agent::INTERRUPT_WAIT, who::Via, Caller};
 use crate::harness;
 use crate::seats::SeatStore;
 use crate::store::Store;
@@ -114,12 +114,13 @@ pub(super) fn own_context(d: &Daemon, record: &Record) -> Option<ContextUsage> {
 pub fn status(
     d: &Arc<Daemon>,
     caller: &Caller,
+    via: &Via,
     params: StatusParams,
     out: &mut Reply,
 ) -> io::Result<()> {
     let from = caller.address();
     if !params.follow {
-        return out.result(&status_line(d, caller, &from, &owed(d, &from)));
+        return out.result(&status_line(d, caller, via, &from, &owed(d, &from)));
     }
     let follow_write = d.config().limits.follow_write;
     out.follow(follow_write)?;
@@ -148,7 +149,7 @@ pub fn status(
             Some((at, owed)) if at == key => owed,
             _ => owed(d, &from),
         };
-        let line = status_line(d, caller, &from, &owed);
+        let line = status_line(d, caller, via, &from, &owed);
         owing = Some((key, owed));
         let update = sent.as_ref() != Some(&line);
         if let Some((run, revision)) = &watched {
@@ -213,7 +214,7 @@ fn write_full_snapshot(
 }
 
 /// Status, in `full` for a person or a manager, else stripped to what `atm list` prints.
-fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> StatusLine {
+fn status_line(d: &Daemon, caller: &Caller, via: &Via, from: &Address, owed: &Owed) -> StatusLine {
     let seats = SeatStore::new(d.config().paths.clone());
     let mut records: Vec<Record> = d.registry().all().into_iter().flatten().collect();
     records.sort_by(|a, b| a.id.cmp(&b.id));
@@ -319,8 +320,20 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
     } else {
         BTreeMap::new()
     };
+    // This is just the owner terminal's line, not update details or a new permission for channels.
+    let last = if matches!(via, Via::Owner) {
+        update::status(d, caller, via)
+            .ok()
+            .and_then(|status| status.last)
+    } else {
+        None
+    };
+    let (last_update, last_update_run) =
+        last.map_or((None, None), |last| (Some(last.line), last.run_id));
     StatusLine {
         agents,
+        last_update,
+        last_update_run,
         peer_owed: owed.peer_owed.clone(),
         peer_holds,
         unboxed,

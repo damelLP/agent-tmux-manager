@@ -459,7 +459,7 @@ fn dispatch(
         }
         "status" => {
             return with_params(object(params), &mut out, |p, out| {
-                view::status(daemon, &caller, p, out)
+                view::status(daemon, &caller, &via, p, out)
             })
         }
         "list" => {

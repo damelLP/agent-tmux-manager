@@ -383,10 +383,14 @@ subject is still only what the commit's author wrote, and the id is what names t
 live, nothing is installed and the page says so; look again and decide again. Only the head of `main` can be
 installed here; an earlier commit stays a job for `atm update`.
 
-After the tap the sheet follows the update: the step it is at, then the same line you are sent, with the reason
-if it did not go live. `atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it
-keeps asking. If the updater's unit could not be started, the page says why. If it was started and its updater
-has not shown itself after a minute and a half, the update counts as interrupted, and the reason names
+After the tap the sheet follows the update: the step it is at, then the result and the reason if it did not go
+live. The page keeps following the update even if you close the sheet. The last result line appears above
+chat until you dismiss it with ×. That browser remembers dismissal for that update attempt across reloads.
+`atm chat` shows new results in the conversation footer, not the previous result when you open it.
+`atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it keeps asking. If the
+reply to the install request is lost, the page checks update status without sending the request again. If the
+updater's unit could not be started, the page says why. If it was started and its updater has not shown itself
+after a minute and a half, the update counts as interrupted, and the reason names
 `journalctl --user -u atm-update`, where the unit's own words are. While an update is on its way or at work,
 `main` is not looked at: the sheet shows the update, and a second one is refused.
 

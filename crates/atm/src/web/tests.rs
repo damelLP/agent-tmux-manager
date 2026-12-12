@@ -518,6 +518,7 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
     let moved = "main has moved to 89abcdef0123 (another thing): look again";
     let unmarked = "only the owner can update atm: channel 'web' is not marked for it (update = true in its [[channel]] table)";
     let no_bus = "cannot start the updater: Failed to connect to user scope bus";
+    let timed_out = "systemd-run: the updater may have started all the same";
     let replies = [
         json!({"result": candidate}),
         json!({"result": status}),
@@ -525,6 +526,7 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         json!({"error": {"code": "conflict", "message": moved}}),
         json!({"error": {"code": "refused", "message": unmarked}}),
         json!({"error": {"code": "internal", "message": no_bus}}),
+        json!({"error": {"code": "timeout", "message": timed_out}}),
         json!({"result": started}),
     ];
     let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
@@ -585,10 +587,16 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         ("200".to_owned(), started.clone())
     );
     // What the daemon refuses reaches the page in the daemon's words.
-    for (code, words) in [("409", moved), ("403", unmarked), ("502", no_bus)] {
+    for (code, error) in [
+        ("409", json!({"error": moved})),
+        ("403", json!({"error": unmarked})),
+        // These both map to 502, but only a definitely rejected install carries the flag.
+        ("502", json!({"error": no_bus, "refused": true})),
+        ("502", json!({"error": timed_out})),
+    ] {
         assert_eq!(
             answer("POST", install, &tap, &commit),
-            (code.to_owned(), json!({"error": words}))
+            (code.to_owned(), error)
         );
     }
     // An update that was started is running, whoever hears of it: a browser that was unpaired while the
@@ -609,6 +617,7 @@ fn only_the_paired_owner_updates_and_the_page_names_nothing_but_the_commit() {
         [
             ("update.candidate".to_owned(), json!({})),
             ("update.status".to_owned(), json!({})),
+            tapped.clone(),
             tapped.clone(),
             tapped.clone(),
             tapped.clone(),
@@ -1303,14 +1312,14 @@ assert.equal(distance({ commit: HEAD, ahead: 14 }, LIVE), '14 commits after live
 assert.equal(distance({ commit: HEAD, ahead: null }, LIVE), 'cannot be compared with what is live');
 assert.equal(distance({ commit: HEAD, ahead: null }, null), 'cannot be compared with what is live');
 {
-  const sent = { commit: HEAD, before: 7 };
   const ended = at => ({ commit: HEAD, line: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed', log: '/l', at });
+  const sent = { commit: HEAD, before: JSON.stringify([HEAD, ended(7).line]), confirmed: true };
   assert.deepEqual(progress(sent, { running: null, last: null }), { state: 'started', text: 'Update to 0123456789ab started' });
   assert.deepEqual(progress(sent, { running: { commit: HEAD, step: 'build' }, last: null }),
     { state: 'running', text: 'Installing 0123456789ab: build' });
   // The outcome the last try of this same commit left is not this try's.
-  assert.equal(progress(sent, { running: null, last: ended(7) }).state, 'started');
-  assert.deepEqual(progress(sent, { running: null, last: ended(8) }),
+  assert.equal(progress(sent, { running: null, last: ended(8) }).state, 'started');
+  assert.deepEqual(progress(sent, { running: null, last: { ...ended(8), run_id: 'new-attempt' } }),
     { state: 'ended', text: 'atm 1.2.4 (0123456789ab) not installed', reason: 'the checks failed' });
   // Another commit's outcome is not this one's either.
   assert.equal(progress(sent, { running: null, last: { ...ended(8), commit: LIVE } }).state, 'started');
@@ -1328,24 +1337,31 @@ function deferred() {
   return { promise, resolve, reject };
 }
 function rig({ open = true } = {}) {
-  const calls = { look: [], status: [], install: [] }, mark = makeMark();
+  const calls = { look: [], status: [], install: [] }, mark = makeMark(), banner = makeMark(), bannerText = makeMark();
   const ask = kind => (...args) => { const d = deferred(); d.args = args; calls[kind].push(d); return d.promise; };
   const view = { open };
   const panel = updatePanel(mark, {
-    look: ask('look'), status: ask('status'), install: ask('install'),
+    look: ask('look'), status: ask('status'), install: ask('install'), banner, bannerText,
     changed() {}, shown: () => view.open, closeIcon: 'x', esc,
   });
-  return { calls, mark, panel, view };
+  return { calls, mark, banner, bannerText, panel, view };
 }
+const saved = new Map();
+Object.defineProperty(globalThis, 'localStorage', { value: {
+  getItem: key => saved.get(key) ?? null,
+  setItem: (key, value) => saved.set(key, value),
+  removeItem: key => saved.delete(key),
+} });
 const status = (more = {}) => ({ version: '1.2.3', commit: LIVE, running: null, last: null, ...more });
 const candidate = (more = {}) => ({ ...status(), head: { commit: HEAD, subject: '<b>fix</b> & "more"', ahead: 3 }, ...more });
 const has = (panel, text) => panel.markup().includes(text);
 
 // 1. The whole tap: what is shown, the second tap, the steps, the restart, the outcome line.
 {
-  const { calls, mark, panel } = rig();
+  const { calls, mark, banner, bannerText, panel, view } = rig();
   panel.start();
   assert.equal(mark.hidden, true, 'hidden until atmd says what is live');
+  assert.equal(banner.hidden, true, 'hidden until there is a result');
   calls.status[0].resolve(status());
   await settle();
   assert.equal(mark.hidden, false);
@@ -1378,12 +1394,14 @@ const has = (panel, text) => panel.markup().includes(text);
   assert.ok(has(panel, 'Starting the update…'));
   calls.status[1].resolve(status());
   await settle();
-  assert.deepEqual(calls.install.map(c => c.args), [[HEAD]], 'the commit that was shown, and only it');
+  assert.deepEqual(calls.install.map(c => c.args[0]), [HEAD], 'the commit that was shown, and only it');
+  assert.ok(calls.install[0].args[1] instanceof AbortSignal, 'the POST shares the request deadline');
   calls.install[0].resolve({ commit: HEAD, unit: 'atm-update', log: '/l' });
   await settle();
   assert.ok(has(panel, 'Update to 0123456789ab started'));
   assert.ok(!has(panel, 'data-do="updateask"'), 'no second update while one is at work');
 
+  view.open = false;
   fire();
   calls.status[2].resolve(status({ running: { commit: HEAD, step: 'build' } }));
   await settle();
@@ -1398,37 +1416,151 @@ const has = (panel, text) => panel.markup().includes(text);
   calls.status[4].resolve({ version: '1.2.4', commit: HEAD, running: null,
     last: { commit: HEAD, line: 'atm 1.2.4 (0123456789ab) live', reason: null, log: '/state/update/logs/x.log', at: 5 } });
   await settle();
-  assert.ok(has(panel, '<p class="update-now" role="status">atm 1.2.4 (0123456789ab) live</p>'));
+  assert.ok(has(panel, '<dt>Last</dt><dd>atm 1.2.4 (0123456789ab) live</dd>'));
   assert.ok(!has(panel, 'not answering'));
   assert.equal(mark.textContent, '1.2.4');
+  assert.equal(banner.hidden, false, 'a completed install is visible without the sheet');
+  assert.equal(bannerText.textContent, 'atm 1.2.4 (0123456789ab) live');
   assert.ok(has(panel, 'same as live') && !has(panel, 'data-do="updateask"'), 'what is live is not offered');
   assert.equal(timers.size, 0, 'the outcome ends the asking');
+
+  // An update from elsewhere can be complete by the next read, without a running snapshot between.
+  panel.open();
+  const newer = 'atm 1.2.5 (89abcdef0123) live';
+  calls.look[1].resolve({ ...status({ last: { commit: LIVE, line: newer, at: 6 } }), head: null });
+  await settle();
+  assert.equal(banner.hidden, false, 'tracking the first install must not hide a later completed outcome');
+  assert.equal(bannerText.textContent, newer);
+  assert.equal(timers.size, 0);
 }
 
-// 2. A page that has gone stale, or a unit that cannot start: the daemon's words, and main is read again.
-for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): look again', 'cannot start the updater: Failed to connect to bus']) {
-  const { calls, panel } = rig();
+// 2. A definite refusal: the daemon's words, and main is read again.
+for (const [words, http, refused] of [
+  ['main has moved to 89abcdef0123 (another <i>thing</i>): look again', 409],
+  ['this atmd cannot update itself', 403],
+  ['cannot start the updater: Failed to connect to bus', 502, true],
+  ['web request failed', 500],
+]) {
+  const { calls, banner, panel } = rig();
+  const last = refused ? { commit: HEAD, line: 'atm 1.2.3 (0123456789ab) not installed', at: 7 } : null;
   panel.start();
-  calls.status[0].resolve(status());
+  calls.status[0].resolve(status({ last }));
   await settle();
+  if (last) panel.dismiss();
   panel.open();
-  calls.look[0].resolve(candidate());
+  calls.look[0].resolve(candidate({ last }));
   await settle();
   panel.ask(); panel.confirm();
-  calls.status[1].resolve(status());
+  calls.status[1].resolve(status({ last }));
   await settle();
-  calls.install[0].reject(Error(words));
+  calls.install[0].reject(Object.assign(Error(words), { status: http, refused }));
   await settle();
   assert.ok(has(panel, `<p class="update-refused" role="alert">${esc(words)}</p>`));
   assert.ok(!has(panel, 'started'), 'nothing is said to have started');
   assert.equal(calls.look.length, 2, 'main is read again');
-  calls.look[1].resolve(candidate({ head: { commit: LIVE, subject: 'another thing', ahead: 0 } }));
+  calls.look[1].resolve(candidate({ last: last && { ...last, at: 8 }, head: { commit: LIVE, subject: 'another thing', ahead: 0 } }));
   await settle();
+  assert.equal(banner.hidden, true, 'restoring a dismissed result does not replace a refusal');
   assert.ok(has(panel, esc(words)), 'the refusal stays until the owner looks again');
   assert.ok(has(panel, 'same as live') && !has(panel, 'data-do="updateask"'));
   assert.equal(timers.size, 0);
   panel.look();
   assert.ok(!has(panel, esc(words)));
+}
+
+// A POST whose reply was lost is not a refusal. Recover over status, even while the server restarts.
+for (const started of [true, false]) {
+  const { calls, banner, bannerText, panel, view } = rig();
+  const line = 'atm 1.2.4 (0123456789ab) not installed';
+  const last = { commit: HEAD, line, at: 12 };
+  saved.clear();
+  panel.start();
+  calls.status[0].resolve(status({ last }));
+  await settle();
+  panel.dismiss();
+  panel.open();
+  calls.look[0].resolve(candidate({ last }));
+  await settle();
+  panel.ask(); panel.confirm();
+  calls.status[1].resolve(status({ last }));
+  await settle();
+  view.open = false;
+  calls.install[0].reject(new TypeError('Failed to fetch'));
+  await settle();
+  assert.equal(calls.look.length, 1, 'recovery does not fetch the candidate');
+  fire();
+  calls.status[2].reject(new TypeError('still restarting'));
+  await settle();
+  fire();
+  calls.status[3].resolve(status({ last: { ...last, at: 13 } }));
+  await settle();
+  assert.equal(banner.hidden, true);
+  assert.ok(has(panel, 'Checking whether the update started'), 'a rewritten legacy mtime does not settle the request');
+  fire();
+  if (started) {
+    calls.status[4].resolve(status({ last: { ...last, at: 14, run_id: 'new-attempt' } }));
+    await settle();
+    assert.equal(banner.hidden, false);
+    assert.equal(bannerText.textContent, line);
+  } else {
+    const now = Date.now, expired = now() + 200_000;
+    Date.now = () => expired;
+    try {
+      calls.status[4].resolve(status({ last: { ...last, at: 15 } }));
+      await settle();
+    } finally { Date.now = now; }
+    assert.ok(has(panel, 'Could not confirm that the update started'));
+    assert.ok(!has(panel, 'data-do="updateask"'), 'another install needs a fresh look and tap');
+  }
+  assert.equal(calls.install.length, 1, 'the install POST is not repeated');
+  assert.equal(calls.look.length, 1);
+  assert.equal(timers.size, 0);
+}
+
+// A queued mark can precede a refusal. Even without the reply, the restored outcome is not new.
+// An acknowledged install can also end with the same legacy result if an older updater wrote it.
+for (const acknowledged of [false, true]) {
+  const { calls, panel } = rig();
+  const last = { commit: HEAD, line: 'atm (0123456789ab) not installed', at: 12,
+    ...(acknowledged ? {} : { run_id: 'prior-attempt' }) };
+  panel.start();
+  calls.status[0].resolve(status({ last }));
+  await settle();
+  panel.open();
+  calls.look[0].resolve(candidate({ last }));
+  await settle();
+  panel.ask(); panel.confirm();
+  calls.status[1].resolve(status({ last }));
+  await settle();
+  if (acknowledged) calls.install[0].resolve({ commit: HEAD });
+  else calls.install[0].reject(new TypeError('Failed to fetch'));
+  await settle();
+  fire();
+  calls.status[2].resolve(status({ running: { commit: HEAD, step: acknowledged ? 'build' : 'queued' } }));
+  await settle();
+  assert.ok(has(panel, 'Installing 0123456789ab'));
+  fire();
+  calls.status[3].resolve(status({ last: { ...last, at: 13 } }));
+  await settle();
+  assert.equal(timers.size, 1, 'give a new result time to appear');
+  if (!acknowledged) assert.ok(has(panel, 'Checking whether the update started'), 'queued is provisional');
+
+  const now = Date.now, expired = now() + 200_000;
+  Date.now = () => expired;
+  try {
+    fire();
+    calls.status[4].reject(new TypeError('still restarting'));
+    await settle();
+    assert.equal(timers.size, 1, 'a transport failure is not an idle snapshot');
+    fire();
+    calls.status[5].resolve(status({ last: { ...last, at: 14 } }));
+    await settle();
+  } finally { Date.now = now; }
+  assert.equal(timers.size, 0, 'a reachable idle status with only the prior result ends tracking');
+  const what = acknowledged ? 'how the update ended' : 'that the update started';
+  assert.ok(has(panel, `Could not confirm ${what}`) && !has(panel, 'data-do="updateask"'));
+  assert.equal(calls.install.length, 1);
+  assert.equal(calls.look.length, 1);
 }
 
 // 3. The updater that was started never comes: atmd says so in the end, and the commit can be tried again.
@@ -1453,7 +1585,7 @@ for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): loo
   const why = 'the updater did not start; its unit says why: journalctl --user -u atm-update';
   calls.status[3].resolve(status({ last: { commit: HEAD, line: 'atm (0123456789ab) update interrupted', reason: why, log: '/l', at: 3 } }));
   await settle();
-  assert.ok(has(panel, `<p class="update-now" role="status">atm (0123456789ab) update interrupted<br>${why}</p>`));
+  assert.ok(has(panel, `<dt>Last</dt><dd>atm (0123456789ab) update interrupted<br>${why}<br>`));
   assert.ok(has(panel, 'data-do="updateask"'), 'it can be tried again');
   assert.equal(timers.size, 0);
 }
@@ -1476,36 +1608,78 @@ for (const words of ['main has moved to 89abcdef0123 (another <i>thing</i>): loo
   assert.equal(timers.size, 0);
 }
 
-// 5. A closed sheet asks nothing; a login or a channel that may not update sees no button at all.
+// 5. A page freshly loaded after an update shows its result without opening the sheet.
 {
-  const { calls, panel, view } = rig({ open: false });
+  const { calls, banner, bannerText, panel } = rig({ open: false });
   panel.start();
-  calls.status[0].resolve(status({ running: { commit: HEAD, step: 'build' } }));
+  const line = 'atm (0123456789ab) not installed';
+  const last = { commit: HEAD, line, reason: 'build failed', log: '/l', at: 9, run_id: 'first-attempt' };
+  calls.status[0].resolve(status({ last }));
   await settle();
-  assert.equal(timers.size, 0, 'closed: not followed');
-  view.open = true;
-  panel.open();
-  calls.look[0].resolve({ ...status({ running: { commit: HEAD, step: 'build' } }), head: null });
+  assert.equal(banner.hidden, false);
+  assert.equal(bannerText.textContent, line);
+  assert.equal(timers.size, 0);
+  panel.dismiss();
+  assert.equal(banner.hidden, true, 'the owner can dismiss the result');
+  const reloaded = rig({ open: false });
+  reloaded.panel.start();
+  reloaded.calls.status[0].resolve(status({ last: { ...last, at: 10 } }));
   await settle();
-  view.open = false;
+  assert.equal(reloaded.banner.hidden, true, 'this browser remembers the dismissed result across reloads');
+  reloaded.panel.open();
+  reloaded.calls.look[0].resolve({ ...status({ running: { commit: HEAD, step: 'build' } }), head: null });
+  await settle();
   fire();
-  assert.equal(calls.status.length, 1, 'closed before the timer came: nothing asked');
+  reloaded.calls.status[1].resolve(status({ last: { ...last, at: 11 } }));
+  await settle();
+  assert.equal(reloaded.banner.hidden, true, 'observing a running status does not erase dismissal');
+  reloaded.panel.clear();
+  const different = rig({ open: false });
+  different.panel.start();
+  different.calls.status[0].resolve(status({ last: { ...last, run_id: 'same-result-another-attempt' } }));
+  await settle();
+  assert.equal(different.banner.hidden, false, 'an identical result from another attempt is not dismissed');
+  different.panel.clear();
+  panel.open();
+  calls.look[0].resolve(candidate({ last: { ...last, at: 10 } }));
+  await settle();
+  assert.equal(banner.hidden, true, 'reading the same outcome does not undo dismissal');
+  assert.ok(has(panel, line), 'the result still exists in the sheet');
+  panel.ask(); panel.confirm();
+  calls.status[1].resolve(status({ last: { ...last, at: 10 } }));
+  await settle();
+  calls.install[0].resolve({ commit: HEAD });
+  await settle();
+  fire();
+  calls.status[2].resolve(status({ last: { ...last, at: 11, run_id: 'local-retry' } }));
+  await settle();
+  assert.equal(banner.hidden, false, 'a retry can report the same line again');
+  panel.clear();
+  assert.equal(banner.hidden, true);
+  assert.equal(bannerText.textContent, '');
 }
 for (const code of [401, 403]) {
-  const { calls, mark, panel } = rig();
+  const { calls, mark, banner, bannerText, panel } = rig();
   panel.start();
   calls.status[0].reject(Object.assign(Error('only the owner can update atm'), { status: code }));
   await settle();
   assert.equal(mark.hidden, true);
   assert.equal(mark.textContent, '');
+  assert.equal(banner.hidden, true);
+  assert.equal(bannerText.textContent, '');
 }
 {
-  const { calls, mark, panel } = rig();
+  const { calls, mark, bannerText, panel } = rig({ open: false });
   panel.start();
   calls.status[0].reject(new TypeError('Failed to fetch'));
   await settle();
   assert.equal(mark.hidden, false, 'a failed read can be tried again');
   assert.equal(mark.textContent, '!');
+  fire();
+  const line = 'atm 1.2.4 (0123456789ab) live';
+  calls.status[1].resolve(status({ last: { commit: HEAD, line, reason: null, log: '/l', at: 9 } }));
+  await settle();
+  assert.equal(bannerText.textContent, line, 'even a reload during the restart sees the result');
   panel.clear();
   assert.equal(mark.hidden, true);
 }
@@ -1616,23 +1790,38 @@ Object.defineProperty(find('#sheet'), 'innerHTML', { set(html) {
     querySelectorAll: selector => selector === 'button' ? buttons : [],
   };
 } });
-const events = {};
+const events = {}, polls = new Map();
+let timerIds = 0;
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 Object.assign(globalThis, {
   document: { body: element(), querySelector: find, createElement: element, addEventListener() {}, hidden: false },
   window: {}, innerWidth: 900, innerHeight: 800,
   addEventListener: (kind, fn) => { events[kind] = fn; },
   matchMedia: () => ({ matches: false }), requestAnimationFrame: () => 1,
-  setTimeout: () => 0, setInterval: () => 0,
+  setTimeout: (fn, ms) => { if (ms === 3000) polls.set(++timerIds, fn); return ms === 3000 ? timerIds : 0; },
+  clearTimeout: id => polls.delete(id), setInterval: () => 0,
   history: { replaceState(state) { this.state = state; } }, location: { hash: '#/' },
 });
 const usage = { at: Date.now(), rows: [{ harness: 'fixture', login: 'default', used_percent: 42 }] };
 const HEAD = '0123456789abcdef0123456789abcdef01234567';
-const live = { version: '1.2.3', commit: '89abcdef0123456789abcdef0123456789abcdef', running: null, last: null };
+const live = { version: '1.2.3', commit: '89abcdef0123456789abcdef0123456789abcdef', running: null };
+live.last = { commit: live.commit, line: 'atm 1.2.3 (89abcdef0123) live', at: 3 };
 const answers = { '/api/usage': usage, '/api/update/status': live, '/api/update': { ...live, head: { commit: HEAD, subject: 'one thing', ahead: 1 } } };
 const posts = [];
+let installBody, replyStatus, candidateReads = 0, statusReads = 0, restarting = false;
 globalThis.fetch = (path, options) => {
   if (options?.method === 'POST') posts.push([path, options.body]);
+  if (path === '/api/update/install') {
+    restarting = true;
+    return Promise.resolve({ ok: replyStatus === 200, status: replyStatus, json: () => new Promise((resolve, reject) => {
+      installBody = { resolve, reject };
+    }) });
+  }
+  if (path === '/api/update') {
+    candidateReads++;
+    if (restarting) return Promise.reject(new TypeError('still restarting'));
+  }
+  if (path === '/api/update/status') statusReads++;
   return path === '/api/status' ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => answers[path] ?? true });
 };
 await import(pathToFileURL(process.argv[1]).href);
@@ -1679,6 +1868,10 @@ assert.equal(document.activeElement, meter, 'Close restores focus to the meter')
 const mark = find('#update-mark');
 assert.equal(mark.hidden, false);
 assert.equal(mark.textContent, '1.2.3');
+assert.equal(find('#update-result-line').textContent, live.last.line);
+assert.equal(find('#update-result').hidden, false);
+find('#update-result-dismiss').listeners.click();
+assert.equal(find('#update-result').hidden, true);
 mark.focus();
 click(mark);
 assert.equal(active(), 'close', 'open moves focus from the mark into the sheet');
@@ -1700,13 +1893,40 @@ assert.equal(active(), 'close', 'Tab wraps within the sheet');
 key('Tab', true);
 key('Tab', true);
 assert.equal(active(), 'updateinstall');
-click(document.activeElement);
-await settle();
-assert.deepEqual(posts, [['/api/update/install', JSON.stringify({ commit: HEAD })]]);
-assert.deepEqual(dialog.actions, ['close', 'updatelook'], 'no second update while one is started');
-key('Escape');
-assert.equal(dialog, null);
-assert.equal(document.activeElement, mark, 'Escape restores focus to the mark, not to the usage meter');
+
+// An unreadable reply after dispatch is not a definite refusal, whatever the HTTP status.
+for (const [index, http] of [200, 500, 403].entries()) {
+  if (index > 0) {
+    restarting = false;
+    click(mark);
+    await settle();
+    click(dialog.querySelectorAll('button').find(button => button.dataset.do === 'updateask'));
+  }
+  replyStatus = http;
+  click(dialog.querySelectorAll('button').find(button => button.dataset.do === 'updateinstall'));
+  await settle();
+  assert.deepEqual(posts.at(-1), ['/api/update/install', JSON.stringify({ commit: HEAD })]);
+  key('Escape');
+  assert.equal(dialog, null);
+  assert.equal(document.activeElement, mark, 'Escape restores focus to the mark, not to the usage meter');
+
+  if (http === 403) installBody.resolve({}); // No refusal reason in otherwise valid JSON either.
+  else installBody.reject(new SyntaxError('Unexpected end of JSON input'));
+  await settle();
+  assert.equal(polls.size, 1, `unreadable ${http} schedules a status poll`);
+  assert.equal(candidateReads, index + 1, 'ambiguous install does not request a fresh candidate');
+  const [[id, poll]] = polls;
+  polls.delete(id);
+  const ended = { commit: HEAD, line: 'atm 1.2.4 (0123456789ab) not installed', run_id: `attempt-${index}` };
+  answers['/api/update/status'] = { ...live, last: ended };
+  poll();
+  await settle();
+  assert.equal(statusReads, 1 + 2 * (index + 1), 'initial status, plus baseline and recovery for each attempt');
+  assert.equal(posts.length, index + 1, 'recovery does not repeat the install');
+  assert.equal(find('#update-result-line').textContent, ended.line);
+  assert.equal(find('#update-result').hidden, false);
+  assert.equal(polls.size, 0, 'the result ends polling');
+}
 "#,
         &[&assets_dir.join("app.js")],
     );

@@ -381,6 +381,10 @@ pub struct App {
     /// `c` or `d` waiting for its second key.
     pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
+    update_baseline: bool,
+    last_update: Option<(String, Option<String>)>,
+    /// The Talk footer keeps a new result until its next normal-mode key.
+    pub(super) show_update: bool,
     seat_editing: bool,
     seat_requests: u64,
     usage: Usage,
@@ -430,6 +434,9 @@ impl App {
             count: None,
             prefix: None,
             stopping: None,
+            update_baseline: false,
+            last_update: None,
+            show_update: false,
             seat_editing: false,
             seat_requests: 0,
             usage: Usage::default(),
@@ -471,6 +478,14 @@ impl App {
     pub fn update(&mut self, update: Update) -> Vec<Effect> {
         match update {
             Update::Status(line) => {
+                if matches!(self.part, Part::Talk(_)) {
+                    let result = line.last_update.map(|text| (text, line.last_update_run));
+                    if result.is_some() && result != self.last_update {
+                        self.show_update = self.update_baseline;
+                        self.last_update = result;
+                    }
+                    self.update_baseline = true;
+                }
                 // The order of the list is the order every part moves through the agents in.
                 let previous =
                     std::mem::replace(&mut self.common.agents, agents::arrange(line.agents));
@@ -1813,6 +1828,11 @@ impl App {
                 None,
             );
         }
+        if c.mode == Mode::Normal && prefix.is_none() && self.count.is_none() && self.show_update {
+            if let Some((line, _)) = &self.last_update {
+                return (Line::styled(fit(line, width_), BOLD), None);
+            }
+        }
         let (tag, rest, style) = match &c.mode {
             Mode::Command(text) => {
                 let prompt = prompt(":", text, width_);
@@ -2329,6 +2349,32 @@ mod tests {
             .unwrap()
             .draw(|frame| draw(a, frame))
             .unwrap();
+    }
+
+    #[test]
+    fn talk_shows_an_update_result_once_without_an_agent() {
+        let mut talk = App::new(Kind::Talk, None, true);
+        let line = "atm 9.9.9 (0123456789ab) live";
+        let result = |id: &str| atm_protocol::StatusLine {
+            last_update: Some(line.into()),
+            last_update_run: Some(id.into()),
+            ..Default::default()
+        };
+        talk.update(Update::Status(result("before-chat")));
+        assert!(
+            !text(&talk.footer(80).0).contains(line),
+            "the first status is only a baseline"
+        );
+        talk.update(Update::Status(result("second")));
+        talk.switched(); // A tmux window can change focus while the result is visible.
+        assert_eq!(text(&talk.footer(80).0), line);
+        talk.key(key(KeyCode::Esc));
+        talk.update(Update::Status(Default::default()));
+        talk.update(Update::Status(result("second")));
+        assert!(!text(&talk.footer(80).0).contains(line));
+        // The stream can go straight from one outcome to another with the same text.
+        talk.update(Update::Status(result("fast-third")));
+        assert_eq!(text(&talk.footer(80).0), line);
     }
 
     #[test]

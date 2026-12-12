@@ -176,14 +176,17 @@ pub struct UpdateRunning {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UpdateEnded {
     pub commit: String,
+    /// The attempt's identity, absent for outcomes written by older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// The owner's one line: `atm 0.9.0 (0123456789ab) live`, `rolled back`, `not installed` or
     /// `update interrupted`.
     pub line: String,
     /// Why it did not go live.
     pub reason: Option<String>,
     pub log: String,
-    /// When this was written, in milliseconds since 1970: it tells a second try of the same commit from the
-    /// first. Zero if the time cannot be read, or if a daemon that does not give it yet is the one answering.
+    /// The outcome file's modification time, in milliseconds since 1970, or zero if not known. Reporting or
+    /// restoring the file can change it without a new attempt; use `run_id` for identity.
     #[serde(default)]
     pub at: u64,
 }
@@ -998,6 +1001,12 @@ pub struct StatusParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusLine {
     pub agents: Vec<AgentStatus>,
+    /// Owner terminal only: the last completed update's result line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update: Option<String>,
+    /// Owner terminal only: the identity of the result above, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_run: Option<String>,
     /// Owner only: unread messages and open blockers, keyed by full remote sender address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_owed: BTreeMap<String, PeerOwed>,

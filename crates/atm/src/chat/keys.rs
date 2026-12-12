@@ -32,6 +32,7 @@ impl App {
         // A selection made with the mouse is shown until the next key.
         self.unselect();
         if self.common.mode == Mode::Normal {
+            self.show_update = false;
             self.clear_stop_notice();
             self.clear_dictation_notice();
         }

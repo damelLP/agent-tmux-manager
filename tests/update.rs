@@ -170,6 +170,7 @@ fn agent(name: &str) -> Address {
 fn outcome(sb: &Sandbox, state: State, notify: &[&str]) -> Outcome {
     Outcome {
         commit: ID.to_owned(),
+        run_id: None,
         state,
         step: "health".to_owned(),
         version: Some("1.2.3".to_owned()),
@@ -475,6 +476,7 @@ fn the_head_of_main_is_shown_and_only_it_is_installed_on_a_tap() {
     let seen = rig.sb.call("update.candidate", json!({})).unwrap();
     assert_eq!(seen["head"], Value::Null);
     assert_eq!(seen["running"], json!({"commit": third, "step": "checks"}));
+    held.unlock().unwrap();
     drop(held);
     // It ended: the state says how, in the owner's line.
     let mut ended = outcome(&rig.sb, State::RolledBack, &[]);
@@ -747,6 +749,43 @@ fn a_start_that_systemd_refuses_is_a_conflict_only_when_the_unit_exists() {
 }
 
 #[test]
+fn an_uncertain_systemd_start_keeps_the_diagnostic_until_the_owner_can_read_it() {
+    let mut rig = Rig::new();
+    let diagnostic = "Failed to start transient service unit: Connection timed out";
+    rig.mark("start-fails", &format!("{diagnostic}\n"));
+    let (code, message) = rig.install(json!({"commit": ID})).unwrap_err();
+    assert_eq!(code, "timeout", "{message}");
+    let layout = Layout::new(&rig.sb.paths.root);
+    let queued = Outcome::load(&layout).unwrap().unwrap();
+    assert_eq!(
+        (queued.state, queued.step.as_str()),
+        (State::Started, "queued")
+    );
+    assert!(queued.reason.unwrap().contains(diagnostic));
+
+    // No clock waits: advance the file past its queue window, then read the diagnostic through status.
+    fs::File::options()
+        .write(true)
+        .open(layout.dir().join("outcome.json"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let status = rig.sb.call("update.status", json!({})).unwrap();
+    assert!(status["running"].is_null());
+    let reason = status["last"]["reason"].as_str().unwrap();
+    assert!(reason.contains(diagnostic), "{reason}");
+    assert!(
+        reason.contains("journalctl --user -u atm-update"),
+        "{reason}"
+    );
+
+    rig._daemon.child.kill().unwrap();
+    rig._daemon.child.wait().unwrap();
+    let log = rig._daemon.stderr();
+    assert!(log.contains(diagnostic), "{log}");
+}
+
+#[test]
 fn a_second_update_is_refused_while_an_updater_holds_the_lock() {
     let rig = Rig::new();
     let layout = Layout::new(&rig.sb.paths.root);
@@ -760,6 +799,7 @@ fn a_second_update_is_refused_while_an_updater_holds_the_lock() {
         "conflict",
         "an update is already running",
     );
+    held.unlock().unwrap();
     drop(held);
     rig.install(json!({"commit": ID})).unwrap();
 }

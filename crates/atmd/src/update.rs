@@ -14,6 +14,7 @@ mod run;
 use crate::fs_atomic;
 use atm_core::address::Address;
 use atm_core::paths::Paths;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt;
@@ -174,13 +175,25 @@ impl Layout {
     /// the lock was held here (it has a copy of the open file until it runs its own program). A caller that
     /// needs to tell these apart waits ([`Self::lock_within`]).
     pub fn try_lock(&self) -> io::Result<Option<File>> {
+        self.try_lock_with(File::try_lock)
+    }
+
+    /// Inspect the update without mistaking another inspection for an updater.
+    pub(crate) fn try_look_lock(&self) -> io::Result<Option<File>> {
+        self.try_lock_with(File::try_lock_shared)
+    }
+
+    fn try_lock_with(
+        &self,
+        take: fn(&File) -> Result<(), TryLockError>,
+    ) -> io::Result<Option<File>> {
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .open(self.dir.join("lock"))?;
-        match lock.try_lock() {
+        match take(&lock) {
             Ok(()) => Ok(Some(lock)),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
@@ -189,9 +202,21 @@ impl Layout {
 
     /// [`Self::try_lock`], tried again for up to `within`: a holder that only looks lets go at once.
     pub fn lock_within(&self, within: Duration) -> io::Result<Option<File>> {
+        self.lock_within_using(within, Self::try_lock)
+    }
+
+    pub(crate) fn look_within(&self, within: Duration) -> io::Result<Option<File>> {
+        self.lock_within_using(within, Self::try_look_lock)
+    }
+
+    fn lock_within_using(
+        &self,
+        within: Duration,
+        try_lock: fn(&Self) -> io::Result<Option<File>>,
+    ) -> io::Result<Option<File>> {
         let deadline = Instant::now() + within;
         loop {
-            match self.try_lock()? {
+            match try_lock(self)? {
                 Some(lock) => return Ok(Some(lock)),
                 None if Instant::now() >= deadline => return Ok(None),
                 None => thread::sleep(Duration::from_millis(20)),
@@ -286,6 +311,9 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub commit: String,
+    /// Stable for one attempt, including after the daemon marks the outcome told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub state: State,
     /// The step the updater reached last.
     pub step: String,
@@ -306,16 +334,36 @@ pub struct Outcome {
 impl Outcome {
     /// What the daemon writes before it starts the updater's unit: the update is on its way, and whoever
     /// finds the lock free in the moment before the updater holds it knows not to take it for long.
-    pub(crate) fn queued(job: &Job, log: PathBuf) -> Self {
-        Self {
+    pub(crate) fn queued(job: &Job, log: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            run_id: Some(run_id()?),
             step: QUEUED.to_owned(),
             ..Self::started(job, log)
-        }
+        })
+    }
+
+    /// Under the updater's lock, take over the ID assigned when the daemon queued this attempt.
+    fn begin(job: &Job, layout: &Layout, log: PathBuf) -> io::Result<Self> {
+        let queued = Self::load(layout)
+            .ok()
+            .flatten()
+            .filter(|old| {
+                old.commit == job.commit.as_str()
+                    && old.state == State::Started
+                    && old.step == QUEUED
+                    && !old.told
+            })
+            .and_then(|old| old.run_id);
+        Ok(Self {
+            run_id: Some(queued.map_or_else(run_id, Ok)?),
+            ..Self::started(job, log)
+        })
     }
 
     fn started(job: &Job, log: PathBuf) -> Self {
         Self {
             commit: job.commit.to_string(),
+            run_id: None,
             state: State::Started,
             step: "start".to_owned(),
             version: None,
@@ -329,6 +377,13 @@ impl Outcome {
 
     pub fn save(&self, layout: &Layout) -> io::Result<()> {
         fs_atomic::write_private(&layout.outcome(), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Annotate a queued attempt under the lock without extending its waiting period.
+    pub(crate) fn save_preserving_mtime(&self, layout: &Layout) -> io::Result<()> {
+        let path = layout.outcome();
+        let modified = fs::metadata(&path)?.modified()?;
+        fs_atomic::write_private_at(&path, &serde_json::to_vec_pretty(self)?, modified)
     }
 
     /// The last update's outcome. `None`: there has been no update. A file that is no outcome is
@@ -352,6 +407,12 @@ impl Outcome {
     pub fn set_aside(layout: &Layout) -> io::Result<()> {
         fs::rename(layout.outcome(), Self::aside(layout))
     }
+}
+
+fn run_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Waits until `deadline` for `child` to end. `None`: it had not, and it was killed together with its process
@@ -400,7 +461,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         return Err("another update is running".to_owned());
     };
     let mut log = run::Log::open(&layout.log(&job.commit)).map_err(|e| e.to_string())?;
-    let mut outcome = Outcome::started(&job, layout.log(&job.commit));
+    let mut outcome = Outcome::begin(&job, &layout, layout.log(&job.commit))
+        .map_err(|error| error.to_string())?;
     match updater(&job, &layout, log) {
         Ok(mut updater) => {
             outcome = updater.run(outcome);
@@ -477,6 +539,34 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]
+    fn a_queued_attempt_keeps_its_identity_through_completion_and_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            commit: ID.parse().unwrap(),
+            state: dir.path().join("state"),
+            repo: dir.path().join("repo"),
+            notify: Vec::new(),
+        };
+        let layout = Layout::new(&job.state);
+        layout.create().unwrap();
+        let log = layout.log(&job.commit);
+        let queued = Outcome::queued(&job, log.clone()).unwrap();
+        assert!(queued.run_id.is_some());
+        queued.save(&layout).unwrap();
+        let mut ended = Outcome::begin(&job, &layout, log.clone()).unwrap();
+        assert_eq!(ended.run_id, queued.run_id);
+        ended.state = State::Live;
+        ended.save(&layout).unwrap();
+        ended.told = true;
+        ended.save(&layout).unwrap();
+        assert_eq!(
+            Outcome::load(&layout).unwrap().unwrap().run_id,
+            queued.run_id
+        );
+        assert_ne!(Outcome::queued(&job, log).unwrap().run_id, queued.run_id);
+    }
+
+    #[test]
     fn only_a_full_lowercase_commit_id_is_a_commit() {
         assert_eq!(ID.parse::<Commit>().unwrap().as_str(), ID);
         let upper = ID.to_uppercase();
@@ -518,13 +608,16 @@ mod tests {
         let layout = Layout::new(state.path());
         layout.create().unwrap();
         // Free: taken at once, however long the wait may be.
-        let held = layout.lock_within(Duration::from_secs(3600)).unwrap();
-        assert!(held.is_some());
+        let held = layout
+            .lock_within(Duration::from_secs(3600))
+            .unwrap()
+            .unwrap();
         // Held for good: given up on when the wait is over.
         assert!(layout
             .lock_within(Duration::from_millis(60))
             .unwrap()
             .is_none());
+        held.unlock().unwrap();
         drop(held);
         assert!(layout
             .lock_within(Duration::from_secs(3600))
@@ -562,12 +655,11 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let layout = Layout::new(state.path());
         layout.create().unwrap();
-        let held = layout.try_lock().unwrap();
-        assert!(held.is_some());
+        let held = layout.try_lock().unwrap().unwrap();
         assert!(layout.try_lock().unwrap().is_none());
+        // A concurrent fork may keep the file open, so unlock even if it copies the fd.
+        held.unlock().unwrap();
         drop(held);
-        // A process that another test is starting at this moment holds a copy of the lock for an instant.
-        let free = layout.lock_within(Duration::from_secs(60)).unwrap();
-        assert!(free.is_some());
+        assert!(layout.try_lock().unwrap().is_some());
     }
 }

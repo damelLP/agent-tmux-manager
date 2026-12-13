@@ -756,6 +756,10 @@ fn claim_id(
                 "bad id '{id}': use letters, digits, '.', '_' or '-', at most 64"
             ))
         })?;
+        // Starting a saved seat does not create a name. Keep old seats usable.
+        if !seat {
+            super::check_new_agent_name(&id)?;
+        }
         let claim = d
             .claim(&id)
             .ok_or_else(|| WireError::new(code::CONFLICT, format!("{id} is busy")))?;
@@ -776,6 +780,9 @@ fn claim_id(
 
     for n in 1u64.. {
         let id: AgentId = format!("{}-{n}", harness.id()).parse().map_err(internal)?;
+        if super::check_new_agent_name(&id).is_err() {
+            continue;
+        }
         if let Some(claim) = d.claim(&id) {
             if seats.exists(&SeatName::from(&id)) {
                 continue;

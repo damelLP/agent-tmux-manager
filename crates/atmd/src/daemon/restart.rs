@@ -227,7 +227,11 @@ fn notice(d: &Arc<Daemon>, to: Address, body: String) {
         reply_to: None,
         body,
     };
-    if let Err(error) = agent::tell_owed(&route::ctx(d), &Address::Agent("atmd".into()), message) {
+    if let Err(error) = agent::tell_owed(
+        &route::ctx(d),
+        &Address::Agent(super::DAEMON_SENDER.into()),
+        message,
+    ) {
         eprintln!("atmd: restart notice: {error}");
     }
 }

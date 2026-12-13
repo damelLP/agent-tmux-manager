@@ -537,6 +537,9 @@ Try this on fictional seats with `scripts/chat-demo.sh`.
 
 ## Restarting a seat
 
+`atmd` is reserved for daemon notices. You can't create a seat or start a throwaway agent with that name.
+An existing `atmd` seat can still start and keeps its history, but `atm seat new` can't recreate it after removal.
+
 From a seat, run `atm restart` to start fresh after your current turn and its reply. The owner or a managing
 seat above yours in the lead tree can use `atm restart NAME`. An idle seat restarts without waiting for a turn.
 The new run reads `seat.toml` again and receives a message to read its handover. The command acknowledges the

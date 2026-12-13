@@ -193,6 +193,29 @@ fn direct_agent_call(
 }
 
 #[test]
+fn seat_new_refuses_daemon_name() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+
+    let out = sb.atm(&["seat", "new", "atmd"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("'atmd' is reserved for daemon notices"));
+    assert!(!sb.paths.seat(&"atmd".parse().unwrap()).exists());
+}
+
+#[test]
+fn an_existing_seat_with_daemon_name_can_still_start() {
+    let sb = Sandbox::new();
+    let name = "atmd".parse().unwrap();
+    fs::create_dir_all(sb.paths.seat(&name)).unwrap();
+    fs::write(sb.paths.seat_config(&name), "harness = 'claude'\n").unwrap();
+    let _daemon = sb.atmd(&[]);
+
+    let out = sb.atm(&["start", "--seat", "atmd"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
 fn person_can_create_show_update_list_and_remove_seat() {
     let sb = Sandbox::new();
     let _daemon = sb.atmd(&[]);

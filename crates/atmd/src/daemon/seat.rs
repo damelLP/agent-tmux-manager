@@ -163,6 +163,7 @@ fn check_sandbox_grants(
 
 pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatView, WireError> {
     let caller = from.manager("seats")?;
+    super::check_new_agent_name(&params.name)?;
     if params.lead.is_none() {
         params.lead = caller.map(|record| record.id.clone());
     }

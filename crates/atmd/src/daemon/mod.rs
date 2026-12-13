@@ -585,6 +585,16 @@ fn refused(message: impl Into<String>) -> WireError {
     WireError::new(code::REFUSED, message)
 }
 
+/// Synthetic sender for daemon notices, not an agent or seat that a caller can create.
+const DAEMON_SENDER: &str = "atmd";
+
+fn check_new_agent_name(name: &str) -> Result<(), WireError> {
+    if name == DAEMON_SENDER {
+        return Err(refused(format!("'{name}' is reserved for daemon notices")));
+    }
+    Ok(())
+}
+
 fn not_found(message: impl Into<String>) -> WireError {
     WireError::new(code::NOT_FOUND, message)
 }

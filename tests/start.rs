@@ -100,6 +100,17 @@ fn run_once(sandbox: &Sandbox, id: &str, line: &str) {
 }
 
 #[test]
+fn start_refuses_daemon_name_for_throwaway_agents() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+
+    let out = sb.atm(&["start", "atmd"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("'atmd' is reserved for daemon notices"));
+    assert!(!sb.paths.agent(&agent_id("atmd")).exists());
+}
+
+#[test]
 fn defaults() {
     let sandbox = Sandbox::new();
     let _daemon = sandbox.atmd(&[]);

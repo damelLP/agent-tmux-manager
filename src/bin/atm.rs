@@ -299,7 +299,9 @@ struct ScheduleAddArgs {
     say: bool,
     /// Run CMD in the seat's box first; exit 0 with no stdout skips this occasion, otherwise include the output
     ///
-    /// Checks use the seat's configured environment and offline setting, without a harness login or this daemon's socket.
+    /// Boxed checks use the seat's configured environment and offline setting, without a harness login.
+    /// A boxed check can use atm me and atm list (local entries only), plus atm usage if the seat has manage enabled.
+    /// The daemon refuses all other ATM requests from a boxed check.
     #[arg(long, value_name = "CMD")]
     check: Option<String>,
     /// Once, at "2026-12-04 19:00", "2026-12-04T19:00", "19:00" (today) or an RFC 3339 time
@@ -3260,6 +3262,23 @@ mod tests {
             Command::Schedule(ScheduleCommand::Add(a)) => schedule_add_params(a),
             other => panic!("parsed as {other:?}"),
         }
+    }
+
+    #[test]
+    fn schedule_add_help_explains_what_a_boxed_check_can_run() {
+        let help = Cli::parse_args(["atm", "schedule", "add", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), ClapErrorKind::DisplayHelp);
+        let text = help.to_string();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("atm me and atm list (local entries only)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("atm usage if the seat has manage enabled"),
+            "{text}"
+        );
+        assert!(text.contains("refuses all other ATM requests"), "{text}");
     }
 
     #[test]

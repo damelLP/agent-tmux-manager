@@ -464,10 +464,12 @@ Seat souls and notes paths still work where supported. This setting applies to n
 `none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
 switching providers.
 
-A boxed scheduled `--check` can use `atm me` and `atm list` (local entries only), and `atm usage` if its seat
-has `manage` enabled. The daemon recognizes it as a check of that seat, even if the seat is stopped, and refuses
-all other requests. No harness login is mounted in the check. To run `atm` in the box, the socket path must fit
-Linux's Unix socket pathname limit at the state folder's real path, not just through a shorter host alias.
+A boxed scheduled `--check` acts as a limited caller of its seat, even if the seat is stopped: it can use
+`atm me` and `atm list` (local entries only), plus `atm usage` if the seat has `manage` enabled. The daemon refuses
+all other requests from the check, including `atm status`, `atm peer list`, and `atm send`.
+
+No harness login is mounted in the check. To run `atm` in the box, the socket path must fit Linux's Unix socket
+pathname limit at the state folder's real path, not just through a shorter host alias.
 
 With `sandbox.provider = "none"`, scheduled `--check` commands run unboxed too and need no `bwrap`:
 

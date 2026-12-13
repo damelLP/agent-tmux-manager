@@ -2,17 +2,17 @@
 //!
 //! A bridge's own requests come back to this daemon. [`Channels::keepers`] tells [`super::who`] which processes
 //! are the keepers of this daemon's channels, so that a caller below one is known as that channel. A channel
-//! with a `people` line is *scoped*: it is not the owner, and it reaches only the requests in [`dispatch`].
+//! with a `people` line or a `scope` is not the owner; it has a separate request table.
 
 mod keeper;
 mod process;
 pub use keeper::child as channel_child;
 pub use process::CHILD_ARG;
 
-use super::{internal, not_found, read, refused, route, with_params, Caller, Daemon, Reply};
+use super::{internal, not_found, read, refused, route, seat, with_params, Caller, Daemon, Reply};
 use atm_core::{address::Address, id::ValidId, message::Message, paths::Paths};
 use atm_protocol::{
-    code, ChannelEntry, ChannelParams, ChannelState, ChannelView, MeResult, WireError,
+    code, ChannelEntry, ChannelParams, ChannelScope, ChannelState, ChannelView, MeResult, WireError,
 };
 use process::{Files, Process, Spec};
 use std::collections::{BTreeMap, HashMap};
@@ -55,17 +55,17 @@ enum Phase {
 
 /// What a live keeper of this daemon stands for.
 pub(super) enum Keeper {
-    /// A channel with no `people` line: its bridge acts as the owner. `update`: its settings let it have the
-    /// daemon update itself, which no other channel may.
+    /// A channel with neither a `people` line nor a `scope` acts as the owner. `update` allows it to update
+    /// atm, which no other channel may do.
     Owner {
         name: ValidId,
         update: bool,
     },
     Scoped(Scoped),
+    Voice(Scoped),
 }
 
-/// A caller below the keeper of a channel that has a `people` line. Both fields come from the settings the
-/// channel was started with, never from the caller.
+/// The channel name and its configured guests, from the settings it was started with, never from a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scoped {
     pub name: ValidId,
@@ -77,12 +77,24 @@ impl Scoped {
     /// Whether `address` is one of its people and is, at this moment, a listed person. The owner is never one,
     /// whatever the line says, and neither is a name the owner has not listed or has removed.
     pub(super) fn speaks_for(&self, d: &Daemon, address: &Address) -> bool {
-        let Address::Person(name) = address else {
-            return false;
-        };
-        self.people.iter().any(|person| person.as_str() == name)
-            && !d.people().is_owner(name)
-            && d.people().is_listed(name)
+        matches!(address, Address::Person(name) if self.has_guest(d, name))
+    }
+
+    fn has_guest(&self, d: &Daemon, name: &str) -> bool {
+        self.people.iter().any(|person| person.as_str() == name) && d.people().is_listed(name)
+    }
+
+    fn me(&self, d: &Daemon, owner: Option<ValidId>) -> MeResult {
+        MeResult::Channel {
+            name: self.name.clone(),
+            people: self
+                .people
+                .iter()
+                .filter(|person| self.has_guest(d, person.as_str()))
+                .cloned()
+                .collect(),
+            owner,
+        }
     }
 
     /// Whether it may read `message`: one of its people sent or received it. A firing is neither, whoever set
@@ -161,15 +173,19 @@ impl Channels {
                 else {
                     return None;
                 };
-                let keeper = match &entry.spec.people {
-                    None => Keeper::Owner {
+                let scoped = |people| Scoped {
+                    name: name.clone(),
+                    people,
+                };
+                let keeper = match (entry.spec.scope, &entry.spec.people) {
+                    (Some(ChannelScope::SpeaksForOwner), people) => {
+                        Keeper::Voice(scoped(people.clone().unwrap_or_default()))
+                    }
+                    (None, Some(people)) => Keeper::Scoped(scoped(people.clone())),
+                    (None, None) => Keeper::Owner {
                         name: name.clone(),
                         update: entry.spec.update,
                     },
-                    Some(people) => Keeper::Scoped(Scoped {
-                        name: name.clone(),
-                        people: people.clone(),
-                    }),
                 };
                 let id = process.id()?;
                 Some(((id.pid, id.start), keeper))
@@ -444,6 +460,7 @@ pub(super) fn show(
         command: entry.spec.command.clone(),
         args: entry.spec.args.clone(),
         people: entry.spec.people.clone(),
+        scope: entry.spec.scope,
         entry: entry.summary(&channels.files, name),
         log,
         tail,
@@ -481,17 +498,10 @@ pub(super) fn dispatch(
     out: &mut Reply<'_>,
 ) -> io::Result<()> {
     match method {
-        // Whom it can speak as now: a name on its line that the owner has not listed is left out.
-        "me" => out.result(&MeResult::Channel {
-            name: channel.name.clone(),
-            people: (channel.people.iter())
-                .filter(|person| channel.speaks_for(d, &Address::Person(person.to_string())))
-                .cloned()
-                .collect(),
-        }),
+        "me" => out.result(&channel.me(d, None)),
         "send.as" => with_params(params, out, |p, out| route::send_as(d, channel, p, out)),
         "history" => with_params(params, out, |p, out| {
-            read::channel_history(d, channel, p, out)
+            read::channel_history(d, channel, None, p, out)
         }),
         "peer.off" | "peer.on" => out.error(super::peer::switch_refused()),
         "send" | "send.fyi" => out.error(refused(format!(
@@ -503,6 +513,35 @@ pub(super) fn dispatch(
             channel.name
         ))),
     }
+}
+
+/// Speaking for the owner is not being the owner. No request here takes a `Caller::Person`.
+pub(super) fn dispatch_voice(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    owner: ValidId,
+    method: &str,
+    params: serde_json::Value,
+    out: &mut Reply<'_>,
+) -> io::Result<()> {
+    match method {
+        "me" => out.result(&channel.me(d, Some(owner))),
+        "send" | "send.as" => with_params(params, out, |p, out| {
+            route::send_voice(d, channel, &owner, method == "send.as", p, out)
+        }),
+        "history" => with_params(params, out, |p, out| {
+            read::channel_history(d, channel, Some(&owner), p, out)
+        }),
+        "seat.show" => with_params(params, out, |p, out| match seat::show_channel(d, p) {
+            Ok(view) => out.result(&view),
+            Err(error) => out.error(error),
+        }),
+        _ => out.error(voice_refused()),
+    }
+}
+
+pub(super) fn voice_refused() -> WireError {
+    refused("a channel speaking for the owner may only send plain messages to local agents, read its conversations, show seats, and use atm me")
 }
 
 fn claim<'a>(d: &'a Daemon, name: &ValidId) -> Result<super::Claim<'a>, WireError> {

@@ -1294,6 +1294,7 @@ fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
                 sent_at: None,
             },
             &images,
+            None,
         )
         .unwrap();
     let saved = fifo
@@ -1340,6 +1341,7 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
                 sent_at: None,
             },
             &images,
+            None,
         )
         .unwrap();
     let saved = fifo

@@ -1372,6 +1372,7 @@ mod tests {
                 .unwrap();
         }
         let message = Message {
+            via_channel: None,
             origin: None,
             id: "m9".parse().unwrap(),
             from: Address::Person("ada".into()),

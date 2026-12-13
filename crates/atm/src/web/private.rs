@@ -25,6 +25,9 @@ fn require_person(paths: &Paths) -> io::Result<()> {
         MeResult::Check { .. } => Err(io::Error::other(
             "atm web must run outside a schedule check",
         )),
+        MeResult::Channel { owner: Some(_), .. } => Err(io::Error::other(
+            "atm web must run as the owner, not a channel speaking for the owner",
+        )),
         MeResult::Channel { .. } => Err(io::Error::other(
             "atm web must run as the owner: as a channel, leave out its people line",
         )),

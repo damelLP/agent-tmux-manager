@@ -71,6 +71,7 @@ pub(super) enum Who {
     /// With how a caller that is the owner's login came here.
     Local(Caller, Via),
     Channel(Scoped),
+    Voice(Scoped, ValidId),
     Check(CheckCaller),
 }
 
@@ -83,7 +84,7 @@ pub(super) enum Via {
     Owner,
     /// This daemon started it itself: an unboxed check, a usage probe, and whatever they run.
     Daemon,
-    /// The bridge of a channel with no `people` line. `update`: the channel's settings mark it for updates.
+    /// The bridge of an unrestricted channel. `update`: the channel's settings mark it for updates.
     Channel { name: ValidId, update: bool },
 }
 
@@ -91,8 +92,10 @@ pub(super) enum Via {
 enum Above {
     /// At the first recorded launcher: this agent.
     Agent(Box<Record>),
-    /// At the keeper of a scoped channel of this daemon.
+    /// At the keeper of a guest-only channel of this daemon.
     Channel(Scoped),
+    /// At the keeper of a channel that speaks for the owner but has its own authority.
+    Voice(Scoped),
     /// At a check box recorded by this daemon.
     Check(CheckCaller),
     /// At the top, with no recorded launcher. Each bwrap passed on the way, and what of this daemon was: the
@@ -154,7 +157,7 @@ pub fn caller(
             Ok(Caller::Agent(record, Some(Fence::NoLiveRun)))
         }
         Who::Local(caller, _) => Ok(caller),
-        Who::Channel(_) | Who::Check(_) => Err(unknown()),
+        Who::Channel(_) | Who::Voice(..) | Who::Check(_) => Err(unknown()),
     }
 }
 
@@ -167,8 +170,11 @@ pub(super) fn who(d: &Daemon, stream: &UnixStream, accepted: &Accepted) -> Resul
         stream,
         accepted,
     )?;
-    if let Who::Local(Caller::Agent(record, peer), _) = &mut who {
-        *peer = agent_fence(d, record);
+    match &mut who {
+        Who::Local(Caller::Agent(record, peer), _) => *peer = agent_fence(d, record),
+        // The store's owner and the verified login must agree, even if the login changed since startup.
+        Who::Voice(_, owner) if !d.people().is_owner(owner.as_str()) => return Err(unknown()),
+        _ => (),
     }
     Ok(who)
 }
@@ -216,6 +222,9 @@ fn identify(
     match found {
         Above::Agent(record) => Ok(Who::Local(Caller::Agent(record, None), Via::Owner)),
         Above::Channel(channel) => Ok(Who::Channel(channel)),
+        Above::Voice(channel) => {
+            login_id(procid::login(uid), uid).map(|owner| Who::Voice(channel, owner))
+        }
         Above::Check(check) => Ok(Who::Check(check)),
         // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
         // included) can start or stop agents, so say which file it is.
@@ -266,7 +275,8 @@ fn above(
         }
         match keepers.remove(&(pid, found.start)) {
             Some(Keeper::Scoped(channel)) => return Ok(Above::Channel(channel)),
-            // A channel with no `people` line acts as the owner: the walk goes on as for any of his processes.
+            Some(Keeper::Voice(channel)) => return Ok(Above::Voice(channel)),
+            // An unrestricted channel acts as the owner: the walk goes on as for any of his processes.
             // The first one met is the channel the caller is of: nearest to it.
             Some(Keeper::Owner { name, update }) => {
                 if via == Via::Owner {
@@ -393,9 +403,12 @@ fn daemon_above(pid: u32) -> Option<Vec<ProcId>> {
 
 /// The person with this login. Today that is the login running `atmd`; the rule sits here so it can widen.
 fn person(login: Option<String>, uid: u32) -> Result<Caller, WireError> {
+    login_id(login, uid).map(Caller::Person)
+}
+
+fn login_id(login: Option<String>, uid: u32) -> Result<ValidId, WireError> {
     let name = login.ok_or_else(|| refused(format!("no login for uid {uid}")))?;
     name.parse()
-        .map(Caller::Person)
         .map_err(|_| refused(format!("login {name} of uid {uid} cannot be an address")))
 }
 

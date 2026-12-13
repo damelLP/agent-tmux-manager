@@ -623,6 +623,7 @@ mod tests {
 
     fn message(id: &str, from: Address) -> Message {
         Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: id.parse().unwrap(),

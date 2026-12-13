@@ -5,9 +5,9 @@
 //! Only the owner may ask any of them, and only in one of two ways ([`allowed`]): himself, or through a
 //! channel that his settings mark for it (`update = true`), which is how a tap in `atm web` arrives. An agent
 //! is refused before anything of its request is checked or acted on, whatever it may manage: what `atmd` runs
-//! decides what every box is, so no grant reaches it. A scoped channel never arrives here: its table of
-//! requests in `channel.rs` names none of these. A channel with no `people` line is the owner everywhere
-//! else; here it is refused unless it has the mark, so a chat bridge cannot install anything.
+//! decides what every box is, so no grant reaches it. A restricted channel never arrives here: its table
+//! in `channel.rs` names none of these. A channel with neither `scope` nor `people` acts as the owner
+//! elsewhere; here it is refused unless it has the mark, so a chat bridge cannot install anything.
 //!
 //! What this daemon starts itself (a schedule's check command under `sandbox = none`, a usage probe and
 //! whatever that runs) has the owner's login and no launcher above it, so everywhere else it is the owner. Here

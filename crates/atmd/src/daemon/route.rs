@@ -4,7 +4,7 @@
 //! `skip`) as one step, under the routing gate. Locks are taken in one order: the gate, then
 //! `waiters`, then `agents`. Nothing waits, joins a thread or writes to a client while it holds the gate.
 
-use super::channel::Scoped;
+use super::channel::{voice_refused, Scoped};
 use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
 use crate::{harness, images, store::Store};
@@ -289,7 +289,7 @@ pub fn send(
         Ok(from) => from,
         Err(error) => return out.error(error),
     };
-    deliver(d, from, params, Some(caller), out)
+    deliver(d, from, params, Some(caller), None, out)
 }
 
 /// A scoped channel's send: as one of its people, and nothing but a plain message. Who it is from comes from the
@@ -301,18 +301,52 @@ pub(super) fn send_as(
     out: &mut Reply,
 ) -> io::Result<()> {
     match channel_sender(d, channel, &params) {
-        Ok(from) => deliver(d, from, params, None, out),
+        Ok(from) => deliver(d, from, params, None, None, out),
         Err(error) => out.error(error),
     }
 }
 
-fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
-    if params.blocker
+/// An owner-voice channel may relay a plain message to a named local agent, with the original timestamp.
+/// No flags besides `--as` (guests only) and `--sent-at` grant it any other delivery mode.
+pub(super) fn send_voice(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    owner: &ValidId,
+    as_guest: bool,
+    params: SendParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if !plain_channel_send(&params) || params.reply_to.is_some() || as_guest != params.as_.is_some()
+    {
+        return out.error(voice_refused());
+    }
+    if !matches!(
+        params.to.as_deref().map(Address::parse_wire),
+        Some(Ok(Address::Agent(_)))
+    ) {
+        return out.error(voice_refused());
+    }
+    let from = if let Some(as_) = &params.as_ {
+        match guest_sender(d, channel, as_) {
+            Ok(from) => from,
+            Err(error) => return out.error(error),
+        }
+    } else {
+        Address::Person(owner.to_string())
+    };
+    deliver(d, from, params, None, Some(&channel.name), out)
+}
+
+fn plain_channel_send(params: &SendParams) -> bool {
+    !(params.blocker
         || params.wait
         || params.fyi
         || params.edits.is_some()
-        || !params.images.is_empty()
-    {
+        || !params.images.is_empty())
+}
+
+fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
+    if !plain_channel_send(params) {
         return Err(refused(format!(
             "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or pictures",
             channel.name
@@ -325,13 +359,7 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
             channel.name
         ))
     })?;
-    let from = as_.parse::<Address>().map_err(invalid_params)?;
-    if !channel.speaks_for(d, &from) {
-        return Err(refused(format!(
-            "channel '{}' may not speak as {from}: not a listed person on its people line",
-            channel.name
-        )));
-    }
+    let from = guest_sender(d, channel, as_)?;
     // A follow-up goes to the other side of the message it points at, so the person must be a side of it:
     // otherwise naming someone else's message would pick the recipient.
     if let Some(id) = &params.reply_to {
@@ -343,12 +371,24 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
     Ok(from)
 }
 
+fn guest_sender(d: &Daemon, channel: &Scoped, as_: &str) -> Result<Address, WireError> {
+    let from = as_.parse::<Address>().map_err(invalid_params)?;
+    if !channel.speaks_for(d, &from) {
+        return Err(refused(format!(
+            "channel '{}' may not speak as {from}: not a listed person on its people line",
+            channel.name
+        )));
+    }
+    Ok(from)
+}
+
 /// Stores and routes a message from `from`, already known to be who the caller may send as.
 fn deliver(
     d: &Arc<Daemon>,
     from: Address,
     params: SendParams,
     caller: Option<&Caller>,
+    via_channel: Option<&ValidId>,
     out: &mut Reply,
 ) -> io::Result<()> {
     let (to, earlier) = match recipient(d, &from, &params, caller) {
@@ -377,7 +417,7 @@ fn deliver(
         final_text: false,
         sent_at: params.sent_at,
     };
-    let posted = post(d, draft, waiting, &images);
+    let posted = post(d, draft, waiting, &images, via_channel);
     let Posted {
         message,
         waiter,
@@ -502,6 +542,7 @@ fn post<'a>(
     draft: Draft,
     waiting: bool,
     images: &[images::Imported],
+    via_channel: Option<&ValidId>,
 ) -> Result<Posted<'a>, WireError> {
     let _gate = d
         .router()
@@ -527,7 +568,10 @@ fn post<'a>(
             "{why}; send without --blocker to queue it"
         )));
     }
-    let message = d.store().append_images(draft, images).map_err(internal)?;
+    let message = d
+        .store()
+        .append_images(draft, images, via_channel.cloned())
+        .map_err(internal)?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
     hand_on(d, &message).map_err(internal)?;
     Ok(Posted {
@@ -633,7 +677,7 @@ pub(super) fn end_peer_waits(
 
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.
 pub(super) fn tell(d: &Daemon, draft: Draft) -> Result<Message, WireError> {
-    post(d, draft, false, &[]).map(|posted| posted.message)
+    post(d, draft, false, &[], None).map(|posted| posted.message)
 }
 
 fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {

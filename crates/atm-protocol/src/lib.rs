@@ -262,15 +262,24 @@ pub struct ChannelEntry {
     pub last_line: Option<String>,
 }
 
+/// An optional restriction on a channel's ATM requests.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChannelScope {
+    SpeaksForOwner,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ChannelView {
     #[serde(flatten)]
     pub entry: ChannelEntry,
     pub command: PathBuf,
     pub args: Vec<String>,
-    /// The listed people a scoped channel may speak as. `None`: the channel acts as the owner.
+    /// The listed people a scoped channel may speak as. With neither this nor `scope`, it acts as the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Vec<ValidId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ChannelScope>,
     pub log: PathBuf,
     pub tail: Vec<String>,
 }
@@ -1049,8 +1058,13 @@ pub enum MeResult {
     },
     /// A boxed scheduled command, not the seat's agent run.
     Check { seat: SeatName },
-    /// A channel with a `people` line: its name and the listed people it may speak as.
-    Channel { name: ValidId, people: Vec<ValidId> },
+    /// A restricted channel, not a person: its name and the people it may speak for.
+    Channel {
+        name: ValidId,
+        people: Vec<ValidId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<ValidId>,
+    },
 }
 
 /// The latest context measurement reported by the harness.
@@ -1529,6 +1543,7 @@ mod tests {
         );
 
         let m = Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: "m3".parse().unwrap(),

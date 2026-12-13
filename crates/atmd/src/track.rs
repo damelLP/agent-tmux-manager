@@ -1119,6 +1119,7 @@ mod tests {
 
     fn plain(number: u64) -> Message {
         Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: MessageId::new(number).unwrap(),

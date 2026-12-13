@@ -480,6 +480,40 @@ pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatVie
     Ok(for_caller(from, view))
 }
 
+/// The bridge needs the seat's folder and voice, not its prompts, setup or credentials. Keep the shape of
+/// `seat.show` without resolving any skills or MCPs.
+pub(super) fn show_channel(d: &Daemon, params: SeatShowParams) -> Result<SeatView, WireError> {
+    let name = &params.name;
+    let store = SeatStore::new(d.config().paths.clone());
+    let cfg = store.load_config(name).map_err(|error| match error {
+        SeatError::NotFound(_) => seat_error(error),
+        // TOML diagnostics can quote a private line from seat.toml.
+        error => logged_refusal(name, error, "cannot read the seat's folder and voice"),
+    })?;
+    let running = is_running(d, name).map_err(|error| {
+        logged_refusal(name, error.message, "cannot read the seat's running state")
+    })?;
+    Ok(SeatView {
+        name: name.to_string(),
+        running,
+        dir: cfg.dir,
+        voice: cfg.voice,
+        unboxed: false,
+        summary: String::new(),
+        lead: None,
+        section: None,
+        responsibilities: String::new(),
+        soul_bytes: None,
+        harness: None,
+        model: None,
+        effort: None,
+        manage: false,
+        sandbox: Default::default(),
+        skills: Vec::new(),
+        mcps: Vec::new(),
+    })
+}
+
 /// Lists skills, MCPs, models and efforts available to a seat.
 /// Allowed for the owner or a `manage` agent authorized by the same existing-seat check as
 /// `seat.update`. Installed harness rows (skills, plugin skills, MCPs) go to the owner only; agent

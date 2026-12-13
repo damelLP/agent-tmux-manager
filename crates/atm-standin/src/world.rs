@@ -735,6 +735,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             Err(_) => Address::Agent(to.to_owned()),
         };
         self.push(Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: self.next_id(),
@@ -878,6 +879,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 None,
             );
             let answer = Message {
+                via_channel: None,
                 origin: None,
                 firing: None,
                 id: self.next_id(),
@@ -981,6 +983,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             };
             if let Some((body, notice)) = reply {
                 self.push(Message {
+                    via_channel: None,
                     origin: None,
                     firing: None,
                     id: self.next_id(),
@@ -1130,6 +1133,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
         }
         let images = pictures(from, &p.images)?;
         let message = Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: self.next_id(),
@@ -1329,6 +1333,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 continue;
             };
             self.push(Message {
+                via_channel: None,
                 origin: None,
                 id: self.next_id(),
                 from: from.clone(),

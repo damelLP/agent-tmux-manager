@@ -85,8 +85,9 @@ def shown(line):
     message = json.loads(line)
     return f"{message['from']}>{message['to']}:{message['body']}"
 
-def attempt(label, args):
-    done = subprocess.run([atm, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+def attempt(label, args, body=None):
+    done = subprocess.run([atm, *args], capture_output=True, text=True,
+                          input=body, stdin=subprocess.DEVNULL if body is None else None)
     said = (done.stderr or done.stdout).strip().splitlines()
     said = said[-1] if said else ""
     if label.startswith('read') and done.returncode == 0:
@@ -100,8 +101,8 @@ if mode == 'orphan':
         if os.fork() == 0:
             os.close(hold)
             os.read(gone, 1)  # ends when the parent, the last holder of the other end, has exited
-            for label, args in commands:
-                attempt(label, args)
+            for command in commands:
+                attempt(*command)
             print('ready orphan', flush=True)
         os._exit(0)
     os.close(hold)
@@ -126,8 +127,8 @@ elif mode == 'follow':
     for line in following.stdout:
         print('follow line -> ' + shown(line), flush=True)
 else:
-    for label, args in commands:
-        attempt(label, args)
+    for command in commands:
+        attempt(*command)
     print('ready ' + mode, flush=True)
 signal.signal(signal.SIGTERM, lambda signal, frame: sys.exit(0))
 while True:
@@ -189,12 +190,12 @@ impl Desk {
     }
 
     /// A channel running [`TRY_SCRIPT`] on `commands`, with a `people` line unless `people` is `None`.
-    fn trying<A: serde::Serialize>(
+    fn trying<C: serde::Serialize + ?Sized>(
         &self,
         name: &str,
         people: Option<&[&str]>,
         mode: &str,
-        commands: &[(&str, A)],
+        commands: &C,
     ) {
         let args = [
             "-c".to_owned(),
@@ -204,6 +205,20 @@ impl Desk {
             json!(commands).to_string(),
         ];
         self.python(name, people, &args);
+    }
+
+    fn voice<C: serde::Serialize + ?Sized>(
+        &self,
+        name: &str,
+        people: Option<&[&str]>,
+        mode: &str,
+        commands: &C,
+    ) {
+        self.trying(name, people, mode, commands);
+        let path = self.0.paths.root.join("channels.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("scope = 'speaks-for-owner'\n");
+        fs::write(path, text).unwrap();
     }
 
     /// A channel running python3 on `args`, with a `people` line unless `people` is `None`.
@@ -561,6 +576,296 @@ fn a_scoped_channel_is_not_the_owner_and_is_refused_what_is_not_its_own() {
     assert!(d
         .atm(&["channel", "show", "scoped"])
         .contains("\nacts as: the owner (no people line: it can do all the owner can)\n"));
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn an_owner_voice_channel_can_relay_but_cannot_manage_atm() {
+    let d = Desk::new();
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut daemon = d.0.atmd(&[]);
+    let dir = d.0.dir.path();
+    d.0.call("seat.new", json!({
+        "name": "reader", "dir": dir, "voice": "sample-voice", "responsibilities": "not for the bridge"
+    })).unwrap();
+    d.atm(&["start", "--seat", "reader"]);
+    for person in ["ada", "bob"] {
+        d.atm(&["person", "add", person, "--reach", "reader"]);
+    }
+    d.atm(&["send", "--wait", "reader", "say owner-backlog"]);
+    d.atm(&[
+        "send",
+        "--as",
+        "@ada",
+        "--wait",
+        "reader",
+        "say guest-backlog",
+    ]);
+    let unrelated = sent(&d.atm(&["send", "--as", "@bob", "--wait", "reader", "say unrelated"]));
+
+    let mut commands = vec![
+        ("me", vec!["me"], None),
+        ("seat", vec!["seat", "show", "reader", "--json"], None),
+        (
+            "read owner",
+            vec!["history", "--json", "--last", "1", "--", "reader"],
+            None,
+        ),
+        (
+            "read guest",
+            vec!["history", "--json", "--last", "1", "--", "@ada", "reader"],
+            None,
+        ),
+        (
+            "read unrelated",
+            vec!["history", "--json", "--last", "1", "--", "@bob", "reader"],
+            None,
+        ),
+        ("read all", vec!["history", "--json"], None),
+        (
+            "read after private",
+            vec!["history", "--json", "--after", &unrelated],
+            None,
+        ),
+        (
+            "send owner",
+            vec!["send", "--", "reader"],
+            Some("say relayed owner"),
+        ),
+        (
+            "send owner time",
+            vec!["send", "--sent-at", "123", "--", "reader"],
+            Some("say relayed owner time"),
+        ),
+        (
+            "send guest",
+            vec!["send", "--as", "@ada", "--", "reader"],
+            Some("say relayed guest"),
+        ),
+        (
+            "send guest time",
+            vec!["send", "--as", "@ada", "--sent-at", "456", "--", "reader"],
+            Some("say relayed guest time"),
+        ),
+        (
+            "impersonate owner",
+            vec!["send", "--as", &owner, "reader", "no"],
+            None,
+        ),
+        (
+            "impersonate guest",
+            vec!["send", "--as", "@bob", "reader", "no"],
+            None,
+        ),
+        (
+            "unlisted guest",
+            vec!["send", "--as", "@carol", "reader", "no"],
+            None,
+        ),
+        (
+            "guest reach",
+            vec!["send", "--as", "@ada", "other", "no"],
+            None,
+        ),
+    ];
+    let denied: &[(&str, &[&str])] = &[
+        ("list", &["list"]),
+        ("add", &["person", "add", "eve", "--reach", "reader"]),
+        ("remove", &["person", "remove", "ada"]),
+        ("start", &["start", "other"]),
+        ("stop", &["stop", "reader"]),
+        (
+            "seat change",
+            &["seat", "update", "reader", "--summary", "no"],
+        ),
+        ("schedule", &["schedule", "list"]),
+        ("usage", &["usage"]),
+        ("channel stop", &["channel", "stop", "relay"]),
+        (
+            "update",
+            &["update", "0123456789abcdef0123456789abcdef01234567"],
+        ),
+        ("peer", &["peer", "off", "other"]),
+        ("send to peer", &["send", "reader@other", "no"]),
+        ("send to person", &["send", "@ada", "no"]),
+        ("send wait", &["send", "--wait", "reader", "no"]),
+        ("send fyi", &["send", "--fyi", "reader", "no"]),
+        ("reply", &["send", "--reply-to", "m1", "no"]),
+        ("edit", &["send", "--edits", "m1", "no"]),
+    ];
+    commands.extend(
+        denied
+            .iter()
+            .map(|(label, args)| (*label, args.to_vec(), None)),
+    );
+    d.voice("relay", Some(&["ada", "carol"]), "bridge", &commands);
+    d.atm(&["channel", "start", "relay"]);
+    until(
+        "owner-voice bridge completed its calls",
+        Duration::from_secs(30),
+        || d.log("relay").contains("ready bridge\n"),
+    );
+    let ended = |label: &str| d.tried("relay", "bridge", label);
+    assert_eq!(
+        ended("me"),
+        format!("0: channel relay, speaking for {owner} and as @ada")
+    );
+    assert!(d
+        .atm(&["channel", "show", "relay"])
+        .contains("acts as: speaks for the owner (restricted)"));
+    let restricted = "1: atm: a channel speaking for the owner may only send plain messages to local agents, read its conversations, show seats, and use atm me";
+    for (label, _) in denied {
+        assert_eq!(ended(label), restricted, "{label}");
+    }
+    for label in ["impersonate owner", "impersonate guest", "unlisted guest"] {
+        assert!(
+            ended(label).starts_with("1: atm: channel 'relay' may not speak as "),
+            "{label}"
+        );
+    }
+    assert_eq!(ended("guest reach"), "1: atm: @ada may not reach other");
+    let seat: atm_core::seat::SeatView =
+        serde_json::from_str(ended("seat").strip_prefix("0: ").unwrap()).unwrap();
+    assert_eq!(seat.dir.as_deref(), Some(dir));
+    assert_eq!(seat.voice.unwrap().as_str(), "sample-voice");
+    assert!(seat.responsibilities.is_empty());
+    assert_eq!(
+        ended("read owner"),
+        format!(r#"0: ["reader>{owner}:owner-backlog"]"#)
+    );
+    assert_eq!(ended("read guest"), r#"0: ["reader>@ada:guest-backlog"]"#);
+    assert_eq!(ended("read unrelated"), "0: []");
+    assert_eq!(
+        ended("read after private"),
+        format!("1: atm: no message '{unrelated}'")
+    );
+    assert_eq!(
+        ended("read all"),
+        format!(
+            r#"0: ["{owner}>reader:say owner-backlog", "reader>{owner}:owner-backlog", "@ada>reader:say guest-backlog", "reader>@ada:guest-backlog"]"#
+        )
+    );
+
+    let messages: Vec<Message> = fs::read_to_string(d.0.paths.log())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let relayed: Vec<_> = messages
+        .iter()
+        .filter_map(|m| {
+            m.via_channel.as_ref().map(|channel| {
+                assert_eq!(channel.as_str(), "relay");
+                assert_eq!(m.to.to_string(), "reader");
+                (m.body.as_str(), m.from.to_string(), m.sent_at)
+            })
+        })
+        .collect();
+    assert_eq!(
+        relayed,
+        [
+            ("say relayed owner", owner.clone(), None),
+            ("say relayed owner time", owner.clone(), Some(123)),
+            ("say relayed guest", "@ada".into(), None),
+            ("say relayed guest time", "@ada".into(), Some(456)),
+        ]
+    );
+    // These requests are from outside the keeper: the real owner has not lost any power.
+    assert_eq!(d.atm(&["me"]).trim(), owner);
+    assert!(d.atm(&["list"]).starts_with("reader "));
+    assert_eq!(d.atm(&["person", "list"]).lines().count(), 2);
+
+    // The same keeper mechanism with no scope or people line still runs an unrestricted owner bridge.
+    d.trying(
+        "relay",
+        None,
+        "owner",
+        &[("me", ["me"]), ("list", ["list"])],
+    );
+    d.atm(&["channel", "start", "relay"]);
+    until(
+        "unrestricted bridge completed its calls",
+        Duration::from_secs(30),
+        || d.log("relay").contains("ready owner\n"),
+    );
+    assert_eq!(d.tried("relay", "owner", "me"), format!("0: {owner}"));
+    assert!(d.tried("relay", "owner", "list").starts_with("0: reader "));
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn owner_voice_follows_the_pinned_owner_and_guest_threads_separately() {
+    let d = Desk::new();
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let mut daemon = d.0.atmd(&[]);
+    d.0.call("start", json!({"id": "reader", "dir": d.0.dir.path()}))
+        .unwrap();
+    for person in ["ada", "bob"] {
+        d.atm(&["person", "add", person, "--reach", "reader"]);
+    }
+    d.atm(&["send", "--wait", "reader", "say owner-ready"]);
+    d.atm(&[
+        "send",
+        "--wait",
+        "--as",
+        "@ada",
+        "reader",
+        "say guest-ready",
+    ]);
+    let followed = |channel: &str| {
+        d.log(channel)
+            .lines()
+            .filter_map(|line| line.strip_prefix("follow line -> ").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    for (channel, thread, person, ready) in [
+        ("own", vec!["reader"], owner.as_str(), "owner-ready"),
+        ("guest", vec!["@ada", "reader"], "@ada", "guest-ready"),
+    ] {
+        let args = [
+            &["history", "--follow", "--json", "--last", "50", "--"][..],
+            &thread,
+        ]
+        .concat();
+        // Exercise a scope with no people line as well as a scope with listed guests.
+        let people: &[&str] = &["ada"];
+        d.voice(
+            channel,
+            (channel == "guest").then_some(people),
+            "follow",
+            &[("follow", args)],
+        );
+        d.atm(&["channel", "start", channel]);
+        until("follower's initial thread", Duration::from_secs(30), || {
+            followed(channel)
+                .iter()
+                .any(|line| line == &format!("reader>{person}:{ready}"))
+        });
+    }
+    d.atm(&["send", "--wait", "--as", "@bob", "reader", "say unrelated"]);
+    d.atm(&["send", "--wait", "--as", "@ada", "reader", "say guest-next"]);
+    d.atm(&["send", "--wait", "reader", "say owner-next"]);
+    for (channel, person, prefix) in [("own", owner.as_str(), "owner"), ("guest", "@ada", "guest")]
+    {
+        until(
+            "live follower received the answer",
+            Duration::from_secs(30),
+            || {
+                followed(channel)
+                    .iter()
+                    .any(|line| line == &format!("reader>{person}:{prefix}-next"))
+            },
+        );
+        assert_eq!(
+            followed(channel),
+            [
+                format!("{person}>reader:say {prefix}-ready"),
+                format!("reader>{person}:{prefix}-ready"),
+                format!("{person}>reader:say {prefix}-next"),
+                format!("reader>{person}:{prefix}-next"),
+            ]
+        );
+    }
     shutdown(&mut daemon, Duration::from_secs(30));
 }
 

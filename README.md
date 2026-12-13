@@ -656,6 +656,13 @@ Such a bridge can only send as those people (`atm send --as @ada`), read their c
 mistakes and text that steers it, not hostile code: the bridge still runs as your login, outside any box.
 [How to write a channel](crates/channels/README.md) has the details.
 
+Set `scope = "speaks-for-owner"` in a `[[channel]]` table to let the bridge relay plain messages from you to
+local agents without managing ATM. An optional `people` list also allows it to relay for those listed guests,
+subject to their reach. It can read and follow your conversations and theirs, run `atm me`, and read a seat's
+folder and voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
+`via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
+restricts ATM requests, not what code running as your login can do. Omit `scope` to keep the existing behavior.
+
 ### Building a connector
 
 A bridge to another service is a small program in any language. It needs two commands: `atm history --follow

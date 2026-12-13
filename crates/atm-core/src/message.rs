@@ -46,6 +46,9 @@ pub struct Message {
     /// When the sender says it was sent, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
+    /// The local channel that relayed this message, stamped by atmd rather than supplied by the sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_channel: Option<ValidId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
 }
@@ -303,6 +306,7 @@ mod tests {
             images: Vec::new(),
             at: 1,
             sent_at: None,
+            via_channel: None,
             origin: None,
         }
     }

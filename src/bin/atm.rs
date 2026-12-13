@@ -1252,8 +1252,15 @@ fn channel_change(
     say(out, channel_line(&entry))
 }
 
-/// Whose messages a channel may send: the owner's, or only those of the people on its `people` line.
+/// Whose messages a channel may send, and whether it has the owner's other powers.
 fn channel_acts_as(view: &ChannelView) -> String {
+    if view.scope.is_some() {
+        let mut who = "speaks for the owner (restricted)".to_owned();
+        for name in view.people.iter().flatten() {
+            who.push_str(&format!(", @{name}"));
+        }
+        return who;
+    }
     match view.people.as_deref() {
         None => "the owner (no people line: it can do all the owner can)".into(),
         Some([]) => "nobody (an empty people line)".into(),
@@ -1873,12 +1880,22 @@ fn push_context(text: &mut String, context: Option<ContextUsage>) {
 fn me_lines(me: &MeResult, tty: bool) -> String {
     match me {
         MeResult::Check { seat } => format!("check of seat {seat}"),
-        MeResult::Channel { name, people } => {
+        MeResult::Channel {
+            name,
+            people,
+            owner,
+        } => {
             let people = people
                 .iter()
                 .map(|name| format!("@{name}"))
                 .collect::<Vec<_>>();
-            if people.is_empty() {
+            if let Some(owner) = owner {
+                let mut who = format!("channel {name}, speaking for @{owner}");
+                if !people.is_empty() {
+                    who.push_str(&format!(" and as {}", people.join(", ")));
+                }
+                who
+            } else if people.is_empty() {
                 format!("channel {name}, speaking as nobody (no listed person on its people line)")
             } else {
                 format!("channel {name}, speaking as {}", people.join(", "))
@@ -2693,6 +2710,7 @@ mod tests {
 
     fn evil(notice: bool) -> Message {
         Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: "m20".parse().unwrap(),

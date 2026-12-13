@@ -78,6 +78,7 @@ pub fn text(line: &Line) -> String {
 
 pub fn message(id: &str, from: &str, to: &str, body: &str) -> Message {
     Message {
+        via_channel: None,
         origin: None,
         firing: None,
         id: id.parse().unwrap(),

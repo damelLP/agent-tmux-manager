@@ -1852,6 +1852,7 @@ fn seat_rm_prints_removed() {
 #[test]
 fn history_json_line_format() {
     let minimal = Message {
+        via_channel: None,
         origin: None,
         id: "m17".parse().unwrap(),
         from: "@ada".parse().unwrap(),

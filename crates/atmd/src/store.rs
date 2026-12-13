@@ -36,6 +36,14 @@ struct State {
 }
 
 #[derive(Default)]
+struct AppendDetails {
+    edits: Option<MessageId>,
+    also_answers: Vec<MessageId>,
+    origin: Option<Origin>,
+    via_channel: Option<ValidId>,
+}
+
+#[derive(Default)]
 struct Origins {
     ids: HashMap<Origin, MessageId>,
     high: HashMap<ValidId, HashMap<StoreId, NonZeroU64>>,
@@ -175,17 +183,23 @@ impl Store {
     }
 
     pub fn append(&self, draft: Draft) -> io::Result<Message> {
-        self.append_images(draft, &[])
+        self.append_images(draft, &[], None)
     }
 
-    pub(crate) fn append_images(&self, draft: Draft, images: &[Imported]) -> io::Result<Message> {
+    pub(crate) fn append_images(
+        &self,
+        draft: Draft,
+        images: &[Imported],
+        via_channel: Option<ValidId>,
+    ) -> io::Result<Message> {
         let message = self.append_locked(
             &mut self.state.lock().unwrap_or_else(PoisonError::into_inner),
             draft,
             images,
-            None,
-            Vec::new(),
-            None,
+            AppendDetails {
+                via_channel,
+                ..AppendDetails::default()
+            },
         )?;
         self.changed.bump();
         Ok(message)
@@ -218,7 +232,15 @@ impl Store {
         {
             return Err(io::Error::other("peer message and origin disagree"));
         }
-        let message = self.append_locked(&mut state, draft, &[], None, Vec::new(), Some(origin))?;
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                origin: Some(origin),
+                ..AppendDetails::default()
+            },
+        )?;
         state.origins.record(&message);
         drop(state);
         self.changed.bump();
@@ -252,7 +274,15 @@ impl Store {
             firing: None,
             sent_at,
         };
-        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new(), None)?;
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                edits: Some(id),
+                ..AppendDetails::default()
+            },
+        )?;
         if let Some(old) = state.messages.get_mut(index) {
             old.withdrawn = true;
         }
@@ -327,7 +357,15 @@ impl Store {
         if answered {
             return Ok(None);
         }
-        let message = self.append_locked(&mut state, draft, &[], None, also_answers, None)?;
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                also_answers,
+                ..AppendDetails::default()
+            },
+        )?;
         drop(state);
         self.changed.bump();
         Ok(Some(message))
@@ -338,9 +376,7 @@ impl Store {
         state: &mut State,
         draft: Draft,
         images: &[Imported],
-        edits: Option<MessageId>,
-        also_answers: Vec<MessageId>,
-        origin: Option<Origin>,
+        details: AppendDetails,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -357,8 +393,8 @@ impl Store {
             body: draft.body,
             images: images.iter().map(|image| image.info.clone()).collect(),
             reply_to: draft.reply_to,
-            also_answers,
-            edits,
+            also_answers: details.also_answers,
+            edits: details.edits,
             withdrawn: false,
             blocker: draft.blocker,
             fyi: draft.fyi,
@@ -367,7 +403,8 @@ impl Store {
             firing: draft.firing,
             at,
             sent_at: draft.sent_at.map(|sent_at| sent_at.min(at)),
-            origin,
+            origin: details.origin,
+            via_channel: details.via_channel,
         };
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');

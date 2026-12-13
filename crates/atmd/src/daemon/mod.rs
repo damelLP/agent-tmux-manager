@@ -367,9 +367,12 @@ fn dispatch(
     // `via`: how a caller with the owner's login came, which only the requests that update atm ask.
     let (caller, via) = match caller {
         Ok(who::Who::Local(caller, via)) => (caller, via),
-        // A scoped channel never reaches the table below: it has its own.
+        // Restricted channels never reach the table below: they have their own.
         Ok(who::Who::Channel(channel)) => {
             return channel::dispatch(daemon, &channel, &method, params, &mut out);
+        }
+        Ok(who::Who::Voice(channel, owner)) => {
+            return channel::dispatch_voice(daemon, &channel, owner, &method, params, &mut out);
         }
         Ok(who::Who::Check(check)) => {
             return dispatch_check(daemon, check, &method, params, &mut out);

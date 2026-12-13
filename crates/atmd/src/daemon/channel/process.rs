@@ -5,6 +5,7 @@ use crate::{
     procid::{self, Held},
 };
 use atm_core::{id::ValidId, paths::Paths, procid::ProcId};
+use atm_protocol::ChannelScope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -30,10 +31,10 @@ pub(super) struct Spec {
     pub(super) command: PathBuf,
     #[serde(default)]
     pub(super) args: Vec<String>,
-    /// The listed people this channel may speak as. With the line, the channel is held to them, even when the
-    /// list is empty; without it, the channel acts as the owner.
+    /// The listed guests this channel may speak as. Without it or a scope, the channel acts as the owner.
     #[serde(default)]
     pub(super) people: Option<Vec<ValidId>>,
+    pub(super) scope: Option<ChannelScope>,
     /// Whether this channel may have `atmd` update itself. Only for a channel that acts as the owner, and
     /// only when its settings say so: no other bridge can install anything.
     #[serde(default)]
@@ -457,7 +458,7 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                 format!("{name}: command and args cannot contain NUL"),
             ));
         }
-        // A scoped channel is never the owner. One that should be leaves the line out.
+        // The people line can name guests only. Speaking for the owner is a separate grant.
         if let Some(owner) = owner.filter(|owner| {
             let named = |person: &ValidId| person.as_str() == *owner;
             spec.people.iter().flatten().any(named)
@@ -468,6 +469,12 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                     "{name}: people cannot name the owner ({owner}); only a channel with no people line \
                      acts as the owner"
                 ),
+            ));
+        }
+        if spec.update && spec.scope.is_some() {
+            return Err(at(
+                path,
+                format!("{name}: scope = 'speaks-for-owner' cannot be used with update = true"),
             ));
         }
         if spec.update && spec.people.is_some() {
@@ -632,6 +639,30 @@ mod tests {
             "people = true\n",
         ] {
             assert!(people(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn owner_voice_is_opt_in_and_cannot_update() {
+        let scope = |lines: &str| {
+            load(Some(&format!("{RELAY}{lines}")), None)
+                .map(|specs| specs.values().next().unwrap().scope)
+        };
+        assert_eq!(scope("").unwrap(), None);
+        let voice = "scope = 'speaks-for-owner'\n";
+        assert_eq!(scope(voice).unwrap(), Some(ChannelScope::SpeaksForOwner));
+        assert_eq!(
+            scope(&format!("{voice}people = ['ada']\nupdate = false\n")).unwrap(),
+            Some(ChannelScope::SpeaksForOwner)
+        );
+        for bad in ["scope = 'owner'", "scope = true", "scope = ''"] {
+            assert!(scope(bad).is_err(), "{bad}");
+        }
+        for people in ["", "people = []\n", "people = ['ada']\n"] {
+            let error = scope(&format!("{voice}{people}update = true\n")).unwrap_err();
+            assert!(error
+                .to_string()
+                .ends_with("scope = 'speaks-for-owner' cannot be used with update = true"));
         }
     }
 

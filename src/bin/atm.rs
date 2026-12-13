@@ -1535,11 +1535,11 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 "messages"
             };
             let waiting = format!("{} {noun} waiting", queue.waiting);
-            // A switch can be newer than the shipper's previous delivery hold. Also keep
-            // an unknown state visible rather than replacing it with a hold reason.
+            // A switch or login refusal can be newer than the shipper's previous delivery hold.
+            // Also keep an unknown state visible rather than replacing it with a hold reason.
             let state_explains = matches!(&peer.state, PeerState::Off { .. } | PeerState::Unknown)
                 || matches!(&peer.state, PeerState::Refused { reason: Some(reason), .. }
-                    if reason == atm_protocol::PEER_OFF_THERE);
+                    if matches!(reason.as_str(), atm_protocol::PEER_OFF_THERE | atm_protocol::PEER_LOGIN_THERE));
             Some(match queue.held.as_ref().filter(|_| !state_explains) {
                 Some(PeerHold::Unreachable { since }) => {
                     format!("unreachable since {}, {waiting}", clock(*since))

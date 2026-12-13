@@ -44,6 +44,8 @@ pub(super) enum Why {
     UnknownMethod,
     #[error("it has switched this link off")]
     Off,
+    #[error("its reply opened but the peer did not accept the calling device's tailnet login")]
+    LoginCheck,
     #[error("its reply opened and was an error")]
     Error,
     #[error("its reply opened and was not a list")]
@@ -65,6 +67,15 @@ pub(super) fn ask(own: &str, peer: &Peer, limit: Duration) -> Outcome {
             Outcome::Refused(Why::UnknownMethod)
         }
         Ok(Answer::Error(error)) if error.code == code::PEER_OFF => Outcome::Refused(Why::Off),
+        // The list handler does not use REFUSED; for list it comes from the door's login check.
+        Ok(Answer::Error(error))
+            if matches!(
+                error.code.as_str(),
+                code::REFUSED | code::CALLER_CHECK_FAILED
+            ) =>
+        {
+            Outcome::Refused(Why::LoginCheck)
+        }
         Ok(Answer::Error(_)) => Outcome::Refused(Why::Error),
         Err(Why::Unreachable) => Outcome::Unreachable,
         Err(why) => Outcome::Refused(why),

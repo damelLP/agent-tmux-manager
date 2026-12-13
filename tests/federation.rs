@@ -860,6 +860,11 @@ fi
     );
     assert!(stored(&south).is_empty());
     assert!(!stored(&north).iter().any(|m| m.notice));
+    wait_state(&north, "south", "refused");
+    assert_eq!(
+        peer_rows(&north, 0),
+        ["south: refused (check tailnet login and peer log), 1 message waiting"]
+    );
     fs::write(&ready, "").unwrap();
     assert!(ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
     assert!(
@@ -931,6 +936,19 @@ fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
         .any(|m| m.notice && m.origin.is_none()));
     assert!(stored(&south).is_empty());
     assert!(!mark.exists());
+    let refused = wait_peer(&north, "south", |peer| {
+        peer["state"] == "refused" && peer["queue"].is_null()
+    });
+    let reason = "check tailnet login and peer log";
+    assert_eq!(refused["reason"], reason);
+    assert_eq!(peer_rows(&north, 0), [format!("south: refused ({reason})")]);
+    assert_eq!(
+        atm_list(&north, &["--json"])
+            .iter()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap())
+            .collect::<Vec<_>>(),
+        [json!({"peer": "south", "state": "refused", "since": refused["since"], "reason": reason})]
+    );
     south_daemon.wait_log("whois refusal", |log| {
         log.text.contains("login did not match")
     });

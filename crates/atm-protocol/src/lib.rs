@@ -715,6 +715,9 @@ pub struct PeerSwitchResult {
 /// The fixed `peer.list` reason for a sealed off reply from the other install.
 pub const PEER_OFF_THERE: &str = "it has switched this link off";
 
+/// The fixed `peer.list` reason when the other install could not accept the caller's tailnet login.
+pub const PEER_LOGIN_THERE: &str = "check tailnet login and peer log";
+
 /// The result of `peer.list`: this daemon's own door, and what each paired daemon the caller may see said.
 /// With no `[federation]` in the daemon's settings, both are empty.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

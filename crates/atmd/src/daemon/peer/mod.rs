@@ -34,7 +34,7 @@ use atm_core::id::{MessageId, ValidId};
 use atm_core::paths::Paths;
 use atm_protocol::{
     PeerAgent, PeerDoor, PeerEntry, PeerHold, PeerListResult, PeerState, PeerSwitchParams,
-    PeerSwitchResult, WireError, PEER_OFF_THERE,
+    PeerSwitchResult, WireError, PEER_LOGIN_THERE, PEER_OFF_THERE,
 };
 use config::{Federation, Peer};
 use dial::{Outcome, Why};
@@ -595,6 +595,7 @@ impl Live {
             Outcome::Refused(why) => {
                 let reason = match why {
                     Why::UnknownMethod => Some(why.to_string()),
+                    Why::LoginCheck => Some(PEER_LOGIN_THERE.to_owned()),
                     Why::Off => {
                         self.peer_switched_off(d, name, through, None);
                         Some(PEER_OFF_THERE.to_owned())

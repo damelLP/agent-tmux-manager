@@ -59,15 +59,17 @@ pub fn classify<'i, 'm>(
     } else if let Some(file) = Attachment::from_message(message) {
         Inbound::File(file)
     } else {
-        if !matches!(info.r#type, None | Some(StanzaMessageType::Text)) {
-            return Err("not text");
+        let extended_text = message.extended_text_message.text.as_deref();
+        let text = match info.r#type {
+            None | Some(StanzaMessageType::Text) => {
+                message.conversation.as_deref().or(extended_text)
+            }
+            // WhatsApp labels link previews as media, but the body is still text.
+            Some(StanzaMessageType::Media) => extended_text,
+            _ => None,
         }
-        let text = message
-            .conversation
-            .as_deref()
-            .or(message.extended_text_message.text.as_deref())
-            .filter(|text| !text.is_empty())
-            .ok_or("not text")?;
+        .filter(|text| !text.is_empty())
+        .ok_or("not text")?;
         Inbound::Text(text)
     };
     if info.id.is_empty() {
@@ -267,6 +269,31 @@ mod tests {
         assert!(filter(&pn, &media).is_err());
         pn.edit = EditAttribute::MessageEdit;
         assert!(filter(&pn, &quoted_reply).is_err());
+    }
+
+    #[test]
+    fn accepts_media_link_preview_as_full_text() {
+        let mut pn = info(Jid::pn("200"));
+        pn.r#type = Some(StanzaMessageType::Media);
+        let url = "https://example.com/preview";
+        let text = "Read https://example.com/preview when you have time";
+        let mut extended = ExtendedTextMessage::default().with_text(text);
+        extended.matched_text = Some(url.into());
+        let mut message = Message::default();
+        message.extended_text_message = extended.into();
+        assert_eq!(filter(&pn, &message), Ok(text));
+    }
+
+    #[test]
+    fn rejects_media_without_attachment_or_nonempty_extended_text() {
+        let mut pn = info(Jid::pn("200"));
+        pn.r#type = Some(StanzaMessageType::Media);
+        let mut message = Message::default();
+        assert_eq!(classify(&pn, &message, false).err(), Some("not text"));
+        message = message.with_conversation("not extended text");
+        assert_eq!(classify(&pn, &message, false).err(), Some("not text"));
+        message.extended_text_message = ExtendedTextMessage::default().with_text("").into();
+        assert_eq!(classify(&pn, &message, false).err(), Some("not text"));
     }
 
     #[test]

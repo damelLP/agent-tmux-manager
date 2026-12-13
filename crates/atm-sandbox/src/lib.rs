@@ -254,8 +254,16 @@ impl From<SandboxError> for CheckSetupError {
 pub fn resolve(spec: &SandboxSpec) -> Result<Resolved<'_>, SandboxError> {
     Ok(Resolved {
         spec,
-        checked: bwrap::resolve(&bwrap::BoxSpec::from(spec))?,
+        checked: bwrap::resolve(&bwrap::BoxSpec::from(spec), |err| err)?,
     })
+}
+
+/// Projects grants for a seat manager without exposing paths from login validation failures.
+pub fn preview_seat_grants(spec: &SandboxSpec) -> Result<EffectiveGrants, SandboxError> {
+    bwrap::resolve(&bwrap::BoxSpec::from(spec), |_| {
+        SandboxError::Escalation("seat login grants could not be verified".into())
+    })
+    .map(|checked| checked.grants)
 }
 
 /// [`resolve`], then [`Resolved::prepare`]: for a start no manager bounds.
@@ -267,7 +275,7 @@ pub fn prepare(spec: &SandboxSpec) -> Result<PreparedSandbox, SandboxError> {
 /// and stdout/stderr piped; mount descriptor inheritance is the same as for [`prepare`].
 pub fn prepare_check(spec: &CheckSpec) -> Result<PreparedSandbox, CheckSetupError> {
     let spec = bwrap::BoxSpec::from(spec);
-    bwrap::prepare(&spec, bwrap::resolve(&spec)?).map_err(Into::into)
+    bwrap::prepare(&spec, bwrap::resolve(&spec, |err| err)?).map_err(Into::into)
 }
 
 /// Refuses a child start that would get more than its managing parent already has.

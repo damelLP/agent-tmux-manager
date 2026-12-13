@@ -146,9 +146,10 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             &mut params.sandbox,
             &d.config().host_home,
             &d.config().paths,
-        )?;
-        validate_logins(d, &mut params.sandbox)?;
+        )
+        .map_err(|_| login_refusal())?;
     }
+    validate_logins(d, caller, harness.id(), &mut params.sandbox)?;
     refuse_personal(&params.sandbox)?;
     let _claim = claim_seat(d, &params.name)?;
     let _tree = d.lock_seat_tree();
@@ -214,12 +215,48 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
     Ok(for_caller(from, view))
 }
 
-fn validate_logins(d: &Daemon, sandbox: &mut SandboxConfig) -> Result<(), WireError> {
+fn login_refusal() -> WireError {
+    super::refused("agent callers can only choose allowed logins for their own harness")
+}
+
+fn validate_logins(
+    d: &Daemon,
+    caller: Option<&Record>,
+    harness: &str,
+    sandbox: &mut SandboxConfig,
+) -> Result<(), WireError> {
     let c = d.config();
+    if caller.map_or(!c.isolation.confines(), |r| {
+        c.isolation.grants_bind_nothing(r)
+    }) {
+        return Ok(());
+    }
+    let login_error = |err| {
+        if caller.is_some() {
+            login_refusal()
+        } else {
+            sandbox_error(err)
+        }
+    };
     sandbox.logins =
-        atm_sandbox::login_list(sandbox, &c.host_home, &c.paths).map_err(sandbox_error)?;
-    if let Some(dir) = &sandbox.auth_dir {
-        atm_sandbox::check_login_dir(dir, &c.host_home, &c.paths).map_err(sandbox_error)?;
+        atm_sandbox::login_list(sandbox, &c.host_home, &c.paths).map_err(login_error)?;
+    let custom = sandbox
+        .auth_dir
+        .as_deref()
+        .map(|dir| atm_sandbox::check_login_dir(dir, &c.host_home, &c.paths))
+        .transpose()
+        .map_err(login_error)?;
+    if let Some(caller) = caller {
+        if custom.is_some() || sandbox.logins.is_some() {
+            let kind = harness_kind(Harness::parse(harness).map_err(invalid_params)?);
+            atm_sandbox::check_login_grants(
+                &caller.grants,
+                Some(kind),
+                custom.iter().chain(sandbox.logins.iter().flatten()),
+            )
+            .map_err(login_error)?;
+        }
+        sandbox.auth_dir = custom;
     }
     Ok(())
 }
@@ -302,14 +339,13 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
             }
         }
     }
-    let old_list = existing_cfg.sandbox.logins.clone();
     let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
-    if caller.is_some() && old_list != merged_cfg.sandbox.logins {
-        return Err(super::refused("agents cannot change a seat's login list"));
-    }
-    if d.config().isolation.confines() {
-        validate_logins(d, &mut merged_cfg.sandbox)?;
-    }
+    validate_logins(
+        d,
+        caller,
+        merged_cfg.harness.as_deref().unwrap_or("claude"),
+        &mut merged_cfg.sandbox,
+    )?;
     if let Some(caller) = caller {
         check_requested_mcps(caller, &merged_cfg.mcps, &retained)?;
         let merged_mcps = store

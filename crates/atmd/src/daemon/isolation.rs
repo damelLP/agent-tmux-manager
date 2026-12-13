@@ -396,5 +396,5 @@ pub(super) fn seat_grants(
         agent: None,
         seat: None,
     };
-    atm_sandbox::resolve(&spec).map(|resolved| resolved.grants().clone())
+    atm_sandbox::preview_seat_grants(&spec)
 }

@@ -129,7 +129,10 @@ pub(crate) struct Checked {
 
 /// Validates and canonicalizes everything the box is given, and works out its grants, writing nothing: a start that
 /// [`crate::check_subgrant`] refuses leaves no placeholder in any host folder.
-pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
+pub(crate) fn resolve(
+    spec: &BoxSpec<'_>,
+    login_error: impl Fn(SandboxError) -> SandboxError,
+) -> Result<Checked, SandboxError> {
     let home = spec.host_home;
     let state = spec.paths.root.as_path();
 
@@ -198,13 +201,14 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             why: "not an existing file".into(),
         });
     }
-    let logins = crate::login_list(spec.config, home, spec.paths)?;
+    let logins = crate::login_list(spec.config, home, spec.paths).map_err(&login_error)?;
     let auth_override = spec
         .config
         .auth_dir
         .as_deref()
         .map(|raw| check_login_dir(raw, home, spec.paths))
-        .transpose()?;
+        .transpose()
+        .map_err(login_error)?;
     let mut hidden_logins = logins.clone().unwrap_or_default();
     let custom_auth_dir = match spec.run {
         Run::Agent(agent) => {

@@ -1304,6 +1304,148 @@ fn manager_can_edit_metadata_but_not_behavior_on_a_seat_with_an_unheld_mcp() {
 }
 
 #[test]
+fn manager_can_delegate_only_held_logins_for_its_harness() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let roots = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let [a, b, other] = ["a", "b", "other"].map(|name| roots.path().join(name));
+    for dir in [&a, &b, &other] {
+        fs::create_dir(dir).unwrap();
+    }
+    let alias = roots.path().join("alias-for-b");
+    std::os::unix::fs::symlink(&b, &alias).unwrap();
+
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "manage": true, "sandbox": {"logins": [&a, &b]}}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+    let ask = |method, params| agent_call(&sb, "mgr", method, params);
+    let update = |logins| ask("seat.update", json!({"name": "worker", "logins": logins}));
+    let new = |name, sandbox| ask("seat.new", json!({"name": name, "sandbox": sandbox}));
+    let saved = || sb.call("seat.show", json!({"name": "worker"})).unwrap();
+    let refused = |err: WireError| {
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(
+            err.message,
+            "agent callers can only choose allowed logins for their own harness"
+        );
+    };
+
+    let inherited = new("inherited", json!({})).unwrap();
+    assert_eq!(inherited["sandbox"]["logins"], json!([&a, &b]));
+    new("worker", json!({"logins": [&a]})).unwrap();
+    assert_eq!(saved()["sandbox"]["logins"], json!([&a]));
+    update(json!([&alias])).unwrap();
+    assert_eq!(saved()["sandbox"]["logins"], json!([&b]));
+    for unheld in [other.clone(), roots.path().join("missing")] {
+        refused(update(json!([&b, &unheld])).unwrap_err());
+        refused(new("invalid", json!({"logins": [&unheld]})).unwrap_err());
+        assert!(!sb.paths.seat_config(&"invalid".parse().unwrap()).exists());
+    }
+    assert_eq!(saved()["sandbox"]["logins"], json!([&b]));
+    let missing_work = sb.dir.path().join("missing-work");
+    let err = ask(
+        "seat.update",
+        json!({"name": "worker", "dir": &missing_work}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::INVALID_PARAMS);
+    assert!(err.message.contains("missing-work"), "{err:?}");
+
+    update(Value::Null).unwrap();
+    assert!(saved()["sandbox"]["logins"].is_null());
+
+    #[cfg(feature = "pi")]
+    {
+        update(json!([&a])).unwrap();
+        refused(
+            ask(
+                "seat.update",
+                json!({"name": "worker", "harness": "pi", "logins": [&a]}),
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(saved()["sandbox"]["logins"], json!([&a]));
+        ask(
+            "seat.update",
+            json!({"name": "worker", "harness": "pi", "logins": null}),
+        )
+        .unwrap();
+        assert_eq!(saved()["harness"], "pi");
+        assert!(saved()["sandbox"]["logins"].is_null());
+        ask(
+            "seat.update",
+            json!({"name": "worker", "harness": "claude"}),
+        )
+        .unwrap();
+    }
+
+    // Emulate a stale grant in a run record. The daemon's config/state folder must still be refused.
+    let forbidden = sb.paths.preferred_config().parent().unwrap().to_path_buf();
+    let registry = Registry::new(sb.paths.clone());
+    let mut record = registry.get(&"mgr".parse().unwrap()).unwrap().unwrap();
+    record
+        .grants
+        .logins
+        .as_mut()
+        .unwrap()
+        .push(forbidden.clone());
+    registry.put(&record).unwrap();
+    refused(update(json!([&forbidden])).unwrap_err());
+    refused(new("invalid", json!({"logins": [&forbidden]})).unwrap_err());
+    assert!(saved()["sandbox"]["logins"].is_null());
+    assert!(!sb.paths.seat_config(&"invalid".parse().unwrap()).exists());
+
+    // The owner is not bounded by the running manager's login grants.
+    sb.call("seat.update", json!({"name": "worker", "logins": [&other]}))
+        .unwrap();
+    assert_eq!(saved()["sandbox"]["logins"], json!([&other]));
+    assert_eq!(update(Value::Null).unwrap_err().code, code::REFUSED);
+    fs::remove_dir(&other).unwrap();
+    let err = update(Value::Null).unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(
+        err.message,
+        "privilege escalation refused: seat login grants could not be verified"
+    );
+    assert_eq!(saved()["sandbox"]["logins"], json!([&other]));
+}
+
+#[test]
+fn unboxed_manager_can_create_and_edit_seats_with_unused_login_settings() {
+    let sb = Sandbox::scripted();
+    fs::create_dir_all(&sb.paths.root).unwrap();
+    fs::write(sb.paths.config(), "[sandbox]\nprovider = 'none'\n").unwrap();
+    let _daemon = sb.atmd(&[]);
+    sb.call("seat.new", json!({"name": "mgr", "manage": true}))
+        .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+
+    let logins = json!([sb.dir.path().join("unused-login")]);
+    agent_call(
+        &sb,
+        "mgr",
+        "seat.new",
+        json!({"name": "worker", "sandbox": {"logins": &logins}}),
+    )
+    .unwrap();
+    agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({"name": "worker", "summary": "Updated summary"}),
+    )
+    .unwrap();
+    let saved = sb.call("seat.show", json!({"name": "worker"})).unwrap();
+    assert_eq!(saved["summary"], "Updated summary");
+    assert_eq!(saved["sandbox"]["logins"], logins);
+}
+
+#[test]
 fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refused_escalation() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);

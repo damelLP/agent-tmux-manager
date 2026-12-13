@@ -438,6 +438,8 @@ cannot press it.
 
 Agents use Bubblewrap by default. A missing or broken `bwrap` fails the start; it never disables isolation.
 
+For grants, custom logins, and harness packages, ATM checks symlink targets in the first two levels of small credential folders like `~/.ssh` (up to 512 entries per folder); deeper links are not checked.
+
 ATM refuses to mount known login folders as harness packages. A non-default login set only in an interactive
 shell is not visible to an already-running daemon. Use an absolute path (or `~/…`) in a seat login setting,
 or set the harness's home variable in the environment that starts `atmd`.

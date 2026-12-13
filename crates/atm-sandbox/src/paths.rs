@@ -32,6 +32,19 @@ const SENSITIVE: [&str; 16] = [
     ".config/google-chrome",
 ];
 
+/// The small credential trees in `SENSITIVE` whose nested links we check as well.
+const NESTED_SENSITIVE: [&str; 8] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gh",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".local/share/keyrings",
+];
+const MAX_SENSITIVE_ENTRIES: usize = 512;
+
 /// Where harness logins live by default (under home), with atm's shared box logins: sign-ins, transcripts, and for
 /// Freehand a local server's token. A box gets the one it runs on through its login mount and no other, so no other
 /// may come in as a binary's package folder. `.gemini` whole: agy's login is a folder in it and its config beside
@@ -65,7 +78,7 @@ enum Mountable {
 ///
 /// Refuses `/`, any folder that is or holds `host_home`, any folder that is, holds or sits under atm state or
 /// config, any `<host_home>/.*` dot path, any folder overlapping a sensitive folder (including its resolved target),
-/// and `/var/tmp` and `/tmp` including their subpaths.
+/// and `/var/tmp` and `/tmp` including their subpaths. It also checks shallow symlink targets in small credential trees.
 ///
 /// **Test exception:** when `host_home` itself lives strictly inside `/tmp` (e.g. `tempfile::tempdir()`
 /// test harnesses), subpaths strictly under `/tmp` that pass the other checks are allowed so temporary test
@@ -283,10 +296,43 @@ fn forbidden_root(
                     && TOOL_TREES.contains(name)
                     && canonical.starts_with(&target)
                     && target.is_dir();
-                overlaps(canonical, &target) && !tool_package
+                (overlaps(canonical, &target) && !tool_package)
+                    || (NESTED_SENSITIVE.contains(name)
+                        && overlaps_nested_target(canonical, &target))
             })
     })?;
     Some(format!("sensitive folder ~/{sensitive}"))
+}
+
+/// Inspect at most two levels, direct entries first. Follow links to check their targets, not to
+/// walk them. Missing or unreadable entries are best-effort so they do not block unrelated mounts.
+fn overlaps_nested_target(canonical: &Path, root: &Path) -> bool {
+    let mut dirs = VecDeque::from([(root.to_path_buf(), true)]);
+    let mut remaining = MAX_SENSITIVE_ENTRIES;
+    while let Some((dir, descend)) = dirs.pop_front() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(remaining) {
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink()
+                && fs::canonicalize(entry.path()).is_ok_and(|target| overlaps(canonical, &target))
+            {
+                return true;
+            }
+            if descend && kind.is_dir() {
+                dirs.push_back((entry.path(), false));
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    false
 }
 
 fn missing_dir(path: &Path, why: impl ToString) -> SandboxError {
@@ -707,6 +753,97 @@ mod tests {
         assert!(check_login_dir(&unrelated, &home, &paths).is_ok());
         assert!(choices(&unrelated).is_ok());
         assert!(check_package_dir(&unrelated, &home, &paths, None, &[]).is_ok());
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn grant_refuses_the_folder_holding_a_key_linked_from_ssh() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let keys = home.join("secrets/keys");
+        let sibling = home.join("secrets/keys-backup");
+        let unrelated = home.join("project");
+        for dir in [&ssh, &keys, &sibling, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(keys.join("fixture-key"), b"not a real key").unwrap();
+        symlink("../secrets/keys/fixture-key", ssh.join("id_ed25519")).unwrap();
+
+        for dir in [&keys, keys.parent().unwrap()] {
+            let err = check_grant_dir(dir, &home, &paths).unwrap_err();
+            assert!(
+                matches!(err, SandboxError::ForbiddenPath { ref why, .. }
+                if why == "sensitive folder ~/.ssh"),
+                "{err}"
+            );
+        }
+        assert!(check_grant_dir(&sibling, &home, &paths).is_ok());
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn mount_checks_refuse_directory_link_two_levels_inside_relocated_aws() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let profiles = home.join("dotfiles/aws/profiles");
+        let vault = home.join("data/vault");
+        let child = vault.join("child");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        symlink("dotfiles/aws", home.join(".aws")).unwrap();
+        symlink("../../../data/vault", profiles.join("team")).unwrap();
+
+        for dir in [vault.parent().unwrap(), &vault, &child] {
+            for err in [
+                check_grant_dir(dir, &home, &paths).unwrap_err(),
+                check_login_dir(dir, &home, &paths).unwrap_err(),
+                check_package_dir(dir, &home, &paths, None, &[]).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("sensitive folder ~/.aws"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_sensitive_scan_skips_deep_links_linked_subtrees_and_large_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let deep = ssh.join("profiles/team");
+        let linked = home.join("linked-dir");
+        let cargo = home.join(".cargo");
+        let unrelated = home.join("project");
+        for dir in [&deep, &linked, &cargo, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&unrelated, deep.join("deep-link")).unwrap();
+        symlink(&linked, ssh.join("linked-subtree")).unwrap();
+        symlink(&unrelated, linked.join("link-inside-target")).unwrap();
+        symlink(&unrelated, cargo.join("link-in-excluded-root")).unwrap();
+        symlink(unrelated.join("missing"), ssh.join("broken-link")).unwrap();
+
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn nested_sensitive_scan_uses_its_entry_budget_on_direct_entries_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let subdir = ssh.join("profiles");
+        let unrelated = home.join("project");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        symlink(&unrelated, subdir.join("nested-link")).unwrap();
+        for i in 0..MAX_SENSITIVE_ENTRIES - 1 {
+            fs::write(ssh.join(format!("entry-{i}")), []).unwrap();
+        }
+
         assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
     }
 

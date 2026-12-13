@@ -218,8 +218,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + WAIT;
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_with_limit(what, WAIT, done);
+}
+
+fn until_with_limit(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(20));
@@ -468,7 +472,9 @@ fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
         "worktree check",
     ]);
     let mut message = None;
-    until("worktree check result", || {
+    // The real box has to pin and mount hundreds of worktrees. On a shared CI
+    // runner that can take longer than the ordinary schedule wait.
+    until_with_limit("worktree check result", Duration::from_secs(180), || {
         message = d
             .stored()
             .into_iter()

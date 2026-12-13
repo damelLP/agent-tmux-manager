@@ -4137,7 +4137,7 @@ fn a_peer_that_did_not_answer_is_not_asked_again_for_the_interval() {
     assert_eq!(peer_state(&pair.north, "south"), down);
     ok_atm(&pair.north, &["peer", "off", "south"]);
     ok_atm(&pair.north, &["peer", "on", "south"]);
-    assert_eq!(peer_rows(&pair.north, 0), ["south: not asked yet"]);
+    assert_eq!(peer_rows(&pair.north, 0), ["south: no answer yet"]);
 }
 
 #[test]
@@ -4215,7 +4215,7 @@ fn atm_list_does_not_wait_for_a_silent_peer() {
     for _ in 0..3 {
         let rows = ok_atm(&sb, &["list"]);
         assert!(
-            rows.lines().any(|row| row == "south: not asked yet"),
+            rows.lines().any(|row| row == "south: no answer yet"),
             "{rows}"
         );
     }

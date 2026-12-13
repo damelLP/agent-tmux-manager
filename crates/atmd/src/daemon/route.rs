@@ -861,6 +861,7 @@ fn hold_reason(peer: &str, hold: PeerHold, owner: bool) -> String {
         PeerHold::AtPeer => format!("delivery to {peer} is held at the peer"),
         PeerHold::Unsupported => format!("{peer} runs an atm that does not take messages yet"),
         PeerHold::LocalFailure => format!("delivery to {peer} is held by a local error"),
+        PeerHold::Unknown => format!("delivery to {peer} is held for an unknown reason"),
     }
 }
 

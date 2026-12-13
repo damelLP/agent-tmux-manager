@@ -21,6 +21,7 @@ use std::{
     io,
     os::{fd::OwnedFd, unix::fs::DirBuilderExt},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// `[sandbox] provider` in the daemon's config. It belongs to the daemon, not to a launch request,
@@ -105,13 +106,16 @@ impl Ready {
 
 impl Isolation {
     /// Reads the setting, and settles the state root the daemon refers to under it.
-    pub(super) fn at_startup(paths: &mut Paths) -> io::Result<Self> {
+    pub(super) fn at_startup(paths: &mut Paths, bwrap: &Path) -> io::Result<Self> {
         let isolation = read(paths)?;
         match isolation {
             Self::None => eprintln!("atmd: UNBOXED (sandbox = none): agents run as the owner with no file or network isolation"),
             // Boxes may hide the configured alias along with home or a system temp directory.
             // Refer to the canonical tree in mounts, harness args and replies such as `atm me`.
-            Self::Bwrap => paths.root = fs::canonicalize(&paths.root)?,
+            Self::Bwrap => {
+                paths.root = fs::canonicalize(&paths.root)?;
+                warn_bwrap_flags(bwrap);
+            }
         }
         Ok(isolation)
     }
@@ -163,6 +167,69 @@ impl Isolation {
             watch_locks: prepared.watch_locks,
             isolation: self,
         }
+    }
+}
+
+/// Look for the options the sandbox builder and launcher pass, not the version:
+/// some distributions backport options. A warning leaves the daemon and its stored
+/// data usable even when the configured bubblewrap cannot launch a job.
+fn warn_bwrap_flags(bwrap: &Path) {
+    const FLAGS: &[&str] = &[
+        "--bind-fd",
+        "--ro-bind-fd",
+        "--bind",
+        "--ro-bind",
+        "--ro-bind-data",
+        "--chdir",
+        "--clearenv",
+        "--setenv",
+        "--dev",
+        "--dir",
+        "--proc",
+        "--symlink",
+        "--tmpfs",
+        "--remount-ro",
+        "--size",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-net",
+        "--die-with-parent",
+        "--new-session",
+        "--info-fd",
+        "--block-fd",
+        "--json-status-fd",
+    ];
+    let help = match Command::new(bwrap).arg("--help").output() {
+        Ok(output) if output.status.success() => output.stdout,
+        result => {
+            let why = match result {
+                Ok(output) => output.status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            eprintln!("atmd: bwrap --help failed ({why}): install bubblewrap 0.10 or newer (apt install bubblewrap)");
+            return;
+        }
+    };
+    let help = String::from_utf8_lossy(&help);
+    let options: BTreeSet<_> = help
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let missing: Vec<_> = FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| !options.contains(flag))
+        .collect();
+    if !missing.is_empty() {
+        let (needed_for, version) = if missing == ["--size"] {
+            (" (needed for scheduled checks)", "0.7")
+        } else {
+            ("", "0.10")
+        };
+        eprintln!(
+            "atmd: bwrap lacks {}{needed_for}: install bubblewrap {version} or newer (apt install bubblewrap)",
+            missing.join(", ")
+        );
     }
 }
 

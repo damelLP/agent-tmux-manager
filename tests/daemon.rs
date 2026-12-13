@@ -41,6 +41,24 @@ fn atmd_starts_with_an_empty_store() {
 }
 
 #[test]
+fn missing_bwrap_flags_are_reported_at_startup() {
+    for (missing, warning) in [
+        ("", ""),
+        ("--ro-bind-fd", "atmd: bwrap lacks --ro-bind-fd: install bubblewrap 0.10 or newer (apt install bubblewrap)\n"),
+        ("--json-status-fd", "atmd: bwrap lacks --json-status-fd: install bubblewrap 0.10 or newer (apt install bubblewrap)\n"),
+        ("--size", "atmd: bwrap lacks --size (needed for scheduled checks): install bubblewrap 0.7 or newer (apt install bubblewrap)\n"),
+    ] {
+        let sandbox = Sandbox::new();
+        let daemon = sandbox.atmd(&[("FAKE_BWRAP_MISSING_FLAG", missing)]);
+        // SAFETY: daemon is our unreaped child, so its pid cannot be reused.
+        assert_eq!(unsafe { libc::kill(daemon.child.id() as i32, libc::SIGTERM) }, 0);
+        let (status, stderr) = wait_for_exit(daemon);
+        assert!(status.success(), "{status}: {stderr}");
+        assert_eq!(stderr, warning);
+    }
+}
+
+#[test]
 fn a_damaged_store_stops_atmd() {
     let sandbox = Sandbox::new();
     fs::create_dir_all(sandbox.paths.messages()).unwrap();

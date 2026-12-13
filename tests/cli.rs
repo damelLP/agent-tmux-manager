@@ -794,6 +794,59 @@ fn list_json_prints_a_line_per_remote_agent_and_per_peer_that_did_not_answer() {
 }
 
 #[test]
+fn list_keeps_other_peers_when_a_peer_state_or_delivery_hold_is_new() {
+    let peers = json!({"peers": [
+        {"name": "north", "state": "future_state", "extra": [1, 2],
+         "queue": {"waiting": 1, "held": {"kind": "at_peer"}}},
+        {"name": "east", "state": "answered", "agents": [],
+         "queue": {"waiting": 2, "held": {"kind": "future_hold", "extra": true}}},
+        {"name": "south", "state": "answered", "agents": [
+            {"id": "builder", "summary": "Builds the door"},
+        ]},
+    ]});
+    for args in [&["list"][..], &["list", "--json"]] {
+        let e = env();
+        let server = serve_each(
+            &e.root,
+            vec![vec![result(two_agents())], vec![result(peers.clone())]],
+        );
+        let out = atm_utc(&e, args);
+        server.join().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "");
+        let stdout = text(&out.stdout);
+        if args.contains(&"--json") {
+            let rows: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                &rows[2..],
+                &[
+                    json!({"peer": "north", "state": "unknown"}),
+                    json!({"peer": "north", "state": "queued",
+                           "queue": {"waiting": 1, "held": {"kind": "at_peer"}}}),
+                    json!({"peer": "east", "state": "queued",
+                           "queue": {"waiting": 2, "held": {"kind": "unknown"}}}),
+                    json!({"peer": "south", "id": "builder", "running": true,
+                           "summary": "Builds the door"}),
+                ],
+            );
+        } else {
+            assert_eq!(
+                stdout,
+                format!(
+                    "{}north: unknown state (update atm), 1 message waiting\n\
+                     east: 2 messages waiting: unknown delivery state (update atm)\n\
+                     builder@south  running  Builds the door\n",
+                    two_agent_rows()
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn list_says_in_one_line_that_its_own_door_is_not_listening() {
     let closed = json!({
         "door": {"address": "127.0.0.1:7411", "listening": false,

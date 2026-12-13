@@ -6,6 +6,7 @@ use super::{
 use crate::seats::{merge_update, SeatError, SeatStore};
 use atm_core::harness::{Harness, HarnessChoiceKind};
 use atm_core::id::{AgentId, SeatName, ValidId};
+use atm_core::paths::expand_tilde;
 use atm_core::registry::Record;
 use atm_core::seat::{url_origin, McpServer, McpSource, ResolvedMcp, SeatConfig, SeatView, HIDDEN};
 use atm_protocol::{
@@ -14,7 +15,9 @@ use atm_protocol::{
     WireError,
 };
 use atm_sandbox::SandboxConfig;
-use std::os::unix::fs::MetadataExt;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// A seat always hides the owner's personal setup (sandbox design, amended 3 Dec 2026), so `[sandbox].personal` is
@@ -65,7 +68,7 @@ pub(crate) fn check_seat_escalation(
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
 ) -> Result<(), WireError> {
-    check_seat_grants(d, caller, target_cfg, resolved_mcps, &[])
+    check_seat_grants(d, caller, target_cfg, resolved_mcps, &[], false)
 }
 
 fn check_seat_grants(
@@ -74,6 +77,7 @@ fn check_seat_grants(
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
     retained: &[ValidId],
+    repair_missing_dir: bool,
 ) -> Result<(), WireError> {
     for mcp in resolved_mcps {
         if mcp.source == McpSource::Local {
@@ -103,25 +107,38 @@ fn check_seat_grants(
         }
     }
 
-    if d.config().isolation.grants_bind_nothing(caller) {
+    let c = d.config();
+    if c.isolation.grants_bind_nothing(caller) {
         return Ok(());
     }
     let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
         .map_err(invalid_params)?;
-    let dir = match target_cfg.dir.as_deref() {
+    let (dir, missing) = match target_cfg.dir.as_deref() {
         Some(path) => {
             check_seat_path("dir", path)?;
-            path.to_path_buf()
+            if repair_missing_dir {
+                missing_workdir(path, &c.host_home).map_or_else(
+                    || (path.to_path_buf(), None),
+                    |(parent, dir)| (parent, Some(dir)),
+                )
+            } else {
+                (path.to_path_buf(), None)
+            }
         }
         // `seat.toml` has no default `dir` and no start-time fallback yet: use `caller.dir` as the placeholder so
         // `resolve` still checks `ro`, `rw`, `auth_dir`, `offline`, `manage`, `env`, and `git` without writing.
-        None => caller.dir.clone(),
+        None => (caller.dir.clone(), None),
     };
     for path in target_cfg.sandbox.ro.iter().chain(&target_cfg.sandbox.rw) {
         check_seat_path("sandbox path", path)?;
     }
+    if let Some(projected) = &missing {
+        // Denied roots are properties of the full path, not just its existing parent.
+        atm_sandbox::check_grant_location(projected, &c.host_home, &c.paths)
+            .map_err(sandbox_error)?;
+    }
 
-    let grants = super::isolation::seat_grants(
+    let mut grants = super::isolation::seat_grants(
         d,
         harness_kind(harness),
         dir,
@@ -129,6 +146,9 @@ fn check_seat_grants(
         &target_cfg.sandbox,
     )
     .map_err(sandbox_error)?;
+    // Also check the intended old writable root. The resolver has checked its real
+    // ancestor as a conservative stand-in, alongside every explicit grant.
+    grants.writable.extend(missing);
     atm_sandbox::check_bounds(&caller.grants, &grants).map_err(sandbox_error)
 }
 
@@ -306,7 +326,11 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
     let metadata = metadata_only(&params);
-    let existing_cfg = authorize_existing_seat(d, &store, caller, &params.name, metadata, false)?;
+    let operation = ExistingSeatOp::Update {
+        metadata,
+        replaces_dir: params.dir.is_some(),
+    };
+    let existing_cfg = authorize_existing_seat(d, &store, caller, &params.name, operation)?;
     let retained = if caller.is_some() && metadata {
         existing_cfg.mcps.clone()
     } else {
@@ -351,7 +375,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         let merged_mcps = store
             .resolve_mcps(&params.name, &merged_cfg)
             .map_err(seat_error)?;
-        check_seat_grants(d, caller, &merged_cfg, &merged_mcps, &retained)?;
+        check_seat_grants(d, caller, &merged_cfg, &merged_mcps, &retained, false)?;
     } else if params.sandbox.is_some() {
         check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
     } else {
@@ -391,7 +415,7 @@ pub fn choices(
     let store = SeatStore::new(d.config().paths.clone());
     let cfg = {
         let _tree = d.lock_seat_tree();
-        authorize_existing_seat(d, &store, caller, &params.name, false, true)?
+        authorize_existing_seat(d, &store, caller, &params.name, ExistingSeatOp::Choices)?
     };
 
     let running = d
@@ -678,7 +702,13 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
     if let Some(caller) = caller {
-        authorize_existing_seat(d, &store, Some(caller), &params.name, false, false)?;
+        authorize_existing_seat(
+            d,
+            &store,
+            Some(caller),
+            &params.name,
+            ExistingSeatOp::Remove,
+        )?;
     } else if !store.exists(&params.name) {
         return Err(seat_error(SeatError::NotFound(params.name.to_string())));
     }
@@ -710,42 +740,65 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     })
 }
 
+enum ExistingSeatOp {
+    Update { metadata: bool, replaces_dir: bool },
+    Remove,
+    Choices,
+}
+
 /// Authorizes an existing-seat operation (`update`, `rm`, `choices`) and loads its config.
 ///
 /// For agent callers, verifies ancestry (`check_below`, which walks the `lead` chain via
 /// `SeatStore::is_above` and swallows parse/IO errors) before exposing config-load errors,
 /// redacts unreadable-config errors to fixed text, and checks existing seat grants/MCP bounds.
-/// When `redact_grant_refusals` is true (`seat.choices`), grant and sandbox `REFUSED` errors are
-/// also redacted to fixed text (detail only in `atm.log`) so host paths never reach agent callers.
+/// For `seat.choices`, grant and sandbox `REFUSED` errors are also redacted to fixed text
+/// (detail only in `atm.log`) so host paths never reach agent callers.
 fn authorize_existing_seat(
     d: &Daemon,
     store: &SeatStore,
     caller: Option<&Record>,
     name: &SeatName,
-    retain_existing_mcps: bool,
-    redact_grant_refusals: bool,
+    operation: ExistingSeatOp,
 ) -> Result<SeatConfig, WireError> {
     if let Some(caller) = caller {
         check_below(store, caller, name)?;
         let cfg = load_for_mutation(store, name, true)?;
-        let retained = if retain_existing_mcps {
+        let retained = if matches!(operation, ExistingSeatOp::Update { metadata: true, .. }) {
             cfg.mcps.as_slice()
         } else {
             &[]
         };
-        check_existing_seat_bounds(
-            d,
-            store,
-            caller,
-            name,
-            &cfg,
-            retained,
-            redact_grant_refusals,
-        )?;
+        check_existing_seat_bounds(d, store, caller, name, &cfg, retained, operation)?;
         Ok(cfg)
     } else {
         load_for_mutation(store, name, false)
     }
+}
+
+/// Returns the canonical existing ancestor and the projected old workdir below it.
+/// Only missing entries qualify; files, dangling links and permission errors don't.
+fn missing_workdir(dir: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
+    // `Path::components` discards interior `.`; check the raw components before
+    // walking ancestors or expanding `~` so the missing suffix only names children.
+    if dir
+        .as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .any(|part| matches!(part, b"." | b".."))
+    {
+        return None;
+    }
+    let dir = expand_tilde(dir, home);
+    let missing =
+        |path: &Path| fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    if !dir.is_absolute() || !missing(&dir) {
+        return None;
+    }
+    let ancestor = dir.ancestors().skip(1).find(|path| !missing(path))?;
+    let suffix = dir.strip_prefix(ancestor).ok()?;
+    let ancestor = fs::canonicalize(ancestor).ok()?;
+    let projected = ancestor.join(suffix);
+    Some((ancestor, projected))
 }
 
 /// Loads an existing seat config for `update`, `rm` or `choices`; for agent callers, any
@@ -767,8 +820,8 @@ fn load_for_mutation(
 }
 
 /// Checks existing grants before mutation or choices lookup. A metadata-only patch can retain
-/// owner-granted shared MCPs. When `redact_grant_refusals` is true (`seat.choices`), `REFUSED`
-/// grant and sandbox errors return fixed text while logging details only to `atm.log`.
+/// owner-granted shared MCPs. For `seat.choices`, `REFUSED` grant and sandbox errors
+/// return fixed text while logging details only to `atm.log`.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,
@@ -776,10 +829,10 @@ fn check_existing_seat_bounds(
     name: &SeatName,
     cfg: &SeatConfig,
     retained: &[ValidId],
-    redact_grant_refusals: bool,
+    operation: ExistingSeatOp,
 ) -> Result<(), WireError> {
     let redact_refusal = |err: WireError| {
-        if redact_grant_refusals {
+        if matches!(operation, ExistingSeatOp::Choices) {
             eprintln!(
                 "atmd: seat.choices refused for seat '{name}': {}",
                 err.message
@@ -794,7 +847,15 @@ fn check_existing_seat_bounds(
         eprintln!("atmd: cannot verify MCPs of seat '{name}': {err}");
         WireError::new(code::REFUSED, "seat config is unreadable")
     })?;
-    check_seat_grants(d, caller, cfg, &mcps, retained).map_err(|err| {
+    let repair_missing_dir = matches!(
+        operation,
+        ExistingSeatOp::Remove
+            | ExistingSeatOp::Update {
+                replaces_dir: true,
+                ..
+            }
+    );
+    check_seat_grants(d, caller, cfg, &mcps, retained, repair_missing_dir).map_err(|err| {
         if err.code == code::REFUSED {
             redact_refusal(err)
         } else {
@@ -875,6 +936,23 @@ mod tests {
     use super::*;
     use crate::daemon::schedule::Scheduler;
     use atm_core::{limits, procid::ProcId, registry::Record};
+
+    #[test]
+    fn a_missing_workdir_has_a_canonical_parent_and_a_plain_suffix() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("real");
+        let alias = home.path().join("alias");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real = fs::canonicalize(real).unwrap();
+        assert_eq!(
+            missing_workdir(&alias.join("gone/child"), home.path()),
+            Some((real.clone(), real.join("gone/child")))
+        );
+        for raw in ["~/alias/gone/../child", "~/alias/gone/./child"] {
+            assert_eq!(missing_workdir(Path::new(raw), home.path()), None, "{raw}");
+        }
+    }
 
     /// A start holds its seat's claim while the harness settles, which is when a startup hook asks who it is.
     #[test]

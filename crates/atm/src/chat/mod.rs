@@ -67,6 +67,7 @@ pub fn status_line(status: &StatusLine) -> String {
             PeerHold::Unreachable { .. } => "unreachable".to_owned(),
             PeerHold::Unsupported => "does not take messages yet".to_owned(),
             PeerHold::LocalFailure => "delivery held by a local error".to_owned(),
+            PeerHold::Unknown => "unknown delivery state (update atm)".to_owned(),
         };
         line.push_str(&format!("  {peer}: {reason}"));
     }

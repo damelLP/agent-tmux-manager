@@ -771,6 +771,8 @@ pub enum PeerHold {
     AtPeer,
     Unsupported,
     LocalFailure,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The current view of a paired daemon. `since` is when it was first found so, in milliseconds since the
@@ -792,6 +794,8 @@ pub enum PeerState {
     },
     /// It is in the settings and is not asked, and to the door it is nobody: its key file cannot be used.
     Off { reason: String },
+    #[serde(other)]
+    Unknown,
 }
 
 /// A running agent of a paired daemon.

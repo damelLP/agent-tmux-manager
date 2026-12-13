@@ -239,7 +239,7 @@ pub fn run(
     }
 
     let socket = paths.socket();
-    let isolation = isolation::Isolation::at_startup(&mut paths)?;
+    let isolation = isolation::Isolation::at_startup(&mut paths, &bwrap_exe)?;
     let exe = std::env::current_exe()?;
     let daemon = Arc::new(Daemon::open(DaemonConfig {
         paths,

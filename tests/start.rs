@@ -12,7 +12,7 @@ use support::agent_id;
 use atm_cli::client::CallError;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
-use atm_protocol::{StartResult, StatusLine};
+use atm_protocol::{StartResult, StatusLine, Work};
 use atmd::procid::ProcIdExt;
 use atmd::registry::Registry;
 use serde_json::{json, Value};
@@ -1577,6 +1577,15 @@ fn soul_is_one_launch_argument_or_the_agy_first_message() {
             } else {
                 assert!(!sent.contains(soul));
             }
+            // The echo can appear before the daemon finishes handling the turn.
+            until("sitter to finish its first turn", || {
+                let status: StatusLine =
+                    serde_json::from_value(sandbox.call("status", json!({})).unwrap()).unwrap();
+                status
+                    .agents
+                    .iter()
+                    .any(|agent| agent.id == "sitter" && agent.work == Work::Idle)
+            });
         }
         sandbox.call("stop", json!({"id": "sitter"})).unwrap();
         sandbox.call("seat.rm", json!({"name": "sitter"})).unwrap();

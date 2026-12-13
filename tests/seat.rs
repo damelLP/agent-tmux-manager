@@ -1793,6 +1793,99 @@ fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refuse
 }
 
 #[test]
+fn manager_can_remove_or_repoint_a_seat_with_a_deleted_workdir() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let work = subfolder(&sb, "work");
+    let old = subfolder(&sb, "work/old/tree");
+    let new = subfolder(&sb, "work/new");
+    let outside = subfolder(&sb, "outside/gone");
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "dir": work, "manage": true}),
+    )
+    .unwrap();
+    for (name, dir) in [("remove", &old), ("repoint", &old), ("outside", &outside)] {
+        sb.call("seat.new", json!({"name": name, "lead": "mgr", "dir": dir}))
+            .unwrap();
+    }
+    sb.call("start", json!({"seat": "mgr", "dir": work}))
+        .unwrap();
+    fs::remove_dir_all(work.join("old")).unwrap();
+    fs::remove_dir(&outside).unwrap();
+
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({"name": "repoint", "dir": outside.parent().unwrap()}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert_eq!(
+        sb.call("seat.show", json!({"name": "repoint"})).unwrap()["dir"],
+        json!(old)
+    );
+
+    assert_eq!(
+        agent_call(&sb, "mgr", "seat.rm", json!({"name": "remove"})).unwrap()["removed"],
+        true
+    );
+    assert_eq!(
+        agent_call(
+            &sb,
+            "mgr",
+            "seat.update",
+            json!({"name": "repoint", "dir": new}),
+        )
+        .unwrap()["dir"],
+        json!(new)
+    );
+    let err = agent_call(&sb, "mgr", "seat.rm", json!({"name": "outside"})).unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert!(sb.paths.seat(&"outside".parse().unwrap()).exists());
+}
+
+#[test]
+fn missing_workdir_repair_checks_the_projected_path_for_forbidden_folders() {
+    let sb = Sandbox::scripted();
+    let _daemon = sb.atmd(&[]);
+    let work = subfolder(&sb, "work");
+    let home = sb.user_home();
+    let old = home.join(".ssh/gone");
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "dir": work, "manage": true}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "guarded", "dir": old, "lead": "mgr"}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": work}))
+        .unwrap();
+    assert!(!old.parent().unwrap().exists());
+
+    // Make the delegated write check permit the ancestor. The separate mount
+    // policy normally rejects home as a grant too; assert the projected dot path
+    // itself is rejected rather than relying on that ancestor check.
+    let registry = Registry::new(sb.paths.clone());
+    let mut record = registry.get(&support::agent_id("mgr")).unwrap().unwrap();
+    record.grants.writable.push(fs::canonicalize(home).unwrap());
+    registry.put(&record).unwrap();
+
+    let err = agent_call(&sb, "mgr", "seat.rm", json!({"name": "guarded"})).unwrap_err();
+    assert_eq!(err.code, code::REFUSED);
+    assert!(
+        err.message
+            .contains("dot-directories inside home cannot be mounted"),
+        "{err:?}"
+    );
+    assert!(sb.paths.seat(&"guarded".parse().unwrap()).exists());
+}
+
+#[test]
 fn seat_rm_refuses_while_seat_is_running() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);

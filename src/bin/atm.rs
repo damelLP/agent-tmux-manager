@@ -1504,7 +1504,8 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
         let shown = line_shown(&peer.name, tty);
         let clock = |since| atm_core::render::clock_time(since, zone);
         let status = match &peer.state {
-            PeerState::Asking => Some("not asked yet".to_owned()),
+            PeerState::Asking => Some("no answer yet".to_owned()),
+            PeerState::Unknown => Some("unknown state (update atm)".to_owned()),
             PeerState::Answered { agents } => {
                 for agent in agents {
                     let mut line = format!("{:<width$}  running", name(&agent.id, &peer.name));
@@ -1534,8 +1535,9 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 "messages"
             };
             let waiting = format!("{} {noun} waiting", queue.waiting);
-            // A switch can be newer than the shipper's previous delivery hold.
-            let state_explains = matches!(&peer.state, PeerState::Off { .. })
+            // A switch can be newer than the shipper's previous delivery hold. Also keep
+            // an unknown state visible rather than replacing it with a hold reason.
+            let state_explains = matches!(&peer.state, PeerState::Off { .. } | PeerState::Unknown)
                 || matches!(&peer.state, PeerState::Refused { reason: Some(reason), .. }
                     if reason == atm_protocol::PEER_OFF_THERE);
             Some(match queue.held.as_ref().filter(|_| !state_explains) {
@@ -1551,6 +1553,9 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 }
                 Some(PeerHold::LocalFailure) => {
                     format!("{waiting}: delivery is held by a local error")
+                }
+                Some(PeerHold::Unknown) => {
+                    format!("{waiting}: unknown delivery state (update atm)")
                 }
                 None => {
                     status.map_or_else(|| waiting.clone(), |status| format!("{status}, {waiting}"))
@@ -1574,6 +1579,9 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
         match &peer.state {
             PeerState::Asking => {
                 lines.push(serde_json::json!({"peer": peer.name, "state": "asking"}))
+            }
+            PeerState::Unknown => {
+                lines.push(serde_json::json!({"peer": peer.name, "state": "unknown"}))
             }
             PeerState::Answered { agents } => {
                 lines.extend(agents.iter().map(|agent| {

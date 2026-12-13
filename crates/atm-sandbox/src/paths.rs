@@ -76,11 +76,22 @@ pub fn check_grant_dir(
     paths: &Paths,
 ) -> Result<PathBuf, SandboxError> {
     let dir = existing_dir(&expand_tilde(raw, host_home))?;
-    if let Some(why) = forbidden_root(&dir, host_home, &paths.root, Mountable::Grant) {
-        return Err(forbidden(&dir, why));
-    }
-    check_config_dir(&dir, paths)?;
+    check_grant_location(&dir, host_home, paths)?;
     Ok(dir)
+}
+
+/// Checks the forbidden roots for an already canonical grant path. The path need
+/// not exist; callers must resolve existing symlinks and normalize the path first.
+/// This is not enough to mount a directory: use [`check_grant_dir`] for that.
+pub fn check_grant_location(
+    canonical: &Path,
+    host_home: &Path,
+    paths: &Paths,
+) -> Result<(), SandboxError> {
+    if let Some(why) = forbidden_root(canonical, host_home, &paths.root, Mountable::Grant) {
+        return Err(forbidden(canonical, why));
+    }
+    check_config_dir(canonical, paths)
 }
 
 /// Expands `~`, canonicalizes an existing directory and refuses it as a login folder (`auth_dir`): it must be absolute

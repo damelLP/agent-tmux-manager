@@ -46,6 +46,7 @@ pub(crate) struct BoxSpec<'a> {
     bwrap_program: &'a Path,
     host_home: &'a Path,
     paths: &'a Paths,
+    atm_bin: &'a Path,
     dir: &'a Path,
     config: &'a SandboxConfig,
     run: Run<'a>,
@@ -63,6 +64,7 @@ impl<'a> From<&'a SandboxSpec> for BoxSpec<'a> {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
             paths: &spec.paths,
+            atm_bin: &spec.atm_bin,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Agent(spec),
@@ -76,6 +78,7 @@ impl<'a> From<&'a CheckSpec> for BoxSpec<'a> {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
             paths: &spec.paths,
+            atm_bin: &spec.atm_bin,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Check(spec),
@@ -134,10 +137,8 @@ pub(crate) fn resolve(
     login_error: impl Fn(SandboxError) -> SandboxError,
 ) -> Result<Checked, SandboxError> {
     let home = spec.host_home;
-    let state = spec.paths.root.as_path();
-
-    // Both boxes get only the validated seat configuration. Harness-generated variables and
-    // reserved atm variables are added separately to agent boxes below.
+    // Both boxes get the validated seat configuration and daemon-set ATM_CORE_HOME.
+    // Harness-generated variables are added separately to agent boxes below.
     validate_env(&spec.config.env)?;
     let identity = spec
         .config
@@ -287,7 +288,12 @@ pub(crate) fn resolve(
     for path in rw.iter().chain(&git_rw) {
         push_unique(&mut writable, path.clone());
     }
-    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
+    let state = check
+        .as_ref()
+        .map(|check| check.state.as_path())
+        .or(agent_state.as_deref())
+        .unwrap_or(&spec.paths.root);
+    let mut files = FileMounts::new(home, state, spec.paths);
     // A grant preview may not have a default login on disk yet. Preparing a real box must find the same login.
     let active_login = agent.and_then(|agent| {
         custom_auth_dir
@@ -327,6 +333,18 @@ pub(crate) fn resolve(
                     .cloned(),
             ),
         );
+    }
+    if check.is_some() {
+        files.writable.clone_from(&writable);
+        files.mutable_logins.clone_from(&hidden_logins);
+    }
+    spec.check_diagnostic(atm_file(spec.atm_bin, &mut files), |_| {
+        "the daemon's atm executable is not usable"
+    })?;
+    if check.is_some() {
+        // Do not change the check's existing host config mounts.
+        files.writable.clear();
+        files.mutable_logins.clear();
     }
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
@@ -418,25 +436,27 @@ fn add_host_configs(files: &mut FileMounts<'_>) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn atm_file(path: &Path, files: &mut FileMounts<'_>) -> Result<(), SandboxError> {
+    // `atm` is mounted alone, never as a package. It must be a regular file outside `<state>`.
+    let chain = link_chain(path)?;
+    if !fs::symlink_metadata(&chain.target).is_ok_and(|meta| meta.is_file())
+        || files
+            .launch_paths(path, &chain)
+            .any(|hop| hop.starts_with(files.state))
+    {
+        return Err(SandboxError::ForbiddenPath {
+            path: path.to_path_buf(),
+            why: "atm must be a regular file outside the state folder".into(),
+        });
+    }
+    files.add_chain(path, chain, false)
+}
+
 fn agent_files(
     spec: &SandboxSpec,
     files: &mut FileMounts<'_>,
 ) -> Result<Option<PathBuf>, SandboxError> {
-    // `atm` is mounted alone, never as a package. It must be a regular file outside `<state>`:
-    // a link to a folder would show that whole folder.
-    let atm = link_chain(&spec.atm_bin)?;
     let state = files.state;
-    if !fs::metadata(&atm.target).is_ok_and(|meta| meta.is_file())
-        || spec.atm_bin.starts_with(state)
-        || atm.target.starts_with(state)
-        || atm.link_paths().any(|link| link.starts_with(state))
-    {
-        return Err(SandboxError::ForbiddenPath {
-            path: spec.atm_bin.clone(),
-            why: "atm must be a regular file outside the state folder".into(),
-        });
-    }
-    files.add(&spec.atm_bin, false)?;
     if spec.harness_bin != spec.atm_bin {
         files.add(&spec.harness_bin, true)?;
     }
@@ -475,14 +495,9 @@ fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, Sandb
             "overlaps the box's required filesystem",
         ));
     }
-    let paths = Paths::at(&state);
-    if !fs::canonicalize(&agent.state_run).is_ok_and(|run| run == paths.run() && run.is_dir()) {
-        return Err(SandboxError::AgentState(
-            "run folder must be a real directory inside state",
-        ));
-    }
-    // The listener can have a shorter configured alias that the box cannot use.
-    if SocketAddr::from_pathname(paths.socket()).is_err() {
+    validate_state_run(&state, &agent.state_run)?;
+    // Agents need the CLI. The listener can have a shorter configured alias unavailable in the box.
+    if SocketAddr::from_pathname(Paths::at(&state).socket()).is_err() {
         return Err(SandboxError::AgentState(
             "socket path is too long inside the box",
         ));
@@ -490,10 +505,23 @@ fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, Sandb
     Ok(state)
 }
 
+fn validate_state_run(state: &Path, run: &Path) -> Result<(), SandboxError> {
+    if !fs::canonicalize(run).is_ok_and(|run| run == Paths::at(state).run() && run.is_dir()) {
+        return Err(SandboxError::AgentState(
+            "run folder must be a real directory inside state",
+        ));
+    }
+    Ok(())
+}
+
 fn check_mounts(spec: &BoxSpec<'_>, check: &CheckSpec) -> Result<CheckMounts, SandboxError> {
     let paths = spec.paths;
     let state = spec.check_diagnostic(canonical_state(spec), |_| {
         "the daemon's state folder is inaccessible"
+    })?;
+    // A check can run without calling atm, even when a short state alias was needed to listen.
+    spec.check_diagnostic(validate_state_run(&state, &paths.run()), |_| {
+        "the daemon's socket folder is not usable"
     })?;
     let notes = spec.check_diagnostic(
         check_seat_path(spec, &paths.seat_notes(&check.seat), true),
@@ -867,13 +895,14 @@ pub(crate) fn prepare(
         mounts.extend(binds(reopened, Kind::BindFd));
         mounts.extend(binds(h.ro_last.clone(), Kind::RoBindFd));
     }
-    if let Some(check) = check {
+    if let Some(check) = &check {
         // The read-only root bind exposes external state. Cover the canonical tree even if the
-        // configured path is an alias, then put only this seat's two writable folders back.
+        // configured path is an alias, then restore the run folder and the seat's two mounts.
         mounts.push(Mount::same(Kind::Tmpfs, &check.state));
-        mounts.push(Mount::same(Kind::BindFd, check.notes));
-        mounts.push(Mount::same(Kind::BindFd, check.skills));
-        mounts.push(Mount::same(Kind::RemountRo, check.state));
+        mounts.push(Mount::same(Kind::RoBindFd, check.state.join("run")));
+        mounts.push(Mount::same(Kind::BindFd, &check.notes));
+        mounts.push(Mount::same(Kind::BindFd, &check.skills));
+        mounts.push(Mount::same(Kind::RemountRo, &check.state));
     }
 
     // 6. The command line.
@@ -945,11 +974,21 @@ pub(crate) fn prepare(
     a.path("--chdir", &dir)?;
     a.flags(&["--clearenv"]);
     a.env("HOME", arg(home)?);
-    a.env("PATH", search_path(home, agent)?);
+    a.env(
+        "PATH",
+        search_path(
+            home,
+            spec.atm_bin,
+            agent.map(|agent| agent.harness_bin.as_path()),
+        )?,
+    );
     a.env("TMPDIR", format!("{BOX_SCRATCH}/tmp"));
     a.env("CARGO_HOME", format!("{BOX_SCRATCH}/cargo-home"));
     a.env("RUSTUP_HOME", arg(&home.join(".rustup"))?);
-    if let Some(state) = &agent_state {
+    if let Some(state) = agent_state
+        .as_ref()
+        .or_else(|| check.as_ref().map(|check| &check.state))
+    {
         a.env("ATM_CORE_HOME", arg(state)?);
     }
     a.env("LANG", host_var("LANG").unwrap_or_else(|| "C.UTF-8".into()));
@@ -1232,13 +1271,15 @@ fn pinned_shallowest_first(
 
 /// `<atm_bin dir>:<harness_bin dir>:<newest nvm node bin>:/usr/local/bin:/usr/bin:/bin`. `<atm_bin dir>` may be
 /// `~/.cargo/bin`, where the box has only `atm`, rustup's proxies and, when a proxy links to it, `rustup`.
-fn search_path(home: &Path, agent: Option<&SandboxSpec>) -> Result<String, SandboxError> {
+fn search_path(
+    home: &Path,
+    atm_bin: &Path,
+    harness_bin: Option<&Path>,
+) -> Result<String, SandboxError> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    if let Some(spec) = agent {
-        for bin in [&spec.atm_bin, &spec.harness_bin] {
-            if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
-                push_unique(&mut entries, parent.to_path_buf());
-            }
+    for bin in std::iter::once(atm_bin).chain(harness_bin) {
+        if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique(&mut entries, parent.to_path_buf());
         }
     }
     if let Some(node_bin) = newest_nvm_node_bin(home) {
@@ -1326,7 +1367,15 @@ impl<'a> FileMounts<'a> {
     /// Adds `path`; `binary` mounts the package folder of what it leads to, which must not be a forbidden folder, and
     /// otherwise only that file.
     fn add(&mut self, path: &Path, binary: bool) -> Result<(), SandboxError> {
-        let chain = link_chain(path)?;
+        self.add_chain(path, link_chain(path)?, binary)
+    }
+
+    fn add_chain(
+        &mut self,
+        path: &Path,
+        chain: LinkChain,
+        binary: bool,
+    ) -> Result<(), SandboxError> {
         if binary {
             self.check_launch_state(path, &chain)?;
         }

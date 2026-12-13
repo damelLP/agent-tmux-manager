@@ -371,6 +371,9 @@ fn dispatch(
         Ok(who::Who::Channel(channel)) => {
             return channel::dispatch(daemon, &channel, &method, params, &mut out);
         }
+        Ok(who::Who::Check(check)) => {
+            return dispatch_check(daemon, check, &method, params, &mut out);
+        }
         Err(error) => return out.error(error),
     };
     let result = match method.as_str() {
@@ -401,7 +404,11 @@ fn dispatch(
         "update.report" => to_value(update::report(daemon, &caller, &via)),
         "update.candidate" => to_value(update::candidate(daemon, &caller, &via)),
         "update.status" => to_value(update::status(daemon, &caller, &via)),
-        "usage" => to_value(usage::list(daemon, &caller)),
+        "usage" => to_value(
+            caller
+                .manager("subscription usage")
+                .and_then(|_| usage::report(daemon)),
+        ),
         "peer.list" => to_value(peer::list(daemon, &caller)),
         "peer.off" | "peer.on" => {
             to_value(peer::switch(daemon, &caller, params, method == "peer.off"))
@@ -463,16 +470,44 @@ fn dispatch(
                 view::status(daemon, &caller, &via, p, out)
             })
         }
-        "list" => {
-            return with_params(object(params), &mut out, |p, out| {
-                read::list(daemon, caller.address(), p, out)
-            })
-        }
+        "list" => invoke(object(params), |p| Ok(read::list(daemon, p))),
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
     };
     match result {
         Ok(value) => out.write(Body::Result(value)),
         Err(error) => out.error(error),
+    }
+}
+
+/// A check has no agent or owner authority. New local methods are denied here by default.
+fn dispatch_check(
+    daemon: &Daemon,
+    caller: schedule_check::CheckCaller,
+    method: &str,
+    params: Value,
+    out: &mut Reply<'_>,
+) -> io::Result<()> {
+    const RESTRICTED: &str = "a schedule check may only use atm me, list, and usage";
+    match method {
+        "me" => out.result(&atm_protocol::MeResult::Check { seat: caller.seat }),
+        "list" => with_params(object(params), out, |p, out| {
+            out.result(&read::list(daemon, p))
+        }),
+        "usage" if caller.can_read_usage => match usage::report(daemon) {
+            Ok(report) => out.result(&report),
+            Err(error) => {
+                eprintln!(
+                    "atmd: cannot read usage for check of {}: {}",
+                    caller.seat, error.message
+                );
+                out.error(internal("cannot read subscription usage"))
+            }
+        },
+        "usage" => out.error(refused(
+            "only a manage seat's check can read subscription usage",
+        )),
+        "status" => out.error(WireError::new(code::CHECK_STATUS_REFUSED, RESTRICTED)),
+        _ => out.error(refused(RESTRICTED)),
     }
 }
 

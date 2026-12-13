@@ -57,6 +57,8 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     pub const CONFLICT: &str = "conflict";
     pub const REFUSED: &str = "refused";
+    /// `status` is refused because the caller is a scheduled check. The CLI can use `list` instead.
+    pub const CHECK_STATUS_REFUSED: &str = "check_status_refused";
     /// A paired install's sealed reply when its owner has switched the link off.
     pub const PEER_OFF: &str = "off";
     /// The door could not check the caller; nothing was stored.
@@ -1045,6 +1047,8 @@ pub enum MeResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         schedules: Vec<ScheduleView>,
     },
+    /// A boxed scheduled command, not the seat's agent run.
+    Check { seat: SeatName },
     /// A channel with a `people` line: its name and the listed people it may speak as.
     Channel { name: ValidId, people: Vec<ValidId> },
 }

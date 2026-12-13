@@ -416,6 +416,7 @@ fn boxed_check(d: &Daemon, check: Check) -> Result<PreparedSandbox, WireError> {
         bwrap_program: c.bwrap_exe.clone(),
         host_home: c.host_home.clone(),
         paths: c.paths.clone(),
+        atm_bin: c.atm_exe.clone(),
         seat: check.seat,
         dir: check.dir,
         config: check.config,

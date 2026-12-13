@@ -279,36 +279,117 @@ fn add_due_checks(d: &mut Desk, checks: &[(&str, &str)]) {
 }
 
 #[test]
-fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
+fn a_boxed_check_uses_the_real_atm_as_its_parked_seat_not_the_owner() {
+    // Stub every usage probe, not just the harness this seat would run.
+    let sb = Sandbox::new();
+    let daemon = Some(sb.atmd(REAL_CHECKS));
+    let d = Desk {
+        daemon,
+        sb,
+        env: REAL_CHECKS,
+    };
+    d.seat("checker");
+    d.atm(&["seat", "update", "checker", "--manage"]);
+    assert_eq!(d.atm(&["me"]).trim(), person());
+    assert!(!d.running("checker"));
+    let cmd = format!(
+        r#"set -eu
+        atm me > me.out
+        atm list --all > list.out
+        atm usage > usage.out
+        if atm send '{}' 'not from a check' > send.out 2> send.err; then exit 21; fi
+        grep -Fxq 'check of seat checker' me.out
+        grep -q '^checker .*stopped' list.out
+        grep -q '^HARNESS' usage.out
+        grep -q 'a schedule check may only use atm me, list, and usage' send.err
+        echo 'RPCs worked'"#,
+        person(),
+    );
+    d.atm(&[
+        "schedule", "add", "--in", "1s", "--say", "--check", &cmd, "checker", "checked",
+    ]);
+    let mut result = None;
+    until("boxed check result", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("checked"));
+        result.is_some()
+    });
+    assert_eq!(result.unwrap().body, "checked\n\nRPCs worked");
+    assert!(!d.running("checker"));
+    assert!(!d.stored().iter().any(|m| m.body == "not from a check"));
+}
+
+#[test]
+fn a_non_manage_check_does_not_get_the_owners_usage_access() {
     let d = Desk::with(REAL_CHECKS);
     d.seat("checker");
-    // Put the CLI in the granted fixture folder. The test must fail if the CLI runs successfully
-    // or merely fails to exec. The private daemon is running and answers from outside the box.
-    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
-    let cmd = format!(
-        "set -eu; if ATM_CORE_HOME='{}' ./bin/atm me >me.out 2>me.err; then exit 1; fi; \
-         grep -q 'atmd is not running (no daemon at' me.err; test ! -e '{}'; \
-         python3 -c 'import os; assert all(int(n) <= 2 or not os.path.lexists(\"/proc/self/fd/\" + n) for n in os.listdir(\"/proc/self/fd\"))'; \
-         touch checked",
-        d.sb.paths.root.display(),
-        d.sb.paths.socket().display()
-    );
     d.atm(&[
         "schedule",
         "add",
-        "--every",
+        "--in",
         "1s",
+        "--say",
         "--check",
-        &cmd,
+        "if atm usage > usage.out 2> usage.err; then exit 21; fi; cat usage.err",
         "checker",
-        "must not wake",
+        "usage restricted",
     ]);
-    until("quiet check", || status(&d, 0) == "quiet");
-    let list = d.atm(&["schedule", "list", "checker"]);
-    assert!(list.contains(" quiet  if `set -eu;"), "{list}");
-    assert!(d.sb.dir.path().join("checked").is_file());
+    let mut result = None;
+    until("usage refusal from check", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("usage restricted"));
+        result.is_some()
+    });
+    let body = result.unwrap().body;
+    assert!(
+        body.contains("only a manage seat's check can read subscription usage"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_plain_boxed_check_runs_when_the_state_socket_needs_a_short_alias() {
+    use std::os::unix::{fs::symlink, net::SocketAddr};
+
+    let sb = Sandbox::new();
+    let alias = &sb.paths.root;
+    let state = alias.with_file_name("long-state".repeat(15));
+    fs::create_dir(&state).unwrap();
+    symlink(&state, alias).unwrap();
+    assert!(SocketAddr::from_pathname(sb.paths.socket()).is_ok());
+    assert!(SocketAddr::from_pathname(Paths::at(state).socket()).is_err());
+    let daemon = Some(sb.atmd(REAL_CHECKS));
+    let d = Desk {
+        daemon,
+        sb,
+        env: REAL_CHECKS,
+    };
+    d.seat("checker");
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--say",
+        "--check",
+        "echo plain-check-ran",
+        "checker",
+        "short alias check",
+    ]);
+    let mut result = None;
+    until("check through a short state alias", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("short alias check"));
+        result.is_some()
+    });
+    assert_eq!(result.unwrap().body, "short alias check\n\nplain-check-ran");
     assert!(!d.running("checker"));
-    assert!(d.firings("s1").is_empty());
 }
 
 #[test]
@@ -319,9 +400,8 @@ fn another_daemons_check_box_is_not_the_person() {
     let mut b = Sandbox::new();
     b.paths = Paths::at(d.sb.dir.path().join("b"));
     let _b = b.atmd(&[]);
-    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
     let cmd = format!(
-        "ATM_CORE_HOME='{}' ./bin/atm me >who.tmp 2>&1; mv who.tmp who.out",
+        "ATM_CORE_HOME='{}' atm me >who.tmp 2>&1; mv who.tmp who.out",
         b.paths.root.display()
     );
     d.atm(&[

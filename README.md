@@ -248,9 +248,9 @@ reinstall from source with your chosen flags to keep a custom build.
 `nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
 0.9) leave the plain box.
 
-`atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
-scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of
-your own is such a box too: run `atm` from a terminal outside it.
+`atmd` refuses `atm` run inside an unrecognized Bubblewrap box, such as another daemon's scheduled check.
+A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of your own is such
+a box too: run `atm` from a terminal outside it.
 
 Git metadata locks can prevent `git worktree prune` and `git worktree remove` inside an agent's box. Run
 those commands from a host terminal; you don't need to stop a running box to prune stale entries.
@@ -464,7 +464,12 @@ Seat souls and notes paths still work where supported. This setting applies to n
 `none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
 switching providers.
 
-Scheduled `--check` commands run unboxed too and need no `bwrap`:
+A boxed scheduled `--check` can use `atm me` and `atm list` (local entries only), and `atm usage` if its seat
+has `manage` enabled. The daemon recognizes it as a check of that seat, even if the seat is stopped, and refuses
+all other requests. No harness login is mounted in the check. To run `atm` in the box, the socket path must fit
+Linux's Unix socket pathname limit at the state folder's real path, not just through a shorter host alias.
+
+With `sandbox.provider = "none"`, scheduled `--check` commands run unboxed too and need no `bwrap`:
 
 - A check runs as you, with `atmd`'s environment and none of its seat's grants. An `atm` command in it acts as
   you, not as the seat.

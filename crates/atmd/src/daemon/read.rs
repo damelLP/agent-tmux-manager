@@ -229,15 +229,10 @@ fn follow(
     }
 }
 
-pub fn list(
-    d: &Arc<Daemon>,
-    _from: Address,
-    params: ListParams,
-    out: &mut Reply,
-) -> io::Result<()> {
+pub(super) fn list(d: &Daemon, params: ListParams) -> ListResult {
     let entries = entries(d, params.all);
     let ids = entries.iter().map(|entry| entry.id.clone()).collect();
-    out.result(&ListResult { ids, entries })
+    ListResult { ids, entries }
 }
 
 /// The seat attached to this run and its current settings. Older records can

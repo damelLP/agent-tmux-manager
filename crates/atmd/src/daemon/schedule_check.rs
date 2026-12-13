@@ -1,4 +1,5 @@
-//! Runs a scheduled plain command as a direct child of atmd, never as an agent.
+//! Runs a scheduled plain command as a direct child of atmd, never as an agent. A boxed
+//! check's descendants can make a few read-only requests on behalf of its seat.
 
 use super::{
     isolation::{known_logins, Check, Job, Ready},
@@ -9,6 +10,7 @@ use atm_core::{
     id::SeatName,
     message::{CheckExit, CheckResult},
 };
+use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::os::{
@@ -20,11 +22,68 @@ use std::os::{
 };
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_RUNNING: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_LIMIT: usize = 16 * 1024;
+
+#[derive(Clone, Debug)]
+pub(super) struct CheckCaller {
+    pub seat: SeatName,
+    pub can_read_usage: bool,
+}
+
+/// The bwrap children started by this daemon, keyed by (pid, start time).
+#[derive(Default)]
+pub(super) struct RunningChecks(Mutex<HashMap<(u32, u64), CheckCaller>>);
+
+impl RunningChecks {
+    pub(super) fn snapshot(&self) -> HashMap<(u32, u64), CheckCaller> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn spawn(
+        &self,
+        command: &mut Command,
+        caller: CheckCaller,
+    ) -> io::Result<(Registration<'_>, ChildGroup)> {
+        // Identification takes its snapshot after connection. Hold this lock across spawn so
+        // even a client that connects before spawn returns must see the registered identity.
+        let mut checks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = ChildGroup::spawn(command)?;
+        let pid = child
+            .0
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no check child"))?
+            .id();
+        // An immediately exited child has not been reaped, so even a zombie is still this PID.
+        let stat = crate::procid::stat(pid)
+            .ok_or_else(|| io::Error::other("cannot identify check child"))?;
+        let key = (pid, stat.start);
+        checks.insert(key, caller);
+        Ok((Registration { checks: self, key }, child))
+    }
+}
+
+struct Registration<'a> {
+    checks: &'a RunningChecks,
+    key: (u32, u64),
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.checks
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
 
 pub(super) fn run(daemon: &Daemon, seat: &str, command: String) -> CheckResult {
     run_seat(daemon, seat, command).unwrap_or_else(CheckResult::unavailable)
@@ -34,7 +93,7 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
     let c = daemon.config();
     let seat: SeatName = seat.parse().map_err(|_| "invalid seat name")?;
     let seats = SeatStore::new(c.paths.clone());
-    let (dir, sandbox, known_logins) = {
+    let (dir, sandbox, known_logins, can_read_usage) = {
         let _tree = daemon.lock_seat_tree();
         // Loading the config verifies the seat folder isn't a link. The tree lock keeps seat
         // changes through the daemon out until both local directories have been checked.
@@ -47,10 +106,10 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
             .map_err(|_| "the seat's notes folder is not usable")?;
         ensure_check_folder(&c.paths.seat_skills(&seat))
             .map_err(|_| "the seat's skills folder is not usable")?;
-        (dir, cfg.sandbox, known_logins)
+        (dir, cfg.sandbox, known_logins, cfg.manage)
     };
     let job = Job::Check(Check {
-        seat,
+        seat: seat.clone(),
         dir,
         config: sandbox,
         known_logins,
@@ -60,7 +119,20 @@ fn run_seat(daemon: &Daemon, seat: &str, command: String) -> Result<CheckResult,
         .isolation
         .prepare(daemon, job)
         .map_err(|err| err.message)?;
-    run_ready(ready, TIMEOUT).map_err(|why| why.into())
+    let result = if ready.boxed() {
+        run_boxed(
+            ready,
+            TIMEOUT,
+            &daemon.checks,
+            CheckCaller {
+                seat,
+                can_read_usage,
+            },
+        )
+    } else {
+        run_direct(ready, TIMEOUT)
+    };
+    result.map_err(Into::into)
 }
 
 /// Create the leaf only. An existing file or link is never followed, rewritten or chmod'ed.
@@ -78,10 +150,12 @@ fn ensure_check_folder(path: &Path) -> io::Result<()> {
     }
 }
 
-fn run_ready(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'static str> {
-    if !prepared.boxed() {
-        return run_direct(prepared, timeout);
-    }
+fn run_boxed(
+    prepared: Ready,
+    timeout: Duration,
+    checks: &RunningChecks,
+    caller: CheckCaller,
+) -> Result<CheckResult, &'static str> {
     let (status_in, status_out) = io::pipe().map_err(|_| "cannot open the check's status pipe")?;
     let status_out = OwnedFd::from(status_out);
     let status_out = if status_out.as_raw_fd() > 2 {
@@ -109,7 +183,10 @@ fn run_ready(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'static
             .map(AsRawFd::as_raw_fd)
             .collect(),
     );
-    let child = ChildGroup::spawn(&mut command).map_err(|_| "cannot start the check box")?;
+    // Keep the registration until the child has been reaped (capture also reaps on error).
+    let (_registration, child) = checks
+        .spawn(&mut command, caller)
+        .map_err(|_| "cannot start the check box")?;
     drop((prepared, status_out));
     child
         .capture(Some(OwnedFd::from(status_in)), timeout)
@@ -374,6 +451,22 @@ fn text(bytes: &[u8], limit: usize) -> (String, bool) {
 mod tests {
     use super::super::isolation::Isolation;
     use super::*;
+
+    fn run_ready(ready: Ready, timeout: Duration) -> Result<CheckResult, &'static str> {
+        if ready.boxed() {
+            run_boxed(
+                ready,
+                timeout,
+                &RunningChecks::default(),
+                CheckCaller {
+                    seat: "checker".parse().unwrap(),
+                    can_read_usage: false,
+                },
+            )
+        } else {
+            run_direct(ready, timeout)
+        }
+    }
 
     /// What `none` prepares: the command itself, in `dir`.
     fn direct(dir: &std::path::Path, script: &str) -> Ready {

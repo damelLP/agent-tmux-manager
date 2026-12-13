@@ -632,7 +632,6 @@ fn check_box(external: bool) {
     fs::write(registry.join("fixture"), "cache\n").unwrap();
     let socket = paths.socket();
     let run = fs::File::open(paths.run()).unwrap();
-    // Avoid the kernel's short Unix socket pathname limit on deep checkouts.
     let unix = UnixListener::bind(format!("/proc/self/fd/{}/atmd.sock", run.as_raw_fd())).unwrap();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // The workspace schedule test exercises the real CLI. Probe the socket directly here.
@@ -641,10 +640,11 @@ fn check_box(external: bool) {
         test "$PWD" = '{project}'
         test "$CHECK_BOX_FIXTURE" = 'from seat'
         test "$(cat "$CARGO_HOME/registry/fixture")" = cache
-        test -z "${{ATM_CORE_HOME+x}}${{ATM_SOCKET+x}}${{CLAUDE_CONFIG_DIR+x}}${{OTEL_RESOURCE_ATTRIBUTES+x}}"
-        test ! -e "$HOME/.cargo/bin/atm"
-        test ! -e '{socket}'
-        test ! -e '{configured_socket}'
+        test -z "${{ATM_SOCKET+x}}${{CLAUDE_CONFIG_DIR+x}}${{OTEL_RESOURCE_ATTRIBUTES+x}}"
+        test "$ATM_CORE_HOME" = '{state}'
+        test "$(command -v atm)" = "$HOME/.cargo/bin/atm"
+        test -S '{socket}'
+        if touch "$ATM_CORE_HOME/run/not-writable" 2>/dev/null; then exit 24; fi;
         test ! -e /var/tmp/cargo-home/git/run/atmd.sock
         test ! -e '{state}/seats/checker/seat.toml'
         for login in '{login_a}' '{login_b}' '{default_login}' '{agy_root}' '{other_seat_login}' \
@@ -666,14 +666,8 @@ scratch = os.statvfs(os.environ['TMPDIR'])
 assert scratch.f_blocks * scratch.f_frsize == 256 * 1024 * 1024
 # listdir opens (and closes) a transient FD of its own. Only count FDs still open after it returns.
 assert not [fd for fd in os.listdir('/proc/self/fd') if int(fd) > 2 and os.path.lexists('/proc/self/fd/' + fd)]
-os.chdir("{state}")
 with socket.socket(socket.AF_UNIX) as sock:
-    try:
-        sock.connect("run/atmd.sock")
-    except OSError as err:
-        assert err.errno == errno.ENOENT, err
-    else:
-        raise AssertionError("socket is reachable")
+    sock.connect(os.path.join(os.environ['ATM_CORE_HOME'], 'run/atmd.sock'))
 try:
     socket.create_connection(("127.0.0.1", {port}), timeout=5)
 except OSError as err:
@@ -684,7 +678,6 @@ EOF
         printf 'ok\n'"#,
         state = state.display(),
         socket = socket.display(),
-        configured_socket = Paths::at(&configured_state).socket().display(),
         project = project.display(),
         notes = notes.display(),
         skills = skills.display(),
@@ -704,6 +697,7 @@ EOF
         bwrap_program: "/usr/bin/bwrap".into(),
         host_home: host.home.clone(),
         paths: Paths::at(configured_state),
+        atm_bin: cargo_bin.join("atm"),
         dir: project,
         seat: name,
         known_logins: vec![other_seat_login.clone()],
@@ -762,7 +756,8 @@ EOF
     assert_eq!(prepared.grants.env, spec.config.env);
     assert!(prepared.grants.offline);
     unix.set_nonblocking(true).unwrap();
-    assert_eq!(unix.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    unix.accept()
+        .expect("the offline check reached the Unix socket");
 
     // The auth_dir form hides its login too, and an online check retains access to the host
     // network. The same in-box scratch path is empty on this second run.

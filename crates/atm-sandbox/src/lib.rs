@@ -106,13 +106,16 @@ pub struct SandboxSpec {
     pub seat: Option<SeatMounts>,
 }
 
-/// A seat's plain-command box. Only the seat's own notes and skills are mounted from state.
+/// A seat's plain-command box. Only the daemon's run directory and the seat's notes and skills
+/// are mounted from state.
 pub struct CheckSpec {
     /// The daemon's bubblewrap binary.
     pub bwrap_program: PathBuf,
     /// Canonical host `$HOME`.
     pub host_home: PathBuf,
     pub paths: Paths,
+    /// Full path to this daemon's `atm` binary.
+    pub atm_bin: PathBuf,
     pub seat: SeatName,
     pub dir: PathBuf,
     pub config: SandboxConfig,

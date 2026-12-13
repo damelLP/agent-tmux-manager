@@ -1,5 +1,5 @@
-//! Who is calling: an agent when a launcher of the registry is above the caller, a channel when the keeper of
-//! one of this daemon's scoped channels is, else the login that owns it.
+//! Who is calling: an agent below a registered launcher, a channel below a scoped keeper, a check
+//! below one of this daemon's registered check boxes, else the login that owns the daemon.
 //! Nothing the caller says is used: the kernel names the process, and `/proc` names its parents.
 //!
 //! A channel's bridge runs below a keeper that `atmd` started and recorded by pid and start time, and the keeper
@@ -25,8 +25,8 @@
 //! `atmd`: the pass does not know of one below the dead keeper, does not end it, and a child of it in a session
 //! of its own is the second case above.
 //!
-//! Whatever cannot be read is a refusal, never a person. So is a caller in a bwrap box with no launcher of the
-//! registry above it: another daemon's schedule check box has none, and may still reach this daemon's socket.
+//! Whatever cannot be read is a refusal, never a person. An unrecognized bwrap box is refused too:
+//! another daemon's schedule check may still reach this daemon's socket.
 //!
 //! One known limit: if a launcher is killed outright, a process of that agent that had moved to its own session
 //! can survive, and with the record gone it is taken for a person (first plan, assumption 8; the sandbox design
@@ -34,6 +34,7 @@
 
 use super::auth::{agent_fence, Fence};
 use super::channel::{Keeper, Scoped, CHILD_ARG};
+use super::schedule_check::CheckCaller;
 use super::{refused, Caller, Daemon};
 use crate::procid::{self, AcceptedAt, Held};
 use crate::registry::Registry;
@@ -64,12 +65,13 @@ type Launchers = HashMap<(u32, u64), Record>;
 /// This daemon's live channel keepers, keyed the same way.
 type Keepers = HashMap<(u32, u64), Keeper>;
 
-/// Who is calling: the owner or an agent, who share one table of requests, or a scoped channel, which has its own.
+/// Owner and agents share one request table. Scoped channels and checks each have their own.
 #[derive(Debug)]
 pub(super) enum Who {
     /// With how a caller that is the owner's login came here.
     Local(Caller, Via),
     Channel(Scoped),
+    Check(CheckCaller),
 }
 
 /// How a caller with the owner's login and no launcher above it reached this daemon. All three are the owner
@@ -79,7 +81,7 @@ pub(super) enum Via {
     /// Neither this daemon nor one of its channels is above it: a command the owner typed, or any process of
     /// his that is below neither.
     Owner,
-    /// This daemon started it itself: a schedule's check command, a usage probe, and whatever they run.
+    /// This daemon started it itself: an unboxed check, a usage probe, and whatever they run.
     Daemon,
     /// The bridge of a channel with no `people` line. `update`: the channel's settings mark it for updates.
     Channel { name: ValidId, update: bool },
@@ -91,6 +93,8 @@ enum Above {
     Agent(Box<Record>),
     /// At the keeper of a scoped channel of this daemon.
     Channel(Scoped),
+    /// At a check box recorded by this daemon.
+    Check(CheckCaller),
     /// At the top, with no recorded launcher. Each bwrap passed on the way, and what of this daemon was: the
     /// keeper of an owner channel, or else the daemon itself.
     Top(Vec<ProcId>, Via),
@@ -139,18 +143,30 @@ pub fn caller(
     stream: &UnixStream,
     accepted: &Accepted,
 ) -> Result<Caller, WireError> {
-    match identify(registry, || Ok(Keepers::new()), stream, accepted)? {
+    match identify(
+        registry,
+        || Ok(Keepers::new()),
+        HashMap::new,
+        stream,
+        accepted,
+    )? {
         Who::Local(Caller::Agent(record, _), _) => {
             Ok(Caller::Agent(record, Some(Fence::NoLiveRun)))
         }
         Who::Local(caller, _) => Ok(caller),
-        Who::Channel(_) => Err(unknown()),
+        Who::Channel(_) | Who::Check(_) => Err(unknown()),
     }
 }
 
 /// The caller of this daemon, with an agent's turn provenance from its verified run.
 pub(super) fn who(d: &Daemon, stream: &UnixStream, accepted: &Accepted) -> Result<Who, WireError> {
-    let mut who = identify(d.registry(), || d.channels().keepers(), stream, accepted)?;
+    let mut who = identify(
+        d.registry(),
+        || d.channels().keepers(),
+        || d.checks.snapshot(),
+        stream,
+        accepted,
+    )?;
     if let Who::Local(Caller::Agent(record, peer), _) = &mut who {
         *peer = agent_fence(d, record);
     }
@@ -160,6 +176,7 @@ pub(super) fn who(d: &Daemon, stream: &UnixStream, accepted: &Accepted) -> Resul
 fn identify(
     registry: &Registry,
     keepers: impl FnOnce() -> io::Result<Keepers>,
+    checks: impl FnOnce() -> HashMap<(u32, u64), CheckCaller>,
     stream: &UnixStream,
     accepted: &Accepted,
 ) -> Result<Who, WireError> {
@@ -185,14 +202,21 @@ fn identify(
     }
     // After the caller connected, so the keeper of a bridge that calls as it starts is already listed.
     let mut keepers = keepers().map_err(|_| unknown())?;
-    let agent = above(held.id(), std::process::id(), &mut launchers, &mut keepers)?;
+    let found = above(
+        held.id(),
+        std::process::id(),
+        &mut launchers,
+        &mut keepers,
+        &mut checks(),
+    )?;
     // The walk read `/proc` by pid. If the caller has exited, its pid may have been reused while we read.
     if !matches!(held.exited(Duration::ZERO), Ok(false)) {
         return Err(unknown());
     }
-    match agent {
+    match found {
         Above::Agent(record) => Ok(Who::Local(Caller::Agent(record, None), Via::Owner)),
         Above::Channel(channel) => Ok(Who::Channel(channel)),
+        Above::Check(check) => Ok(Who::Check(check)),
         // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
         // included) can start or stop agents, so say which file it is.
         Above::Top(boxes, via) => match unreadable {
@@ -215,13 +239,14 @@ fn identify(
     }
 }
 
-/// Walks up from `caller` by parent pid, to the first recorded launcher or scoped channel keeper, or to the top.
+/// Walks up from `caller` to the first recorded launcher, scoped keeper or check box, or to the top.
 /// `daemon` is this daemon's pid: its own while it runs, so a process met under that pid is this daemon.
 fn above(
     caller: ProcId,
     daemon: u32,
     launchers: &mut Launchers,
     keepers: &mut Keepers,
+    checks: &mut HashMap<(u32, u64), CheckCaller>,
 ) -> Result<Above, WireError> {
     let mut pid = caller.pid;
     let mut found = procid::stat(pid).ok_or_else(unknown)?;
@@ -230,6 +255,9 @@ fn above(
     let mut via = Via::Owner;
     for _ in 0..STEPS {
         sessions.push(found.sid);
+        if let Some(check) = checks.remove(&(pid, found.start)) {
+            return Ok(Above::Check(check));
+        }
         if let Some(record) = launchers.remove(&(pid, found.start)) {
             return Ok(Above::Agent(Box::new(record)));
         }
@@ -434,6 +462,7 @@ mod tests {
             daemon,
             &mut Launchers::new(),
             &mut keepers.into_iter().collect(),
+            &mut HashMap::new(),
         )
     }
 
@@ -447,6 +476,30 @@ mod tests {
         let start = procid::stat(parent).unwrap().start;
         let found = walk([((parent, start), Keeper::Scoped(scoped()))]);
         assert!(matches!(found, Ok(Above::Channel(channel)) if channel == scoped()));
+    }
+
+    #[test]
+    fn a_check_is_matched_by_its_ancestors_pid_and_start_time() {
+        let me = this_process();
+        let pid = procid::stat(me.pid).unwrap().ppid;
+        let start = procid::stat(pid).unwrap().start;
+        let walk = |start| {
+            above(
+                me,
+                0,
+                &mut Launchers::new(),
+                &mut Keepers::new(),
+                &mut HashMap::from([(
+                    (pid, start),
+                    CheckCaller {
+                        seat: "checker".parse().unwrap(),
+                        can_read_usage: false,
+                    },
+                )]),
+            )
+        };
+        assert!(matches!(walk(start), Ok(Above::Check(check)) if check.seat.as_str() == "checker"));
+        assert!(matches!(walk(start + 1), Ok(Above::Top(..))));
     }
 
     #[test]

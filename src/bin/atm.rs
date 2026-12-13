@@ -829,12 +829,29 @@ fn run(
             }
         }
         Command::List { all, json } => {
-            let status: StatusLine = call(
-                paths,
+            let status: StatusLine = match client::call(
+                &paths.socket(),
                 "status",
-                &StatusParams { follow: false },
+                serde_json::json!({"follow": false}),
                 FIRST_LINE_WAIT,
-            )?;
+            ) {
+                Ok(value) => serde_json::from_value(value)
+                    .map_err(|e| format!("unexpected reply from atmd: {e}"))?,
+                Err(client::CallError::Daemon(error))
+                    if error.code == atm_protocol::code::CHECK_STATUS_REFUSED =>
+                {
+                    let entries = list(paths, all)?;
+                    if json {
+                        for entry in &entries {
+                            say(out, json_line(entry)?)?;
+                        }
+                    } else if !entries.is_empty() {
+                        say(out, list_lines(&entries, tty))?;
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             let stopped: Vec<ListEntry> = if all {
                 list(paths, true)?
                     .into_iter()
@@ -1853,6 +1870,7 @@ fn push_context(text: &mut String, context: Option<ContextUsage>) {
 /// own folders. An agent also gets its own context usage when known.
 fn me_lines(me: &MeResult, tty: bool) -> String {
     match me {
+        MeResult::Check { seat } => format!("check of seat {seat}"),
         MeResult::Channel { name, people } => {
             let people = people
                 .iter()

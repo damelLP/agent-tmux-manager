@@ -33,6 +33,7 @@ pub struct Daemon {
     peers: Peers,
     pub(super) logins: super::rollover::Logins,
     pub(super) usage: super::usage::Cache,
+    pub(super) checks: super::schedule_check::RunningChecks,
     busy: Mutex<HashSet<String>>,
     seat_tree: Mutex<()>,
     router: Router,
@@ -67,6 +68,7 @@ impl Daemon {
             seat_tree: Mutex::default(),
             router: Router::default(),
             usage: super::usage::Cache::default(),
+            checks: super::schedule_check::RunningChecks::default(),
         })
     }
 
@@ -89,6 +91,7 @@ impl Daemon {
             seat_tree: Mutex::default(),
             router: Router::default(),
             usage: super::usage::Cache::default(),
+            checks: super::schedule_check::RunningChecks::default(),
             config: DaemonConfig {
                 paths,
                 launcher_exe: PathBuf::new(),

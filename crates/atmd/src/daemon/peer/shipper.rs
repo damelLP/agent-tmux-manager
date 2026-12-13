@@ -35,6 +35,7 @@ struct Progress {
 
 pub(super) struct Shipper {
     path: PathBuf,
+    boot_last: u64,
     progress: Mutex<Progress>,
     advanced: Condvar,
     retry: Pulse,
@@ -63,6 +64,7 @@ impl Shipper {
         });
         Self {
             path,
+            boot_last: last,
             progress: Mutex::new(Progress { number, held: None }),
             advanced: Condvar::new(),
             retry: Pulse::default(),
@@ -206,13 +208,24 @@ impl Shipper {
             self.retry.wait(seen, live.limits.ship_again);
             return;
         };
+        // Recovered entries may already have been sent by the last daemon; the cursor only records
+        // settled work. Remember any possible delivery for this head until it is settled.
+        let mut possibly_delivered = number.get() <= self.boot_last;
         loop {
             // A list that opens during the exchange also ends this attempt's pause.
             let seen = self.retry.count();
             let attempt = if d.store().answered_by(&message.id, &message.to) {
                 Attempt::Settled
             } else {
-                attempt(d, live, peer, message, &store_id, number)
+                attempt(
+                    d,
+                    live,
+                    peer,
+                    message,
+                    &store_id,
+                    number,
+                    &mut possibly_delivered,
+                )
             };
             let post = |notice: io::Result<bool>| {
                 notice.map_err(|error| {
@@ -353,6 +366,7 @@ fn attempt(
     message: &Message,
     store_id: &StoreId,
     number: NonZeroU64,
+    possibly_delivered: &mut bool,
 ) -> Attempt {
     if live.is_off(&peer.name) {
         return Attempt::SwitchedOff;
@@ -423,6 +437,7 @@ fn attempt(
             if result.is_object() && serde_json::from_value::<Delivered>(result).is_ok() {
                 Attempt::Settled
             } else {
+                *possibly_delivered = true;
                 Attempt::Retry(Hold::AtPeer)
             }
         }
@@ -444,8 +459,13 @@ fn attempt(
                 code::REFUSED => refused("the other install refused the message"),
                 code::PEER_OFF => {
                     live.peer_switched_off(d, &peer.name, through, Some(message.id));
+                    let delivery = if *possibly_delivered {
+                        "delivery is uncertain"
+                    } else {
+                        "not delivered"
+                    };
                     Attempt::Notice(format!(
-                        "{} has switched this link off; delivery is uncertain",
+                        "{} has switched this link off; {delivery}",
                         peer.name
                     ))
                 }
@@ -454,12 +474,22 @@ fn attempt(
                 }
                 code::CONFLICT => Attempt::Retry(Hold::Starting),
                 code::UNKNOWN_METHOD => Attempt::Retry(Hold::Unsupported),
-                // An authenticated error is an answer. It holds the head without calling the peer unreachable.
-                _ => Attempt::Retry(Hold::AtPeer),
+                // An unexpected authenticated error can follow commit (for example a failed hand-on).
+                _ => {
+                    *possibly_delivered = true;
+                    Attempt::Retry(Hold::AtPeer)
+                }
             }
         }
         Err(Why::RequestTooLong) => refused("it is too long to cross to another install"),
-        Err(Why::MalformedReply) => Attempt::Retry(Hold::AtPeer),
+        Err(Why::MalformedReply) => {
+            *possibly_delivered = true;
+            Attempt::Retry(Hold::AtPeer)
+        }
+        Err(Why::NoReceipt(_)) => {
+            *possibly_delivered = true;
+            Attempt::Retry(Hold::NoAnswer)
+        }
         Err(_) => Attempt::Retry(Hold::NoAnswer),
     }
 }
@@ -479,6 +509,7 @@ mod tests {
             address: "127.0.0.1:7412".parse().unwrap(),
             reach: super::super::config::Reach::All,
             key: super::super::handshake::PairKey::new([1; 32]),
+            login: None,
         };
         let path = dir.path().join("south.cursor");
         let shipper = Shipper::open(path.clone(), &peer.name, None, 0);

@@ -4,11 +4,15 @@
 use atm_core::id::{AgentId, SeatName, ValidId};
 use atm_core::paths::Paths;
 use atm_core::seat::{
-    McpServer, McpSource, ResolvedMcp, ResolvedSkill, SeatBrief, SeatConfig, SeatView,
-    SkillDefaults, SkillSource, MAX_BRIEF_SECTION_BYTES, MAX_SOUL_BYTES,
+    command_name, skill_description, url_origin, McpServer, McpSource, ResolvedMcp, ResolvedSkill,
+    SeatBrief, SeatConfig, SeatView, SkillDefaults, SkillSource, MAX_BRIEF_SECTION_BYTES,
+    MAX_SKILL_HEADER_BYTES, MAX_SOUL_BYTES,
 };
-use atm_protocol::{SeatNewParams, SeatUpdateParams};
+use atm_protocol::{ChoiceKind, ChoiceSource, SeatChoice, SeatNewParams, SeatUpdateParams};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, DirBuilder, FileType, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -421,6 +425,192 @@ impl SeatStore {
         Ok(by_name.into_values().collect())
     }
 
+    /// Lists all skills available to `name` from atm's store (`seat`, `default`, `library`),
+    /// with `Local > Default > Library` precedence and `current` set when `cfg.skills` names it.
+    /// Unreadable or symlinked entries are skipped rather than failing the request.
+    pub fn list_skill_choices(&self, name: &SeatName, cfg: &SeatConfig) -> Vec<SeatChoice> {
+        let defaults: BTreeSet<ValidId> = self
+            .load_skill_defaults()
+            .map(|d| d.skills.into_iter().collect())
+            .unwrap_or_default();
+        let selected: BTreeSet<&ValidId> = cfg.skills.iter().collect();
+        let mut by_name: BTreeMap<ValidId, SeatChoice> = BTreeMap::new();
+
+        self.collect_skill_choices(
+            &self.paths.shared_skills(),
+            |skill_name| {
+                if defaults.contains(skill_name) {
+                    ChoiceSource::Default
+                } else {
+                    ChoiceSource::Library
+                }
+            },
+            &selected,
+            &mut by_name,
+        );
+        self.collect_skill_choices(
+            &self.paths.seat_skills(name),
+            |_| ChoiceSource::Seat,
+            &selected,
+            &mut by_name,
+        );
+
+        for skill in &cfg.skills {
+            by_name.entry(skill.clone()).or_insert_with(|| SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: skill.to_string(),
+                description: String::new(),
+                source: ChoiceSource::Missing,
+                current: true,
+            });
+        }
+
+        let mut rows: Vec<SeatChoice> = by_name.into_values().collect();
+        rows.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        rows
+    }
+
+    fn collect_skill_choices(
+        &self,
+        root: &Path,
+        source_for: impl Fn(&ValidId) -> ChoiceSource,
+        selected: &BTreeSet<&ValidId>,
+        out: &mut BTreeMap<ValidId, SeatChoice>,
+    ) {
+        if !matches!(is_real(root, EntryKind::Dir), Ok(true)) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Ok(skill_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(skill_name) = ValidId::try_from(skill_name) else {
+                continue;
+            };
+            let skill_md = entry.path().join("SKILL.md");
+            let Ok(Some((text, _))) = read_untrusted_capped(&skill_md, MAX_SKILL_HEADER_BYTES)
+            else {
+                continue;
+            };
+            let source = source_for(&skill_name);
+            let current = selected.contains(&skill_name);
+            out.insert(
+                skill_name.clone(),
+                SeatChoice {
+                    kind: ChoiceKind::Skill,
+                    name: skill_name.to_string(),
+                    description: skill_description(&text),
+                    source,
+                    current,
+                },
+            );
+        }
+    }
+
+    /// Lists all MCP servers available to `name` from atm's store (`seat`, `library`),
+    /// reading only `command` or `url` (never `args`, `env`, or `headers`) and scrubbing URLs
+    /// to `url_origin` when `scrub_urls` is true.
+    pub fn list_mcp_choices(
+        &self,
+        name: &SeatName,
+        cfg: &SeatConfig,
+        scrub_urls: bool,
+    ) -> Vec<SeatChoice> {
+        let selected: BTreeSet<&ValidId> = cfg.mcps.iter().collect();
+        let mut by_name: BTreeMap<ValidId, SeatChoice> = BTreeMap::new();
+
+        self.collect_mcp_choices(
+            &self.paths.shared_mcps(),
+            ChoiceSource::Library,
+            &selected,
+            scrub_urls,
+            &mut by_name,
+        );
+        self.collect_mcp_choices(
+            &self.paths.seat_mcps(name),
+            ChoiceSource::Seat,
+            &selected,
+            scrub_urls,
+            &mut by_name,
+        );
+
+        for mcp in &cfg.mcps {
+            by_name.entry(mcp.clone()).or_insert_with(|| SeatChoice {
+                kind: ChoiceKind::Mcp,
+                name: mcp.to_string(),
+                description: String::new(),
+                source: ChoiceSource::Missing,
+                current: true,
+            });
+        }
+
+        let mut rows: Vec<SeatChoice> = by_name.into_values().collect();
+        rows.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        rows
+    }
+
+    fn collect_mcp_choices(
+        &self,
+        root: &Path,
+        source: ChoiceSource,
+        selected: &BTreeSet<&ValidId>,
+        scrub_urls: bool,
+        out: &mut BTreeMap<ValidId, SeatChoice>,
+    ) {
+        const MAX_MCP_JSON_BYTES: usize = 256 * 1024;
+        if !matches!(is_real(root, EntryKind::Dir), Ok(true)) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let Ok(fname) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(stem) = fname.strip_suffix(".json") else {
+                continue;
+            };
+            let Ok(mcp_name) = ValidId::try_from(stem.to_owned()) else {
+                continue;
+            };
+            let Ok(Some((raw, truncated))) =
+                read_untrusted_capped(&entry.path(), MAX_MCP_JSON_BYTES)
+            else {
+                continue;
+            };
+            if truncated {
+                continue;
+            }
+            let Ok(summary) = serde_json::from_str::<McpChoiceSummary>(&raw) else {
+                continue;
+            };
+            let Some(description) = summary.description(scrub_urls) else {
+                continue;
+            };
+            let current = selected.contains(&mcp_name);
+            out.insert(
+                mcp_name.clone(),
+                SeatChoice {
+                    kind: ChoiceKind::Mcp,
+                    name: mcp_name.to_string(),
+                    description,
+                    source,
+                    current,
+                },
+            );
+        }
+    }
+
     /// Creates a new seat folder and seeds its config, responsibilities, soul and handover files.
     pub fn create(&self, params: &SeatNewParams) -> Result<SeatView, SeatError> {
         reject_if_symlink(&self.paths.seats())?;
@@ -725,6 +915,51 @@ fn validate_config(name: &SeatName, cfg: &SeatConfig) -> Result<(), SeatError> {
 
 fn parse_mcp(path: &Path, raw: &str) -> Result<McpServer, SeatError> {
     serde_json::from_str(raw).map_err(|e| SeatError::BadConfig(format!("{}: {e}", path.display())))
+}
+
+/// Streaming MCP JSON reader for `seat.choices`: extracts only `command` and `url`, skipping `args`, `env`, and `headers`.
+struct McpChoiceSummary {
+    command: Option<String>,
+    url: Option<String>,
+}
+
+impl McpChoiceSummary {
+    fn description(self, scrub_urls: bool) -> Option<String> {
+        if let Some(cmd) = self.command.filter(|s| !s.is_empty()) {
+            return Some(command_name(&cmd));
+        }
+        let url = self.url.filter(|s| !s.is_empty())?;
+        Some(if scrub_urls { url_origin(&url) } else { url })
+    }
+}
+
+impl<'de> Deserialize<'de> for McpChoiceSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SummaryVisitor;
+        impl<'de> Visitor<'de> for SummaryVisitor {
+            type Value = McpChoiceSummary;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an MCP server JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut command = None;
+                let mut url = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "command" => command = map.next_value::<Option<String>>()?,
+                        "url" => url = map.next_value::<Option<String>>()?,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(McpChoiceSummary { command, url })
+            }
+        }
+        deserializer.deserialize_map(SummaryVisitor)
+    }
 }
 
 fn link_error(path: &Path) -> SeatError {

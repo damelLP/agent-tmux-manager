@@ -3,6 +3,7 @@
 
 pub(crate) mod agents;
 mod app;
+mod choices;
 mod command;
 mod copy;
 mod emoji;
@@ -13,6 +14,7 @@ pub(crate) mod markdown;
 mod name_popup;
 mod nvim;
 mod panes;
+mod picker;
 mod picture;
 mod profile;
 mod run;
@@ -31,6 +33,7 @@ mod wav;
 mod fixtures;
 
 pub use app::Kind;
+pub use choices::run as choose;
 pub(crate) use links::address as bare_address;
 pub use name_popup::run as name_seat;
 pub use panes::{focus, run_named, BUILT_IN};

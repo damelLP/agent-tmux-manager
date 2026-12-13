@@ -1,7 +1,7 @@
 //! Dispatch to adapters: nothing else in atmd knows a harness's command line or dialect.
 
 use crate::seat_runtime::SeatLaunch;
-use atm_core::harness::{Dialect, Harness};
+use atm_core::harness::{Dialect, Harness, HarnessChoice};
 use std::path::Path;
 
 /// Check that a known harness's adapter is compiled into this build.
@@ -182,6 +182,24 @@ pub fn bare_args(harness: Harness, disabled_mcps: &[String]) -> Result<Vec<Strin
     }
 }
 
+/// Read-only choices offered or installed by `harness` itself (`source = harness`).
+/// When `checked_root` is `None` (agent callers or unavailable/unapproved login root), returns
+/// only fixed model/effort lists without reading any host login folder. When `Some((dir, dev_ino))`,
+/// opens the policy-approved canonical `dir` from `/` with no symlinks (keeping the root on an
+/// approved path) and checks `fstat` against `dev_ino` (from the `lstat` taken after the policy
+/// check) and a post-open `lstat` to guard the open against later swaps.
+pub fn choices(harness: Harness, checked_root: Option<(&Path, (u64, u64))>) -> Vec<HarnessChoice> {
+    match (harness, checked_root) {
+        (Harness::Claude, Some((dir, dev_ino))) => {
+            atm_claude_adapter::choices_checked(dir, dev_ino)
+        }
+        (Harness::Claude, None) => atm_claude_adapter::fixed_choices(),
+        #[cfg(feature = "pi")]
+        (Harness::Pi, _) => atm_pi_adapter::choices(),
+        _ => Vec::new(),
+    }
+}
+
 /// How atmd talks to a running agent of this harness. `None`: it cannot be messaged by this build.
 pub fn dialect(harness: Harness) -> Option<Box<dyn Dialect>> {
     match harness {
@@ -195,5 +213,16 @@ pub fn dialect(harness: Harness) -> Option<Box<dyn Dialect>> {
         Harness::Freehand => Some(Box::new(atm_freehand_adapter::Freehand::default())),
         #[cfg(not(all(feature = "pi", feature = "agy", feature = "freehand")))]
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_has_no_delivery_dialect() {
+        // The received-turn fence exempts Codex even when no live worker exists.
+        assert!(dialect(Harness::Codex).is_none());
     }
 }

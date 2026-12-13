@@ -2,6 +2,11 @@
 # The same checks as CI (.github/workflows/ci.yml), before anything leaves the machine.
 set -euo pipefail
 cargo clippy --workspace --all-targets --locked --quiet -- -D warnings
+# Git runs hooks with GIT_DIR and friends set; tests that run git in their own temp repos would act on this
+# repository instead. Clear them for the checks.
+while IFS='=' read -r name _; do
+    case "$name" in GIT_*) unset "$name" ;; esac
+done < <(env)
 # Tests start their own private atmd: drop any live atm settings from an agent's environment, and keep
 # socket paths short.
 exec env -u ATM_CORE_HOME -u ATM_AGENT -u ATM_SOCKET TMPDIR=/tmp cargo test --workspace --locked --quiet

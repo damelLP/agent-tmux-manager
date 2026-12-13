@@ -102,6 +102,8 @@ impl Fifo {
                 untaken: Vec::new(),
                 gone: false,
                 firing: None,
+                origin: super::TurnOrigin::Unknown,
+                last_remote_turn: None,
             })),
         )
         .unwrap()
@@ -172,6 +174,63 @@ fn offer_message(w: &mut Worker, body: &str, blocker: bool, fyi: bool) -> Messag
     let actions = w.state.tracker.due(message.at, 5_000, &facts);
     w.actions(actions).unwrap();
     message.id
+}
+
+#[test]
+fn a_full_status_stream_detects_a_complete_remote_turn_between_snapshots() {
+    use super::super::auth::status_revision;
+    use crate::store::PeerAppend;
+    let fifo = Fifo::new();
+    let mut worker = fifo.worker(true);
+    let earlier = status_revision(&worker.trace.lock(), None).unwrap();
+    let origin = serde_json::from_value(serde_json::json!({
+        "peer":"south", "store":"0123456789abcdef0123456789abcdef", "number":1,
+    }))
+    .unwrap();
+    let PeerAppend::Stored(message) = worker
+        .ctx
+        .store
+        .append_peer(
+            Draft {
+                from: Address::parse_wire("@ada@south").unwrap(),
+                to: worker.me.clone(),
+                body: "quick question".into(),
+                reply_to: None,
+                blocker: false,
+                fyi: false,
+                notice: false,
+                final_text: false,
+                firing: None,
+                sent_at: None,
+            },
+            origin,
+        )
+        .unwrap()
+    else {
+        panic!("expected a stored received message")
+    };
+    worker.state.tracker.offer(&message);
+    let facts = Inbox {
+        ctx: &worker.ctx,
+        me: &worker.me,
+    };
+    let actions = worker.state.tracker.due(message.at, 5_000, &facts);
+    worker.actions(actions).unwrap();
+    let marker = worker.state.pipe.pending[0].marker.clone();
+    worker.track_event(Event::Taken { marker }).unwrap();
+    worker
+        .track_event(Event::Answered {
+            text: "quick answer".into(),
+            error: None,
+        })
+        .unwrap();
+    let live = worker.trace.lock();
+    assert_eq!(live.origin, TurnOrigin::Local);
+    assert!(status_revision(&live, Some(earlier))
+        .unwrap_err()
+        .message
+        .contains("`south`"));
+    assert_ne!(status_revision(&live, None).unwrap(), earlier);
 }
 
 #[test]
@@ -353,23 +412,51 @@ fn parking_checkpoints_the_result_line_and_its_usage_together() {
 }
 
 fn fake_claude(d: &mut Daemon, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
     let run = d.config().paths.run();
     fs::create_dir_all(&run).unwrap();
     let program = run.join("fake-claude");
-    fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    // Write in a separate process so a concurrent test fork cannot inherit an fd that
+    // holds the new executable open for writing (ETXTBSY on exec).
+    assert!(Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"set -eu; umask 077; printf '%s\n' '#!/bin/sh' "$2" > "$1"; chmod u+x "$1""#,
+            "write-fake-claude",
+        ])
+        .arg(&program)
+        .arg(script)
+        .status()
+        .unwrap()
+        .success());
     d.usage.claude_program = Some(program);
 }
 
+struct RefusalProbe {
+    daemon: Arc<Daemon>,
+    login: PathBuf,
+    release: Option<File>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for RefusalProbe {
+    fn drop(&mut self) {
+        // The refusal waiter can return before the detached probe reaps fake Claude. Queue
+        // the release even if Claude has not opened the FIFO yet, then wait for probe cleanup
+        // before removing the FIFO. This also runs when an assertion unwinds the test.
+        if let Some(release) = &mut self.release {
+            let _ = release.write_all(b"\n");
+        }
+        self.daemon.usage.wait_for_claude_probe(&self.login);
+    }
+}
+
 fn weekly_overage_refusal(
-    setup: impl FnOnce(&mut Daemon, &Path),
-) -> (Arc<Daemon>, PathBuf, PathBuf, u64, tempfile::TempDir) {
+    mut fifo: Fifo,
+    setup: impl FnOnce(&mut Daemon, &Path) -> Option<File>,
+) -> (RefusalProbe, PathBuf, PathBuf, u64) {
     use crate::daemon::schedule::Scheduler;
     use serde_json::json;
 
-    let mut fifo = Fifo::new();
     fifo.record.seat = Some("x".parse().unwrap());
     let minute = Duration::from_secs(60);
     let schedules = Scheduler::open(
@@ -384,10 +471,15 @@ fn weekly_overage_refusal(
         fifo.paths.root.join("login-b"),
         fifo.paths.root.join("login-a"),
     ];
-    setup(&mut daemon, &b);
-    let daemon = Arc::new(daemon);
+    let release = setup(&mut daemon, &b);
     let mut w = fifo.worker(true);
-    w.ctx.daemon = Arc::downgrade(&daemon);
+    let probe = RefusalProbe {
+        daemon: Arc::new(daemon),
+        login: b.clone(),
+        release,
+        _dir: fifo._dir,
+    };
+    w.ctx.daemon = Arc::downgrade(&probe.daemon);
     w.login = Some(b.clone());
 
     let mut refusal: serde_json::Value = serde_json::from_str(include_str!(
@@ -408,7 +500,7 @@ fn weekly_overage_refusal(
     w.read_output(false).unwrap();
     assert!(load(&w.path).unwrap().unwrap().parked.is_some());
     assert!(w.parked_tick().unwrap());
-    (daemon, b, a, reset * 1000, fifo._dir)
+    (probe, b, a, reset * 1000)
 }
 
 #[test]
@@ -434,7 +526,7 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
     prior_success["response"]["rate_limits"]["limits"][1]["percent_precise"] = json!(99.6);
     let fable_reset = u64::try_from(fable_reset.as_millisecond()).unwrap();
     for prior in [prior_success, json!({"subtype":"error"})] {
-        let (daemon, b, a, refusal_reset, _dir) = weekly_overage_refusal(|d, login| {
+        let (probe, b, a, refusal_reset) = weekly_overage_refusal(Fifo::new(), |d, login| {
             d.usage.seed_claude(login, &prior);
             fake_claude(d, "read -r request && exec /bin/cat usage.json");
             // The wire response must be newline-terminated.
@@ -443,7 +535,9 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
                 format!("{usage}\n"),
             )
             .unwrap();
+            None
         });
+        let daemon = &probe.daemon;
         let now = now_ms();
         assert!(refusal_reset > fable_reset);
         assert_eq!(
@@ -467,7 +561,11 @@ fn weekly_overage_refusal_leaves_other_models_on_the_login_when_fable_is_full() 
 
 #[test]
 fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
-    let (daemon, b, a, reset, _dir) = weekly_overage_refusal(|d, _| fake_claude(d, "exit 1"));
+    let (probe, b, a, reset) = weekly_overage_refusal(Fifo::new(), |d, _| {
+        fake_claude(d, "exit 1");
+        None
+    });
+    let daemon = &probe.daemon;
     let now = now_ms();
     assert_eq!(
         daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
@@ -481,23 +579,33 @@ fn weekly_overage_refusal_blocks_the_login_when_usage_is_unreadable() {
 
 #[test]
 fn weekly_overage_refusal_falls_back_when_the_uncached_probe_hangs() {
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let fifo = Fifo::new();
+    let run = fifo.paths.run();
+    fs::create_dir_all(&run).unwrap();
+    let hang = run.join("hang");
+    assert!(Command::new("mkfifo")
+        .arg(&hang)
+        .status()
+        .unwrap()
+        .success());
+    let mut release = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(hang)
+        .unwrap();
+    let worker_release = release.try_clone().unwrap();
+    let (running, finished) = mpsc::channel::<()>();
     let worker = thread::spawn(move || {
-        let (daemon, b, a, reset, _dir) = weekly_overage_refusal(move |d, _| {
+        // Drop this sender last, even on unwind, so the watchdog includes fixture cleanup.
+        let _running = running;
+        let (probe, b, a, reset) = weekly_overage_refusal(fifo, |d, _| {
             fake_claude(
                 d,
-                "read -r request && printf '{' && : > started && read -r unused < hang",
+                "read -r request && printf '{' && echo started >> started && read -r unused < hang",
             );
-            let fifo = d.config().paths.run().join("hang");
-            assert!(Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success());
-            ready_tx.send(fifo).unwrap();
+            Some(worker_release)
         });
-        assert!(daemon.config().paths.run().join("started").exists());
+        let daemon = &probe.daemon;
         let now = now_ms();
         assert_eq!(
             daemon.logins.choose([&b], Some("claude-fable-5-2"), now),
@@ -507,19 +615,17 @@ fn weekly_overage_refusal_falls_back_when_the_uncached_probe_hangs() {
             daemon.logins.choose([&b, &a], Some("claude-opus-4-8"), now),
             Ok(&a)
         );
-        done_tx.send(()).unwrap();
+        // The fallback ran while the fixture was still holding the FIFO, with just one probe.
+        assert_eq!(
+            fs::read_to_string(daemon.config().paths.run().join("started")).unwrap(),
+            "started\n"
+        );
     });
-    let fifo = ready_rx.recv().unwrap();
-    // Allow scheduling slack around the real ten-second budget, but not a second probe budget.
-    let done = done_rx.recv_timeout(Duration::from_secs(15));
-    if done == Err(mpsc::RecvTimeoutError::Timeout) {
-        // Release the fake in case broken timeout code left it waiting on the FIFO.
-        let _ = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(fifo);
+    if finished.recv_timeout(Duration::from_mins(2)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        // Cleanup itself can be stuck. Release the fake from here and fail without joining.
+        let _ = release.write_all(b"\n");
+        panic!("hung waiting for usage fallback or probe cleanup");
     }
-    assert_ne!(done, Err(mpsc::RecvTimeoutError::Timeout));
     worker.join().unwrap();
 }
 

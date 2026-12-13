@@ -3,6 +3,7 @@
 
 use super::agents::working;
 use super::app::{bottom, margin, Common, Effect, Mode, BLUE, BOLD, DIM, GREEN, RED, YELLOW};
+use super::choices::Setting;
 use super::copy::{Cut, Join};
 use super::emoji::{self, Item, Offer, Pick};
 use super::feed::{Stream, Update};
@@ -36,7 +37,7 @@ pub const PAGE: usize = 200;
 
 /// The keys of this part alone: first in its help, then last.
 pub const HELP: &[(&str, &str)] = &[
-    ("j k", "pick a message; G newest"),
+    ("j k ↓ ↑", "pick a message; G newest"),
     ("Space", "dictate: hold to talk, or tap to start and stop"),
     ("r", "reply to the picked message"),
     (
@@ -81,14 +82,21 @@ pub const HELP_WRITING: &[(&str, &str)] = &[
         "Ctrl-V",
         "(writing) the clipboard's picture, as [Image #1]; so does the terminal's paste key",
     ),
+    (
+        "/model",
+        "(writing) alone, or /effort: Enter opens a picker",
+    ),
 ];
 
-/// Snapshot of the draft at Enter. The draft and its picture files stay editable until the send is acknowledged.
+/// A send in flight. At Enter all the send was made from moves here out of the box: the draft's text and
+/// pictures, the message it answers, the edit it was. Success drops them; a refusal moves them back, an edit as
+/// an ordinary draft. What is written or picked meanwhile is new, and nothing is compared with it.
 #[derive(Debug)]
 struct PendingDraft {
     text: String,
-    picture_count: usize,
-    picked: Option<MessageId>,
+    pictures: Vec<(u32, Picture)>,
+    /// The picked message a reply was sent to.
+    reply_to: Option<MessageId>,
     /// The send is an edit of this message.
     edits: Option<MessageId>,
 }
@@ -380,6 +388,10 @@ impl Talk {
         {
             return c.say("the box has a draft; send or clear it first");
         }
+        // A refusal would put the text in flight in front of the edit.
+        if self.send_pending(&agent) {
+            return c.say("still sending this draft");
+        }
         let text = m.body.clone();
         // The cursor goes after the text.
         self.editor.forget_draft();
@@ -391,7 +403,8 @@ impl Talk {
         self.enter_box(c, true);
     }
 
-    /// The picked message can be edited: his own, not yet taken by the agent, and without pictures.
+    /// The picked message can be edited: his own, not yet taken by the agent, and without pictures. Not while a
+    /// send to the agent is in flight (see `edit`).
     pub fn can_edit(&self, c: &Common) -> bool {
         self.picked
             .and_then(|id| self.message(id))
@@ -401,6 +414,7 @@ impl Talk {
                     && m.images.is_empty()
                     && untaken(c).contains(&m.id)
             })
+            && !c.agent().is_some_and(|agent| self.send_pending(agent))
     }
 
     /// The message being edited, in the conversation shown.
@@ -640,6 +654,26 @@ impl Talk {
         true
     }
 
+    /// A draft that is one bare `/model` or `/effort` is not sent: the box is emptied and left, and the setting
+    /// to pick is returned. Not while the box holds an edit of a message.
+    pub fn take_command(&mut self, c: &mut Common) -> Option<Setting> {
+        if self.editing(c).is_some() {
+            return None;
+        }
+        let draft = self.drafts.get_mut(c.agent()?)?;
+        let setting = Setting::of(draft)?;
+        // Out of Vim's writing mode first, as Esc would; then the text goes, with nothing of it left to undo.
+        self.editor.keys(draft, "<C-\\><C-n>");
+        draft.clear();
+        self.editor.forget_draft();
+        self.emoji_pick = Pick::default();
+        self.box_top.set(0);
+        self.follow_reply = false;
+        c.mode = Mode::Normal;
+        self.report_editor(c);
+        Some(setting)
+    }
+
     /// Sends the draft to the agent shown; `hold`: held until its turn ends (see `send_params`).
     pub fn send(&mut self, c: &mut Common, hold: bool) -> Vec<Effect> {
         let Some(agent) = c.agent().map(str::to_owned) else {
@@ -658,7 +692,8 @@ impl Talk {
             return Vec::new();
         }
         let kept = self.pictures.get(&agent).map_or(&[][..], Vec::as_slice);
-        // Deleting a label excludes that file from the send and its limits. Keep it for undo or retry.
+        // Deleting a label excludes that file from the send and its limits. Its picture still leaves the box
+        // with the text below: success removes the file, a refusal brings it back.
         let attached: Vec<_> = kept
             .iter()
             .filter(|(number, _)| body.contains(&picture::label(*number)))
@@ -707,12 +742,28 @@ impl Talk {
                 path: picture.path.to_string_lossy().into_owned(),
             })
             .collect();
+        let text = self
+            .drafts
+            .insert(agent.clone(), String::new())
+            .unwrap_or_default();
+        let pictures = self.pictures.remove(&agent).unwrap_or_default();
+        // The edit and the reply target go with the text: the box is not editing or answering anything from
+        // here on. An edit's message is only let go: a refused edit does not come back picked.
+        let reply_to = self.picked.filter(|_| edits.is_none());
+        if edits.is_some() {
+            self.editing = None;
+        }
+        self.deselect();
+        // The box is empty at once, for Vim too: the next key starts a new draft.
+        self.editor.forget_draft();
+        self.emoji_pick = Pick::default();
+        self.box_top.set(0);
         self.pending.insert(
             agent.clone(),
             PendingDraft {
-                text: draft.clone(),
-                picture_count: kept.len(),
-                picked: self.picked,
+                text,
+                pictures,
+                reply_to,
                 edits,
             },
         );
@@ -723,55 +774,41 @@ impl Talk {
         self.pending.contains_key(agent)
     }
 
-    /// A refusal leaves text, pictures, and reply selection alone. Success consumes only the unchanged draft
-    /// for the agent it was sent to, not new edits or the draft for another agent. True when an edit was
-    /// refused: its text stays, as an ordinary draft from then on.
+    /// Success drops what the send held and removes its picture files. A refusal moves the text and pictures
+    /// back into the box, in front of what was written meanwhile, and picks the message it answered again if
+    /// its conversation is shown with nothing picked since. True when an edit was refused: its text comes back
+    /// as an ordinary draft.
     pub fn finish_send(&mut self, c: &Common, agent: &str, sent: bool) -> bool {
         let Some(pending) = self.pending.remove(agent) else {
             return false;
         };
-        // Made, or refused (the daemon can no longer take the old message back): either way the box no longer
-        // holds an edit, and its message does not stay picked.
-        let edit =
-            pending.edits.is_some() && self.editing.as_ref().is_some_and(|(to, _)| to == agent);
-        if edit {
-            self.editing = None;
-        }
+        let shown = c.agent() == Some(agent);
         if !sent {
-            if edit {
-                self.deselect();
+            let draft = self.drafts.entry(agent.to_owned()).or_default();
+            draft.insert_str(0, &pending.text);
+            let kept = self.pictures.entry(agent.to_owned()).or_default();
+            kept.splice(0..0, pending.pictures);
+            // Dictation writes the draft again from where it began.
+            if let Some(speech) = self.speech.as_mut().filter(|s| s.agent == agent) {
+                let base = speech.base.get_or_insert_default();
+                base.insert_str(0, &pending.text);
             }
-            return edit;
+            if shown {
+                self.editor.forget_draft();
+                self.picked = self.picked.or(pending.reply_to);
+            }
+            return pending.edits.is_some();
         }
-        if c.agent() == Some(agent) {
+        for (_, picture) in pending.pictures {
+            let _ = std::fs::remove_file(picture.path);
+        }
+        if shown {
             self.unread_mark = if c.status().is_some_and(|s| s.unseen > 0) {
                 UnreadMark::Dismissed
             } else {
                 UnreadMark::Off
             };
-        }
-        if self.pictures.get(agent).map_or(0, Vec::len) != pending.picture_count {
-            return false;
-        }
-        let Some(draft) = self
-            .drafts
-            .get_mut(agent)
-            .filter(|draft| **draft == pending.text)
-        else {
-            return false;
-        };
-        draft.clear();
-        for (_, picture) in self.pictures.remove(agent).unwrap_or_default() {
-            let _ = std::fs::remove_file(picture.path);
-        }
-        if c.agent() == Some(agent) {
-            self.editor.forget_draft();
-            self.emoji_pick = Pick::default();
-            self.box_top.set(0);
             self.scroll = 0;
-            if self.picked == pending.picked {
-                self.deselect();
-            }
         }
         false
     }
@@ -785,15 +822,18 @@ impl Talk {
     }
 
     /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
-    /// used twice in one draft, so undoing a deleted label brings back the picture it stood for.
+    /// used twice in one draft, so undoing a deleted label brings back the picture it stood for; nor is the
+    /// number of a picture held by a send in flight, which a refusal brings back into this draft.
     pub fn attach(&mut self, c: &mut Common, agent: &str, picture: Picture) {
         if c.agent() != Some(agent) {
             // Read for a draft no longer shown: there is no cursor to put its label at.
             let _ = std::fs::remove_file(&picture.path);
             return;
         }
+        let held = self.pending.get(agent).map_or(&[][..], |p| &p.pictures);
         let kept = self.pictures.entry(agent.to_owned()).or_default();
-        let number = kept.iter().map(|(number, _)| *number).max().unwrap_or(0) + 1;
+        let numbers = held.iter().chain(kept.iter()).map(|(number, _)| *number);
+        let number = numbers.max().unwrap_or(0) + 1;
         kept.push((number, picture));
         let label = picture::label(number);
         let draft = self.drafts.entry(agent.to_owned()).or_default();
@@ -1920,7 +1960,7 @@ mod tests {
             (p.to.as_deref(), p.blocker, p.wait, p.reply_to),
             (Some("reviewer"), true, false, None)
         );
-        assert_eq!(draft(&a, "reviewer"), "x");
+        assert_eq!(draft(&a, "reviewer"), "", "the box is empty at once");
         a.update(Update::Sent(agent, Ok("m1 sent to reviewer".into())));
         assert_eq!(draft(&a, "reviewer"), "");
         a.key(key(KeyCode::Char('y')));
@@ -1985,6 +2025,289 @@ mod tests {
             assert_eq!(p.body, "keep this slash\\");
             assert_eq!(p.blocker, modifiers != KeyModifiers::ALT);
         }
+    }
+
+    fn choose(seat: &str, setting: Setting) -> Effect {
+        Effect::Choose {
+            seat: seat.parse().unwrap(),
+            setting,
+            harness: Some("claude".into()),
+        }
+    }
+
+    /// What the picker says of a pick it saved and sent to chief's running agent.
+    const APPLIED: &str = "saved, applies now: chief model claude-fable-5-2";
+
+    fn chosen(result: Result<Option<&str>, &str>) -> Update {
+        Update::SeatChosen(
+            result
+                .map(|said| said.map(str::to_owned))
+                .map_err(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn enter_on_a_bare_model_or_effort_opens_its_picker_and_sends_nothing() {
+        for (text, setting) in [
+            ("/model", Setting::Model),
+            ("/effort", Setting::Effort),
+            ("  /model \n", Setting::Model),
+        ] {
+            for enter in [key(KeyCode::Enter), alt(KeyCode::Enter)] {
+                let mut a = app(Kind::Talk);
+                a.common.focus = Some("reviewer".into());
+                a.key(key(KeyCode::Char('i')));
+                a.paste(text);
+                assert_eq!(a.key(enter), [choose("reviewer", setting)], "{text:?}");
+                assert_eq!(draft(&a, "reviewer"), "");
+                assert!(!talk(&a).send_pending("reviewer"));
+                assert_eq!(a.common.mode, Mode::Choosing);
+                assert_eq!(footer(&a), "CHOOSE  j k · Enter picks · Esc closes");
+                // The popup has the keys: one that reaches the pane before it opens does nothing here.
+                for code in [
+                    KeyCode::Char('i'),
+                    KeyCode::Char(':'),
+                    KeyCode::Char(' '),
+                    KeyCode::Enter,
+                    KeyCode::Esc,
+                ] {
+                    assert!(a.key(key(code)).is_empty());
+                    assert_eq!(a.common.mode, Mode::Choosing, "{code:?}");
+                }
+                assert_eq!(draft(&a, "reviewer"), "");
+            }
+        }
+    }
+
+    #[test]
+    fn other_slash_drafts_an_edit_and_a_dictation_are_as_today() {
+        for text in ["/model opus", "/modelx", "/clear", "/model\nsecond line"] {
+            let mut a = app(Kind::Talk);
+            a.key(key(KeyCode::Char('i')));
+            a.paste(text);
+            let sent = a.key(key(KeyCode::Enter));
+            let [Effect::Send(_, p)] = sent.as_slice() else {
+                panic!("{text:?} was not sent: {sent:?}")
+            };
+            assert_eq!(p.body, text);
+            assert_eq!(a.common.mode, Mode::Insert);
+        }
+        // The box holds an edit of a message: its text replaces that message, whatever it says.
+        let mut a = with_untaken();
+        pick_message(&mut a, "m2");
+        a.key(key(KeyCode::Char('e')));
+        a.key(ctrl('u'));
+        a.paste("/model");
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = sent.as_slice() else {
+            panic!("the edit was not sent: {sent:?}")
+        };
+        assert_eq!(
+            (p.edits.as_deref(), p.body.as_str()),
+            (Some("m2"), "/model")
+        );
+        assert_eq!(talk(&a).editing(&a.common), None);
+        // Enter ends a recording, whatever the draft under it holds.
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "/model".into());
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        assert_eq!(a.key(key(KeyCode::Enter)), [Effect::KeepDictation(1)]);
+        assert_eq!(draft(&a, "chief"), "/model");
+        assert!(a.dictating());
+    }
+
+    #[test]
+    fn the_pickers_result_is_said_in_normal_mode() {
+        let open = || {
+            let mut a = app(Kind::Talk);
+            a.key(key(KeyCode::Char('i')));
+            a.paste("/model");
+            assert_eq!(
+                a.key(key(KeyCode::Enter)),
+                [choose("chief", Setting::Model)]
+            );
+            a
+        };
+        let mut a = open();
+        assert!(a.update(chosen(Ok(Some(APPLIED)))).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        let (line, _) = a.footer(100);
+        assert_eq!(text(&line).trim_end(), format!("NORMAL  {APPLIED}"));
+        assert_eq!(line.spans[1].style, GREEN);
+        // It goes at the next key, as any notice does, and i writes again in an empty box.
+        type_text(&mut a, "ix");
+        assert_eq!(
+            (a.common.mode.clone(), draft(&a, "chief")),
+            (Mode::Insert, "x".into())
+        );
+        assert_eq!(a.common.said, None);
+
+        let mut a = open();
+        let why = "invalid seat config: claude has no model 'claude-spark-5-1'";
+        a.update(chosen(Err(why)));
+        let (line, _) = a.footer(100);
+        assert_eq!(text(&line).trim_end(), format!("NORMAL  {why}"));
+        assert_eq!(line.spans[1].style, RED);
+
+        // Closed with no change: normal mode, and nothing to say.
+        let mut a = open();
+        a.update(chosen(Ok(None)));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(a.common.said, None);
+        assert_eq!(footer(&a), "NORMAL  j k pick a message · ? keys");
+    }
+
+    #[test]
+    fn the_picker_keeps_the_picked_message_and_the_other_drafts() {
+        let mut a = with_untaken();
+        talk_mut(&mut a)
+            .drafts
+            .insert("reviewer".into(), "for the reviewer".into());
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('r')));
+        a.paste("/effort");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Effort)]
+        );
+        let kept = |a: &App| {
+            assert_eq!(talk(a).picked(), "m3".parse().ok());
+            assert_eq!(talk(a).editing(&a.common), None);
+            assert_eq!(draft(a, "chief"), "");
+            assert_eq!(draft(a, "reviewer"), "for the reviewer");
+        };
+        kept(&a);
+        a.update(chosen(Ok(Some("saved for next start: chief effort low"))));
+        kept(&a);
+        assert_eq!(a.common.mode, Mode::Normal);
+        // The message is still the one a reply answers.
+        a.key(key(KeyCode::Char('r')));
+        a.paste("thanks");
+        let sent = a.key(key(KeyCode::Enter));
+        let [Effect::Send(_, p)] = sent.as_slice() else {
+            panic!("no reply: {sent:?}")
+        };
+        assert_eq!(p.reply_to.as_deref(), Some("m3"));
+    }
+
+    #[test]
+    fn another_agent_shown_while_the_picker_is_open_keeps_its_own_draft_and_mode() {
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a)
+            .drafts
+            .insert("reviewer".into(), "for the reviewer".into());
+        a.key(key(KeyCode::Char('i')));
+        a.paste("/model");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Model)]
+        );
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        assert_eq!(a.common.mode, Mode::Choosing);
+        // The result is its seat's: the words say so, and nothing of the agent now shown changes.
+        assert!(a.update(chosen(Ok(Some(APPLIED)))).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(footer(&a), format!("NORMAL  {APPLIED}"));
+        assert_eq!(draft(&a, "reviewer"), "for the reviewer");
+        assert_eq!(draft(&a, "chief"), "");
+
+        // A result that arrives in a mode that is not the picker's leaves that mode alone: a recording goes on.
+        let mut a = app(Kind::Talk);
+        talk_mut(&mut a)
+            .drafts
+            .insert("chief".into(), "spoken so far".into());
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        a.update(chosen(Ok(Some(APPLIED))));
+        assert!(a.dictating());
+        a.update(Update::Dictated(1, Ok("and more".into())));
+        assert_eq!(draft(&a, "chief"), "spoken so far and more");
+    }
+
+    #[test]
+    fn a_pick_applied_at_once_is_no_draft_and_leaves_a_send_in_flight_alone() {
+        let mut a = app(Kind::Talk);
+        a.key(key(KeyCode::Char('i')));
+        a.paste("first");
+        let sent = a.key(key(KeyCode::Enter));
+        assert!(matches!(sent.as_slice(), [Effect::Send(agent, _)] if agent == "chief"));
+        // Still unacknowledged, the draft is written over and its Enter opens the picker.
+        a.key(ctrl('u'));
+        a.paste("/model");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Model)]
+        );
+        assert!(talk(&a).send_pending("chief"));
+        // The pick's command went from the picker itself: the part sends nothing and its own send still waits.
+        assert!(a.update(chosen(Ok(Some(APPLIED)))).is_empty());
+        assert!(talk(&a).send_pending("chief"));
+        assert_eq!(footer(&a), format!("NORMAL  {APPLIED}"));
+        type_text(&mut a, "isecond");
+        a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+        assert!(!talk(&a).send_pending("chief"));
+        assert_eq!(
+            draft(&a, "chief"),
+            "second",
+            "the box is not the first send's to empty"
+        );
+    }
+
+    #[test]
+    fn outside_tmux_the_command_says_it_needs_tmux_and_sends_nothing() {
+        let mut a = App::new(Kind::Talk, Some("chief".into()), false);
+        talk_mut(&mut a).without_nvim();
+        a.key(key(KeyCode::Char('i')));
+        a.paste("/effort");
+        assert!(a.key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(draft(&a, "chief"), "");
+        assert_eq!(footer(&a), "NORMAL  /effort needs tmux");
+    }
+
+    #[test]
+    fn the_writing_keys_help_names_the_two_commands() {
+        let a = app(Kind::Talk);
+        let rows: Vec<String> = a.help_body(100).iter().map(text).collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("/model") && row.contains("/effort")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn in_the_vim_box_the_command_leaves_nothing_to_undo_or_to_type_over() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "i/model");
+        assert_eq!(a.vim_mode(), Some("i"));
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Model)]
+        );
+        assert_eq!(draft(&a, "chief"), "");
+        a.update(chosen(Ok(None)));
+        assert_eq!(a.common.mode, Mode::Normal);
+        type_text(&mut a, "inext");
+        assert_eq!(draft(&a, "chief"), "next");
+        a.key(key(KeyCode::Esc));
+        type_text(&mut a, "uu");
+        assert!(
+            !draft(&a, "chief").contains("/model"),
+            "{:?}",
+            draft(&a, "chief")
+        );
+        // On Vim's own keys Enter sends too: the command is caught there as well.
+        type_text(&mut a, "ddi/effort");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.vim_mode(), Some("n"));
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Effort)]
+        );
+        assert_eq!(draft(&a, "chief"), "");
     }
 
     fn vim_app() -> Option<App> {
@@ -2413,8 +2736,8 @@ mod tests {
             ));
         }
         on_screen(&mut a, 15);
-        a.key(key(KeyCode::Up));
-        assert_eq!(talk(&a).scroll, 1);
+        mouse(&mut a, MouseEventKind::ScrollUp, (5, 5));
+        assert_eq!(talk(&a).scroll, 3);
         assert_eq!(talk(&a).picked(), None);
         a.key(key(KeyCode::Char('g')));
         on_screen(&mut a, 15);
@@ -2440,6 +2763,75 @@ mod tests {
         a.common.focus = Some("reviewer".into());
         a.switched();
         assert_eq!(talk(&a).picked(), None);
+    }
+
+    #[test]
+    fn the_arrows_pick_messages_as_j_and_k_do() {
+        let keys = [
+            (KeyCode::Char('j'), KeyCode::Char('k')),
+            (KeyCode::Down, KeyCode::Up),
+        ];
+        for (down, up) in keys {
+            let mut a = app(Kind::Talk);
+            for id in ["m1", "m2", "m3"] {
+                a.update(Update::Message(
+                    "chief".into(),
+                    message(id, "chief", "@me", "text"),
+                ));
+            }
+            on_screen(&mut a, 15);
+            let picks = |a: &mut App, presses: &[KeyCode]| {
+                for &code in presses {
+                    a.key(key(code));
+                }
+                (talk(a).picked().map(|id| id.to_string()), talk(a).scroll)
+            };
+            assert_eq!(picks(&mut a, &[up]), (Some("m3".into()), 0), "{up:?}");
+            assert_eq!(picks(&mut a, &[up]), (Some("m2".into()), 0), "{up:?}");
+            assert_eq!(picks(&mut a, &[down]), (Some("m3".into()), 0), "{down:?}");
+            // A number before the key repeats it.
+            let two = KeyCode::Char('2');
+            assert_eq!(picks(&mut a, &[two, up]), (Some("m1".into()), 0), "{up:?}");
+            assert_eq!(
+                picks(&mut a, &[two, down]),
+                (Some("m3".into()), 0),
+                "{down:?}"
+            );
+            // Rows are scrolled by Ctrl-U and Ctrl-D (and the wheel), which pick nothing else.
+            a.key(ctrl('u'));
+            assert!(talk(&a).scroll > 0);
+            a.key(ctrl('d'));
+            assert_eq!(picks(&mut a, &[]), (Some("m3".into()), 0));
+        }
+    }
+
+    #[test]
+    fn down_at_the_newest_message_enters_the_vim_box_as_j_does() {
+        for down in [KeyCode::Char('j'), KeyCode::Down] {
+            let Some(mut a) = vim_app() else { return };
+            for id in ["m1", "m2"] {
+                a.update(Update::Message(
+                    "chief".into(),
+                    message(id, "chief", "@me", "text"),
+                ));
+            }
+            on_screen(&mut a, 15);
+            a.key(key(KeyCode::Up));
+            a.key(key(KeyCode::Up));
+            assert_eq!(talk(&a).picked(), "m1".parse().ok(), "{down:?}");
+            a.key(key(down));
+            assert_eq!(
+                (talk(&a).picked(), a.common.mode.clone()),
+                ("m2".parse().ok(), Mode::Normal),
+                "{down:?}"
+            );
+            a.key(key(down));
+            assert_eq!(
+                (talk(&a).picked(), a.common.mode.clone(), a.vim_mode()),
+                (None, Mode::Insert, Some("n")),
+                "{down:?}"
+            );
+        }
     }
 
     /// Draws the part `rows` high and reads the frame's text under each link it reports, with the link's target.
@@ -3000,6 +3392,7 @@ mod tests {
             Mode::Usage,
             Mode::NamingSeat(1, source.clone()),
             Mode::CreatingSeat,
+            Mode::Choosing,
         ] {
             let mut a = app(Kind::Talk);
             if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
@@ -4355,22 +4748,24 @@ mod tests {
     }
 
     #[test]
-    fn send_results_do_not_overwrite_edits_or_another_agents_draft() {
+    fn send_results_do_not_touch_a_new_draft_or_another_agents_draft() {
         let mut a = app(Kind::Talk);
         type_text(&mut a, "ichief draft");
         assert!(
             matches!(a.key(key(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "chief")
         );
-        a.paste(" edited while sending");
+        a.paste(" written while sending");
         a.common.focus = Some("reviewer".into());
         a.switched();
         a.paste("reviewer draft");
         assert!(
             matches!(a.key(alt(KeyCode::Enter)).as_slice(), [Effect::Send(agent, _)] if agent == "reviewer")
         );
+        // Each agent's box holds only what was written since its Enter.
+        assert_eq!(draft(&a, "chief"), " written while sending");
+        assert_eq!(draft(&a, "reviewer"), "");
         a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
-        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
-        assert_eq!(draft(&a, "reviewer"), "reviewer draft");
+        assert_eq!(draft(&a, "chief"), " written while sending");
         a.update(Update::Sent(
             "reviewer".into(),
             Err("agent is offline".into()),
@@ -4387,7 +4782,305 @@ mod tests {
             Ok("m2 sent to reviewer".into()),
         ));
         assert_eq!(draft(&a, "reviewer"), "");
-        assert_eq!(draft(&a, "chief"), "chief draft edited while sending");
+        assert_eq!(draft(&a, "chief"), " written while sending");
+    }
+
+    /// Enter in the box, as the keys do it: the one send it makes.
+    fn enter_sends(a: &mut App) -> SendParams {
+        let mut sent = a.key(key(KeyCode::Enter));
+        let Some(Effect::Send(_, params)) = sent.pop().filter(|_| sent.is_empty()) else {
+            panic!("expected one send")
+        };
+        params
+    }
+
+    #[test]
+    fn a_key_after_enter_starts_a_new_draft_whatever_the_send_comes_to() {
+        for vim in [false, true] {
+            for refused in [false, true] {
+                let mut a = match vim {
+                    true => match vim_app() {
+                        Some(a) => a,
+                        None => return,
+                    },
+                    false => app(Kind::Talk),
+                };
+                type_text(&mut a, "ihello");
+                assert_eq!(enter_sends(&mut a).body, "hello");
+                // The text is the send's now: the box is empty at once, and the next key starts a new draft.
+                assert_eq!(draft(&a, "chief"), "", "vim: {vim}");
+                type_text(&mut a, "'");
+                assert_eq!(draft(&a, "chief"), "'", "vim: {vim}");
+                assert!(text(&a.footer(80).0).contains("sending draft"));
+                assert!(a.key(key(KeyCode::Enter)).is_empty(), "one send in flight");
+                assert_eq!(a.common.said, Some(Err("still sending this draft".into())));
+                if refused {
+                    // It comes back in front of what was typed meanwhile, to be sent again.
+                    a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+                    assert_eq!(draft(&a, "chief"), "hello'", "vim: {vim}");
+                    type_text(&mut a, "!");
+                    assert_eq!(enter_sends(&mut a).body, "hello'!", "vim: {vim}");
+                } else {
+                    a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+                    assert_eq!(draft(&a, "chief"), "'", "vim: {vim}");
+                    type_text(&mut a, "!");
+                    assert_eq!(enter_sends(&mut a).body, "'!", "vim: {vim}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_the_vim_box_a_draft_begun_on_vims_keys_after_enter_is_new_too() {
+        let Some(mut a) = vim_app() else { return };
+        type_text(&mut a, "ione two");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(enter_sends(&mut a).body, "one two");
+        // Vim's buffer went with the text: nothing to move over, to undo back to, or to put.
+        type_text(&mut a, "0xup");
+        assert_eq!(draft(&a, "chief"), "");
+        type_text(&mut a, "inext");
+        assert_eq!(draft(&a, "chief"), "next");
+        a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        assert_eq!(draft(&a, "chief"), "one twonext");
+        // The box shows what came back, and the next key writes at its end.
+        let (rows, _) = talk(&a).input(&a.common, 70, 3);
+        assert!(rows.iter().any(|row| text(row).contains("one twonext")));
+        type_text(&mut a, "!");
+        assert_eq!(draft(&a, "chief"), "one twonext!");
+    }
+
+    #[test]
+    fn pictures_go_with_the_send_and_one_pasted_meanwhile_gets_its_own_number() {
+        for refused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = app(Kind::Talk);
+            type_text(&mut a, "ilook at ");
+            let first = png(&dir, "a.png", 100);
+            let second = png(&dir, "b.png", 200);
+            a.update(Update::Picture("chief".into(), Ok(first.clone())));
+            let sent = enter_sends(&mut a);
+            let image = |number, picture: &Picture| SendImage {
+                number,
+                path: picture.path.to_string_lossy().into_owned(),
+            };
+            assert_eq!(sent.images, [image(1, &first)]);
+            // The box names no picture now, and one pasted during the flight does not reuse the held number.
+            assert!(!bottom_edge(&a, 70).contains("Image"));
+            a.update(Update::Picture("chief".into(), Ok(second.clone())));
+            assert_eq!(draft(&a, "chief"), "[Image #2]");
+            assert!(bottom_edge(&a, 70).contains("╰─ Image #2  PNG  200 B ─"));
+            if refused {
+                a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+                assert_eq!(draft(&a, "chief"), "look at [Image #1][Image #2]");
+                assert!(first.path.exists() && second.path.exists());
+                let again = enter_sends(&mut a);
+                assert_eq!(again.images, [image(1, &first), image(2, &second)]);
+            } else {
+                a.update(Update::Sent("chief".into(), Ok("m1 sent to chief".into())));
+                assert_eq!(draft(&a, "chief"), "[Image #2]");
+                assert!(!first.path.exists() && second.path.exists());
+                assert_eq!(enter_sends(&mut a).images, [image(2, &second)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_edit_comes_back_as_an_ordinary_draft_with_what_was_typed_meanwhile() {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, "!");
+        assert_eq!(enter_sends(&mut a).edits.as_deref(), Some("m4"));
+        type_text(&mut a, "x");
+        assert_eq!(draft(&a, "chief"), "x");
+        a.update(Update::Sent(
+            "chief".into(),
+            Err("m4 has already been taken".into()),
+        ));
+        assert_eq!(draft(&a, "chief"), "also the lints!x");
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "m4 has already been taken; Enter sends it as a new one".into()
+            ))
+        );
+        assert_eq!(
+            (talk(&a).editing(&a.common), talk(&a).picked()),
+            (None, None)
+        );
+        let again = enter_sends(&mut a);
+        assert_eq!(
+            (again.edits.as_deref(), again.to.as_deref()),
+            (None, Some("chief"))
+        );
+
+        // While a send is in flight no edit starts, and none is offered: its text could come back into the box.
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m2");
+        assert!(footer(&a).contains("r reply · y copy"), "{}", footer(&a));
+        assert!(!footer(&a).contains("e edit"), "{}", footer(&a));
+        a.key(key(KeyCode::Char('e')));
+        assert_eq!(a.common.said, Some(Err("still sending this draft".into())));
+        assert_eq!(
+            (talk(&a).editing(&a.common), draft(&a, "chief")),
+            (None, String::new())
+        );
+        // After the answer it is offered again.
+        a.update(Update::Sent("chief".into(), Ok("m5 sent to chief".into())));
+        a.common.said = None;
+        assert!(footer(&a).contains("· e edit ·"), "{}", footer(&a));
+    }
+
+    /// An edit of m4 ("also the lints!") in flight, with x typed into the box since.
+    fn edit_in_flight() -> App {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m4");
+        a.key(key(KeyCode::Char('e')));
+        type_text(&mut a, "!");
+        assert_eq!(enter_sends(&mut a).edits.as_deref(), Some("m4"));
+        // The edit went with the text: the box is not editing or answering anything, and what is typed is a
+        // new draft.
+        assert_eq!(
+            (talk(&a).editing(&a.common), talk(&a).picked()),
+            (None, None)
+        );
+        type_text(&mut a, "x");
+        a
+    }
+
+    #[test]
+    fn an_edit_in_flight_leaves_the_new_draft_alone_when_another_agent_is_shown() {
+        for refused in [false, true] {
+            let mut a = edit_in_flight();
+            a.common.focus = Some("reviewer".into());
+            a.switched();
+            a.update(Update::Message(
+                "reviewer".into(),
+                message("m7", "reviewer", "@ada", "done"),
+            ));
+            pick_message(&mut a, "m7");
+            assert_eq!(draft(&a, "chief"), "x");
+            if refused {
+                a.update(Update::Sent(
+                    "chief".into(),
+                    Err("m4 has already been taken".into()),
+                ));
+                assert_eq!(draft(&a, "chief"), "also the lints!x");
+                assert_eq!(
+                    a.common.said,
+                    Some(Err(
+                        "chief: m4 has already been taken; Enter sends it as a new one".into()
+                    ))
+                );
+            } else {
+                a.update(Update::Sent("chief".into(), Ok("m5 sent".into())));
+                assert_eq!(draft(&a, "chief"), "x");
+            }
+            // The answer is about chief's conversation: what is picked in the one shown stays picked.
+            assert_eq!(talk(&a).picked(), "m7".parse().ok());
+        }
+    }
+
+    #[test]
+    fn an_edit_in_flight_leaves_the_new_draft_alone_on_esc() {
+        let mut a = edit_in_flight();
+        // Esc leaves the box, a second Esc lets go: there is no edit to drop any more.
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!((talk(&a).picked(), draft(&a, "chief")), (None, "x".into()));
+        a.update(Update::Sent(
+            "chief".into(),
+            Err("m4 has already been taken".into()),
+        ));
+        assert_eq!(draft(&a, "chief"), "also the lints!x");
+        assert_eq!(
+            a.common.said,
+            Some(Err(
+                "m4 has already been taken; Enter sends it as a new one".into()
+            ))
+        );
+    }
+
+    /// A reply "a" to m3 in flight.
+    fn reply_in_flight() -> App {
+        let mut a = with_untaken();
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('r')));
+        type_text(&mut a, "a");
+        assert_eq!(enter_sends(&mut a).reply_to.as_deref(), Some("m3"));
+        // The reply target went with the text: nothing is picked for the new draft.
+        assert_eq!(talk(&a).picked(), None);
+        a
+    }
+
+    #[test]
+    fn a_message_picked_again_during_the_flight_is_a_new_pick_the_answer_leaves_alone() {
+        let mut a = reply_in_flight();
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m3");
+        a.key(key(KeyCode::Char('r')));
+        type_text(&mut a, "b");
+        a.update(Update::Sent("chief".into(), Ok("m5 answers m3".into())));
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        let next = enter_sends(&mut a);
+        assert_eq!(
+            (next.body.as_str(), next.reply_to.as_deref()),
+            ("b", Some("m3"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_comes_back_with_its_target_unless_another_is_picked_or_shown() {
+        let refuse = |a: &mut App| {
+            a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        };
+        // Nothing picked meanwhile: the text is back, and it still answers the same message.
+        let mut a = reply_in_flight();
+        type_text(&mut a, "b");
+        refuse(&mut a);
+        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        let again = enter_sends(&mut a);
+        assert_eq!(
+            (again.body.as_str(), again.reply_to.as_deref()),
+            ("ab", Some("m3"))
+        );
+
+        // Another message picked meanwhile: that pick stays.
+        let mut a = reply_in_flight();
+        a.key(key(KeyCode::Esc));
+        pick_message(&mut a, "m1");
+        refuse(&mut a);
+        assert_eq!(
+            (talk(&a).picked(), draft(&a, "chief")),
+            ("m1".parse().ok(), "a".into())
+        );
+
+        // Another agent shown: nothing of chief's is picked in its conversation.
+        let mut a = reply_in_flight();
+        a.common.focus = Some("reviewer".into());
+        a.switched();
+        refuse(&mut a);
+        assert_eq!((talk(&a).picked(), draft(&a, "chief")), (None, "a".into()));
+    }
+
+    #[test]
+    fn a_refused_send_comes_back_under_words_being_dictated() {
+        let mut a = app(Kind::Talk);
+        type_text(&mut a, "ihello");
+        enter_sends(&mut a);
+        type_text(&mut a, "?");
+        a.key(key(KeyCode::Esc));
+        assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
+        a.update(Update::Sent("chief".into(), Err("agent is offline".into())));
+        assert_eq!(draft(&a, "chief"), "hello?");
+        a.update(Update::DictationPreview(1, "more".into()));
+        assert_eq!(draft(&a, "chief"), "hello? more");
+        // Dropping the dictation drops its words only.
+        a.cancel_dictation();
+        assert_eq!(draft(&a, "chief"), "hello?");
     }
 
     #[test]

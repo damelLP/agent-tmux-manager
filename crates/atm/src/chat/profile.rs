@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub const HELP: &[(&str, &str)] = &[
     ("j k", "scroll the profile (or use the wheel)"),
     ("e", "edit the selected agent's seat.toml"),
+    ("a", "choose the selected agent's skills and MCP servers"),
 ];
 const REFRESH: Duration = Duration::from_secs(3);
 

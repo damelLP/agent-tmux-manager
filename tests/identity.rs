@@ -47,10 +47,15 @@ impl Desk {
         fs::create_dir(&work).unwrap();
         fs::create_dir_all(home.join("bin")).unwrap();
         // Captured: claude 2.1.335 and pi 1.6.1, 2026-12-03 (global skill paths).
-        for (harness, skills) in [("claude", ".claude/skills"), ("pi", ".pi/agent/skills")] {
+        for skills in [".claude/skills", ".pi/agent/skills"] {
             write_skill(&home.join(skills), "personal");
-            fs::copy(FAKE_AGENT, home.join("bin").join(harness)).unwrap();
         }
+        let claude = home.join("bin/claude");
+        let pi = home.join("bin/pi");
+        support::copy_executables(&[
+            (Path::new(FAKE_AGENT), &claude),
+            (Path::new(FAKE_AGENT), &pi),
+        ]);
         let mut desk = Self {
             daemon: None,
             fixture,
@@ -839,7 +844,7 @@ fn subscription_usage_is_per_login_cached_and_restricted() {
         include_str!("fixtures/claude-usage.json"),
     )
     .unwrap();
-    fs::write(d.home.join("bin/claude"), r#"#!/bin/sh
+    support::write_executable(&d.home.join("bin/claude"), br#"#!/bin/sh
 set -eu
 [ "$1" = -p ]
 IFS= read -r request
@@ -853,7 +858,7 @@ else
     tr -d '\n' < "$HOME/usage.json"
     printf '\n'
 fi
-"#).unwrap();
+"#, 0o755);
 
     d.probe(
         "worker",
@@ -909,8 +914,7 @@ fn codex_usage_reads_only_chatgpt_accounts() {
     )
     .unwrap();
     let codex = d.home.join("bin/codex");
-    fs::copy(FAKE_AGENT, &codex).unwrap(); // Start with an executable file.
-    fs::write(codex, r#"#!/bin/sh
+    support::write_executable(&codex, br#"#!/bin/sh
 set -eu
 [ "$1" = app-server ]
 request() {
@@ -932,7 +936,7 @@ case "$line" in *'"excludeResetCreditDetails":true'*) ;; *) exit 5 ;; esac
 printf '%s\n' "${CODEX_HOME##*/}" >> "$HOME/usage.log"
 tr -d '\n' < "$HOME/usage.json"
 printf '\n'
-"#).unwrap();
+"#, 0o755);
     let output = d.atm(&["usage", "--json"]);
     let rows: Vec<atm_protocol::UsageRow> = output
         .lines()
@@ -977,17 +981,16 @@ fn agy_usage_reads_only_the_default_login() {
     )
     .unwrap();
     let agy = d.home.join("bin/agy");
-    fs::copy(FAKE_AGENT, &agy).unwrap();
-    fs::write(
-        agy,
-        r#"#!/bin/sh
+    support::write_executable(
+        &agy,
+        br#"#!/bin/sh
 set -eu
 [ "$#" = 1 ] && [ "$1" = usage ] || exit 1
 printf 'usage\n' >> "$HOME/usage.log"
 cat "$HOME/agy-usage.txt"
 "#,
-    )
-    .unwrap();
+        0o755,
+    );
 
     let output = d.atm(&["usage", "--json"]);
     let rows: Vec<atm_protocol::UsageRow> = output

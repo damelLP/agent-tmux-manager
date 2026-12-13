@@ -4,15 +4,17 @@ use super::{
     available_harness, harness_kind, internal, invalid_params, sandbox_error, Caller, Claim, Daemon,
 };
 use crate::seats::{merge_update, SeatError, SeatStore};
-use atm_core::harness::Harness;
+use atm_core::harness::{Harness, HarnessChoiceKind};
 use atm_core::id::{AgentId, SeatName, ValidId};
 use atm_core::registry::Record;
-use atm_core::seat::{McpServer, McpSource, ResolvedMcp, SeatConfig, SeatView};
+use atm_core::seat::{url_origin, McpServer, McpSource, ResolvedMcp, SeatConfig, SeatView, HIDDEN};
 use atm_protocol::{
-    code, MeResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
+    code, Body, ChoiceKind, ChoiceSource, MeResult, Response, SeatChoice, SeatChoicesParams,
+    SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
     WireError,
 };
 use atm_sandbox::SandboxConfig;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// A seat always hides the owner's personal setup (sandbox design, amended 3 Dec 2026), so `[sandbox].personal` is
@@ -29,7 +31,7 @@ pub(crate) fn refuse_personal(sandbox: &SandboxConfig) -> Result<(), WireError> 
 
 /// A seat can edit its soul and notes on disk, but cannot change its own seat configuration.
 fn editor<'a>(from: &'a Caller, name: &SeatName) -> Result<Option<&'a Record>, WireError> {
-    if matches!(from, Caller::Agent(record) if record.seat.as_ref() == Some(name)) {
+    if matches!(from, Caller::Agent(record, _) if record.seat.as_ref() == Some(name)) {
         return Err(super::refused("a seat cannot change its own seat"));
     }
     from.manager("seats")
@@ -266,14 +268,14 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     let _claim = claim_seat(d, &params.name)?;
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
-    let existing_cfg = load_for_mutation(&store, &params.name, caller.is_some())?;
-    let retained = if caller.is_some() && metadata_only(&params) {
-        existing_cfg.mcps.as_slice()
+    let metadata = metadata_only(&params);
+    let existing_cfg = authorize_existing_seat(d, &store, caller, &params.name, metadata, false)?;
+    let retained = if caller.is_some() && metadata {
+        existing_cfg.mcps.clone()
     } else {
-        &[]
+        Vec::new()
     };
     if let Some(caller) = caller {
-        check_below(&store, caller, &params.name)?;
         if let Some(lead) = &params.lead {
             let lead = lead
                 .as_ref()
@@ -284,7 +286,6 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
                 return Err(super::refused("that lead would create a cycle"));
             }
         }
-        check_existing_seat_bounds(d, &store, caller, &params.name, &existing_cfg, retained)?;
         // A rollover reloads soul.md with the run's actual grants, which may be wider
         // than seat.toml if a person overrode them at start.
         if params.soul.is_some() {
@@ -302,7 +303,6 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
         }
     }
     let old_list = existing_cfg.sandbox.logins.clone();
-    let retained = retained.to_vec();
     let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
     if caller.is_some() && old_list != merged_cfg.sandbox.logins {
         return Err(super::refused("agents cannot change a seat's login list"));
@@ -337,11 +337,246 @@ pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatVie
     Ok(for_caller(from, view))
 }
 
+/// Lists skills, MCPs, models and efforts available to a seat.
+/// Allowed for the owner or a `manage` agent authorized by the same existing-seat check as
+/// `seat.update`. Installed harness rows (skills, plugin skills, MCPs) go to the owner only; agent
+/// callers receive store rows (`seat`/`default`/`library`) and fixed model/effort rows without
+/// reading any host login folder. For a running seat on the same harness, owner discovery inspects
+/// the seat's active login when atmd knows it, else the first configured login (or harness default).
+/// MCP URLs are scrubbed to `url_origin` for agent callers, MCP commands are reduced to their
+/// program file name for everyone, and the seat-tree lock is released before filesystem discovery.
+pub fn choices(
+    d: &Daemon,
+    from: &Caller,
+    params: SeatChoicesParams,
+    request_id: &str,
+) -> Result<SeatChoicesResult, WireError> {
+    let caller = from.manager("seats")?;
+    let store = SeatStore::new(d.config().paths.clone());
+    let cfg = {
+        let _tree = d.lock_seat_tree();
+        authorize_existing_seat(d, &store, caller, &params.name, false, true)?
+    };
+
+    let running = d
+        .registry()
+        .get(&(&params.name).into())
+        .map_err(internal)?
+        .filter(|record| record.seat.as_ref() == Some(&params.name));
+
+    let scrub_urls = caller.is_some();
+    let harness_name = cfg.harness.as_deref().unwrap_or("claude");
+    let harness_rows = Harness::parse(harness_name)
+        .map(|harness| discover_harness_choices(d, caller, &cfg, running.as_ref(), harness))
+        .unwrap_or_default();
+
+    let mut rows = store.list_skill_choices(&params.name, &cfg);
+    for choice in harness_rows
+        .iter()
+        .filter(|c| c.kind == HarnessChoiceKind::Skill)
+    {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Skill,
+            name: choice.name.clone(),
+            description: choice.description.clone(),
+            source: ChoiceSource::Harness,
+            current: false,
+        });
+    }
+
+    rows.extend(store.list_mcp_choices(&params.name, &cfg, scrub_urls));
+    for choice in harness_rows
+        .iter()
+        .filter(|c| c.kind == HarnessChoiceKind::Mcp)
+    {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Mcp,
+            name: choice.name.clone(),
+            description: choice.description.clone(),
+            source: ChoiceSource::Harness,
+            current: false,
+        });
+    }
+
+    let mut model_matched = false;
+    for choice in harness_rows
+        .iter()
+        .filter(|c| c.kind == HarnessChoiceKind::Model)
+    {
+        let current = cfg.model.as_deref() == Some(choice.name.as_str());
+        model_matched |= current;
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Model,
+            name: choice.name.clone(),
+            description: choice.description.clone(),
+            source: ChoiceSource::Harness,
+            current,
+        });
+    }
+    if let Some(model) = cfg.model.as_deref().filter(|_| !model_matched) {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Model,
+            name: model.to_owned(),
+            description: String::new(),
+            source: ChoiceSource::Seat,
+            current: true,
+        });
+    }
+
+    let mut effort_matched = false;
+    for choice in harness_rows
+        .iter()
+        .filter(|c| c.kind == HarnessChoiceKind::Effort)
+    {
+        let current = cfg.effort.as_deref() == Some(choice.name.as_str());
+        effort_matched |= current;
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Effort,
+            name: choice.name.clone(),
+            description: choice.description.clone(),
+            source: ChoiceSource::Harness,
+            current,
+        });
+    }
+    if let Some(effort) = cfg.effort.as_deref().filter(|_| !effort_matched) {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Effort,
+            name: effort.to_owned(),
+            description: String::new(),
+            source: ChoiceSource::Seat,
+            current: true,
+        });
+    }
+
+    let live = running
+        .as_ref()
+        .map(|record| live_choices(&record.harness))
+        .unwrap_or_default();
+
+    let result = SeatChoicesResult {
+        harness: Some(harness_name.to_owned()),
+        rows,
+        live,
+    };
+    check_choices_reply_size(request_id, &result)?;
+    Ok(result)
+}
+
+/// Ensures the JSON-encoded reply line (including envelope and trailing newline) fits within the
+/// 1 MiB wire line limit, returning a clear error instead of writing a truncated line.
+fn check_choices_reply_size(request_id: &str, result: &SeatChoicesResult) -> Result<(), WireError> {
+    let response = Response {
+        id: request_id.to_owned(),
+        body: Body::Result(serde_json::to_value(result).map_err(internal)?),
+    };
+    let line_len = serde_json::to_vec(&response).map_err(internal)?.len() + 1;
+    if line_len > atm_core::limits::MAX_LINE {
+        return Err(super::refused("too many choices to list"));
+    }
+    Ok(())
+}
+
+/// Discovers harness choices for `cfg`.
+///
+/// Installed harness rows (skills, plugin skills, MCPs) are owner-only because every agent box
+/// masks harness skills/plugins and a seat can write to its own login's `.claude.json`. Agent
+/// callers receive only fixed model/effort rows without reading any host login folder.
+///
+/// For owner callers, when the seat is running on the same harness with a recorded `active_login`
+/// (including default-login runs and unboxed seats), validates THAT exact recorded path through
+/// `atm_sandbox::check_choices_login_dir` (never re-resolving the default alias, and failing closed
+/// if the checked canonical path no longer matches the recorded path); falls back to the first
+/// configured login (or harness default) only when no active login is recorded. Every root—including
+/// the default login and a recorded active login—goes through the full forbidden-root policy; the
+/// path policy plus the adapter's no-symlink open from `/` is what keeps the root on an approved
+/// path. The `(dev, ino)` check starts at the `lstat` taken after the policy check and guards the
+/// open against later swaps.
+fn discover_harness_choices(
+    d: &Daemon,
+    caller: Option<&Record>,
+    cfg: &SeatConfig,
+    running: Option<&Record>,
+    harness: Harness,
+) -> Vec<atm_core::harness::HarnessChoice> {
+    let c = d.config();
+    if caller.is_some() {
+        return crate::harness::choices(harness, None);
+    }
+
+    let running_same_harness =
+        running.filter(|record| Harness::parse(&record.harness).ok() == Some(harness));
+    let recorded_active = running_same_harness.and_then(|record| {
+        record
+            .grants
+            .active_login
+            .as_deref()
+            .or(record.grants.custom_auth_dir.as_deref())
+    });
+
+    let kind = harness_kind(harness);
+    let root = match (running_same_harness, recorded_active) {
+        (Some(record), Some(active)) => {
+            // Keep the recorded active_login path as the direct input (never re-resolve the default
+            // alias); choose default vs configured policy separately from the path.
+            if record.grants.custom_auth_dir.is_some() {
+                atm_sandbox::ChoicesLoginRoot::Configured(active)
+            } else {
+                atm_sandbox::ChoicesLoginRoot::RecordedDefault(active)
+            }
+        }
+        _ => match cfg
+            .sandbox
+            .logins
+            .as_deref()
+            .and_then(|list| list.first().map(PathBuf::as_path))
+            .or(cfg.sandbox.auth_dir.as_deref())
+        {
+            Some(configured) => atm_sandbox::ChoicesLoginRoot::Configured(configured),
+            None => atm_sandbox::ChoicesLoginRoot::Default,
+        },
+    };
+
+    let canonical_root = atm_sandbox::check_choices_login_dir(kind, &c.host_home, root, &c.paths)
+        .ok()
+        .filter(|dir| recorded_active.is_none_or(|active| dir.as_path() == active));
+
+    let checked = canonical_root.and_then(|dir| {
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        meta.file_type()
+            .is_dir()
+            .then_some((dir, (meta.dev(), meta.ino())))
+    });
+
+    match checked {
+        Some((dir, dev_ino)) => crate::harness::choices(harness, Some((dir.as_path(), dev_ino))),
+        None => crate::harness::choices(harness, None),
+    }
+}
+
+/// Choice kinds a running harness applies at once via its in-session slash commands.
+fn live_choices(harness_name: &str) -> Vec<ChoiceKind> {
+    let Some(dialect) = Harness::parse(harness_name)
+        .ok()
+        .and_then(crate::harness::dialect)
+    else {
+        return Vec::new();
+    };
+    let commands = dialect.commands();
+    let mut live = Vec::new();
+    if commands.allows("/model") {
+        live.push(ChoiceKind::Model);
+    }
+    if commands.allows("/effort") {
+        live.push(ChoiceKind::Effort);
+    }
+    live
+}
+
 /// What an agent sees of a seat: every agent may show every seat (discovery), so what can hold secrets is hidden
 /// from agents: MCP `args`, `env` and `headers` values, all of an MCP `url` but its scheme and host, and sandbox
 /// `env` values. A person sees them all.
 fn for_caller(from: &Caller, mut view: SeatView) -> SeatView {
-    if let Caller::Agent(_) = from {
+    if let Caller::Agent(..) = from {
         for mcp in &mut view.mcps {
             let values = match &mut mcp.server {
                 McpServer::Stdio { args, env, .. } => {
@@ -365,59 +600,13 @@ fn for_caller(from: &Caller, mut view: SeatView) -> SeatView {
     view
 }
 
-const HIDDEN: &str = "<hidden>";
-
-/// `scheme://host[:port]` of `url`, without path, query or fragment, which can hold secrets; the rest shows as
-/// `/<hidden>`. Strict on purpose, so no parser can read a secret as the host: a URL with sign-in details (`@`),
-/// a `\`, or anything but a plain `host[:port]` before the path is `<hidden>` whole.
-fn url_origin(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return HIDDEN.to_owned();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if url.contains(['@', '\\']) || !plain(scheme, "+-.") || !host_port(authority) {
-        return HIDDEN.to_owned();
-    }
-    if rest.len() > authority.len() {
-        format!("{scheme}://{authority}/{HIDDEN}")
-    } else {
-        format!("{scheme}://{authority}")
-    }
-}
-
-/// `host`, `host:port`, `[ipv6]` or `[ipv6]:port`, with a host of ASCII letters, digits, `.` and `-`.
-fn host_port(authority: &str) -> bool {
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !authority.ends_with(']') => (host, Some(port)),
-        _ => (authority, None),
-    };
-    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(ipv6) => {
-            plain(ipv6, ":.")
-                && ipv6
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() || ":.".contains(c))
-        }
-        None => plain(host, ".-"),
-    };
-    host_ok && port.is_none_or(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
-}
-
-/// Non-empty, and only ASCII letters, digits and `extra`.
-fn plain(text: &str, extra: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-}
-
 pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
     match from {
         Caller::Person(_) => Ok(MeResult::Person {
             address: from.address().to_string(),
             unboxed: d.config().isolation.unboxed(None),
         }),
-        Caller::Agent(record) => match &record.seat {
+        Caller::Agent(record, _) => match &record.seat {
             Some(seat) => {
                 let store = SeatStore::new(d.config().paths.clone());
                 // Config may have changed since launch. Include only public fields as in seat.show. A read: no claim
@@ -452,13 +641,10 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     let _claim = claim_seat(d, &params.name)?;
     let _tree = d.lock_seat_tree();
     let store = SeatStore::new(d.config().paths.clone());
-    if !store.exists(&params.name) {
-        return Err(seat_error(SeatError::NotFound(params.name.to_string())));
-    }
     if let Some(caller) = caller {
-        let cfg = load_for_mutation(&store, &params.name, true)?;
-        check_below(&store, caller, &params.name)?;
-        check_existing_seat_bounds(d, &store, caller, &params.name, &cfg, &[])?;
+        authorize_existing_seat(d, &store, Some(caller), &params.name, false, false)?;
+    } else if !store.exists(&params.name) {
+        return Err(seat_error(SeatError::NotFound(params.name.to_string())));
     }
     if let Some(record) = d.registry().get(&(&params.name).into()).map_err(internal)? {
         return Err(WireError::new(
@@ -488,7 +674,46 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
     })
 }
 
-/// Loads an existing seat config for `update` or `rm`; for agent callers, any unreadable/corrupt config is a refusal.
+/// Authorizes an existing-seat operation (`update`, `rm`, `choices`) and loads its config.
+///
+/// For agent callers, verifies ancestry (`check_below`, which walks the `lead` chain via
+/// `SeatStore::is_above` and swallows parse/IO errors) before exposing config-load errors,
+/// redacts unreadable-config errors to fixed text, and checks existing seat grants/MCP bounds.
+/// When `redact_grant_refusals` is true (`seat.choices`), grant and sandbox `REFUSED` errors are
+/// also redacted to fixed text (detail only in `atm.log`) so host paths never reach agent callers.
+fn authorize_existing_seat(
+    d: &Daemon,
+    store: &SeatStore,
+    caller: Option<&Record>,
+    name: &SeatName,
+    retain_existing_mcps: bool,
+    redact_grant_refusals: bool,
+) -> Result<SeatConfig, WireError> {
+    if let Some(caller) = caller {
+        check_below(store, caller, name)?;
+        let cfg = load_for_mutation(store, name, true)?;
+        let retained = if retain_existing_mcps {
+            cfg.mcps.as_slice()
+        } else {
+            &[]
+        };
+        check_existing_seat_bounds(
+            d,
+            store,
+            caller,
+            name,
+            &cfg,
+            retained,
+            redact_grant_refusals,
+        )?;
+        Ok(cfg)
+    } else {
+        load_for_mutation(store, name, false)
+    }
+}
+
+/// Loads an existing seat config for `update`, `rm` or `choices`; for agent callers, any
+/// unreadable/corrupt config returns fixed text without file content (detail only in `atm.log`).
 fn load_for_mutation(
     store: &SeatStore,
     name: &SeatName,
@@ -498,14 +723,16 @@ fn load_for_mutation(
         .load_config(name)
         .map_err(|err| match (is_agent, &err) {
             (true, SeatError::NotFound(_)) | (false, _) => seat_error(err),
-            (true, _) => WireError::new(
-                code::REFUSED,
-                format!("cannot verify grants of seat '{name}': {err}"),
-            ),
+            (true, _) => {
+                eprintln!("atmd: seat '{name}' config is unreadable: {err}");
+                WireError::new(code::REFUSED, "seat config is unreadable")
+            }
         })
 }
 
-/// Checks existing grants before mutation. A metadata-only patch can retain owner-granted shared MCPs.
+/// Checks existing grants before mutation or choices lookup. A metadata-only patch can retain
+/// owner-granted shared MCPs. When `redact_grant_refusals` is true (`seat.choices`), `REFUSED`
+/// grant and sandbox errors return fixed text while logging details only to `atm.log`.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,
@@ -513,22 +740,33 @@ fn check_existing_seat_bounds(
     name: &SeatName,
     cfg: &SeatConfig,
     retained: &[ValidId],
+    redact_grant_refusals: bool,
 ) -> Result<(), WireError> {
-    check_requested_mcps(caller, &cfg.mcps, retained)?;
+    let redact_refusal = |err: WireError| {
+        if redact_grant_refusals {
+            eprintln!(
+                "atmd: seat.choices refused for seat '{name}': {}",
+                err.message
+            );
+            WireError::new(code::REFUSED, "seat grants exceed caller's grants")
+        } else {
+            err
+        }
+    };
+    check_requested_mcps(caller, &cfg.mcps, retained).map_err(redact_refusal)?;
     let mcps = store.resolve_mcps(name, cfg).map_err(|err| {
-        WireError::new(
-            code::REFUSED,
-            format!("cannot verify MCPs of seat '{name}': {err}"),
-        )
+        eprintln!("atmd: cannot verify MCPs of seat '{name}': {err}");
+        WireError::new(code::REFUSED, "seat config is unreadable")
     })?;
     check_seat_grants(d, caller, cfg, &mcps, retained).map_err(|err| {
         if err.code == code::REFUSED {
-            err
+            redact_refusal(err)
         } else {
-            WireError::new(
-                code::REFUSED,
-                format!("cannot verify grants of seat '{name}': {}", err.message),
-            )
+            eprintln!(
+                "atmd: cannot verify grants of seat '{name}': {}",
+                err.message
+            );
+            WireError::new(code::REFUSED, "seat config is unreadable")
         }
     })
 }
@@ -620,27 +858,30 @@ mod tests {
             .unwrap();
         let run = ProcId { pid: 1, start: 2 };
         let id: atm_core::id::AgentId = "assistant".parse().unwrap();
-        let caller = Caller::Agent(Box::new(Record {
-            harness: "claude".into(),
-            model: None,
-            effort: None,
-            dir: home.path().into(),
-            args: vec![],
-            wrapper: vec![],
-            launcher: run,
-            agent: run,
-            input: d.config().paths.input(&id),
-            output: d.config().paths.output(&id),
-            manage: false,
-            sandbox: Default::default(),
-            unboxed: false,
-            grants: Default::default(),
-            seat: Some("assistant".parse().unwrap()),
-            started_by: None,
-            skills: Vec::new(),
-            mcps: Vec::new(),
-            id,
-        }));
+        let caller = Caller::Agent(
+            Box::new(Record {
+                harness: "claude".into(),
+                model: None,
+                effort: None,
+                dir: home.path().into(),
+                args: vec![],
+                wrapper: vec![],
+                launcher: run,
+                agent: run,
+                input: d.config().paths.input(&id),
+                output: d.config().paths.output(&id),
+                manage: false,
+                sandbox: Default::default(),
+                unboxed: false,
+                grants: Default::default(),
+                seat: Some("assistant".parse().unwrap()),
+                started_by: None,
+                skills: Vec::new(),
+                mcps: Vec::new(),
+                id,
+            }),
+            None,
+        );
         let _start = d.claim("assistant").unwrap();
         match me(&d, &caller) {
             Ok(MeResult::Seat { view, .. }) => assert_eq!(view.name, "assistant"),
@@ -674,5 +915,61 @@ mod tests {
         ] {
             assert_eq!(url_origin(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn load_for_mutation_redacts_corrupt_toml_for_agents() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SeatStore::new(atm_core::paths::Paths::at(home.path()));
+        let seat: SeatName = "broken".parse().unwrap();
+        std::fs::create_dir_all(atm_core::paths::Paths::at(home.path()).seat(&seat)).unwrap();
+        std::fs::write(
+            atm_core::paths::Paths::at(home.path()).seat_config(&seat),
+            "summary = \"SECRET_TOML_SENTINEL\"\nbroken = [\n",
+        )
+        .unwrap();
+
+        let agent_err = load_for_mutation(&store, &seat, true).unwrap_err();
+        assert_eq!(agent_err.code, code::REFUSED);
+        assert_eq!(agent_err.message, "seat config is unreadable");
+        assert!(!agent_err.message.contains("SECRET_TOML_SENTINEL"));
+
+        let owner_err = load_for_mutation(&store, &seat, false).unwrap_err();
+        assert_eq!(owner_err.code, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn check_choices_reply_size_enforces_max_line() {
+        let small = SeatChoicesResult {
+            harness: Some("claude".into()),
+            rows: vec![SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: "review".into(),
+                description: "Review PRs".into(),
+                source: ChoiceSource::Library,
+                current: false,
+            }],
+            live: Vec::new(),
+        };
+        assert!(check_choices_reply_size("1", &small).is_ok());
+
+        let big_desc = "a".repeat(8192);
+        let rows: Vec<SeatChoice> = (0..140)
+            .map(|i| SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: format!("skill-{i:03}"),
+                description: big_desc.clone(),
+                source: ChoiceSource::Library,
+                current: false,
+            })
+            .collect();
+        let oversized = SeatChoicesResult {
+            harness: Some("claude".into()),
+            rows,
+            live: Vec::new(),
+        };
+        let err = check_choices_reply_size("1", &oversized).unwrap_err();
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "too many choices to list");
     }
 }

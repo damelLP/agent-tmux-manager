@@ -49,6 +49,10 @@ impl Wire {
         }
     }
 
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     fn left(&self) -> Result<Duration, Stop> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

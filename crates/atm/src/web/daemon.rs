@@ -11,7 +11,7 @@ use atm_core::{
 };
 use atm_protocol::{
     code, HistoryImageLine, HistoryImageParams, HistoryParams, MeResult, SendImage, SendParams,
-    StatusLine, StepBodyParams, TraceLine, TraceParams, UsageRow, Work,
+    StatusLine, StepBodyParams, TraceLine, TraceParams, UpdateInstallParams, UsageRow, Work,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{
@@ -94,6 +94,29 @@ impl Daemon {
     pub fn action(&self, method: &str, params: Value, wait: Duration) -> Result<Value, Fault> {
         self.owner()?;
         Ok(client::call(&self.socket, method, params, wait)?)
+    }
+
+    pub fn install(
+        &self,
+        params: UpdateInstallParams,
+        wait: Duration,
+    ) -> Result<(u16, Value), Fault> {
+        self.owner()?;
+        match client::call(&self.socket, "update.install", json!(params), wait) {
+            Ok(value) => Ok((200, value)),
+            Err(CallError::Daemon(error)) if error.code != code::TIMEOUT => {
+                // A daemon error such as a refusal from systemd is not a lost reply, even when
+                // it maps to 502. atmd uses TIMEOUT when systemd may have started the updater
+                // without confirming it, including errors observing systemd-run after spawn.
+                let fault = Fault::from(CallError::Daemon(error));
+                if fault.0 == 502 {
+                    Ok((fault.0, json!({"error": fault.1, "refused": true})))
+                } else {
+                    Err(fault)
+                }
+            }
+            Err(error) => Err(Fault::from(error)),
+        }
     }
 
     pub fn usage(&self) -> Result<Usage, Fault> {

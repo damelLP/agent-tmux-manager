@@ -32,8 +32,9 @@
 //! can survive, and with the record gone it is taken for a person (first plan, assumption 8; the sandbox design
 //! closes it).
 
-use super::channel::{Channels, Keeper, Scoped, CHILD_ARG};
-use super::{refused, Caller};
+use super::auth::{agent_fence, Fence};
+use super::channel::{Keeper, Scoped, CHILD_ARG};
+use super::{refused, Caller, Daemon};
 use crate::procid::{self, AcceptedAt, Held};
 use crate::registry::Registry;
 
@@ -139,19 +140,21 @@ pub fn caller(
     accepted: &Accepted,
 ) -> Result<Caller, WireError> {
     match identify(registry, || Ok(Keepers::new()), stream, accepted)? {
+        Who::Local(Caller::Agent(record, _), _) => {
+            Ok(Caller::Agent(record, Some(Fence::NoLiveRun)))
+        }
         Who::Local(caller, _) => Ok(caller),
         Who::Channel(_) => Err(unknown()),
     }
 }
 
-/// The caller of this daemon, whose channels are `channels`.
-pub(super) fn who(
-    registry: &Registry,
-    channels: &Channels,
-    stream: &UnixStream,
-    accepted: &Accepted,
-) -> Result<Who, WireError> {
-    identify(registry, || channels.keepers(), stream, accepted)
+/// The caller of this daemon, with an agent's turn provenance from its verified run.
+pub(super) fn who(d: &Daemon, stream: &UnixStream, accepted: &Accepted) -> Result<Who, WireError> {
+    let mut who = identify(d.registry(), || d.channels().keepers(), stream, accepted)?;
+    if let Who::Local(Caller::Agent(record, peer), _) = &mut who {
+        *peer = agent_fence(d, record);
+    }
+    Ok(who)
 }
 
 fn identify(
@@ -188,7 +191,7 @@ fn identify(
         return Err(unknown());
     }
     match agent {
-        Above::Agent(record) => Ok(Who::Local(Caller::Agent(record), Via::Owner)),
+        Above::Agent(record) => Ok(Who::Local(Caller::Agent(record, None), Via::Owner)),
         Above::Channel(channel) => Ok(Who::Channel(channel)),
         // The record we could not read may be of a launcher above this caller. Until it goes, nobody (the owner
         // included) can start or stop agents, so say which file it is.

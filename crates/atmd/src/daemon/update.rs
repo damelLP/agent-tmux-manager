@@ -123,7 +123,7 @@ pub(super) fn install(
     let state = fs::canonicalize(&paths.root).map_err(internal)?;
     let layout = Layout::new(&state);
     layout.create().map_err(internal)?;
-    match layout.lock_within(LOCK_WITHIN).map_err(internal)? {
+    match layout.look_within(LOCK_WITHIN).map_err(internal)? {
         // An update whose updater is about to take the lock.
         Some(_lock) if on_its_way(&layout) => return Err(running()),
         // Released at the end of this arm: the updater takes it for the whole run.
@@ -148,8 +148,9 @@ pub(super) fn install(
     // Written before the unit is started: from here on a look at main does not take the lock from the
     // updater, and an updater that dies before it wrote anything has still left an update to tell of.
     let last = Outcome::load(&layout).ok().flatten();
-    (Outcome::queued(&job, log.clone()).save(&layout)).map_err(internal)?;
-    not_started(&layout, last, start(&job))?;
+    let queued = Outcome::queued(&job, log.clone()).map_err(internal)?;
+    queued.save(&layout).map_err(internal)?;
+    not_started(&layout, last, queued.run_id.as_deref(), start(&job))?;
     Ok(UpdateStarted {
         commit: job.commit.to_string(),
         unit: UNIT.to_owned(),
@@ -162,18 +163,26 @@ fn running() -> WireError {
 }
 
 /// After the mark of an update on its way was written and the unit was asked for: if the unit was not
-/// started, nothing is on its way, and what the last update left (`last`) stands again. A systemd that gave
-/// no answer may have started it all the same: then the mark stays, for the updater to write over or to grow
-/// old, since putting the old outcome back could write over what that updater has written by now.
+/// started, nothing is on its way, and what the last update left (`last`) stands again. Without a definite
+/// refusal, systemd may have started the unit: the mark stays, for the updater to write over or to grow old.
+/// Restoring the old outcome then could overwrite what the updater has written by now.
 fn not_started(
     layout: &Layout,
     last: Option<Outcome>,
+    queued_id: Option<&str>,
     started: Result<(), WireError>,
 ) -> Result<(), WireError> {
     let Err(error) = started else {
         return Ok(());
     };
-    if error.code != code::TIMEOUT {
+    if error.code == code::TIMEOUT {
+        eprintln!("atmd: {}", error.message);
+        if let Some(id) = queued_id {
+            if let Err(error) = remember_start_problem(layout, id, &error.message) {
+                eprintln!("atmd: cannot record the update start diagnostic: {error}");
+            }
+        }
+    } else {
         let put_back = match last {
             Some(last) => last.save(layout),
             None => fs::remove_file(layout.outcome()),
@@ -183,6 +192,24 @@ fn not_started(
         }
     }
     Err(error)
+}
+
+fn remember_start_problem(layout: &Layout, id: &str, reason: &str) -> io::Result<()> {
+    // The updater may already be running or have written its own result. Annotate only our
+    // queued mark, after excluding the updater and other outcome writers.
+    let Some(_lock) = layout.lock_within(LOOK_WITHIN)? else {
+        return Ok(());
+    };
+    if let Some(mut queued) = Outcome::load(layout)?.filter(|outcome| {
+        outcome.run_id.as_deref() == Some(id)
+            && outcome.state == State::Started
+            && outcome.step == QUEUED
+            && !outcome.told
+    }) {
+        queued.reason = Some(reason.to_owned());
+        queued.save_preserving_mtime(layout)?;
+    }
+    Ok(())
 }
 
 /// Someone to send the outcome to: an agent or a person.
@@ -247,9 +274,9 @@ pub(super) fn candidate(
     let (repo, _) = settings(paths)?;
     let layout = Layout::new(&fs::canonicalize(&paths.root).map_err(internal)?);
     layout.create().map_err(internal)?;
-    // An updater at work holds the lock, and fetches and reads the repository itself: nothing is fetched then.
-    // Nor while one is on its way: it must find the lock free.
-    let lock = layout.lock_within(LOCK_WITHIN).map_err(internal)?;
+    // An updater holds the lock exclusively. Looking may share the lock with status readers, but the claim
+    // above still serializes every look that fetches into the mirror. Don't fetch if the updater is on its way.
+    let lock = layout.look_within(LOCK_WITHIN).map_err(internal)?;
     let head = match &lock {
         Some(_) if !on_its_way(&layout) => {
             Some(look(&layout, &repo, atm_core::build::commit()).map_err(internal)?)
@@ -257,7 +284,7 @@ pub(super) fn candidate(
         _ => None,
     };
     Ok(UpdateCandidate {
-        status: state_of(&layout, lock.is_none()),
+        status: observed_status(&layout),
         head,
     })
 }
@@ -266,25 +293,25 @@ pub(super) fn candidate(
 /// fetched and nobody is told.
 pub(super) fn status(d: &Daemon, caller: &Caller, via: &Via) -> Result<UpdateStatus, WireError> {
     allowed(caller, via)?;
-    let layout = Layout::new(&d.config().paths.root);
-    // Let go at once. With no update folder yet there is no lock, and no updater.
-    let at_work = matches!(layout.try_lock(), Ok(None));
-    Ok(state_of(&layout, at_work))
+    Ok(observed_status(&Layout::new(&d.config().paths.root)))
 }
 
 /// Whether the daemon has started an updater that has not taken the lock yet: the last outcome is the mark
 /// the daemon wrote for it, that was not long ago, and nobody was told since that it never came.
 fn on_its_way(layout: &Layout) -> bool {
-    let queued = (Outcome::load(layout).ok().flatten()).is_some_and(|outcome| {
-        outcome.state == State::Started && outcome.step == QUEUED && !outcome.told
-    });
+    (Outcome::load(layout).ok().flatten()).is_some_and(|outcome| recently_queued(layout, &outcome))
+}
+
+fn recently_queued(layout: &Layout, outcome: &Outcome) -> bool {
+    if outcome.state != State::Started || outcome.step != QUEUED || outcome.told {
+        return false;
+    }
     let written = fs::metadata(layout.outcome()).and_then(|file| file.modified());
     // A time in the future is a clock that was set back: nothing to wait for.
-    queued
-        && written
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|age| age < QUEUED_FOR)
+    written
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+        .is_some_and(|age| age < QUEUED_FOR)
 }
 
 /// Where an update that is still marked as started stopped, with no updater at work on it.
@@ -296,13 +323,45 @@ fn stopped_at(outcome: &Outcome) -> String {
     }
 }
 
-/// `at_work`: an updater holds the lock.
-fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
+fn observed_status(layout: &Layout) -> UpdateStatus {
+    observe_with(layout, Layout::try_look_lock)
+}
+
+fn observe_with(
+    layout: &Layout,
+    probe: impl FnOnce(&Layout) -> io::Result<Option<fs::File>>,
+) -> UpdateStatus {
     // An outcome that cannot be read is told of when the next update is asked for: here it is no outcome.
     let outcome = Outcome::load(layout).ok().flatten();
-    let at_work = at_work || on_its_way(layout);
+    let might_be_running = outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.state == State::Started && !outcome.told);
+    // Completed outcomes and interruptions already reported are final without a lock. A shared probe
+    // does not mistake another reader for an updater.
+    let queued = |outcome: &Option<Outcome>| {
+        outcome
+            .as_ref()
+            .is_some_and(|outcome| recently_queued(layout, outcome))
+    };
+    let (outcome, at_work) = if !might_be_running {
+        (outcome, false)
+    } else if queued(&outcome) {
+        (outcome, true)
+    } else {
+        match probe(layout) {
+            Ok(Some(_reader)) => {
+                // The updater may have finished since the first read. Only the outcome read after
+                // taking the lock can say it was interrupted rather than completed.
+                let fresh = Outcome::load(layout).ok().flatten();
+                let at_work = queued(&fresh);
+                (fresh, at_work)
+            }
+            Ok(None) => (outcome, true),
+            Err(_) => (outcome, false),
+        }
+    };
     let (running, last) = match outcome {
-        Some(outcome) if at_work && outcome.state == State::Started => (
+        Some(outcome) if at_work => (
             Some(UpdateRunning {
                 commit: outcome.commit,
                 step: outcome.step,
@@ -312,7 +371,13 @@ fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
         Some(outcome) => {
             let (line, _) = words(&outcome, layout);
             let reason = match outcome.state {
-                State::Started => Some(stopped_at(&outcome)),
+                State::Started => {
+                    let stopped = stopped_at(&outcome);
+                    Some(match &outcome.reason {
+                        Some(reason) => format!("{reason}; {stopped}"),
+                        None => stopped,
+                    })
+                }
                 _ => outcome.reason,
             };
             let written = fs::metadata(layout.outcome()).and_then(|file| file.modified());
@@ -322,6 +387,7 @@ fn state_of(layout: &Layout, at_work: bool) -> UpdateStatus {
                 .map_or(0, |since| since.as_millis() as u64);
             let ended = UpdateEnded {
                 commit: outcome.commit,
+                run_id: outcome.run_id,
                 line,
                 reason,
                 log: outcome.log.display().to_string(),
@@ -485,14 +551,36 @@ fn require_service() -> Result<(), WireError> {
 
 /// What `command` prints where the caller piped it, if it ends within `within`; it is killed if it does not.
 /// For commands that print a line or two: more than a pipe holds would never be read.
-fn answer(mut command: Command, within: Duration) -> io::Result<Output> {
-    let mut child = command.stdin(Stdio::null()).process_group(0).spawn()?;
-    match ended_by(&mut child, Instant::now() + within)? {
-        Some(_) => child.wait_with_output(),
-        None => Err(io::Error::new(
+fn answer(command: Command, within: Duration) -> io::Result<Output> {
+    command_answer(command, within).map_err(AnswerError::into_io)
+}
+
+#[derive(Debug)]
+enum AnswerError {
+    Spawn(io::Error),
+    Observe(io::Error),
+}
+
+impl AnswerError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Spawn(error) | Self::Observe(error) => error,
+        }
+    }
+}
+
+fn command_answer(mut command: Command, within: Duration) -> Result<Output, AnswerError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(AnswerError::Spawn)?;
+    match ended_by(&mut child, Instant::now() + within).map_err(AnswerError::Observe)? {
+        Some(_) => child.wait_with_output().map_err(AnswerError::Observe),
+        None => Err(AnswerError::Observe(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("no answer within {} s", within.as_secs()),
-        )),
+        ))),
     }
 }
 
@@ -561,37 +649,77 @@ fn start(job: &Job) -> Result<(), WireError> {
     }
     command.arg("--").args(run);
     command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let ran = answer(command, ANSWER_WITHIN).map_err(unanswered)?;
+    let ran = command_answer(command, ANSWER_WITHIN).map_err(unanswered)?;
+    start_reply(ran)
+}
+
+fn start_reply(ran: Output) -> Result<(), WireError> {
     if ran.status.success() {
         return Ok(());
     }
-    let why = String::from_utf8_lossy(&ran.stderr);
-    let why = why.lines().next().unwrap_or("systemd-run failed");
-    // systemd names the unit when it already exists: an updater is still running. Anything else is its own
-    // failure, and no reason to wait for an update to end.
-    let kind = if why.contains(&format!("{UNIT}.service")) {
-        code::CONFLICT
-    } else {
-        code::INTERNAL
-    };
-    Err(WireError::new(
-        kind,
-        format!("cannot start the updater: {why}"),
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    let why = stderr
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    // A signal or unrecognized error may be after the unit was submitted. In particular, losing the
+    // bus reply to StartTransientUnit says nothing about whether systemd received and acted on it.
+    if let Some((why, kind)) = why
+        .filter(|_| ran.status.code().is_some())
+        .and_then(|why| known_start_rejection(why).map(|kind| (why, kind)))
+    {
+        return Err(WireError::new(
+            kind,
+            format!("cannot start the updater: {why}"),
+        ));
+    }
+    Err(start_uncertain(
+        why.map_or_else(|| ran.status.to_string(), str::to_owned),
     ))
 }
 
-/// Why systemd-run gave no exit status. One that did not end in its time was killed, and the unit is not known
-/// to have started or not: that is said apart from every failure that started nothing.
-fn unanswered(error: io::Error) -> WireError {
-    match error.kind() {
-        io::ErrorKind::TimedOut => WireError::new(
-            code::TIMEOUT,
-            format!(
-                "systemd-run: {error}; the updater may have started all the same, the status says"
-            ),
-        ),
-        _ => internal(format!("cannot run systemd-run: {error}")),
+fn known_start_rejection(why: &str) -> Option<&'static str> {
+    if [
+        "Failed to connect to bus:",
+        "Failed to connect to user scope bus ",
+        "Failed to connect to system scope bus ",
+    ]
+    .into_iter()
+    .any(|prefix| why.starts_with(prefix))
+    {
+        return Some(code::INTERNAL);
     }
+    let reason = why.strip_prefix("Failed to start transient service unit: ")?;
+    if reason
+        .strip_prefix(&format!("Unit {UNIT}.service "))
+        .is_some_and(|detail| {
+            detail == "was already loaded or has a fragment file." || detail == "already exists."
+        })
+    {
+        Some(code::CONFLICT)
+    } else if matches!(
+        reason,
+        "Access denied" | "Interactive authentication required."
+    ) {
+        Some(code::INTERNAL)
+    } else {
+        None
+    }
+}
+
+fn unanswered(error: AnswerError) -> WireError {
+    match error {
+        AnswerError::Spawn(error) => internal(format!("cannot run systemd-run: {error}")),
+        AnswerError::Observe(error) => start_uncertain(error),
+    }
+}
+
+fn start_uncertain(why: impl std::fmt::Display) -> WireError {
+    WireError::new(
+        code::TIMEOUT,
+        format!("systemd-run: {why}; the updater may have started all the same, the status says"),
+    )
 }
 
 /// `update.report`: the updater has ended and asks the daemon to say so.
@@ -735,6 +863,7 @@ mod tests {
     fn outcome(state: State) -> Outcome {
         Outcome {
             commit: ID.to_owned(),
+            run_id: None,
             state,
             step: "health".to_owned(),
             version: Some("1.2.3".to_owned()),
@@ -1003,35 +1132,75 @@ mod tests {
         let layout = private_layout(dir.path());
         let mut queued = outcome(State::Started);
         queued.step = QUEUED.to_owned();
+        queued.run_id = Some("this-attempt".to_owned());
+        let id = queued.run_id.as_deref();
         let mut last = outcome(State::RolledBack);
         last.told = true;
         let loaded = || Outcome::load(&layout).unwrap();
 
-        let gave_none = unanswered(io::Error::new(
+        let gave_none = unanswered(AnswerError::Observe(io::Error::new(
             io::ErrorKind::TimedOut,
             "no answer within 10 s",
-        ));
+        )));
         assert_eq!(gave_none.code, code::TIMEOUT);
         assert_eq!(
             gave_none.message,
             "systemd-run: no answer within 10 s; the updater may have started all the same, the status says"
         );
-        let missing = unanswered(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+        let missing = unanswered(AnswerError::Spawn(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such file",
+        )));
         assert_eq!(missing.code, code::INTERNAL);
         assert_eq!(missing.message, "cannot run systemd-run: no such file");
 
         queued.save(&layout).unwrap();
-        assert!(not_started(&layout, Some(last.clone()), Ok(())).is_ok());
+        let path = layout.outcome();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - QUEUED_FOR)
+            .unwrap();
+        let written = || fs::metadata(&path).unwrap().modified().unwrap();
+        let queued_at = written();
+        assert!(not_started(&layout, Some(last.clone()), id, Ok(())).is_ok());
         assert_eq!(loaded(), Some(queued.clone()));
-        let said = not_started(&layout, Some(last.clone()), Err(gave_none.clone())).unwrap_err();
+        let said = not_started(&layout, Some(last.clone()), id, Err(gave_none)).unwrap_err();
         assert_eq!(said.code, code::TIMEOUT);
-        assert_eq!(loaded(), Some(queued.clone()), "the mark stays");
-        let said = not_started(&layout, Some(last.clone()), Err(missing.clone())).unwrap_err();
+        let mut annotated = queued.clone();
+        annotated.reason = Some(said.message);
+        assert_eq!(
+            loaded(),
+            Some(annotated),
+            "the mark stays with its diagnostic"
+        );
+        assert_eq!(written(), queued_at, "the queue window did not restart");
+        // An I/O failure after spawn does not rule out an updater or let us overwrite its result.
+        let mut live = outcome(State::Live);
+        live.run_id = queued.run_id.clone();
+        live.save(&layout).unwrap();
+        let unreadable = unanswered(AnswerError::Observe(io::Error::other("cannot read stderr")));
+        let said =
+            not_started(&layout, Some(last.clone()), id, Err(unreadable.clone())).unwrap_err();
+        assert_eq!(said.code, code::TIMEOUT);
+        assert!(said.message.contains("cannot read stderr"));
+        assert_eq!(loaded(), Some(live));
+        queued.save(&layout).unwrap();
+        not_started(
+            &layout,
+            Some(last.clone()),
+            Some("different-attempt"),
+            Err(unreadable),
+        )
+        .unwrap_err();
+        assert_eq!(loaded(), Some(queued.clone()));
+        let said = not_started(&layout, Some(last.clone()), id, Err(missing)).unwrap_err();
         assert_eq!(said.code, code::INTERNAL);
         assert_eq!(loaded(), Some(last));
         // With no update before it, the mark just goes.
         queued.save(&layout).unwrap();
-        not_started(&layout, None, Err(running())).unwrap_err();
+        not_started(&layout, None, id, Err(running())).unwrap_err();
         assert_eq!(loaded(), None);
     }
 
@@ -1065,7 +1234,7 @@ mod tests {
         // Nobody holds the lock, and it is at work: nothing is said of it.
         assert!(on_its_way(&layout));
         assert_eq!(
-            state_of(&layout, false).running,
+            observed_status(&layout).running,
             Some(UpdateRunning {
                 commit: ID.to_owned(),
                 step: "queued".to_owned()
@@ -1079,7 +1248,7 @@ mod tests {
         assert!(QUEUED_FOR > crate::update::LOCK_WITHIN);
         at(SystemTime::now() - QUEUED_FOR);
         assert!(!on_its_way(&layout));
-        let died = state_of(&layout, false);
+        let died = observed_status(&layout);
         assert_eq!(died.running, None);
         let last = died.last.unwrap();
         assert_eq!(last.line, "atm (0123456789ab) update interrupted");
@@ -1089,7 +1258,7 @@ mod tests {
         assert_eq!(told(), ["atm (0123456789ab) update interrupted"]);
         // Telling wrote the file again: it is not on its way for that.
         assert!(!on_its_way(&layout));
-        assert_eq!(state_of(&layout, false).running, None);
+        assert_eq!(observed_status(&layout).running, None);
 
         // An updater's own step with nobody at the lock is one that died, however new.
         outcome(State::Started).save(&layout).unwrap();
@@ -1140,17 +1309,97 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_update_does_not_look_running_while_a_looker_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        outcome(State::Started).save(&layout).unwrap();
+        let _looker = layout.try_look_lock().unwrap().unwrap();
+        let status = observed_status(&layout);
+        assert_eq!(status.running, None);
+        assert_eq!(
+            status.last.unwrap().line,
+            "atm 1.2.3 (0123456789ab) update interrupted"
+        );
+    }
+
+    #[test]
+    fn a_failed_start_needs_an_exit_code_and_a_definite_rejection() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let reported = |raw, stderr: &str| {
+            start_reply(Output {
+                status: std::process::ExitStatus::from_raw(raw),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        let bus_error = "Failed to connect to user scope bus via local transport: No medium found";
+        assert!(reported(0, "").is_ok());
+        assert_eq!(
+            reported(1 << 8, bus_error).unwrap_err().code,
+            code::INTERNAL
+        );
+        assert_eq!(
+            reported(
+                1 << 8,
+                "Failed to start transient service unit: Unit atm-update.service was already loaded or has a fragment file."
+            ).unwrap_err().code,
+            code::CONFLICT
+        );
+        for (raw, stderr) in [
+            (libc::SIGKILL, bus_error),
+            (1 << 8, ""),
+            (1 << 8, "Failed to wait for job"),
+            (
+                1 << 8,
+                "Failed to start transient service unit: Connection timed out",
+            ),
+        ] {
+            let error = reported(raw, stderr).unwrap_err();
+            assert_eq!(error.code, code::TIMEOUT, "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn status_reads_the_result_if_the_updater_finishes_before_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        let writer = layout.try_lock().unwrap().unwrap();
+        outcome(State::Started).save(&layout).unwrap();
+        let status = observe_with(&layout, |layout| {
+            let mut live = outcome(State::Live);
+            live.told = true;
+            live.save(layout).unwrap();
+            // A concurrent fork in another test can briefly keep a copy of the lock fd.
+            writer.unlock().unwrap();
+            layout.try_look_lock()
+        });
+        assert!(status.running.is_none());
+        assert_eq!(status.last.unwrap().line, "atm 1.2.3 (0123456789ab) live");
+    }
+
+    #[test]
+    fn reading_a_completed_outcome_does_not_create_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = private_layout(dir.path());
+        outcome(State::Live).save(&layout).unwrap();
+        assert!(observed_status(&layout).last.is_some());
+        assert!(!layout.dir().join("lock").exists());
+    }
+
+    #[test]
     fn the_state_says_what_runs_and_how_the_last_update_ended() {
         let dir = tempfile::tempdir().unwrap();
         let layout = private_layout(dir.path());
         // No update yet.
-        let none = state_of(&layout, false);
+        let none = observed_status(&layout);
         assert_eq!((none.running, none.last), (None, None));
         assert_eq!(none.version, atm_core::build::VERSION);
 
         // An updater is at work.
         outcome(State::Started).save(&layout).unwrap();
-        let at_work = state_of(&layout, true);
+        let writer = layout.try_lock().unwrap().unwrap();
+        let at_work = observed_status(&layout);
         assert_eq!(
             at_work.running,
             Some(UpdateRunning {
@@ -1159,8 +1408,10 @@ mod tests {
             })
         );
         assert_eq!(at_work.last, None);
-        // The same outcome with no updater: it died there.
-        let died = state_of(&layout, false);
+        // The same outcome with no updater: it died there. A fork may still have the fd.
+        writer.unlock().unwrap();
+        drop(writer);
+        let died = observed_status(&layout);
         assert_eq!(died.running, None);
         let last = died.last.unwrap();
         assert_eq!(last.line, "atm 1.2.3 (0123456789ab) update interrupted");
@@ -1173,13 +1424,14 @@ mod tests {
         let written = fs::metadata(layout.outcome()).unwrap().modified().unwrap();
         let at = written.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(at > 0);
-        for at_work in [false, true] {
-            let ended = state_of(&layout, at_work);
+        for _looker in [None, layout.try_look_lock().unwrap()] {
+            let ended = observed_status(&layout);
             assert_eq!(ended.running, None);
             assert_eq!(
                 ended.last,
                 Some(UpdateEnded {
                     commit: ID.to_owned(),
+                    run_id: None,
                     line: "atm 1.2.3 (0123456789ab) rolled back".to_owned(),
                     reason: Some("it did not come up".to_owned()),
                     log: "/state/update/logs/x.log".to_owned(),
@@ -1189,7 +1441,7 @@ mod tests {
         }
         // An outcome that cannot be read is none here.
         fs::write(layout.dir().join("outcome.json"), "{").unwrap();
-        assert_eq!(state_of(&layout, false).last, None);
+        assert_eq!(observed_status(&layout).last, None);
     }
 
     #[test]

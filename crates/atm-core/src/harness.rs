@@ -146,6 +146,34 @@ pub enum Commands {
     Only(&'static [&'static str]),
 }
 
+impl Commands {
+    /// Whether this harness runs `command` (such as `"/model"` or `"/effort"`).
+    pub fn allows(self, command: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Only(these) => these.contains(&command),
+        }
+    }
+}
+
+/// What kind of option a harness adapter offers for `seat.choices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessChoiceKind {
+    Skill,
+    Mcp,
+    Model,
+    Effort,
+}
+
+/// One choice reported by a harness adapter (always `source = harness` on the wire).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessChoice {
+    pub kind: HarnessChoiceKind,
+    pub name: String,
+    pub description: String,
+}
+
 /// A setting a slash command changed for the rest of the run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -390,5 +418,14 @@ mod tests {
         assert_eq!(steps.result("x", false, 3), result(Some(2), false));
         assert_eq!(steps.last, 6);
         assert!(steps.calls.is_empty());
+    }
+
+    #[test]
+    fn commands_allows() {
+        assert!(!Commands::None.allows("/model"));
+        assert!(Commands::All.allows("/model"));
+        assert!(Commands::All.allows("/effort"));
+        assert!(Commands::Only(&["/compact"]).allows("/compact"));
+        assert!(!Commands::Only(&["/compact"]).allows("/model"));
     }
 }

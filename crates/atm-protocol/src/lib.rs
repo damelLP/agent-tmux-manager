@@ -176,14 +176,17 @@ pub struct UpdateRunning {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UpdateEnded {
     pub commit: String,
+    /// The attempt's identity, absent for outcomes written by older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// The owner's one line: `atm 0.9.0 (0123456789ab) live`, `rolled back`, `not installed` or
     /// `update interrupted`.
     pub line: String,
     /// Why it did not go live.
     pub reason: Option<String>,
     pub log: String,
-    /// When this was written, in milliseconds since 1970: it tells a second try of the same commit from the
-    /// first. Zero if the time cannot be read, or if a daemon that does not give it yet is the one answering.
+    /// The outcome file's modification time, in milliseconds since 1970, or zero if not known. Reporting or
+    /// restoring the file can change it without a new attempt; use `run_id` for identity.
     #[serde(default)]
     pub at: u64,
 }
@@ -768,11 +771,13 @@ pub enum PeerHold {
     LocalFailure,
 }
 
-/// How asking a paired daemon ended. `since` is when it was first found so, in milliseconds since the Unix
-/// epoch.
+/// The current view of a paired daemon. `since` is when it was first found so, in milliseconds since the
+/// Unix epoch.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PeerState {
+    /// There is no kept answer yet.
+    Asking,
     /// Its running agents that this install may reach.
     Answered { agents: Vec<PeerAgent> },
     /// No connection could be made.
@@ -942,6 +947,64 @@ pub struct SeatRmResult {
     pub removed: bool,
 }
 
+/// Parameters of `seat.choices`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SeatChoicesParams {
+    pub name: SeatName,
+}
+
+/// What kind of option a [`SeatChoice`] offers.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceKind {
+    Skill,
+    Mcp,
+    Model,
+    Effort,
+}
+
+/// Where a [`SeatChoice`] comes from.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceSource {
+    /// The seat's own folder (`seats/<name>/skills/` or `seats/<name>/mcps/`), or the seat's
+    /// configured model or effort when not offered by the harness list.
+    Seat,
+    /// Every-seat default (`skills/defaults.toml`).
+    Default,
+    /// The atm state folder's shared `skills/` or `mcps/`.
+    Library,
+    /// What the seat's harness itself offers or has installed.
+    Harness,
+    /// Named in the seat file, but absent from every skill/MCP folder (`seat`, `default`, `library`).
+    Missing,
+}
+
+/// One row returned by `seat.choices`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SeatChoice {
+    pub kind: ChoiceKind,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub source: ChoiceSource,
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// Reply to `seat.choices`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeatChoicesResult {
+    /// The seat's harness that these choices were built for (`None` on older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub rows: Vec<SeatChoice>,
+    /// Choice kinds a running agent for this seat applies at once via its in-session command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<ChoiceKind>,
+}
+
 /// Reply to `me` (caller stamped by `who::caller`, never supplied by caller).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -998,6 +1061,12 @@ pub struct StatusParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusLine {
     pub agents: Vec<AgentStatus>,
+    /// Owner terminal only: the last completed update's result line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update: Option<String>,
+    /// Owner terminal only: the identity of the result above, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_run: Option<String>,
     /// Owner only: unread messages and open blockers, keyed by full remote sender address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_owed: BTreeMap<String, PeerOwed>,
@@ -1783,5 +1852,149 @@ mod tests {
         assert!(value.get("harness").is_none(), "{value}");
         let back: SeatUpdateParams = serde_json::from_value(value).unwrap();
         assert!(back.harness.is_none() && back.model.is_none() && back.dir.is_none());
+    }
+
+    #[test]
+    fn seat_choices_round_trip() {
+        let params: SeatChoicesParams = serde_json::from_str(r#"{"name":"reviewer"}"#).unwrap();
+        assert_eq!(params.name, "reviewer");
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"name": "reviewer"})
+        );
+        assert!(serde_json::from_str::<SeatChoicesParams>(r#"{"name":"@ada"}"#).is_err());
+
+        let result = SeatChoicesResult {
+            harness: Some("claude".into()),
+            rows: vec![
+                SeatChoice {
+                    kind: ChoiceKind::Skill,
+                    name: "local-notes".into(),
+                    description: "Seat-only notes".into(),
+                    source: ChoiceSource::Seat,
+                    current: false,
+                },
+                SeatChoice {
+                    kind: ChoiceKind::Skill,
+                    name: "handover".into(),
+                    description: "Keep handover up to date".into(),
+                    source: ChoiceSource::Default,
+                    current: false,
+                },
+                SeatChoice {
+                    kind: ChoiceKind::Mcp,
+                    name: "pull-requests".into(),
+                    description: "https://issues.example.com/mcp".into(),
+                    source: ChoiceSource::Library,
+                    current: true,
+                },
+                SeatChoice {
+                    kind: ChoiceKind::Model,
+                    name: "claude-opus-5-5".into(),
+                    description: "Opus".into(),
+                    source: ChoiceSource::Harness,
+                    current: true,
+                },
+                SeatChoice {
+                    kind: ChoiceKind::Effort,
+                    name: "high".into(),
+                    description: String::new(),
+                    source: ChoiceSource::Harness,
+                    current: true,
+                },
+                SeatChoice {
+                    kind: ChoiceKind::Skill,
+                    name: "deleted-skill".into(),
+                    description: String::new(),
+                    source: ChoiceSource::Missing,
+                    current: true,
+                },
+            ],
+            live: vec![ChoiceKind::Model, ChoiceKind::Effort],
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "harness": "claude",
+                "rows": [
+                    {
+                        "kind": "skill",
+                        "name": "local-notes",
+                        "description": "Seat-only notes",
+                        "source": "seat",
+                        "current": false,
+                    },
+                    {
+                        "kind": "skill",
+                        "name": "handover",
+                        "description": "Keep handover up to date",
+                        "source": "default",
+                        "current": false,
+                    },
+                    {
+                        "kind": "mcp",
+                        "name": "pull-requests",
+                        "description": "https://issues.example.com/mcp",
+                        "source": "library",
+                        "current": true,
+                    },
+                    {
+                        "kind": "model",
+                        "name": "claude-opus-5-5",
+                        "description": "Opus",
+                        "source": "harness",
+                        "current": true,
+                    },
+                    {
+                        "kind": "effort",
+                        "name": "high",
+                        "description": "",
+                        "source": "harness",
+                        "current": true,
+                    },
+                    {
+                        "kind": "skill",
+                        "name": "deleted-skill",
+                        "description": "",
+                        "source": "missing",
+                        "current": true,
+                    },
+                ],
+                "live": ["model", "effort"],
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SeatChoicesResult>(value).unwrap(),
+            result
+        );
+
+        // Older replies without `harness` or `live` default to None/empty, and both are omitted when absent.
+        let older = json!({
+            "rows": [
+                {
+                    "kind": "model",
+                    "name": "opus",
+                    "description": "Latest Opus",
+                    "source": "harness",
+                    "current": true,
+                }
+            ]
+        });
+        let decoded: SeatChoicesResult = serde_json::from_value(older.clone()).unwrap();
+        assert_eq!(decoded.harness, None);
+        assert!(decoded.live.is_empty());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), older);
+
+        let empty: SeatChoicesResult = serde_json::from_str("{}").unwrap();
+        assert!(empty.harness.is_none() && empty.rows.is_empty() && empty.live.is_empty());
+        let minimal: SeatChoice = serde_json::from_value(json!({
+            "kind": "effort",
+            "name": "low",
+            "source": "harness",
+        }))
+        .unwrap();
+        assert_eq!(minimal.description, "");
+        assert!(!minimal.current);
     }
 }

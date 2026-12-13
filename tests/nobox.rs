@@ -10,7 +10,6 @@ use atm_protocol::{Answer, HistoryLine, Sent};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
     thread,
@@ -66,8 +65,7 @@ fn missing_or_broken_bwrap_never_launches_the_harness() {
     let bwrap = sb.dir.path().join("broken-bwrap");
     for present in [false, true] {
         if present {
-            fs::write(&bwrap, "#!/bin/sh\necho broken-bwrap >&2\nexit 1\n").unwrap();
-            fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700)).unwrap();
+            support::write_executable(&bwrap, b"#!/bin/sh\necho broken-bwrap >&2\nexit 1\n", 0o700);
         }
         let _daemon = sb.atmd(&[("ATM_CORE_BWRAP", bwrap.to_str().unwrap())]);
         let Err(CallError::Daemon(e)) =
@@ -258,7 +256,7 @@ fn ask(sb: &Sandbox, text: &str) -> (Sent, Answer) {
 fn none_preserves_owner_environment_seat_identity_and_restart() {
     let sb = Sandbox::new();
     config(&sb, "[sandbox]\nprovider = 'none'\n");
-    fs::write(sb.dir.path().join("bin/claude"), CLAUDE).unwrap();
+    support::write_executable(&sb.dir.path().join("bin/claude"), CLAUDE.as_bytes(), 0o755);
     let owner_login = sb.user_home().join(".claude");
     let alternate = sb.user_home().join(".alternate");
     fs::create_dir(&alternate).unwrap();

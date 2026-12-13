@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use atm_core::harness::{
-    self, AckMode, Dialect, Event, InterruptDialect, QueueTrack, Steps, ToolBodyDialect,
-    TurnStatsDialect, TurnUsage,
+    self, AckMode, Dialect, Event, HarnessChoice, HarnessChoiceKind, InterruptDialect, QueueTrack,
+    Steps, ToolBodyDialect, TurnStatsDialect, TurnUsage,
 };
 use atm_core::step::StepKind;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,30 @@ pub fn soul_args(soul: &str) -> [String; 2] {
         "--append-system-prompt".into(),
         format!("# Seat soul\n\n{soul}"),
     ]
+}
+
+// Captured: pi 1.8.0 (`pi --help`), 2026-12-12.
+// `--thinking <level>`: Set thinking level: off, minimal, low, medium, high, xhigh, max.
+const EFFORTS: [(&str, &str); 7] = [
+    ("off", "No thinking"),
+    ("minimal", "Minimal thinking"),
+    ("low", "Low thinking"),
+    ("medium", "Medium thinking"),
+    ("high", "High thinking"),
+    ("xhigh", "Extra-high thinking"),
+    ("max", "Maximum thinking"),
+];
+
+/// Fixed thinking/effort choices accepted by `pi --thinking`.
+pub fn choices() -> Vec<HarnessChoice> {
+    EFFORTS
+        .into_iter()
+        .map(|(name, description)| HarnessChoice {
+            kind: HarnessChoiceKind::Effort,
+            name: name.to_owned(),
+            description: description.to_owned(),
+        })
+        .collect()
 }
 
 /// CLI flags for a seat's isolated skills and optional built-in MCP extension.
@@ -1191,5 +1215,16 @@ mod tests {
         p2.enqueued("p1");
         assert_eq!(p2.read(ECHO_PROMPT), taken("p1"));
         assert_eq!(p2.read(ECHO_ONE), taken("p2"));
+    }
+
+    #[test]
+    fn choices_lists_pi_thinking_levels() {
+        let rows = choices();
+        assert!(rows.iter().all(|r| r.kind == HarnessChoiceKind::Effort));
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
     }
 }

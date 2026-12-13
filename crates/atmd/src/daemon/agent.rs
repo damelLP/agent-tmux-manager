@@ -31,8 +31,8 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-pub use turn_trace::Live;
 use turn_trace::TurnTrace;
+pub use turn_trace::{Live, TurnOrigin};
 
 mod pipe_writer;
 use pipe_writer::{PipeWriter, WriteResult};
@@ -274,6 +274,8 @@ impl Worker {
             worker.checkpoint()?;
         }
         worker.state.pipe.open(&record.input)?;
+        // Establish provenance only after all fallible worker initialization, before handling any input.
+        worker.trace.sync(&worker.state.tracker, &worker.ctx.store);
         Ok((worker, resumed || carried && !fresh))
     }
 

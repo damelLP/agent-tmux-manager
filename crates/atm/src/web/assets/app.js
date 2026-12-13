@@ -443,11 +443,21 @@ function readPicture(file) {
     reader.readAsDataURL(file);
   });
 }
-async function request(path, body) {
-  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+async function request(path, body, signal) {
+  const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
   if (response.status === 401 && path !== '/api/pair') showPairing();
-  const value = await response.json();
-  if (!response.ok) throw Error(value.error || 'Request refused');
+  let value;
+  try { value = await response.json(); }
+  catch (error) {
+    // An unreadable POST reply cannot confirm or refuse an install, regardless of HTTP status.
+    throw Object.assign(error, { status: response.status, unreadable: true });
+  }
+  if (!response.ok) {
+    const readable = response.status >= 400 && typeof value?.error === 'string' && value.error.trim() !== '';
+    throw Object.assign(Error(readable ? value.error : 'Request refused'), {
+      status: response.status, unreadable: !readable, refused: readable && value.refused === true,
+    });
+  }
   return value;
 }
 async function send() {
@@ -564,11 +574,12 @@ const updateMark = $('#update-mark');
 const updater = updatePanel(updateMark, {
   look: async signal => (await get('/api/update', signal)).json(),
   status: async signal => (await get('/api/update/status', signal)).json(),
-  install: commit => request('/api/update/install', { commit }),
+  install: (commit, signal) => request('/api/update/install', { commit }, signal),
+  banner: $('#update-result'), bannerText: $('#update-result-line'),
   changed: () => { if (S.sheet?.kind === 'update') drawSheet(); },
-  shown: () => S.sheet?.kind === 'update',
   closeIcon: icon('x'), esc,
 });
+$('#update-result-dismiss').addEventListener('click', () => updater.dismiss());
 // The sheets that are drawn again while they are open, each with the button that opens it.
 const panels = { usage: [usage, usageMeter], update: [updater, updateMark] };
 let sheetOpener = usageMeter;

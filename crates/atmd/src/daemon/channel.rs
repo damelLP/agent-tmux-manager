@@ -413,7 +413,7 @@ fn check_open(state: &State) -> Result<(), WireError> {
 fn person(caller: &Caller) -> Result<(), WireError> {
     match caller {
         Caller::Person(_) => Ok(()),
-        Caller::Agent(_) => Err(refused("only a person can use channels")),
+        Caller::Agent(..) => Err(refused("only a person can use channels")),
     }
 }
 

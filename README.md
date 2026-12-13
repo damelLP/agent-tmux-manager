@@ -56,8 +56,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
    claude auth status
    ```
 
-   The Quickstart install includes all harnesses. To choose which ones to build, see [Install](#install).
-   See also [Freehand agents](#freehand-agents).
+   The installer gets the latest release. To choose which harnesses to build from source, see [Install](#install).
 
 4. **Start the daemon.** Use that same terminal so it can find Claude on `PATH`:
 
@@ -132,10 +131,24 @@ name. `atm seat update NAME --section TEXT` does the same.
 In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
 Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
-`w` opens the list of custom panes.
+`w` opens the list of [panes of your own](#panes-of-your-own).
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).
 To write a name itself, put a backtick straight before its colon (`` `:tada:` ``).
+A draft that is only `/model` or `/effort` is not sent: Enter opens a tmux popup listing what the agent's seat
+can be given, with its current choice marked. `j`/`k` or the arrows move, Enter picks, and Esc or `q` closes it
+with no change. The pick is saved to the seat. Where the running agent takes the command in its session (Claude
+today), the chat also sends it `/model NAME` or `/effort LEVEL`, so the pick applies at once; otherwise it
+applies at the agent's next start. Any other draft, such as `/model NAME` or `/clear`, is sent as before.
+
+Press `a` in the agents or profile pane to choose the selected agent's skills and MCP servers in a tmux popup.
+Each row has a mark: `[x]` on, `[ ]` off, `[=]` always on (the seat's own, or one every seat gets), `[!]` named
+in the seat file but found in no atm folder, and `[-]` installed in the seat's harness, which atm lists but
+cannot give to a seat yet. `j`/`k` or the arrows move, `g` and `G` go to the first and last row, Space ticks
+or unticks, `/` filters by name, description or source, Enter saves, and Esc or `q` closes with no change.
+The picker only chooses: installing a skill or an MCP server stays with the harness's own tools. What you save
+applies at the agent's next start. A seat cannot start while its file names something found nowhere, so Enter
+does not save while a `[!]` row is still ticked: untick it first.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
@@ -165,12 +178,45 @@ other install reach your owner address directly (`@owner@south`), even if its re
 Listed people, pictures, files, edits and schedules do not cross installs. The owner's `atm status`
 shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
+`atm list` reads each peer's last result without waiting for it: `atmd` waits 15 seconds between attempts,
+and shows “not asked yet” until the first result after starting `atmd` or running `atm peer on`.
+
+For Tailscale pairings, use tailnet addresses for `listen` and the peer's `address`. On Linux, check on
+both machines that [Tailscale's netfilter mode](https://tailscale.com/docs/reference/netfilter-modes) is `on`
+(the default) and its [CGNAT drop rule](https://tailscale.com/docs/reference/cgnat-interoperability) is active.
+According to Tailscale's docs and source (not tested live here), that rule drops traffic from assigned
+`100.64.0.0/10` addresses that arrives outside the Tailscale interface (`tailscale0` by default). With tailnet
+IPv4 on both sides, ATM's exact peer source-address check then admits calls only through Tailscale.
+Binding to a tailnet address alone does not enforce this.
+If that rule is inactive or you use an IPv6 peer address, enforce Tailscale-interface-only access to the
+federation port with a firewall or equivalent policy; the default CGNAT rule does not cover IPv6.
+The pair key is the main protection.
+
+Set `login = "name@example.com"` in the peer's `[[federation.peer]]` table on both installs. Without it,
+only the address and pair key are checked. After the key opens an incoming request, `atmd` runs
+`tailscale whois --json` using its own `PATH` to check that the source IP belongs to an untagged device
+of that login in this machine's tailnet map. It does not verify how the connection arrived. A different
+login or a tagged device is refused. An address Tailscale does not know counts as a failed lookup, as does
+an unreadable or incomplete reply. The delivery stays queued without a notice and normally retries after
+15 seconds. This does not check outbound connections.
 
 Only the owner can run `atm peer off south` to stop traffic both ways without removing the pairing.
 `off` waits for already-started exchanges before returning. It cannot recall traffic already sent or committed.
 The switch survives a restart, and waiting sends end with a notice (on the other install, when it next calls).
-`atm peer on south` waits for the old queue to settle before resuming. A final text discarded while off can
-be sent after `on` if the checkpoint for it was lost and the daemon then restarts.
+`atm peer on south` waits for the old queue to settle before resuming. Final texts and stop notices generated
+while off are dropped if the shipper reaches them before the link reopens; those still waiting after it
+reopens can cross. A discarded final can also cross after `on` if its checkpoint was lost and the daemon
+then restarts.
+
+An agent cannot wait for a reply from a paired install; send plainly or use `--blocker --no-wait`.
+Atm delivers a waking message from a paired install in its own turn, not as a slip into a local one.
+During that turn, commands identified as coming from the seat cannot manage or restart seats, read other
+seats' traces, see full status, change schedules, or send to a third install. A message from the seat's
+owner or lead can start a normal turn again. This is not a sandbox: an unboxed process that runs a command
+outside its launcher tree can be identified as the owner instead. Reading peer text on purpose, for example
+through `atm history` or `atm history --follow`, does not fence a turn; that text is data, like a file read.
+If a message-capable harness loses its adapter after switching builds, its surviving runs stay fenced until
+restarted with the adapter available. Even a non-managing seat in that state cannot send to a peer.
 
 Renaming or removing a peer does not redirect its queued messages or conversations. A new name is a new
 peer: messages still queued for the old name stay in history and their senders are not notified. A retry
@@ -303,7 +349,7 @@ its state folder and works only on that copy:
 
 1. `cargo fetch --locked`, the only step that uses the network;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
-3. `cargo install` into a staging folder;
+3. `cargo install` into a staging folder, rebuilding with the default features;
 4. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
 5. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
 
@@ -374,10 +420,14 @@ subject is still only what the commit's author wrote, and the id is what names t
 live, nothing is installed and the page says so; look again and decide again. Only the head of `main` can be
 installed here; an earlier commit stays a job for `atm update`.
 
-After the tap the sheet follows the update: the step it is at, then the same line you are sent, with the reason
-if it did not go live. `atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it
-keeps asking. If the updater's unit could not be started, the page says why. If it was started and its updater
-has not shown itself after a minute and a half, the update counts as interrupted, and the reason names
+After the tap the sheet follows the update: the step it is at, then the result and the reason if it did not go
+live. The page keeps following the update even if you close the sheet. The last result line appears above
+chat until you dismiss it with ×. That browser remembers dismissal for that update attempt across reloads.
+`atm chat` shows new results in the conversation footer, not the previous result when you open it.
+`atmd` and `atm web` restart during an update, so the page cannot ask for a moment; it keeps asking. If the
+reply to the install request is lost, the page checks update status without sending the request again. If the
+updater's unit could not be started, the page says why. If it was started and its updater has not shown itself
+after a minute and a half, the update counts as interrupted, and the reason names
 `journalctl --user -u atm-update`, where the unit's own words are. While an update is on its way or at work,
 `main` is not looked at: the sheet shows the update, and a second one is refused.
 
@@ -738,6 +788,37 @@ settings at the start of each dictation.
 
 Recording uses the microphone on the machine running `atm chat`, not the microphone on the other end of an
 SSH connection.
+
+## Panes of your own
+
+Any program named `atm-chat-NAME` on your `PATH` is a pane you can add to `atm chat`. Press `w` in any part,
+pick a name and press Enter: the program opens below the trace pane and the keyboard moves into it.
+`atm chat NAME` runs the same program in the pane you are in. The names of chat's own parts (`agents`, `talk`,
+`trace`, `profile`, `focus`) cannot be used.
+
+The program is an ordinary one. To follow the agent selected in the window it can read
+`atm chat focus --follow --json`, which prints that agent's status, with its folder, each time another agent
+is selected. The demo's `diff` pane, [`scripts/atm-chat-diff`](scripts/atm-chat-diff), shows the selected
+agent's uncommitted changes that way; `scripts/chat-demo.sh` puts it on the demo's `PATH`.
+
+To have panes open with the chat, name them under `[chat]` in
+[`~/.config/atm-core/config.toml`](#chat-channels), the file `[transcribe]` is in:
+
+```toml
+[chat]
+panes = ["diff"]
+```
+
+`panes` is a list of names, never of commands: `"diff"` stands for `atm-chat-diff` on your `PATH`, and a name
+has only letters, digits, `-` and `_`. When `atm chat` lays out its window, the named panes open below the trace
+pane, one under the other in the order named, and the keyboard stays where it is. Each one takes the lower half
+of the pane above it: the first takes half of the trace pane's height, the second half of the first's, and so
+on. With two names the trace pane keeps half its height and each named pane has a quarter. `=`, which puts the
+default layout back, also opens a named pane that is not open, in its place: below the nearest pane named before
+it that is open, or below the trace pane when there is none, and it takes half of that pane's height. If a name
+has no program on your `PATH`, or the setting cannot be read, the chat starts without that pane and the footer
+says why. Chat reads the setting each time it lays out the window. `panes` is the only key read under `[chat]`:
+any other key there is ignored, so a misspelt one (`pane = ["diff"]`) opens nothing and says nothing.
 
 ## tmux settings for `atm chat`
 

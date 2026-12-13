@@ -7,6 +7,8 @@
     clippy::unwrap_used
 )]
 
+mod support;
+
 use atm_core::message::{Firing, Image, Message};
 use atm_core::paths::Paths;
 use serde_json::{json, Value};
@@ -1479,6 +1481,60 @@ fn seat_show_prints_the_view() {
 }
 
 #[test]
+fn seat_choices_prints_rows_and_json() {
+    let e = env();
+    let reply = json!({
+        "rows": [
+            {
+                "kind": "skill",
+                "name": "code-review",
+                "description": "Review PRs",
+                "source": "library",
+                "current": true
+            },
+            {
+                "kind": "model",
+                "name": "opus",
+                "description": "Latest Opus",
+                "source": "harness",
+                "current": true
+            },
+            {
+                "kind": "effort",
+                "name": "high",
+                "description": "",
+                "source": "harness",
+                "current": false
+            }
+        ]
+    });
+    let server = serve_once(&e.root, result(reply.clone()));
+    let out = atm(&e, &["seat", "choices", "reviewer"]);
+    assert!(out.status.success());
+    assert_eq!(
+        text(&out.stdout),
+        concat!(
+            "* skill   code-review  library  Review PRs\n",
+            "* model   opus         harness  Latest Opus\n",
+            "  effort  high         harness\n",
+        )
+    );
+    let sent = server.join().unwrap();
+    assert_eq!(sent["method"], "seat.choices");
+    assert_eq!(sent["params"], json!({"name": "reviewer"}));
+
+    let _ = std::fs::remove_file(Paths::at(&e.root).socket());
+    let server = serve_once(&e.root, result(reply.clone()));
+    let out = atm(&e, &["seat", "choices", "reviewer", "--json"]);
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_str(text(&out.stdout).trim()).unwrap();
+    assert_eq!(parsed, reply);
+    let sent = server.join().unwrap();
+    assert_eq!(sent["method"], "seat.choices");
+    assert_eq!(sent["params"], json!({"name": "reviewer"}));
+}
+
+#[test]
 fn me_prints_who_is_asking() {
     let e = env();
     let paths = Paths::at(&e.root);
@@ -1925,16 +1981,11 @@ fn chat_name_runs_atm_chat_name_from_path() {
     let bin = e.work.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("atm-chat-hello");
-    std::fs::write(
+    support::write_executable(
         &program,
-        "#!/bin/sh\necho \"hello $1 from $ATM_CORE_HOME\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+        b"#!/bin/sh\necho \"hello $1 from $ATM_CORE_HOME\"\n",
+        0o755,
+    );
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let person = || vec![result(json!({"kind": "person", "address": "@ana"}))];
     let server = serve_each(&e.root, vec![person(), person()]);
@@ -2015,8 +2066,7 @@ fn every_atm_chat_command_refuses_an_agent() {
     let bin = e.work.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let hello = bin.join("atm-chat-hello");
-    std::fs::write(&hello, "#!/bin/sh\necho ran\n").unwrap();
-    std::fs::set_permissions(&hello, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    support::write_executable(&hello, b"#!/bin/sh\necho ran\n", 0o755);
     let agent = || vec![result(json!({"kind": "agent", "id": "claude-1"}))];
     let server = serve_each(&e.root, vec![agent(), agent(), agent()]);
     let path = format!("{}:/usr/bin:/bin", bin.display());

@@ -53,6 +53,8 @@ pub(super) struct Peer {
     pub address: SocketAddr,
     pub reach: Reach,
     pub key: PairKey,
+    /// If set, only a device owned by this tailnet login may call under this key.
+    pub login: Option<String>,
 }
 
 /// The local agents a peer may see.
@@ -104,7 +106,6 @@ struct PeerSection {
     name: ValidId,
     address: SocketAddr,
     reach: Reach,
-    /// The peer's tailnet login. Reserved: read, said in the log to be unchecked, and not used yet.
     #[serde(default)]
     login: Option<String>,
 }
@@ -241,12 +242,20 @@ pub(super) fn read(
                 format!("two peers are named '{}'", peer.name),
             ));
         }
-        names.push(&peer.name);
-        // The line is read so that a section written for a later step still starts; nothing checks it yet,
-        // and whoever wrote it must not think that something does.
-        if peer.login.is_some() {
-            note(format!("peer '{}': login is not checked yet", peer.name));
+        if peer
+            .login
+            .as_ref()
+            .is_some_and(|login| login.is_empty() || login.chars().any(char::is_whitespace))
+        {
+            return Err(refused(
+                "a peer's login must not be empty or contain whitespace",
+                format!(
+                    "peer '{}': login must not be empty or contain whitespace",
+                    peer.name
+                ),
+            ));
         }
+        names.push(&peer.name);
     }
     let mut peers: Vec<Peer> = Vec::new();
     let mut off: Vec<OffPeer> = Vec::new();
@@ -291,6 +300,7 @@ pub(super) fn read(
             address: peer.address,
             reach: peer.reach,
             key,
+            login: peer.login,
         });
     }
     Ok(Some(Federation {
@@ -406,6 +416,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_configured_peer_login_must_be_nonempty_and_have_no_whitespace() {
+        for login in [
+            "''",
+            "' ada@example.org'",
+            "'ada @example.org'",
+            "\"ada\\texample.org\"",
+        ] {
+            let config = format!("{NORTH}\n{}\nlogin = {login}\n", peer("south", 7412));
+            let (_dir, paths) = home(&config);
+            let refusal = read(&paths, |_| {}).err().unwrap();
+            assert_eq!(
+                refusal.shown,
+                "a peer's login must not be empty or contain whitespace"
+            );
+            assert!(!refusal.detail.contains("example.org"), "{refusal:?}");
+        }
+    }
+
+    #[test]
     fn the_section_names_this_install_its_door_and_its_peers() {
         let config = format!(
             "{NORTH}\n{}\n[[federation.peer]]\nname = \"east\"\naddress = \"127.0.0.1:7413\"\n\
@@ -417,8 +446,7 @@ pub(super) mod tests {
         key(&paths, "east", 2);
         let mut notes = Vec::new();
         let federation = read(&paths, |note| notes.push(note)).unwrap().unwrap();
-        // A login line is read and checked by nothing yet: the log says so, for the peer that has one.
-        assert_eq!(notes, ["peer 'east': login is not checked yet"]);
+        assert!(notes.is_empty());
         assert_eq!(federation.name, "north");
         assert_eq!(federation.listen, "127.0.0.1:7411".parse().unwrap());
         let [south, east] = federation.peers.as_slice() else {
@@ -427,6 +455,8 @@ pub(super) mod tests {
         assert_eq!(south.name, "south");
         assert_eq!(south.address, "127.0.0.1:7412".parse().unwrap());
         assert_eq!(south.reach, Reach::All);
+        assert!(south.login.is_none());
+        assert_eq!(east.login.as_deref(), Some("ada@example.org"));
         assert!(south.reach.names("anyone"));
         assert_eq!(east.name, "east");
         assert!(east.reach.names("builder") && east.reach.names("reviewer"));

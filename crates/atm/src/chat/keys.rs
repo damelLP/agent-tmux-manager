@@ -32,6 +32,7 @@ impl App {
         // A selection made with the mouse is shown until the next key.
         self.unselect();
         if self.common.mode == Mode::Normal {
+            self.show_update = false;
             self.clear_stop_notice();
             self.clear_dictation_notice();
         }
@@ -74,7 +75,15 @@ impl App {
                 KeyCode::Esc => self.cancel_dictation(),
                 _ => Vec::new(),
             },
-            // Any key closes the help.
+            // Any key closes the help; one too long for the body scrolls first, as a `:` command's output does. Only
+            // these six keys scroll, each with exactly its own modifier: held with another, they close it too.
+            Mode::Help if self.help_last > 0 => match (key.code, key.modifiers) {
+                (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.half_down(),
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.half_up(),
+                (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => self.down(),
+                (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => self.up(),
+                _ => self.leave(),
+            },
             Mode::Help => self.leave(),
             Mode::Usage if !ctrl && !alt && key.code == KeyCode::Char('r') => self.read_usage(),
             Mode::Usage => self.leave(),
@@ -113,7 +122,8 @@ impl App {
                 _ => self.leave(),
             },
             Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
-            Mode::CreatingSeat | Mode::FinishingSeat(_) => Vec::new(),
+            // The picker's popup has the keys; one typed before it opened is not for the chat.
+            Mode::CreatingSeat | Mode::FinishingSeat(_) | Mode::Choosing => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),
@@ -214,6 +224,11 @@ impl App {
                 {
                     self.edit_seat()
                 }
+                KeyCode::Char('a')
+                    if !alt && matches!(self.kind(), Kind::Agents | Kind::Profile) =>
+                {
+                    self.choose_skills()
+                }
                 KeyCode::Char('y') if self.kind() == Kind::Talk => self.copy_message(),
                 KeyCode::Enter => match self.kind() {
                     Kind::Agents => self.go_talk(),
@@ -221,10 +236,8 @@ impl App {
                     Kind::Trace => self.open(),
                     Kind::Profile => Vec::new(),
                 },
-                KeyCode::Char('j') => self.step_message(1),
-                KeyCode::Char('k') => self.step_message(-1),
-                KeyCode::Down => self.down(),
-                KeyCode::Up => self.up(),
+                KeyCode::Char('j') | KeyCode::Down => self.step_message(1),
+                KeyCode::Char('k') | KeyCode::Up => self.step_message(-1),
                 KeyCode::Char('g') | KeyCode::Home => self.top(),
                 KeyCode::Char('G') | KeyCode::End => self.bottom(),
                 _ => Vec::new(),

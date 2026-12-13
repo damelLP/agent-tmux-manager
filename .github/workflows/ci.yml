@@ -22,6 +22,7 @@ jobs:
           - mode: claude
             job_name: atm (Claude-only)
             # Workspace members are built even if nothing depends on them.
+            # Add every new optional adapter crate to this exclude list.
             flags: >-
               --no-default-features
               --exclude atm-pi-adapter --exclude atm-codex-adapter
@@ -53,7 +54,7 @@ jobs:
         if: matrix.mode == 'claude'
         run: |
           for adapter in pi codex agy freehand; do
-            cargo clippy --all-targets --locked --no-default-features --features "$adapter" -- -D warnings || exit 1
+            cargo clippy -p atm -p atmd --all-targets --locked --no-default-features --features "atm/$adapter" -- -D warnings || exit 1
           done
       - run: cargo clippy --workspace --all-targets --locked $ATM_FEATURE_FLAGS -- -D warnings
       - name: Tests

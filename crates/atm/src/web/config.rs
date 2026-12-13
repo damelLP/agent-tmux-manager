@@ -2,7 +2,6 @@
 
 use atm_core::paths::Paths;
 use serde::Deserialize;
-use std::fs;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +15,7 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self, String> {
         let path = paths.config();
         let input =
-            fs::read_to_string(&path).map_err(|e| format!("[web] in {}: {e}", path.display()))?;
+            crate::config::read(&path).map_err(|e| format!("[web] in {}: {e}", path.display()))?;
         let mut config: toml::Table =
             toml::from_str(&input).map_err(|e| format!("[web]: {}", e.message()))?;
         config
@@ -143,5 +142,43 @@ impl Policy {
                             && origin.map_or(!post, |src| src.eq_ignore_ascii_case(&own.url))
                     })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io};
+
+    #[test]
+    fn rejects_a_config_fifo_without_waiting() {
+        let (path, error) = crate::config::with_config_fifo(|paths| {
+            (
+                paths.config(),
+                Config::load(paths).err().expect("FIFO accepted"),
+            )
+        });
+        assert_eq!(
+            error,
+            format!("[web] in {}: it must be a regular file", path.display())
+        );
+    }
+
+    #[test]
+    fn loads_web_settings_and_reports_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let path = paths.config();
+        let missing = io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(
+            Config::load(&paths).err().expect("missing config accepted"),
+            format!("[web] in {}: {missing}", path.display())
+        );
+        fs::write(
+            path,
+            "[transcribe]\nurl = 'http://localhost'\n[web]\nport = 8080\n",
+        )
+        .unwrap();
+        assert_eq!(Config::load(&paths).unwrap().port, 8080);
     }
 }

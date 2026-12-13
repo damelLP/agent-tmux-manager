@@ -131,6 +131,28 @@ fn run_direct(prepared: Ready, timeout: Duration) -> Result<CheckResult, &'stati
         .map_err(|_| "cannot read the check's result")
 }
 
+/// Capture a local helper using the same bounded pipes and process cleanup as a schedule check,
+/// but return the exact stdout bytes rather than replacing invalid UTF-8 in them.
+pub(super) fn helper_stdout(command: &mut Command, deadline: Instant) -> io::Result<HelperOutput> {
+    if Instant::now() >= deadline {
+        return Ok(HelperOutput::TimedOut);
+    }
+    let (output, status) = ChildGroup::spawn(command)?.capture_until(None, deadline)?;
+    Ok(match status {
+        None => HelperOutput::TimedOut,
+        Some(status) if !status.success() => HelperOutput::Failed(status),
+        Some(_) if output.out_cut => HelperOutput::Truncated,
+        Some(_) => HelperOutput::Complete(output.out),
+    })
+}
+
+pub(super) enum HelperOutput {
+    TimedOut,
+    Failed(ExitStatus),
+    Truncated,
+    Complete(Vec<u8>),
+}
+
 /// Holds the leader until the pipes are drained or until the entire group has been killed. Its
 /// PID (and therefore the group's ID) isn't recycled before `wait` reaps it. In a box the group is
 /// bwrap, and the box's pid namespace dies with it; without one, a process that left the group lives on.
@@ -148,12 +170,17 @@ impl ChildGroup {
     }
 
     /// `status_pipe` is bwrap's; without one the leader is the command and its exit is the result.
-    fn capture(
+    fn capture(self, status_pipe: Option<OwnedFd>, timeout: Duration) -> io::Result<CheckResult> {
+        let boxed = status_pipe.is_some();
+        let (output, status) = self.capture_until(status_pipe, Instant::now() + timeout)?;
+        Ok(output.result(status, boxed))
+    }
+
+    fn capture_until(
         mut self,
         status_pipe: Option<OwnedFd>,
-        timeout: Duration,
-    ) -> io::Result<CheckResult> {
-        let deadline = Instant::now() + timeout;
+        deadline: Instant,
+    ) -> io::Result<(Captured, Option<ExitStatus>)> {
         let child = self
             .0
             .as_mut()
@@ -166,7 +193,6 @@ impl ChildGroup {
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("no check stderr pipe"))?;
-        let boxed = status_pipe.is_some();
         let mut pipes = [
             Some(OwnedFd::from(stdout)),
             Some(OwnedFd::from(stderr)),
@@ -182,7 +208,7 @@ impl ChildGroup {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // Drop kills the group and reaps the leader before another check can take its slot.
-                return Ok(output.result(None, boxed));
+                return Ok((output, None));
             }
             let mut fds = pipes.each_ref().map(|p| libc::pollfd {
                 fd: p.as_ref().map_or(-1, AsRawFd::as_raw_fd),
@@ -192,7 +218,7 @@ impl ChildGroup {
             let delay = if pipes.iter().all(Option::is_none) {
                 if let Some(status) = child.try_wait()? {
                     self.0.take();
-                    return Ok(output.result(Some(status), boxed));
+                    return Ok((output, Some(status)));
                 }
                 remaining.min(Duration::from_millis(10))
             } else {

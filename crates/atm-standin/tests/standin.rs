@@ -11,8 +11,8 @@ use atm_cli::client::{self, CallError};
 use atm_core::paths::Paths;
 use atm_core::seat::{SeatConfig, SeatView};
 use atm_protocol::{
-    code, Answer, Ended, Interrupted, MeResult, Sent, StatusLine, StopResult, TraceLine, TurnEnd,
-    UsageRow, Work,
+    code, Answer, ChoiceKind, ChoiceSource, Ended, Interrupted, MeResult, SeatChoicesResult, Sent,
+    StatusLine, StopResult, TraceLine, TurnEnd, UsageRow, Work,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -132,6 +132,265 @@ fn demo_profiles_have_skills_an_offline_seat_and_an_agent_without_a_seat() {
         }
     }
     assert!(matches!(read("pi-1"), Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND));
+}
+
+#[test]
+fn seat_choices_covers_all_kinds_sources_and_current_markers() {
+    let s = start();
+    let choices =
+        |name: &str| client::call(&s.socket, "seat.choices", json!({ "name": name }), WAIT);
+
+    let reviewer: SeatChoicesResult = serde_json::from_value(choices("reviewer").unwrap()).unwrap();
+    let has = |kind, name, source, current| {
+        reviewer
+            .rows
+            .iter()
+            .any(|r| r.kind == kind && r.name == name && r.source == source && r.current == current)
+    };
+    assert!(has(
+        ChoiceKind::Skill,
+        "local-notes",
+        ChoiceSource::Seat,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Skill,
+        "handover",
+        ChoiceSource::Default,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Skill,
+        "code-review",
+        ChoiceSource::Library,
+        true
+    ));
+    assert!(has(
+        ChoiceKind::Skill,
+        "release-notes",
+        ChoiceSource::Library,
+        true
+    ));
+    assert!(has(
+        ChoiceKind::Skill,
+        "sql-migrations",
+        ChoiceSource::Library,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Skill,
+        "commit-helper",
+        ChoiceSource::Harness,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Mcp,
+        "local-docs",
+        ChoiceSource::Seat,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Mcp,
+        "pull-requests",
+        ChoiceSource::Library,
+        true
+    ));
+    assert!(has(
+        ChoiceKind::Mcp,
+        "issue-tracker",
+        ChoiceSource::Library,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Mcp,
+        "harness-docs",
+        ChoiceSource::Harness,
+        false
+    ));
+    assert!(has(
+        ChoiceKind::Model,
+        "claude-opus-5-5",
+        ChoiceSource::Harness,
+        true
+    ));
+    assert!(has(
+        ChoiceKind::Model,
+        "claude-fable-5-2",
+        ChoiceSource::Harness,
+        false
+    ));
+    assert!(has(ChoiceKind::Effort, "high", ChoiceSource::Harness, true));
+    assert!(has(ChoiceKind::Effort, "low", ChoiceSource::Harness, false));
+    assert_eq!(reviewer.harness.as_deref(), Some("claude"));
+    assert_eq!(reviewer.live, [ChoiceKind::Model, ChoiceKind::Effort]);
+
+    let builder: SeatChoicesResult =
+        serde_json::from_value(choices("builder-i12").unwrap()).unwrap();
+    assert_eq!(builder.harness.as_deref(), Some("codex"));
+    assert!(!builder
+        .rows
+        .iter()
+        .any(|r| r.source == ChoiceSource::Harness));
+    assert!(builder.live.is_empty());
+    assert!(builder.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Model
+            && r.name == "gpt-5.6-luna"
+            && r.source == ChoiceSource::Seat
+            && r.current
+    }));
+
+    let reporter: SeatChoicesResult = serde_json::from_value(choices("reporter").unwrap()).unwrap();
+    assert_eq!(reporter.harness.as_deref(), Some("pi"));
+    assert!(reporter.live.is_empty());
+
+    // Stopping a running Claude seat clears its live kinds.
+    client::call(&s.socket, "stop", json!({ "id": "ux" }), WAIT).unwrap();
+    let ux: SeatChoicesResult = serde_json::from_value(choices("ux").unwrap()).unwrap();
+    assert!(ux.live.is_empty());
+
+    assert!(matches!(choices("pi-1"), Err(CallError::Daemon(e)) if e.code == code::NOT_FOUND));
+}
+
+#[test]
+fn seat_update_writes_model_effort_skills_and_mcps_for_show_and_choices() {
+    let s = start();
+    let path = Paths::at(s._home.path()).seat_config(&"reviewer".parse().unwrap());
+    let read_disk = || toml::from_str::<SeatConfig>(&fs::read_to_string(&path).unwrap()).unwrap();
+    let show = || {
+        serde_json::from_value::<SeatView>(
+            client::call(&s.socket, "seat.show", json!({"name": "reviewer"}), WAIT).unwrap(),
+        )
+        .unwrap()
+    };
+    let choices = || {
+        serde_json::from_value::<SeatChoicesResult>(
+            client::call(&s.socket, "seat.choices", json!({"name": "reviewer"}), WAIT).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let updated: SeatView = serde_json::from_value(
+        client::call(
+            &s.socket,
+            "seat.update",
+            json!({
+                "name": "reviewer",
+                "model": "claude-fable-5-2",
+                "effort": "low",
+                "skills": ["sql-migrations"],
+                "mcps": ["issue-tracker"],
+            }),
+            WAIT,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(updated.effort.as_deref(), Some("low"));
+    assert_eq!(
+        updated
+            .skills
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect::<Vec<_>>(),
+        ["sql-migrations"]
+    );
+    assert_eq!(
+        updated
+            .mcps
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>(),
+        ["issue-tracker"]
+    );
+
+    let disk = read_disk();
+    assert_eq!(disk.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(disk.effort.as_deref(), Some("low"));
+    assert_eq!(disk.skills, ["sql-migrations"]);
+    assert_eq!(disk.mcps, ["issue-tracker"]);
+
+    let shown = show();
+    assert_eq!(shown.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(shown.effort.as_deref(), Some("low"));
+
+    let after = choices();
+    let current = |kind, name| {
+        after
+            .rows
+            .iter()
+            .find(|r| r.kind == kind && r.name == name)
+            .map(|r| r.current)
+    };
+    assert_eq!(current(ChoiceKind::Model, "claude-fable-5-2"), Some(true));
+    assert_eq!(current(ChoiceKind::Model, "claude-opus-5-5"), Some(false));
+    assert_eq!(current(ChoiceKind::Effort, "low"), Some(true));
+    assert_eq!(current(ChoiceKind::Effort, "high"), Some(false));
+    assert_eq!(current(ChoiceKind::Skill, "sql-migrations"), Some(true));
+    assert_eq!(current(ChoiceKind::Skill, "code-review"), Some(false));
+    assert_eq!(current(ChoiceKind::Mcp, "issue-tracker"), Some(true));
+    assert_eq!(current(ChoiceKind::Mcp, "pull-requests"), Some(false));
+
+    // Skill/MCP names present in the seat file but absent from standin's demo lists come back as `missing`.
+    client::call(
+        &s.socket,
+        "seat.update",
+        json!({"name": "reviewer", "skills": ["gone-skill"], "mcps": ["gone-mcp"]}),
+        WAIT,
+    )
+    .unwrap();
+    let with_missing = choices();
+    assert!(with_missing.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Skill
+            && r.name == "gone-skill"
+            && r.source == ChoiceSource::Missing
+            && r.current
+            && r.description.is_empty()
+    }));
+    assert!(with_missing.rows.iter().any(|r| {
+        r.kind == ChoiceKind::Mcp
+            && r.name == "gone-mcp"
+            && r.source == ChoiceSource::Missing
+            && r.current
+            && r.description.is_empty()
+    }));
+
+    // Clearing model and lists updates seat.toml, seat.show and seat.choices.
+    let cleared: SeatView = serde_json::from_value(
+        client::call(
+            &s.socket,
+            "seat.update",
+            json!({"name": "reviewer", "model": null, "skills": [], "mcps": []}),
+            WAIT,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cleared.model.is_none());
+    assert!(cleared.skills.is_empty() && cleared.mcps.is_empty());
+    assert_eq!(cleared.effort.as_deref(), Some("low"));
+    let after_clear = choices();
+    assert!(after_clear
+        .rows
+        .iter()
+        .filter(|r| matches!(
+            r.kind,
+            ChoiceKind::Model | ChoiceKind::Skill | ChoiceKind::Mcp
+        ))
+        .all(|r| !r.current));
+
+    // Unsupported fields and invalid model/effort values are refused.
+    for bad in [
+        json!({"name": "reviewer", "summary": "nope"}),
+        json!({"name": "reviewer"}),
+        json!({"name": "reviewer", "model": "--bad"}),
+        json!({"name": "reviewer", "effort": ""}),
+    ] {
+        assert!(matches!(
+            client::call(&s.socket, "seat.update", bad, WAIT),
+            Err(CallError::Daemon(e)) if e.code == code::INVALID_PARAMS
+        ));
+    }
 }
 
 #[test]

@@ -207,6 +207,8 @@ pub(in crate::daemon) fn spawn_after(
         untaken: Vec::new(),
         gone: false,
         firing: None,
+        origin: super::TurnOrigin::Unknown,
+        last_remote_turn: None,
     }));
     let changed = Arc::clone(&ctx.changed);
     // Establish the start cursor before anyone can append a message for this handle.
@@ -286,6 +288,8 @@ mod tests {
                 untaken: vec![fyi, firing],
                 gone: false,
                 firing: None,
+                origin: super::super::TurnOrigin::Unknown,
+                last_remote_turn: None,
             })),
             run: ProcId { pid: 1, start: 2 },
             output: None,

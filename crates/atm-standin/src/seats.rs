@@ -5,7 +5,10 @@ use atm_core::paths::Paths;
 use atm_core::seat::{
     McpServer, McpSource, ResolvedMcp, ResolvedSkill, SeatConfig, SeatView, SkillSource,
 };
-use atm_protocol::{code, SeatNewParams, WireError};
+use atm_protocol::{
+    code, ChoiceKind, ChoiceSource, SeatChoice, SeatChoicesResult, SeatNewParams, SeatUpdateParams,
+    WireError,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -103,23 +106,81 @@ impl Seats {
         self.load(name).map(|cfg| view(name, cfg, running))
     }
 
-    pub fn name_section(
+    pub fn choices(
         &self,
         name: &SeatName,
-        text: Option<String>,
-        running: bool,
-    ) -> Result<SeatView, WireError> {
-        let mut cfg = self.load(name)?;
-        let section = section_name(text.as_deref().unwrap_or_default())?;
-        if cfg.section != section {
-            cfg.section = section;
-            let path = self.paths.seat_config(name);
+        live: Vec<ChoiceKind>,
+    ) -> Result<SeatChoicesResult, WireError> {
+        let cfg = self.load(name)?;
+        Ok(demo_choices(&cfg, live))
+    }
+
+    pub fn update(&self, params: SeatUpdateParams, running: bool) -> Result<SeatView, WireError> {
+        let unsupported = !matches!(
+            &params,
+            SeatUpdateParams {
+                name: _,
+                section: _,
+                model: _,
+                effort: _,
+                skills: _,
+                mcps: _,
+                summary: None,
+                lead: None,
+                voice: None,
+                responsibilities: None,
+                soul: None,
+                harness: None,
+                dir: None,
+                manage: None,
+                sandbox: None,
+                drop,
+                ro_add,
+                rw_add,
+                logins: None,
+            } if drop.is_empty() && ro_add.is_empty() && rw_add.is_empty()
+        );
+        if unsupported
+            || (params.section.is_none()
+                && params.model.is_none()
+                && params.effort.is_none()
+                && params.skills.is_none()
+                && params.mcps.is_none())
+        {
+            return Err(WireError::new(
+                code::INVALID_PARAMS,
+                "the stand-in only updates section, model, effort, skills and mcps",
+            ));
+        }
+        validate_model_effort(
+            params.model.as_ref().and_then(|m| m.as_deref()),
+            params.effort.as_deref(),
+        )?;
+        let before = self.load(&params.name)?;
+        let mut cfg = before.clone();
+        if let Some(section) = &params.section {
+            cfg.section = section_name(section.as_deref().unwrap_or_default())?;
+        }
+        if let Some(model) = &params.model {
+            cfg.model = model.clone();
+        }
+        if let Some(effort) = &params.effort {
+            cfg.effort = Some(effort.clone());
+        }
+        if let Some(skills) = &params.skills {
+            cfg.skills = skills.clone();
+        }
+        if let Some(mcps) = &params.mcps {
+            cfg.mcps = mcps.clone();
+        }
+        if cfg != before {
+            let path = self.paths.seat_config(&params.name);
             serialize(&path, &cfg)
                 .map_err(internal)?
                 .persist(path)
                 .map_err(|e| internal(e.error))?;
         }
-        Ok(view(name, cfg, running))
+        Ok(view(&params.name, cfg, running))
     }
 }
 
@@ -137,6 +198,24 @@ fn internal(e: io::Error) -> WireError {
     WireError::new(code::INTERNAL, e.to_string())
 }
 
+fn validate_model_effort(model: Option<&str>, effort: Option<&str>) -> Result<(), WireError> {
+    for (name, value) in [("model", model), ("effort", effort)] {
+        if value.is_some_and(|s| {
+            s.is_empty()
+                || s.starts_with('-')
+                || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        }) {
+            return Err(WireError::new(
+                code::INVALID_PARAMS,
+                format!(
+                    "{name} must be a nonempty word with no leading '-' or whitespace or control characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn section_name(text: &str) -> Result<Option<String>, WireError> {
     let invalid = |why| WireError::new(code::INVALID_PARAMS, format!("invalid seat config: {why}"));
     if text.contains(['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}']) {
@@ -147,6 +226,203 @@ fn section_name(text: &str) -> Result<Option<String>, WireError> {
         return Err(invalid("a section name must be at most 40 characters"));
     }
     Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
+fn demo_choices(cfg: &SeatConfig, live: Vec<ChoiceKind>) -> SeatChoicesResult {
+    let has_skill = |name: &str| cfg.skills.iter().any(|s| s.as_str() == name);
+    let has_mcp = |name: &str| cfg.mcps.iter().any(|m| m.as_str() == name);
+    let is_model = |name: &str| cfg.model.as_deref() == Some(name);
+    let is_effort = |name: &str| cfg.effort.as_deref() == Some(name);
+    let harness = cfg.harness.as_deref().unwrap_or("claude");
+
+    let mut rows = vec![
+        SeatChoice {
+            kind: ChoiceKind::Skill,
+            name: "local-notes".into(),
+            description: "Seat-local conventions for this workspace".into(),
+            source: ChoiceSource::Seat,
+            current: false,
+        },
+        SeatChoice {
+            kind: ChoiceKind::Skill,
+            name: "handover".into(),
+            description: "Keep handover notes up to date across runs".into(),
+            source: ChoiceSource::Default,
+            current: has_skill("handover"),
+        },
+    ];
+
+    let fixed_skills = [
+        (
+            "code-review",
+            "Review pull requests for correctness and tests",
+        ),
+        ("release-notes", "Draft release notes from recent commits"),
+        (
+            "sql-migrations",
+            "Check schema migrations for safe rollouts",
+        ),
+    ];
+    for (name, description) in fixed_skills {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Skill,
+            name: name.into(),
+            description: description.into(),
+            source: ChoiceSource::Library,
+            current: has_skill(name),
+        });
+    }
+    for extra in &cfg.skills {
+        let already = extra.as_str() == "local-notes"
+            || extra.as_str() == "handover"
+            || fixed_skills.iter().any(|(name, _)| *name == extra.as_str());
+        if !already {
+            rows.push(SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: extra.to_string(),
+                description: String::new(),
+                source: ChoiceSource::Missing,
+                current: true,
+            });
+        }
+    }
+    if harness == "claude" {
+        for (name, description) in [
+            (
+                "commit-helper",
+                "Draft concise conventional commit messages",
+            ),
+            ("pr-summary", "Summarize pull request diffs for reviewers"),
+        ] {
+            rows.push(SeatChoice {
+                kind: ChoiceKind::Skill,
+                name: name.into(),
+                description: description.into(),
+                source: ChoiceSource::Harness,
+                current: false,
+            });
+        }
+    }
+
+    rows.push(SeatChoice {
+        kind: ChoiceKind::Mcp,
+        name: "local-docs".into(),
+        description: "example-local-docs".into(),
+        source: ChoiceSource::Seat,
+        current: false,
+    });
+    let fixed_mcps = [
+        ("pull-requests", "example-pr-index"),
+        ("issue-tracker", "https://issues.example.com/mcp"),
+    ];
+    for (name, description) in fixed_mcps {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Mcp,
+            name: name.into(),
+            description: description.into(),
+            source: ChoiceSource::Library,
+            current: has_mcp(name),
+        });
+    }
+    for extra in &cfg.mcps {
+        let already = extra.as_str() == "local-docs"
+            || fixed_mcps.iter().any(|(name, _)| *name == extra.as_str());
+        if !already {
+            rows.push(SeatChoice {
+                kind: ChoiceKind::Mcp,
+                name: extra.to_string(),
+                description: String::new(),
+                source: ChoiceSource::Missing,
+                current: true,
+            });
+        }
+    }
+    if harness == "claude" {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Mcp,
+            name: "harness-docs".into(),
+            description: "https://docs.example.com/mcp".into(),
+            source: ChoiceSource::Harness,
+            current: false,
+        });
+    }
+
+    let harness_models: &[(&str, &str)] = match harness {
+        "claude" => &[
+            ("claude-opus-5-5", "Opus"),
+            ("claude-fable-5-2", "Fable"),
+            ("claude-spark-5-1", "Spark"),
+        ],
+        "pi" => &[
+            ("openai-codex/gpt-5.6-luna", "Luna"),
+            ("anthropic/claude-opus-5-5", "Opus"),
+        ],
+        _ => &[],
+    };
+    let mut model_matched = false;
+    for (name, description) in harness_models {
+        let current = is_model(name);
+        model_matched |= current;
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Model,
+            name: (*name).into(),
+            description: (*description).into(),
+            source: ChoiceSource::Harness,
+            current,
+        });
+    }
+    if let Some(model) = cfg.model.as_deref().filter(|_| !model_matched) {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Model,
+            name: model.into(),
+            description: String::new(),
+            source: ChoiceSource::Seat,
+            current: true,
+        });
+    }
+
+    let harness_efforts: &[(&str, &str)] = match harness {
+        "claude" => &[
+            ("low", "Fastest, minimal reasoning"),
+            ("medium", "Balanced reasoning"),
+            ("high", "Deep reasoning"),
+            ("max", "Maximum reasoning"),
+        ],
+        "pi" => &[
+            ("minimal", "Minimal thinking"),
+            ("low", "Low thinking"),
+            ("medium", "Medium thinking"),
+            ("high", "High thinking"),
+        ],
+        _ => &[],
+    };
+    let mut effort_matched = false;
+    for (name, description) in harness_efforts {
+        let current = is_effort(name);
+        effort_matched |= current;
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Effort,
+            name: (*name).into(),
+            description: (*description).into(),
+            source: ChoiceSource::Harness,
+            current,
+        });
+    }
+    if let Some(effort) = cfg.effort.as_deref().filter(|_| !effort_matched) {
+        rows.push(SeatChoice {
+            kind: ChoiceKind::Effort,
+            name: effort.into(),
+            description: String::new(),
+            source: ChoiceSource::Seat,
+            current: true,
+        });
+    }
+
+    SeatChoicesResult {
+        harness: Some(harness.to_owned()),
+        rows,
+        live,
+    }
 }
 
 fn view(name: &SeatName, cfg: SeatConfig, running: bool) -> SeatView {

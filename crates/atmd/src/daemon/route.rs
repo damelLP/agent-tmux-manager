@@ -198,6 +198,8 @@ fn route(d: &Daemon, message: &Message) -> bool {
     if let Some(asked) = message
         .reply_to
         .as_ref()
+        // A received reply must enter an agent through turn delivery, never as a tool result.
+        .filter(|_| message.received_peer().is_none() || !matches!(message.to, Address::Agent(_)))
         .filter(|asked| answers(d, message, asked))
     {
         let original = d.store().original(*asked);
@@ -287,7 +289,7 @@ pub fn send(
         Ok(from) => from,
         Err(error) => return out.error(error),
     };
-    deliver(d, from, params, out)
+    deliver(d, from, params, Some(caller), out)
 }
 
 /// A scoped channel's send: as one of its people, and nothing but a plain message. Who it is from comes from the
@@ -299,7 +301,7 @@ pub(super) fn send_as(
     out: &mut Reply,
 ) -> io::Result<()> {
     match channel_sender(d, channel, &params) {
-        Ok(from) => deliver(d, from, params, out),
+        Ok(from) => deliver(d, from, params, None, out),
         Err(error) => out.error(error),
     }
 }
@@ -342,8 +344,14 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
 }
 
 /// Stores and routes a message from `from`, already known to be who the caller may send as.
-fn deliver(d: &Arc<Daemon>, from: Address, params: SendParams, out: &mut Reply) -> io::Result<()> {
-    let (to, earlier) = match recipient(d, &from, &params) {
+fn deliver(
+    d: &Arc<Daemon>,
+    from: Address,
+    params: SendParams,
+    caller: Option<&Caller>,
+    out: &mut Reply,
+) -> io::Result<()> {
+    let (to, earlier) = match recipient(d, &from, &params, caller) {
         Ok(found) => found,
         Err(error) => return out.error(error),
     };
@@ -650,6 +658,7 @@ fn recipient(
     d: &Daemon,
     from: &Address,
     params: &SendParams,
+    caller: Option<&Caller>,
 ) -> Result<(Address, Option<Message>), WireError> {
     sendable(&params.body)?;
     let (to, earlier) = match (&params.to, &params.reply_to) {
@@ -663,6 +672,12 @@ fn recipient(
         (Some(_), Some(_)) => return Err(invalid_params("give a NAME or --reply-to, not both")),
         (None, None) => return Err(invalid_params("give a NAME or --reply-to")),
     };
+    if let Some(caller) = caller {
+        caller.authorize_send(&to)?;
+        if params.wait && matches!(caller, Caller::Agent(..)) && matches!(to, Address::Remote(_)) {
+            return Err(refused("an agent cannot wait for a reply from another install because the reply must start its own turn; send plainly or use --blocker --no-wait"));
+        }
+    }
     authorize_pair(d, from, &to)?;
     match &to {
         Address::Group(_) => return Err(refused("groups are not built yet")),
@@ -960,5 +975,78 @@ pub fn quiet(
         out.result(&QuietResult { until })
     } else {
         out.error(refused("only a running agent can ask for quiet"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::PeerAppend;
+
+    #[test]
+    fn a_received_reply_never_satisfies_an_agent_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+        let scheduler = super::super::schedule::Scheduler::open(
+            dir.path().join("schedules.json"),
+            second,
+            second,
+            second,
+        )
+        .unwrap();
+        let d = Daemon::for_test(dir.path(), scheduler);
+        let local = Address::Agent("caller".into());
+        let remote = Address::parse_wire("reviewer@south").unwrap();
+        let draft = Draft {
+            from: local.clone(),
+            to: remote.clone(),
+            body: "ask".into(),
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+            firing: None,
+            sent_at: None,
+        };
+        let asked = d.store().append(draft.clone()).unwrap();
+        let waiter = Waiter::new(&d, &asked.id);
+        let origin = serde_json::from_value(serde_json::json!({
+            "peer":"south", "store":"0123456789abcdef0123456789abcdef", "number":1,
+        }))
+        .unwrap();
+        let PeerAppend::Stored(reply) = d
+            .store()
+            .append_peer(
+                Draft {
+                    from: remote.clone(),
+                    to: local.clone(),
+                    body: "peer reply".into(),
+                    reply_to: Some(asked.id),
+                    final_text: true,
+                    ..draft.clone()
+                },
+                origin,
+            )
+            .unwrap()
+        else {
+            panic!("expected a stored received message")
+        };
+        // No delivery worker in this fixture. The reply is stored for delivery, not taken by the waiter.
+        assert!(!route(&d, &reply));
+        assert_eq!(waiter.replies.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let notice = d
+            .store()
+            .append(Draft {
+                from: remote,
+                to: local,
+                body: "local delivery notice".into(),
+                reply_to: Some(asked.id),
+                notice: true,
+                ..draft
+            })
+            .unwrap();
+        assert!(route(&d, &notice));
+        assert_eq!(waiter.replies.try_recv().unwrap().id, notice.id);
     }
 }

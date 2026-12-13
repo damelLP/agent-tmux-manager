@@ -7,6 +7,8 @@
     clippy::unwrap_used
 )]
 
+mod support;
+
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -422,8 +424,7 @@ impl RealBoxHost {
         fs::create_dir_all(state.join("run")).unwrap();
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(atm.parent().unwrap()).unwrap();
-        fs::write(&atm, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&atm, fs::Permissions::from_mode(0o755)).unwrap();
+        support::write_executable(&atm, b"#!/bin/sh\n", 0o755);
         Self {
             _tmp: tmp,
             home,
@@ -596,7 +597,7 @@ fn real_bwrap_kills_box_immediately_when_host_renames_locked_login_file() {
             Case::ClaudeNestedHookParent => {
                 let claude = host.home.join(".claude");
                 fs::create_dir_all(claude.join("bin")).unwrap();
-                fs::write(claude.join("bin/guard"), "#!/bin/sh\n").unwrap();
+                support::write_executable(&claude.join("bin/guard"), b"#!/bin/sh\n", 0o755);
                 fs::write(
                     claude.join("settings.json"),
                     r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
@@ -1131,7 +1132,7 @@ fn real_bwrap_overflow_verifies_mountinfo_to_survive_sibling_flood_and_catch_rea
                 let claude = host.home.join(".claude");
                 let bin_dir = claude.join("bin");
                 fs::create_dir_all(&bin_dir).unwrap();
-                fs::write(bin_dir.join("guard"), "#!/bin/sh\n").unwrap();
+                support::write_executable(&bin_dir.join("guard"), b"#!/bin/sh\n", 0o755);
                 fs::write(
                     claude.join("settings.json"),
                     r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,
@@ -1171,7 +1172,7 @@ fn real_bwrap_overflow_verifies_mountinfo_to_survive_sibling_flood_and_catch_rea
                 let bin_dir = claude.join("bin");
                 fs::create_dir_all(&bin_dir).unwrap();
                 let guard_path = bin_dir.join("guard");
-                fs::write(&guard_path, "#!/bin/sh\n").unwrap();
+                support::write_executable(&guard_path, b"#!/bin/sh\n", 0o755);
                 fs::write(
                     claude.join("settings.json"),
                     r#"{"statusLine":{"command":"$CLAUDE_CONFIG_DIR/bin/guard"}}"#,

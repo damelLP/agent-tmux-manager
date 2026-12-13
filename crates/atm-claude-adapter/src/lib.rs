@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod choices;
+pub use choices::{choices, choices_checked, fixed_choices};
 pub mod subscription;
 mod usage;
 use usage::Usage;

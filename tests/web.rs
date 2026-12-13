@@ -53,10 +53,14 @@ fn cmd(sb: &Sandbox, state: &Path) -> Command {
 
 impl Web {
     fn start(sb: &Sandbox, state: &Path) -> Self {
+        Self::start_with_config(sb, state, "")
+    }
+
+    fn start_with_config(sb: &Sandbox, state: &Path, extra: &str) -> Self {
         fs::create_dir_all(&sb.paths.root).unwrap();
         fs::write(
             sb.paths.preferred_config(),
-            format!("[web]\nport = 0\npublic_url = 'https://{HOST}'\nlogin = '{LOGIN}'\n"),
+            format!("[web]\nport = 0\npublic_url = 'https://{HOST}'\nlogin = '{LOGIN}'\n{extra}"),
         )
         .unwrap();
         let log = state.join("web.log");
@@ -180,6 +184,93 @@ fn wait_for(stream: &mut BufReader<TcpStream>, pattern: &str) {
 }
 
 #[test]
+fn the_paired_update_button_result_is_on_web_and_terminal_status() {
+    let sb = Sandbox::new();
+    let bin = sb.dir.path().join("bin");
+    let stub = |name, body: &str| {
+        support::write_executable(&bin.join(name), body.as_bytes(), 0o700);
+    };
+    stub("systemctl", "#!/bin/sh\ncat \"$FAKE_LOG.pid\"\n");
+    // This fake unit completes before returning. It leaves the outcome the updater would have written.
+    stub(
+        "systemd-run",
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if sys.argv[1:] == ['--version']:
+    print('systemd 257')
+else:
+    path = pathlib.Path(os.environ['ATM_CORE_HOME']) / 'update' / 'outcome.json'
+    queued = json.loads(path.read_text())
+    assert queued['state'] == 'started' and queued['step'] == 'queued'
+    assert queued['commit'] in sys.argv and queued['notify'] == [] and queued['run_id']
+    ended = path.with_suffix('.new')
+    ended.write_text(json.dumps(dict(queued, state='live', step='health', version='9.9.9', swapped=True)))
+    ended.replace(path)
+"#,
+    );
+    let repo = sb.dir.path().join("checkout");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.test",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", sb.user_home())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=main", "--quiet"]);
+    git(&[
+        "commit",
+        "--allow-empty",
+        "--quiet",
+        "-m",
+        "a local test update",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let daemon = sb.atmd(&[]);
+    fs::write(sb.log.with_extension("pid"), daemon.child.id().to_string()).unwrap();
+    let state = sb.user_home().join("state");
+    fs::create_dir(&state).unwrap();
+    let web = Web::start_with_config(&sb, &state, &format!("[update]\nrepo = {}\n", json!(repo)));
+    let cookie = web.pair(&sb, &state);
+    let request = |method, path, body| {
+        let (headers, bytes) = web.request(method, path, &cookie, body);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers} {bytes:?}");
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let candidate = request("GET", "/api/update", None);
+    assert_eq!(candidate["head"]["commit"], commit);
+    assert!(candidate["last"].is_null());
+    let mut terminal =
+        client::open(&sb.paths.socket(), "status", json!({"follow":true}), WAIT).unwrap();
+    assert!(terminal.next(Some(WAIT)).unwrap().unwrap()["last_update"].is_null());
+    let started = request(
+        "POST",
+        "/api/update/install",
+        Some(json!({"commit":commit})),
+    );
+    assert_eq!(started["commit"], commit);
+    let after = request("GET", "/api/update/status", None);
+    let line = format!("atm 9.9.9 ({}) live", commit.get(..12).unwrap());
+    assert_eq!(after["last"]["line"], line);
+    let snapshot = terminal.next(Some(WAIT)).unwrap().unwrap();
+    assert_eq!(snapshot["last_update"], line);
+    assert!(after["last"]["run_id"].is_string());
+    assert_eq!(snapshot["last_update_run"], after["last"]["run_id"]);
+}
+
+#[test]
 fn paired_web_sends_and_follows_messages_and_reads_pictures() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);
@@ -272,11 +363,10 @@ fn only_the_owner_can_follow_a_trace_and_read_step_bodies() {
     let sb = Sandbox::scripted();
     // The scripted fixture supplies Claude and Pi; explicitly add a fake for the untraced harness.
     #[cfg(feature = "codex")]
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
-        sb.dir.path().join("bin/codex"),
-    )
-    .unwrap();
+    support::copy_executable(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-harness"),
+        &sb.dir.path().join("bin/codex"),
+    );
     let _daemon = sb.atmd(&[]);
     let agents = [
         ("reader", "claude"),

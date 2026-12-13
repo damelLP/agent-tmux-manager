@@ -8,8 +8,8 @@
 //! A following connection holds no lock while it writes: it copies what changed, lets go, then writes, so a slow
 //! client never holds up an agent's thread or another client.
 
-use super::{agent, internal, invalid_params, not_found, refused, Daemon, Reply};
-use super::{agent::INTERRUPT_WAIT, Caller};
+use super::{agent, internal, invalid_params, not_found, refused, update, Daemon, Reply};
+use super::{agent::INTERRUPT_WAIT, who::Via, Caller};
 use crate::harness;
 use crate::seats::SeatStore;
 use crate::store::Store;
@@ -28,7 +28,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a following connection looks for a client that has hung up.
 const POLL: Duration = Duration::from_millis(250);
@@ -114,14 +114,27 @@ pub(super) fn own_context(d: &Daemon, record: &Record) -> Option<ContextUsage> {
 pub fn status(
     d: &Arc<Daemon>,
     caller: &Caller,
+    via: &Via,
     params: StatusParams,
     out: &mut Reply,
 ) -> io::Result<()> {
     let from = caller.address();
     if !params.follow {
-        return out.result(&status_line(d, caller, &from, &owed(d, &from)));
+        return out.result(&status_line(d, caller, via, &from, &owed(d, &from)));
     }
-    out.follow(d.config().limits.follow_write)?;
+    let follow_write = d.config().limits.follow_write;
+    out.follow(follow_write)?;
+    let watched = match caller.status_run(d) {
+        Ok(Some(run)) => {
+            let revision = super::auth::status_revision(&lock(run.live()), None);
+            match revision {
+                Ok(revision) => Some((run, revision)),
+                Err(error) => return out.error(error),
+            }
+        }
+        Ok(None) => None,
+        Err(error) => return out.error(error),
+    };
     let mut sent = None;
     // The owner stops being owed a peer's blockers while the link is switched off.
     let mut owing = None;
@@ -136,10 +149,22 @@ pub fn status(
             Some((at, owed)) if at == key => owed,
             _ => owed(d, &from),
         };
-        let line = status_line(d, caller, &from, &owed);
+        let line = status_line(d, caller, via, &from, &owed);
         owing = Some((key, owed));
-        if sent.as_ref() != Some(&line) {
+        let update = sent.as_ref() != Some(&line);
+        if let Some((run, revision)) = &watched {
+            let frame = update.then(|| out.result_frame(&line)).transpose()?;
+            let deadline = Instant::now() + follow_write;
+            match write_full_snapshot(out, run.live(), *revision, frame.as_deref(), |out| {
+                out.wait_writable(deadline)
+            })? {
+                Ok(()) => {}
+                Err(error) => return out.error(error),
+            }
+        } else if update {
             out.result(&line)?;
+        }
+        if update {
             sent = Some(line);
         }
         if d.changed().wait(count, POLL) != count {
@@ -151,8 +176,45 @@ pub fn status(
     }
 }
 
+/// A frame only starts under the live lock, but a slow reader cannot block delivery under it.
+fn write_full_snapshot(
+    out: &mut Reply,
+    live: &Mutex<agent::Live>,
+    revision: u64,
+    frame: Option<&[u8]>,
+    wait_writable: impl Fn(&Reply) -> io::Result<()>,
+) -> io::Result<Result<(), WireError>> {
+    loop {
+        let live = lock(live);
+        if let Err(error) = super::auth::status_revision(&live, Some(revision)) {
+            return Ok(Err(error));
+        }
+        let Some(frame) = frame else {
+            return Ok(Ok(()));
+        };
+        let writing = out.start_frame(frame);
+        drop(live);
+        match writing {
+            Ok(written) => {
+                // A frame already started before the turn changed remains a valid stream frame.
+                out.finish_frame(frame, written)?;
+                return Ok(Ok(()));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                wait_writable(out)?
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Status, in `full` for a person or a manager, else stripped to what `atm list` prints.
-fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> StatusLine {
+fn status_line(d: &Daemon, caller: &Caller, via: &Via, from: &Address, owed: &Owed) -> StatusLine {
     let seats = SeatStore::new(d.config().paths.clone());
     let mut records: Vec<Record> = d.registry().all().into_iter().flatten().collect();
     records.sort_by(|a, b| a.id.cmp(&b.id));
@@ -258,8 +320,20 @@ fn status_line(d: &Daemon, caller: &Caller, from: &Address, owed: &Owed) -> Stat
     } else {
         BTreeMap::new()
     };
+    // This is just the owner terminal's line, not update details or a new permission for channels.
+    let last = if matches!(via, Via::Owner) {
+        update::status(d, caller, via)
+            .ok()
+            .and_then(|status| status.last)
+    } else {
+        None
+    };
+    let (last_update, last_update_run) =
+        last.map_or((None, None), |last| (Some(last.line), last.run_id));
     StatusLine {
         agents,
+        last_update,
+        last_update_run,
         peer_owed: owed.peer_owed.clone(),
         peer_holds,
         unboxed,
@@ -353,10 +427,10 @@ pub fn trace(
     let checked = may_read(d, caller, &params.id).and_then(|record| {
         same_run(&record, params.run.as_deref())?;
         let turns = match caller {
-            Caller::Agent(_) if params.follow => return Err(refused(
+            Caller::Agent(..) if params.follow => return Err(refused(
                 "a manage agent reads a trace without following it: it would fill your own context",
             )),
-            Caller::Agent(_) => params.turns.min(MANAGE_TURNS),
+            Caller::Agent(..) => params.turns.min(MANAGE_TURNS),
             _ => params.turns,
         };
         Ok((live(d, &record)?.0, turns, run_name(&record)))
@@ -599,6 +673,69 @@ mod tests {
             notice: false,
             final_text: false,
             sent_at: None,
+        }
+    }
+
+    #[test]
+    fn a_full_status_follower_waits_for_space_and_rechecks_before_sending() {
+        use crate::daemon::agent::TurnOrigin;
+        use std::{io::Read, os::unix::net::UnixStream};
+        for fence_while_full in [false, true] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let mut out = Reply {
+                stream: &server,
+                id: "status".into(),
+            };
+            let limit = Duration::from_secs(5);
+            out.follow(limit).unwrap();
+            let live = Mutex::new(agent::Live {
+                trace: Default::default(),
+                hold: None,
+                interrupt: false,
+                context: None,
+                untaken: Vec::new(),
+                gone: false,
+                firing: None,
+                origin: TurnOrigin::Local,
+                last_remote_turn: None,
+            });
+            let frame = b"next status frame\n";
+            let mut filled = 0;
+            loop {
+                match out.start_frame(frame) {
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("could not fill the test socket: {error}"),
+                }
+            }
+            assert!(filled > 0);
+            let result = write_full_snapshot(&mut out, &live, 0, Some(frame), |out| {
+                let mut run = live
+                    .try_lock()
+                    .expect("socket wait must not hold the run lock");
+                if fence_while_full {
+                    let peer = "south".parse().unwrap();
+                    run.last_remote_turn = Some((1, peer));
+                }
+                drop(run);
+                // The stopped reader drains its buffer only once the writer reaches backpressure.
+                (&client).read_exact(&mut vec![0; filled])?;
+                out.wait_writable(Instant::now() + limit)
+            })
+            .unwrap();
+            client.set_nonblocking(true).unwrap();
+            if fence_while_full {
+                assert!(result.unwrap_err().message.contains("`south`"));
+                assert_eq!(
+                    client.read(&mut [0]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            } else {
+                result.unwrap();
+                let mut got = [0; 18];
+                client.read_exact(&mut got).unwrap();
+                assert_eq!(&got, frame);
+            }
         }
     }
 

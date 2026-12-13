@@ -5,6 +5,7 @@
 //! (moving, Enter, writing), its state and its body are that part's own.
 
 use super::agents::{self, Agents, HitRows};
+use super::choices::Setting;
 use super::command::{complete, parse};
 use super::copy::{self, Cut, Selection};
 use super::feed::{Shown, Stream, Update};
@@ -89,6 +90,9 @@ pub enum Mode {
     CreatingSeat,
     /// The start was accepted; wait for the new name in the live status before selecting it.
     FinishingSeat(SeatName),
+    /// A picker (a seat's model or effort, or its skills and MCP servers) is being read or is open in its
+    /// popup; its result ends this.
+    Choosing,
     Help,
     /// The subscription usage sheet, over the agents list.
     Usage,
@@ -117,7 +121,8 @@ impl Mode {
             | Self::ConfirmSeat(..)
             | Self::Output
             | Self::NamingSeat(..)
-            | Self::CreatingSeat => true,
+            | Self::CreatingSeat
+            | Self::Choosing => true,
             Self::Normal
             | Self::Insert
             | Self::Jump(_)
@@ -159,6 +164,15 @@ pub enum Effect {
     },
     EditSeat(SeatName),
     NamePopup(u64, String),
+    /// List what this seat can be given, let him pick in a popup, and save the pick. `harness` is what its
+    /// agent runs on, for the popup's title.
+    Choose {
+        seat: SeatName,
+        setting: Setting,
+        harness: Option<String>,
+    },
+    /// List this seat's skills and MCP servers, let him tick them in a popup, and save the lists he changed.
+    ChooseSkills(SeatName),
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
     BriefNewSeat(SeatName),
@@ -214,6 +228,8 @@ pub struct Common {
     pub lost: Option<String>,
     pub mode: Mode,
     pub said: Option<Result<String, String>>,
+    /// What the start said, until the first agent is shown.
+    pub at_start: Option<String>,
     /// Rows the body had at the last draw, for half-page moves.
     pub height: usize,
 }
@@ -381,9 +397,17 @@ pub struct App {
     /// `c` or `d` waiting for its second key.
     pub(super) prefix: Option<char>,
     stopping: Option<Stopping>,
+    update_baseline: bool,
+    last_update: Option<(String, Option<String>)>,
+    /// The Talk footer keeps a new result until its next normal-mode key.
+    pub(super) show_update: bool,
     seat_editing: bool,
     seat_requests: u64,
     usage: Usage,
+    /// The key help's first row shown.
+    help_top: usize,
+    /// The largest `help_top` at the last draw: the help's rows the body had no room for, 0 when it fits.
+    pub(super) help_last: usize,
     /// Distinguishes a fresh dictation from a late result after Escape.
     dictations: u64,
     /// The draft the transcript went into, when its box was not opened.
@@ -406,6 +430,7 @@ impl App {
                 lost: None,
                 mode: Mode::Normal,
                 said: None,
+                at_start: None,
                 height: 20,
             },
             part: match kind {
@@ -430,9 +455,14 @@ impl App {
             count: None,
             prefix: None,
             stopping: None,
+            update_baseline: false,
+            last_update: None,
+            show_update: false,
             seat_editing: false,
             seat_requests: 0,
             usage: Usage::default(),
+            help_top: 0,
+            help_last: 0,
             dictations: 0,
             dictated_for: None,
             last_space: None,
@@ -454,10 +484,27 @@ impl App {
         streams
     }
 
+    /// Says why the start could not do all it was asked. That is about no agent, so it is said again when the
+    /// first agent is shown, a moment after the start, and then goes like anything else said.
+    pub fn say_at_start(&mut self, why: String) {
+        self.common.say(why.clone());
+        self.common.at_start = Some(why);
+    }
+
+    /// Says what a layout action left for this part to say, because the keyboard came here. With no agent shown
+    /// yet that is said as at the start, so it outlasts the first one's arrival.
+    pub fn told(&mut self, why: String) {
+        if self.common.agent().is_some() {
+            self.common.say(why);
+        } else {
+            self.say_at_start(why);
+        }
+    }
+
     /// The part now shows another agent: what it held for the last one goes (its draft stays), and so does what the
     /// last action said, which was about that one.
     pub fn switched(&mut self) {
-        self.common.said = None;
+        self.common.said = self.common.at_start.take().map(Err);
         self.clear_dictation_notice();
         self.unselect();
         match &mut self.part {
@@ -471,6 +518,14 @@ impl App {
     pub fn update(&mut self, update: Update) -> Vec<Effect> {
         match update {
             Update::Status(line) => {
+                if matches!(self.part, Part::Talk(_)) {
+                    let result = line.last_update.map(|text| (text, line.last_update_run));
+                    if result.is_some() && result != self.last_update {
+                        self.show_update = self.update_baseline;
+                        self.last_update = result;
+                    }
+                    self.update_baseline = true;
+                }
                 // The order of the list is the order every part moves through the agents in.
                 let previous =
                     std::mem::replace(&mut self.common.agents, agents::arrange(line.agents));
@@ -504,6 +559,20 @@ impl App {
                 self.common.said = Some(result.map(|done| done.notice().into()));
             }
             Update::SeatNamed(request, result) => return self.seat_named(request, result),
+            Update::SeatChosen(result) => {
+                // Only the picker's own mode ends with it: it may have closed over another by now.
+                if self.common.mode == Mode::Choosing {
+                    self.common.mode = Mode::Normal;
+                }
+                // What the profile shows of the seat may have changed.
+                if let (Ok(Some(_)), Part::Profile(profile)) = (&result, &mut self.part) {
+                    profile.reread();
+                }
+                // The words name their seat: the chat may show another agent by now.
+                if let Some(said) = result.transpose() {
+                    self.common.said = Some(said);
+                }
+            }
             Update::SeatDefaults(request, result) => {
                 if self.common.mode == Mode::LoadSeat(request) {
                     match result {
@@ -1093,14 +1162,35 @@ impl App {
     }
 
     fn send_draft(&mut self, hold: bool) -> Vec<Effect> {
-        match &mut self.part {
-            Part::Talk(t) => t.send(&mut self.common, hold),
-            _ => {
-                self.common.mode = Mode::Normal;
-                self.common.say("write in a talk part: atm chat talk ID");
-                Vec::new()
-            }
+        let Part::Talk(t) = &mut self.part else {
+            self.common.mode = Mode::Normal;
+            self.common.say("write in a talk part: atm chat talk ID");
+            return Vec::new();
+        };
+        match t.take_command(&mut self.common) {
+            Some(setting) => self.choose(setting),
+            None => t.send(&mut self.common, hold),
         }
+    }
+
+    /// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
+    fn choose(&mut self, setting: Setting) -> Vec<Effect> {
+        let c = &mut self.common;
+        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
+            c.say("no agent selected");
+            return Vec::new();
+        };
+        if !c.in_tmux {
+            c.say(format!("/{} needs tmux", setting.field()));
+            return Vec::new();
+        }
+        let harness = c.status().map(|agent| agent.harness.clone());
+        c.mode = Mode::Choosing;
+        vec![Effect::Choose {
+            seat,
+            setting,
+            harness,
+        }]
     }
 
     // About the window: carried out by asking tmux.
@@ -1113,6 +1203,22 @@ impl App {
     /// Opens the profile pane, or closes it.
     pub fn profile_toggle(&mut self) -> Vec<Effect> {
         self.common.needs_tmux(Effect::ToggleProfile)
+    }
+
+    /// Opens the picker of the selected agent's skills and MCP servers; the lists he changes are saved to its
+    /// seat. One at a time: while it is open the part takes no keys.
+    pub fn choose_skills(&mut self) -> Vec<Effect> {
+        let c = &mut self.common;
+        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
+            c.say("no agent selected");
+            return Vec::new();
+        };
+        if !c.in_tmux {
+            c.say("the picker needs tmux");
+            return Vec::new();
+        }
+        c.mode = Mode::Choosing;
+        vec![Effect::ChooseSkills(seat)]
     }
 
     /// Edit the selected seat in a popup; Talk's `e` edits a message instead.
@@ -1437,9 +1543,13 @@ impl App {
         (self.common.height / 2).max(1) as isize
     }
 
-    /// Down (`by` > 0) or up: the output's scroll, the choice of panes, or the part's own.
+    /// Down (`by` > 0) or up: the help's or the output's scroll, the choice of panes, or the part's own.
     fn move_by(&mut self, by: isize) -> Vec<Effect> {
         match &mut self.common.mode {
+            Mode::Help => {
+                self.help_top = self.help_top.saturating_add_signed(by).min(self.help_last);
+                Vec::new()
+            }
             Mode::Output => {
                 if let Some(r) = &mut self.ran {
                     // Its scroll counts rows up from the newest.
@@ -1507,9 +1617,10 @@ impl App {
         }
     }
 
-    /// Shows the keys.
+    /// Shows the keys, from the first. Whether they fit is known once they are drawn.
     pub fn help(&mut self) -> Vec<Effect> {
         self.common.mode = Mode::Help;
+        (self.help_top, self.help_last) = (0, 0);
         Vec::new()
     }
 
@@ -1813,6 +1924,11 @@ impl App {
                 None,
             );
         }
+        if c.mode == Mode::Normal && prefix.is_none() && self.count.is_none() && self.show_update {
+            if let Some((line, _)) = &self.last_update {
+                return (Line::styled(fit(line, width_), BOLD), None);
+            }
+        }
         let (tag, rest, style) = match &c.mode {
             Mode::Command(text) => {
                 let prompt = prompt(":", text, width_);
@@ -1883,6 +1999,13 @@ impl App {
                 "creating and starting…".to_owned(),
                 DIM,
             ),
+            Mode::Choosing => {
+                let hints = match self.kind() {
+                    Kind::Talk => "j k · Enter picks · Esc closes",
+                    _ => "Space tick · Enter save",
+                };
+                ("CHOOSE".to_owned(), hints.to_owned(), DIM)
+            }
             Mode::FinishingSeat(_) => (
                 "CREATE".to_owned(),
                 "waiting for agent · Esc closes".to_owned(),
@@ -1980,6 +2103,10 @@ impl App {
                     _ if sending => (tag.to_owned(), "sending draft…".to_owned(), DIM),
                     _ => (tag.to_owned(), format!("{enter} · {keys}"), DIM),
                 }
+            }
+            // Any other key closes it too: the words name one, to fit the narrow parts.
+            Mode::Help if self.help_last > 0 => {
+                ("HELP".to_owned(), "j k scroll · Esc closes".to_owned(), DIM)
             }
             Mode::Help => ("HELP".to_owned(), "any key closes".to_owned(), DIM),
             Mode::Usage => (
@@ -2233,7 +2360,14 @@ pub(super) fn inset(area: Rect) -> Rect {
 /// Draws the key help, the panes to open or a `:` command's output over a part's body; false when none is open.
 fn overlay(app: &mut App, frame: &mut Frame, body: Rect) -> bool {
     match app.common.mode {
-        Mode::Help => frame.render_widget(Paragraph::new(app.help_body(body.width as usize)), body),
+        Mode::Help => {
+            let rows = app.help_body(body.width as usize);
+            // A body that grew, or a help that got shorter, leaves no blank rows under the last key.
+            app.help_last = rows.len().saturating_sub(body.height as usize);
+            app.help_top = app.help_top.min(app.help_last);
+            let shown: Vec<Line> = rows.into_iter().skip(app.help_top).collect();
+            frame.render_widget(Paragraph::new(shown), body);
+        }
         Mode::Usage => {
             let rows = app.usage.body(body.width as usize, &jiff::Zoned::now());
             frame.render_widget(Paragraph::new(rows), body);
@@ -2329,6 +2463,32 @@ mod tests {
             .unwrap()
             .draw(|frame| draw(a, frame))
             .unwrap();
+    }
+
+    #[test]
+    fn talk_shows_an_update_result_once_without_an_agent() {
+        let mut talk = App::new(Kind::Talk, None, true);
+        let line = "atm 9.9.9 (0123456789ab) live";
+        let result = |id: &str| atm_protocol::StatusLine {
+            last_update: Some(line.into()),
+            last_update_run: Some(id.into()),
+            ..Default::default()
+        };
+        talk.update(Update::Status(result("before-chat")));
+        assert!(
+            !text(&talk.footer(80).0).contains(line),
+            "the first status is only a baseline"
+        );
+        talk.update(Update::Status(result("second")));
+        talk.switched(); // A tmux window can change focus while the result is visible.
+        assert_eq!(text(&talk.footer(80).0), line);
+        talk.key(key(KeyCode::Esc));
+        talk.update(Update::Status(Default::default()));
+        talk.update(Update::Status(result("second")));
+        assert!(!text(&talk.footer(80).0).contains(line));
+        // The stream can go straight from one outcome to another with the same text.
+        talk.update(Update::Status(result("fast-third")));
+        assert_eq!(text(&talk.footer(80).0), line);
     }
 
     #[test]
@@ -2447,6 +2607,208 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    /// The screen's rows after a draw, without the margins.
+    fn shown(a: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| draw(a, frame)).unwrap();
+        let buffer = term.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim().to_owned()
+            })
+            .collect()
+    }
+
+    /// The help's rows at this screen width, as `shown` gives them.
+    fn help_rows(a: &App, width: u16) -> Vec<String> {
+        let inner = usize::from(width) - 2 * margin(usize::from(width));
+        let text = |line: Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        a.help_body(inner)
+            .into_iter()
+            .map(|line| text(line).trim().to_owned())
+            .collect()
+    }
+
+    /// The help rows the body shows: the first and the last, as their places in the whole help. Under the help's
+    /// last row the body is blank. The whole body is matched, so two help rows alike cannot hide a wrong place.
+    fn help_window(a: &mut App, width: u16, height: u16) -> (usize, usize) {
+        let screen = shown(a, width, height);
+        let all = help_rows(a, width);
+        let body = screen.get(1..1 + a.common.height).unwrap();
+        let rows_from = |top: usize| body.len().min(all.len() - top);
+        let tops: Vec<usize> = (0..all.len())
+            .filter(|&top| {
+                let rows = rows_from(top);
+                body[..rows] == all[top..top + rows] && body[rows..].iter().all(String::is_empty)
+            })
+            .collect();
+        let [top] = tops[..] else {
+            panic!("the body is not one place in the help, but {tops:?}: {body:?}")
+        };
+        (top, top + rows_from(top) - 1)
+    }
+
+    const KINDS: [Kind; 4] = [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile];
+    const SCROLLS: &str = "HELP  j k scroll · Esc closes";
+
+    #[test]
+    fn a_help_longer_than_the_body_scrolls_to_its_last_row_and_no_further() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for kind in KINDS {
+            let mut a = app(kind);
+            a.help();
+            let (width, height) = (60, 12);
+            assert_eq!(help_window(&mut a, width, height).0, 0, "{kind:?}");
+            assert_eq!(shown(&mut a, width, height).last().unwrap(), SCROLLS);
+            // The words fit the narrowest part, where the help is the one that scrolls.
+            assert_eq!(shown(&mut a, 33, height).last().unwrap(), SCROLLS);
+            assert_eq!(help_window(&mut a, width, height).0, 0);
+            let half = (a.common.height / 2).max(1);
+            let last = help_rows(&a, width).len() - 1;
+            assert!(
+                last >= a.common.height + half + 2,
+                "{kind:?}: a help worth scrolling"
+            );
+            for (code, top) in [
+                (key(KeyCode::Char('j')), 1),
+                (key(KeyCode::Down), 2),
+                (key(KeyCode::Char('k')), 1),
+                (key(KeyCode::Up), 0),
+                (key(KeyCode::Char('k')), 0),
+                (ctrl('u'), 0),
+                (ctrl('d'), half),
+                (key(KeyCode::Char('j')), half + 1),
+                (ctrl('u'), 1),
+            ] {
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Help, "{kind:?} {code:?}");
+                assert_eq!(
+                    help_window(&mut a, width, height).0,
+                    top,
+                    "{kind:?} {code:?}"
+                );
+            }
+            // To the end: the last key is drawn in the body's last row, and nothing moves past it.
+            for code in [ctrl('d'), key(KeyCode::Char('j')), key(KeyCode::Down)] {
+                for _ in 0..last {
+                    a.key(code);
+                }
+                assert_eq!(
+                    help_window(&mut a, width, height).1,
+                    last,
+                    "{kind:?} {code:?}"
+                );
+                assert_eq!(a.common.mode, Mode::Help);
+            }
+            // One row back from the end is one row back: the keys past the end were not counted.
+            a.key(key(KeyCode::Char('k')));
+            assert_eq!(help_window(&mut a, width, height).1, last - 1, "{kind:?}");
+            assert_eq!(shown(&mut a, width, height).last().unwrap(), SCROLLS);
+            // Any other key closes it, and `?` opens it at the top again.
+            assert!(a.key(key(KeyCode::Char('g'))).is_empty());
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+            a.help();
+            assert_eq!(help_window(&mut a, width, height).0, 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_scrolling_keys_held_with_another_modifier_close_the_help() {
+        let with = |code, modifiers| KeyEvent::new(code, modifiers);
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for kind in KINDS {
+            for code in [
+                with(KeyCode::Char('d'), ctrl_alt),
+                with(KeyCode::Char('u'), ctrl_alt),
+                with(
+                    KeyCode::Char('d'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                with(KeyCode::Down, KeyModifiers::SHIFT),
+                with(KeyCode::Up, KeyModifiers::SHIFT),
+                with(KeyCode::Char('j'), KeyModifiers::SHIFT),
+                with(KeyCode::Char('k'), KeyModifiers::ALT),
+                with(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                key(KeyCode::Char('d')),
+            ] {
+                let mut a = app(kind);
+                a.help();
+                assert_eq!(shown(&mut a, 60, 12).last().unwrap(), SCROLLS);
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal, "{kind:?} {code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_help_that_fits_closes_on_any_key_as_before() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for kind in KINDS {
+            for code in [
+                key(KeyCode::Char('j')),
+                key(KeyCode::Up),
+                ctrl('d'),
+                key(KeyCode::Char('x')),
+            ] {
+                let mut a = app(kind);
+                a.help();
+                let (width, height) = (60, 80);
+                let rows = help_rows(&a, width).len();
+                assert_eq!(help_window(&mut a, width, height), (0, rows - 1));
+                assert!(rows <= a.common.height, "{kind:?}: it fits");
+                assert_eq!(
+                    shown(&mut a, width, height).last().unwrap(),
+                    "HELP  any key closes"
+                );
+                assert!(a.key(code).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal, "{kind:?} {code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_keeps_the_scrolled_help_full_and_one_that_now_fits_closes_on_any_key() {
+        for kind in KINDS {
+            let mut a = app(kind);
+            a.help();
+            let last = help_rows(&a, 60).len() - 1;
+            shown(&mut a, 60, 12);
+            for _ in 0..last {
+                a.key(key(KeyCode::Char('j')));
+            }
+            assert_eq!(help_window(&mut a, 60, 12).1, last);
+            // Taller, and still too short for all of it: no blank rows under the last key.
+            assert_eq!(help_window(&mut a, 60, 20).1, last, "{kind:?}");
+            // Tall enough for all of it: the whole help, the old words, and j closes it.
+            assert_eq!(help_window(&mut a, 60, 80).0, 0, "{kind:?}");
+            assert_eq!(
+                shown(&mut a, 60, 80).last().unwrap(),
+                "HELP  any key closes"
+            );
+            a.key(key(KeyCode::Char('j')));
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_talk_parts_help_and_not_the_messages_under_it() {
+        let mut a = app(Kind::Talk);
+        a.help();
+        shown(&mut a, 60, 12);
+        assert!(a.mouse(mouse(MouseEventKind::ScrollDown, 5, 3)).is_empty());
+        assert_eq!(help_window(&mut a, 60, 12).0, WHEEL_ROWS as usize);
+        assert!(a.mouse(mouse(MouseEventKind::ScrollUp, 5, 3)).is_empty());
+        assert!(a.mouse(mouse(MouseEventKind::ScrollUp, 5, 3)).is_empty());
+        assert_eq!(help_window(&mut a, 60, 12).0, 0);
+        assert_eq!(a.common.mode, Mode::Help);
     }
 
     #[test]
@@ -2759,6 +3121,22 @@ mod tests {
     }
 
     #[test]
+    fn the_arrows_move_the_agents_list_as_j_and_k_do() {
+        for (down, up) in [
+            (KeyCode::Char('j'), KeyCode::Char('k')),
+            (KeyCode::Down, KeyCode::Up),
+        ] {
+            let mut a = app(Kind::Agents);
+            assert_eq!(a.key(key(down)), [Effect::Focus("designer3".into())]);
+            a.common.focus = Some("designer3".into());
+            assert_eq!(a.key(key(up)), [Effect::Focus("chief".into())]);
+            a.common.focus = Some("chief".into());
+            a.key(key(KeyCode::Char('2')));
+            assert_eq!(a.key(key(down)), [Effect::Focus("reviewer".into())]);
+        }
+    }
+
+    #[test]
     fn up_and_down_recall_earlier_lines_and_tab_completes() {
         let mut a = app(Kind::Agents);
         a.commands = vec!["send".into(), "status".into(), "history".into()];
@@ -2792,6 +3170,76 @@ mod tests {
         a.key(key(KeyCode::Char('e')));
         a.key(key(KeyCode::Tab));
         assert_eq!(a.common.mode, Mode::Command("history reviewer ".into()));
+    }
+
+    #[test]
+    fn the_skills_picker_key_is_normal_mode_only_in_agents_and_profile() {
+        let a_key = key(KeyCode::Char('a'));
+        let held = |modifiers| KeyEvent::new(KeyCode::Char('a'), modifiers);
+        let name: SeatName = "chief".parse().unwrap();
+        for kind in [Kind::Agents, Kind::Profile] {
+            let mut a = app(kind);
+            // Held with Ctrl or Alt it is another key.
+            for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                assert!(a.key(held(modifiers)).is_empty());
+                assert_eq!(a.common.mode, Mode::Normal);
+            }
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            assert_eq!(a.common.mode, Mode::Choosing);
+            // A 33-column sidebar leaves the footer 31: the popup's own words for the two keys fit it.
+            assert_eq!(text(&a.footer(31).0), "CHOOSE  Space tick · Enter save");
+            // One picker at a time: the popup has the keys, and one that reaches the part does nothing.
+            for code in [
+                KeyCode::Char('a'),
+                KeyCode::Char('e'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+            ] {
+                assert!(a.key(key(code)).is_empty(), "{code:?}");
+                assert_eq!(a.common.mode, Mode::Choosing, "{code:?}");
+            }
+            // Its result ends it: the words when something was saved, nothing when nothing changed.
+            let saved = "saved for next start: chief +sql-migrations";
+            a.update(Update::SeatChosen(Ok(Some(saved.into()))));
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(a.common.said, Some(Ok(saved.into())));
+            a.common.said = None;
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            a.update(Update::SeatChosen(Ok(None)));
+            assert_eq!(
+                (a.common.mode.clone(), a.common.said.clone()),
+                (Mode::Normal, None)
+            );
+            assert_eq!(a.key(a_key), [Effect::ChooseSkills(name.clone())]);
+            a.update(Update::SeatChosen(Err("no seat for chief".into())));
+            assert_eq!(text(&a.footer(33).0), "NORMAL  no seat for chief");
+            // The words `e` uses when there is nothing to open it for or on.
+            a.common.in_tmux = false;
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.said, Some(Err("the picker needs tmux".into())));
+            a.common.in_tmux = true;
+            a.common.focus = None;
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.said, Some(Err("no agent selected".into())));
+            assert_eq!(a.common.mode, Mode::Normal);
+            a.key(key(KeyCode::Char(':')));
+            assert!(a.key(a_key).is_empty());
+            assert_eq!(a.common.mode, Mode::Command("a".into()));
+        }
+        // In the talk and trace parts the key is not the picker's.
+        for kind in [Kind::Talk, Kind::Trace] {
+            let mut a = app(kind);
+            assert!(a.key(a_key).is_empty(), "{kind:?}");
+            assert_eq!(a.common.mode, Mode::Normal, "{kind:?}");
+        }
+        for help in [agents::HELP, profile::HELP] {
+            let row = ("a", "choose the selected agent's skills and MCP servers");
+            assert!(help.contains(&row));
+        }
+        assert!(!talk::HELP
+            .iter()
+            .chain(trace::HELP)
+            .any(|(keys, _)| *keys == "a"));
     }
 
     #[test]
@@ -3256,6 +3704,40 @@ mod tests {
             a.key(key(KeyCode::Char('j')));
             assert_eq!(a.common.said, None, "{kind:?}");
             a.common.said = Some(Ok("x".into()));
+            a.switched();
+            assert_eq!(a.common.said, None, "{kind:?}");
+        }
+        // What the start said is about no agent: it is still there once the first agent is shown.
+        let mut a = app(Kind::Talk);
+        let why = "config.toml: [chat] panes: no atm-chat-files on PATH";
+        a.say_at_start(why.into());
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        a.switched();
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        assert!(text(&a.footer(80).0).ends_with(why));
+        a.switched();
+        assert_eq!(a.common.said, None, "once");
+        // What a layout left for a part to say, because the keyboard came to it: before its first agent is
+        // shown it is said as at the start, and outlasts that agent's arrival.
+        let mut a = App::new(Kind::Agents, None, true);
+        a.told(why.into());
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        a.common.focus = Some("chief".into());
+        a.switched();
+        assert_eq!(a.common.said, Some(Err(why.into())));
+        assert!(text(&a.footer(80).0).ends_with(why));
+        a.switched();
+        assert_eq!(a.common.said, None, "once");
+        // With an agent shown it goes like anything else said: at the next key or agent, and not again.
+        for kind in [Kind::Agents, Kind::Talk] {
+            let mut a = app(kind);
+            a.common.mode = Mode::Normal;
+            a.told(why.into());
+            assert_eq!(a.common.said, Some(Err(why.into())), "{kind:?}");
+            a.switched();
+            assert_eq!(a.common.said, None, "{kind:?}");
+            a.told(why.into());
+            a.key(key(KeyCode::Char('j')));
             a.switched();
             assert_eq!(a.common.said, None, "{kind:?}");
         }

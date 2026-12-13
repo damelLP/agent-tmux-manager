@@ -280,7 +280,7 @@ fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
     d.seat("checker");
     // Put the CLI in the granted fixture folder. The test must fail if the CLI runs successfully
     // or merely fails to exec. The private daemon is running and answers from outside the box.
-    fs::copy(atm_exe(), d.sb.dir.path().join("bin/atm")).unwrap();
+    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
     let cmd = format!(
         "set -eu; if ATM_CORE_HOME='{}' ./bin/atm me >me.out 2>me.err; then exit 1; fi; \
          grep -q 'atmd is not running (no daemon at' me.err; test ! -e '{}'; \
@@ -315,7 +315,7 @@ fn another_daemons_check_box_is_not_the_person() {
     let mut b = Sandbox::new();
     b.paths = Paths::at(d.sb.dir.path().join("b"));
     let _b = b.atmd(&[]);
-    fs::copy(atm_exe(), d.sb.dir.path().join("bin/atm")).unwrap();
+    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
     let cmd = format!(
         "ATM_CORE_HOME='{}' ./bin/atm me >who.tmp 2>&1; mv who.tmp who.out",
         b.paths.root.display()
@@ -2104,11 +2104,10 @@ fn review_1_a_firing_that_finished_while_atmd_was_down_runs_once() {
 fn review_3_a_seat_that_cannot_take_a_firing_uses_its_tries_and_its_person_is_told() {
     let d = Desk::new();
     // On a harness atmd runs but cannot give messages to.
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-agent"),
-        d.sb.dir.path().join("bin/codex"),
-    )
-    .unwrap();
+    support::copy_executable(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bin/fake-agent"),
+        &d.sb.dir.path().join("bin/codex"),
+    );
     d.sb.call(
         "seat.new",
         json!({"name": "mute", "harness": "codex", "dir": d.sb.dir.path()}),

@@ -2,6 +2,12 @@
 // exactly the commit that was shown, and atmd installs it only if it is still the head of main.
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const EVERY = 3_000;
+const RECOVER_WITHIN = 100_000;
+const DISMISSED = 'atm.dismissed-update';
+// For an older outcome, use its content: reporting or restoring the file can change its mtime.
+const resultKey = last => last ? JSON.stringify([last.run_id ?? last.commit, last.line]) : null;
+const deadline = () => Date.now() + RECOVER_WITHIN;
+const track = (commit, last) => ({ commit, before: resultKey(last), until: deadline(), confirmed: false });
 
 export const short = commit => String(commit ?? '').slice(0, 12);
 
@@ -11,21 +17,31 @@ export function distance(head, live) {
   return head.ahead === 1 ? '1 commit after live' : `${head.ahead} commits after live`;
 }
 
-// Where the update that was started stands. `sent.before`: when the last outcome was written, as read just
-// before the tap. The outcome of this update is one written after that. atmd says itself when an updater it
-// started never came: that is an outcome too.
+// `sent.before` identifies the result read before the tap, not the time its file was last written.
+// atmd says when an updater it started never came: that is an outcome too.
 export function progress(sent, status) {
   const { running, last } = status;
   if (running?.commit === sent.commit) return { state: 'running', text: `Installing ${short(sent.commit)}: ${running.step}` };
-  if (!running && last?.commit === sent.commit && last.at !== sent.before) return { state: 'ended', text: last.line, reason: last.reason };
+  if (!running && last?.commit === sent.commit && resultKey(last) !== sent.before) return { state: 'ended', text: last.line, reason: last.reason };
+  if (!sent.confirmed) return { state: 'started', text: 'Checking whether the update started…', reason: sent.error };
   return { state: 'started', text: `Update to ${short(sent.commit)} started` };
 }
 
 // One request at a time. `look` fetches main and is asked for only by the owner's hand; `status` is cheap and
-// is asked for again and again while an update is at work and the sheet is open.
-export function updatePanel(mark, { look, status, install, changed, shown, closeIcon, esc }) {
+// is asked for again and again while following an update, even after the sheet closes.
+export function updatePanel(mark, { look, status, install, banner, bannerText, changed, closeIcon, esc }) {
   let enabled = false, state = null, head = null, lookedAt = null, pending = null, doing = null;
   let failure = null, denied = false, asked = null, sent = null, refusal = null, timer = null;
+  let dismissed = null;
+  try { dismissed = localStorage.getItem(DISMISSED); } catch { /* Storage may be unavailable. */ }
+  function remember(key) {
+    if (key === dismissed) return;
+    dismissed = key;
+    try {
+      if (key === null) localStorage.removeItem(DISMISSED);
+      else localStorage.setItem(DISMISSED, key);
+    } catch { /* Keep working for this page. */ }
+  }
 
   const stage = () => sent && state ? progress(sent, state) : null;
   const atWork = now => Boolean(state?.running) || now?.state === 'started' || now?.state === 'running';
@@ -34,34 +50,66 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
     mark.hidden = !enabled || denied || (!state && !failure);
     mark.textContent = state ? state.version : failure && !denied ? '!' : '';
     mark.setAttribute('aria-label', state ? `atm ${state.version}: update` : 'Update atm: could not be read; open to retry');
+    const result = enabled && !denied && !atWork(stage()) ? state?.last?.line ?? '' : '';
+    banner.hidden = !result || resultKey(state.last) === dismissed;
+    if (bannerText.textContent !== result) bannerText.textContent = result;
     changed();
   }
   function take({ head: seen, ...rest }) {
     state = rest;
     if (seen !== undefined) { head = seen; lookedAt = Date.now(); }
-    // An update somebody else started, or one from before this page was loaded.
-    if (state.running && state.running.commit !== sent?.commit) sent = { commit: state.running.commit, before: null };
+    if (state.running) {
+      // An update somebody else started, or one from before this page was loaded.
+      if (state.running.commit !== sent?.commit) sent = track(state.running.commit, state.last);
+      // atmd writes queued before systemd answers and can restore the old outcome on refusal.
+      if (state.running.step !== 'queued') { sent.confirmed = true; sent.until = deadline(); }
+    } else if (sent && state.last && resultKey(state.last) !== sent.before) {
+      // The last result is what the owner needs now, even if a faster or later update's running phase was missed.
+      sent = null;
+    } else if (sent && Date.now() >= sent.until) {
+      refusal = sent.confirmed
+        ? 'Could not confirm how the update ended. Check the last result before trying again.'
+        : sent.error || 'Could not confirm that the update started. Check the last result before trying again.';
+      sent = null; head = null;
+    }
   }
   function follow() {
     clearTimeout(timer); timer = null;
-    if (!enabled || !shown() || !sent || stage()?.state === 'ended') return;
-    timer = setTimeout(() => { timer = null; if (shown()) read(status, 'status'); }, EVERY);
+    // A page reloaded during the restart need not have a working status or a tracked install yet.
+    if (!enabled || denied || !(atWork(stage()) || (!state && failure))) return;
+    timer = setTimeout(() => { timer = null; read(status, 'status'); }, EVERY);
   }
   async function read(load, what) {
     if (!enabled || pending) return;
     const request = pending = new AbortController();
     doing = what; update();
-    let again = false;
+    let again = false, posted = false;
     try {
-      const answer = await load(AbortSignal.any([request.signal, AbortSignal.timeout(100_000)]));
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(100_000)]);
+      const answer = what === 'install'
+        ? await load(signal, tracking => { sent = tracking; posted = true; })
+        : await load(signal);
       if (pending !== request) return;
-      if (what === 'install') sent = answer; else take(answer);
+      if (what === 'install') {
+        sent.confirmed = true; sent.until = deadline();
+        remember(null);
+      } else take(answer);
       failure = null; denied = false;
     } catch (error) {
       if (pending !== request) return;
       if (what === 'install') {
-        // The daemon's own words: main has moved, the commit is already live, or the updater could not start.
-        refusal = error?.message || 'atm did not answer.'; again = true;
+        const uncertain = !error?.refused && (
+          error?.unreadable || error instanceof TypeError || error?.name === 'TimeoutError' || [502, 503, 504].includes(error?.status)
+        );
+        if (posted && uncertain) {
+          // A missing reply or a transport error does not prove the install was refused. Read status only;
+          // never repeat the POST, and give up only after a reachable status shows no new update.
+          sent.until = deadline();
+          if (error?.status >= 500 && !error.unreadable) sent.error = error.message;
+        } else {
+          if (posted) sent = null;
+          refusal = error?.message || 'atm did not answer.'; again = true;
+        }
       } else {
         denied = error?.status === 401 || error?.status === 403;
         if (denied) { state = null; head = null; sent = null; }
@@ -84,13 +132,12 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
     const commit = asked;
     if (!commit || pending) return;
     asked = null; refusal = null;
-    read(async signal => {
-      // What the last update left, read now: an outcome written after it is this update's.
+    read(async (signal, post) => {
       const before = await status(signal);
       signal.throwIfAborted();
       take(before);
-      await install(commit);
-      return { commit, before: before.last?.at ?? null };
+      post(track(commit, before.last));
+      await install(commit, signal);
     }, 'install');
   }
 
@@ -132,10 +179,14 @@ export function updatePanel(mark, { look, status, install, changed, shown, close
       state = null; head = null; lookedAt = null; failure = null; denied = false; asked = null; sent = null; refusal = null;
       update();
     },
+    dismiss() {
+      if (banner.hidden || !state?.last) return;
+      remember(resultKey(state.last));
+      update();
+    },
     look() {
       if (pending) return;
       asked = null; refusal = null;
-      if (stage()?.state === 'ended') sent = null;
       read(look, 'look');
     },
     open, ask, cancel, confirm, markup,

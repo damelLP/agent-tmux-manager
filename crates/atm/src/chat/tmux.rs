@@ -3,7 +3,8 @@
 //!
 //! What a part keeps in tmux: the window option `@atm-focus` (the selected agent, shared by the parts that follow
 //! it), and on its own pane `@atm-part` (agents, talk, trace or profile), `@atm-pin` (the agent it is pinned to) and
-//! `@atm-insert` (set by the agents part to send the talk part into insert mode). A pane atm made itself carries
+//! `@atm-insert` (set by the agents part to send the talk part into insert mode) and `@atm-notice` (what a layout
+//! action left for the part to say, as the keyboard went to it). A pane atm made itself carries
 //! `@atm-made`, the process atm started in it: only such a pane, still running that process, is ever killed. A part
 //! started by hand, or in a pane respawned since, is asked to end with `@atm-quit` instead, so its pane, and the
 //! shell it ran from, stay.
@@ -27,6 +28,8 @@ pub struct Poll {
     pub insert: bool,
     /// A layout action asked this part to end.
     pub quit: bool,
+    /// What a layout action left for this part to say.
+    pub notice: Option<String>,
 }
 
 /// A pane of the part's window, as `list-panes` names it.
@@ -37,6 +40,8 @@ pub struct Pane {
     pub part: String,
     /// The agent a pinned part shows; empty when it follows.
     pub pin: String,
+    /// The pane of his own (`atm-chat-NAME`) the client opened here and that still runs it, by NAME; else empty.
+    pub own: String,
 }
 
 /// A pane's rectangle in the window, in cells.
@@ -81,7 +86,8 @@ pub struct Layout {
 
 /// What `poll` asked tmux, one line of tab-separated fields.
 fn parse_poll(text: &str) -> Option<Poll> {
-    let mut fields = text.split('\t');
+    // The notice is the last field: whatever it holds, it is one.
+    let mut fields = text.splitn(8, '\t');
     let focus = fields.next().filter(|f| !f.is_empty()).map(str::to_owned);
     let active = fields.next() == Some("1");
     let attached = fields.next().is_some_and(|n| n != "0" && !n.is_empty());
@@ -90,16 +96,21 @@ fn parse_poll(text: &str) -> Option<Poll> {
     let zoomed = fields.next() == Some("1");
     let this_active = fields.next() == Some("1");
     let quit = fields.next() == Some("1");
+    let notice = fields.next().filter(|n| !n.is_empty()).map(str::to_owned);
     Some(Poll {
         focus,
         shown: active && attached && (!zoomed || this_active),
         insert,
         quit,
+        notice,
     })
 }
 
-/// `list-panes` lines: id, part, pin and the pid that marked the part. A part whose process is not `alive` has
-/// ended, and its pane (a shell that ran it, say) is no part: a layout action must not close it.
+/// `list-panes` lines: id, part, pin, the pid that marked the part, the pane of his own opened there, and for
+/// that one the process atm started in the pane, the process it runs now and whether it is dead. A part whose
+/// process is not `alive` has ended, and its pane (a shell that ran it, say) is no part: a layout action must not
+/// close it. A pane of his own whose program has ended (tmux kept the pane) or that was respawned since is not
+/// open: `=` opens it again.
 pub fn parse_panes(text: &str, alive: impl Fn(u32) -> bool) -> Vec<Pane> {
     text.lines()
         .map(|line| {
@@ -112,10 +123,14 @@ pub fn parse_panes(text: &str, alive: impl Fn(u32) -> bool) -> Vec<Pane> {
                 .and_then(|pid| pid.parse().ok())
                 .is_some_and(&alive);
             let (part, pin) = if running { (part, pin) } else { ("", "") };
+            let own = f.next().unwrap_or_default();
+            let (made, pid) = (f.next().unwrap_or_default(), f.next().unwrap_or_default());
+            let open = atm_made(made, pid) && f.next() != Some("1");
             Pane {
                 id,
                 part: part.to_owned(),
                 pin: pin.to_owned(),
+                own: if open { own } else { "" }.to_owned(),
             }
         })
         .collect()
@@ -146,6 +161,11 @@ pub fn classify(panes: &[Pane], keep: &str) -> Layout {
         }
     }
     layout
+}
+
+/// The pane of this window that is open for the pane of his own `name`, if the client opened one.
+pub fn open_for<'a>(panes: &'a [Pane], name: &str) -> Option<&'a str> {
+    panes.iter().find(|p| p.own == name).map(|p| p.id.as_str())
 }
 
 /// Other parts of the same chat window; leave ordinary and custom panes alone.
@@ -240,14 +260,38 @@ impl Launch {
 
 /// Marks `pane`, just made by atm, as atm's own while it runs the process atm started in it, and returns it. tmux
 /// never gives a pane id twice in a server's life, so the mark cannot pass to another pane; a pane respawned with
-/// another process (`respawn-pane`) keeps the mark, which no longer names its process.
+/// another process (`respawn-pane`) keeps the mark, which no longer names its process. A pane that cannot be
+/// marked is killed here: `Tmux::close` kills only a marked one.
 fn made(pane: String) -> Result<String, String> {
-    let pid = run(&["display-message", "-p", "-t", &pane, "#{pane_pid}"])?;
-    run(&["set-option", "-p", "-t", &pane, "@atm-made", &pid])?;
-    Ok(pane)
+    marked(
+        pane,
+        |pane| {
+            let pid = run(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?;
+            run(&["set-option", "-p", "-t", pane, "@atm-made", &pid]).map(drop)
+        },
+        |pane| run(&["kill-pane", "-t", pane]).map(drop),
+    )
 }
 
-/// Whether a pane whose `@atm-made` is `mark` and whose process is `pid` is atm's to kill.
+/// `pane`, just opened, once `mark` has marked it. One that cannot be marked is closed again: without atm's own
+/// mark nothing would ever kill it, and without its name it would not count as open, so the next `=` would open
+/// a second. Returns why it could not be marked.
+pub fn marked(
+    pane: String,
+    mark: impl FnOnce(&str) -> Result<(), String>,
+    close: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    match mark(&pane) {
+        Ok(()) => Ok(pane),
+        Err(why) => {
+            let _ = close(&pane);
+            Err(why)
+        }
+    }
+}
+
+/// Whether a pane whose `@atm-made` is `mark` and whose process is `pid` still runs what atm started in it: only
+/// then is it atm's to kill.
 fn atm_made(mark: &str, pid: &str) -> bool {
     !mark.is_empty() && mark == pid
 }
@@ -306,7 +350,7 @@ impl Tmux {
             "-p",
             "-t",
             &self.pane,
-            "#{@atm-focus}\t#{window_active}\t#{session_attached}\t#{@atm-insert}\t#{window_zoomed_flag}\t#{pane_active}\t#{@atm-quit}",
+            "#{@atm-focus}\t#{window_active}\t#{session_attached}\t#{@atm-insert}\t#{window_zoomed_flag}\t#{pane_active}\t#{@atm-quit}\t#{@atm-notice}",
         ])
         .ok()?;
         parse_poll(&text)
@@ -333,13 +377,28 @@ impl Tmux {
 
     /// The part in this pane has ended: the pane (a shell it ran from, say) is an ordinary one again.
     pub fn unmark(&self) {
-        for option in ["@atm-part", "@atm-pin", "@atm-pid", "@atm-quit"] {
+        for option in [
+            "@atm-part",
+            "@atm-pin",
+            "@atm-pid",
+            "@atm-quit",
+            "@atm-notice",
+        ] {
             let _ = run(&["set-option", "-p", "-u", "-t", &self.pane, option]);
         }
     }
 
     pub fn clear_insert(&self) -> Result<(), String> {
         run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-insert"]).map(drop)
+    }
+
+    /// Leaves `why` for the part in `pane` to say: the keyboard is there now, so that is where he looks.
+    pub fn notify(&self, pane: &str, why: &str) -> Result<(), String> {
+        run(&["set-option", "-p", "-t", pane, "@atm-notice", why]).map(drop)
+    }
+
+    pub fn clear_notice(&self) -> Result<(), String> {
+        run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-notice"]).map(drop)
     }
 
     /// Blocks until the popup closes. False when its program didn't exit successfully.
@@ -411,7 +470,7 @@ impl Tmux {
             "-t",
             &self.pane,
             "-F",
-            "#{pane_id}\t#{@atm-part}\t#{@atm-pin}\t#{@atm-pid}",
+            "#{pane_id}\t#{@atm-part}\t#{@atm-pin}\t#{@atm-pid}\t#{@atm-pane}\t#{@atm-made}\t#{pane_pid}\t#{pane_dead}",
         ])?;
         Ok(parse_panes(&text, |pid| {
             Path::new("/proc").join(pid.to_string()).exists()
@@ -493,7 +552,7 @@ impl Tmux {
         .and_then(made)
     }
 
-    /// Names a pane of his own that the client opened, so `=` leaves it alone and checks can find it.
+    /// Names a pane of his own that the client opened, so `=` does not open it again and checks can find it.
     pub fn mark_own(&self, pane: &str, name: &str) -> Result<(), String> {
         run(&["set-option", "-p", "-t", pane, "@atm-pane", name]).map(drop)
     }
@@ -586,7 +645,62 @@ mod tests {
             id: id.into(),
             part: part.into(),
             pin: pin.into(),
+            own: String::new(),
         }
+    }
+
+    /// The panes of his own in `named` that `=` would open, in the order named.
+    fn not_open<'a>(named: &'a [String], panes: &[Pane]) -> Vec<&'a str> {
+        named
+            .iter()
+            .filter(|name| open_for(panes, name).is_none())
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn a_named_pane_is_opened_unless_the_window_has_it() {
+        let named = ["files".to_owned(), "diff".to_owned()];
+        // %1 is a part; %2 was opened for `diff` (a pane of his own marks no part, so no process of a part) and
+        // still runs what atm started in it, process 77; %3 is his shell.
+        let panes = parse_panes(
+            "%1\ttrace\t\t100\t\t60\t60\t0\n%2\t\t\t\tdiff\t77\t77\t0\n%3\t\t\t\t\t\t90\t0\n",
+            |_| true,
+        );
+        assert_eq!(panes[1].own, "diff");
+        assert_eq!(not_open(&named, &panes), ["files"]);
+        assert_eq!(
+            not_open(&named, &panes[..1]),
+            ["files", "diff"],
+            "closed: again"
+        );
+        let both = parse_panes(
+            "%2\t\t\t\tdiff\t77\t77\t0\n%4\t\t\t\tfiles\t78\t78\t0\n",
+            |_| true,
+        );
+        assert!(not_open(&named, &both).is_empty(), "open: not twice");
+        assert_eq!(open_for(&both, "files"), Some("%4"));
+        assert!(not_open(&[], &panes).is_empty());
+    }
+
+    #[test]
+    fn a_mark_on_a_dead_or_respawned_pane_is_not_an_open_pane() {
+        let named = ["diff".to_owned()];
+        let open = |line: &str| not_open(&named, &parse_panes(line, |_| true)).is_empty();
+        // id, part, pin, the part's process, the pane of his own, what atm started, what runs now, dead
+        assert!(open("%2\t\t\t\tdiff\t77\t77\t0"));
+        // Its program ended and tmux kept the pane (remain-on-exit): with no process, as tmux 3.8 lists it,
+        // or with the old one.
+        assert!(!open("%2\t\t\t\tdiff\t77\t\t1"), "dead");
+        assert!(!open("%2\t\t\t\tdiff\t77\t77\t1"), "dead");
+        // Respawned: another process runs there now, whatever it is.
+        assert!(!open("%2\t\t\t\tdiff\t77\t81\t0"), "respawned");
+        // A mark with nothing to say atm started what runs there counts for nothing.
+        assert!(!open("%2\t\t\t\tdiff\t\t77\t0"));
+        assert!(!open("%2\t\t\t\tdiff"));
+        // The part's own marks are read as before.
+        let panes = parse_panes("%1\ttrace\tchief\t100\tdiff\t77\t81\t0", |_| true);
+        assert_eq!(panes, [pane("%1", "trace", "chief")]);
     }
 
     #[test]
@@ -643,6 +757,54 @@ mod tests {
         assert_eq!(quit("chief\t1\t1\t\t0\t0\t1"), Some(true));
         assert_eq!(quit("chief\t1\t1\t\t0\t0\t"), Some(false));
         assert_eq!(quit("chief\t1\t1\t\t0\t0"), Some(false));
+    }
+
+    #[test]
+    fn a_part_reads_what_a_layout_left_for_it_to_say() {
+        let notice = |text: &str| parse_poll(text).and_then(|p| p.notice);
+        let why = "config.toml: [chat] panes: no atm-chat-files on PATH";
+        assert_eq!(
+            notice(&format!("chief\t1\t1\t\t0\t1\t\t{why}")).as_deref(),
+            Some(why)
+        );
+        // It is the last field, so a tab in the reason does not cut it.
+        assert_eq!(
+            notice("chief\t1\t1\t\t0\t1\t\ta\tb").as_deref(),
+            Some("a\tb")
+        );
+        assert_eq!(notice("chief\t1\t1\t\t0\t1\t\t"), None);
+        assert_eq!(notice("chief\t1\t1\t\t0\t1\t"), None);
+        // Nothing else is read differently for it.
+        let poll = parse_poll(&format!("chief\t1\t1\t1\t0\t1\t1\t{why}")).unwrap();
+        assert_eq!(poll.focus.as_deref(), Some("chief"));
+        assert!(poll.shown && poll.insert && poll.quit);
+    }
+
+    #[test]
+    fn a_pane_that_cannot_be_marked_is_closed_again() {
+        // Unmarked it would stay open and unseen, and the next = would open a second one.
+        let closed = std::cell::RefCell::new(Vec::new());
+        let close = |pane: &str| {
+            closed.borrow_mut().push(pane.to_owned());
+            Ok(())
+        };
+        let why = "tmux set-option: no such pane: %12";
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), close),
+            Err(why.into()),
+            "the footer says why it was not opened"
+        );
+        assert_eq!(*closed.borrow(), ["%12"]);
+        // The reason stays the mark's when the pane cannot be closed either (it has gone, say).
+        let gone = |_: &str| Err("tmux display-message: can't find pane: %12".to_owned());
+        assert_eq!(
+            marked("%12".into(), |_| Err(why.into()), gone),
+            Err(why.into())
+        );
+        // A pane that takes its mark stays.
+        closed.borrow_mut().clear();
+        assert_eq!(marked("%13".into(), |_| Ok(()), close), Ok("%13".into()));
+        assert!(closed.borrow().is_empty());
     }
 
     #[test]

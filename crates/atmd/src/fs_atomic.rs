@@ -4,9 +4,17 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::SystemTime;
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(path, |file| file.write_all(bytes))
+}
+
+pub(crate) fn write_private_at(path: &Path, bytes: &[u8], modified: SystemTime) -> io::Result<()> {
+    replace(path, |file| {
+        file.write_all(bytes)?;
+        file.set_modified(modified)
+    })
 }
 
 fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {

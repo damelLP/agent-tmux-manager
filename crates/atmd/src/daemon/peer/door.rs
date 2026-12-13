@@ -21,6 +21,7 @@
 
 use super::config::{Federation, Peer};
 use super::handshake::{strict, Failed, Hello, ReplySealer, FIRST_LINE, LINE};
+use super::whois;
 use super::wire::{Stop, Wire};
 use super::Live;
 use crate::daemon::{read, route, watch::Recovery, Daemon};
@@ -51,7 +52,8 @@ const LOGGED_A_MINUTE: u32 = 5;
 /// Whether the door listens, for `peer.list` and the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Door {
-    Listening,
+    /// Listening at its actual bound address (resolved when `listen` asks for port 0).
+    Listening(SocketAddr),
     /// Not listening, and why.
     Closed(String),
 }
@@ -260,7 +262,8 @@ fn listen(d: &Arc<Daemon>, live: &Arc<Live>) {
         // The standard library never sets SO_REUSEPORT: an address another process listens on is refused.
         match TcpListener::bind(address) {
             Ok(listener) => {
-                live.set_door(Door::Listening);
+                let bound = listener.local_addr().unwrap_or(address);
+                live.set_door(Door::Listening(bound));
                 let why = accept(d, live, &listener);
                 live.set_door(Door::Closed(why));
             }
@@ -372,7 +375,38 @@ fn serve(
     // Once admitted for payload, keep the permit until the write finishes. A switch to off sets the
     // bit before waiting for any such answers: they can finish, but none can cross after off returns.
     let permit = live.permit(&peer.name, |shipper| &shipper.inbound);
-    let reply = if permit.is_some() {
+    let reply = if permit.is_none() {
+        encode(&off_answer())
+    } else if let Some(error) = peer
+        .login
+        .as_deref()
+        .and_then(|login| whois::check(source.ip(), login, wire.deadline()).err())
+    {
+        let definite = error.definite();
+        live.note_login_check(|| {
+            let action = if definite {
+                "refused"
+            } else {
+                "could not check"
+            };
+            format!(
+                "the peer door {action} tailnet login for '{}': {error}",
+                peer.name
+            )
+        });
+        let error = if definite {
+            WireError::new(
+                code::REFUSED,
+                "the calling device is not owned by the tailnet login this install expects",
+            )
+        } else {
+            WireError::new(
+                code::INTERNAL,
+                "could not check the calling device's tailnet login",
+            )
+        };
+        encode(&Answer::Error(error))
+    } else {
         answer(
             d,
             &live.federation.name,
@@ -386,8 +420,6 @@ fn serve(
                 }
             },
         )
-    } else {
-        encode(&off_answer())
     };
     let fourth = sealer.seal(&reply)?;
     wire.write_line(&fourth)?;
@@ -416,7 +448,6 @@ fn admit(
     if !calls_from(peer, source) {
         return Err(Shut::PeerAddress(hello.from().to_owned()));
     }
-    // The handshake's check of the peer's tailnet login belongs here. It is not built yet.
     // The keys are bound to the names of this install's settings, which the first line only chose.
     let (second, keys) = hello.answer(&peer.key, peer.name.as_str(), federation.name.as_str())?;
     // The one thing written before a request opens: a nonce, which proves nothing and tells nothing.
@@ -685,6 +716,12 @@ impl Quiet {
         Self::new(|calls| format!("the peer door closed {calls} more calls that are not logged"))
     }
 
+    pub(super) fn login_checks() -> Self {
+        Self::new(|count| {
+            format!("the peer door did not log {count} more tailnet login check failures")
+        })
+    }
+
     /// For the peers that were reached and gave no list.
     pub(super) fn asks() -> Self {
         Self::new(|asks| format!("peers gave no list {asks} more times that are not logged"))
@@ -763,6 +800,7 @@ mod tests {
             address: "127.0.0.1:7412".parse().unwrap(),
             reach: Reach::All,
             key: PairKey::new([1; 32]),
+            login: None,
         }
     }
 

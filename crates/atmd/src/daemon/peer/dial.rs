@@ -50,6 +50,8 @@ pub(super) enum Why {
     NotAList,
     #[error("its reply opened and was not a peer answer")]
     MalformedReply,
+    #[error("{0}")]
+    NoReceipt(Box<Why>),
 }
 
 /// Asks `peer` for the agents this install, `own`, may reach there. All of it, the connection included,
@@ -93,8 +95,12 @@ pub(super) fn exchange(
     wire.write_line(&first)?;
     let keys = calling.keys(&peer.key, &wire.read_line(LINE)?)?;
     let (third, opener) = keys.seal(&request)?;
-    wire.write_line(&third)?;
-    let reply = opener.open(&wire.read_line(LINE)?)?;
+    // From the first write of the sealed request onward, an error cannot prove it was not handled.
+    let receipt = || -> Result<_, Why> {
+        wire.write_line(&third)?;
+        Ok(opener.open(&wire.read_line(LINE)?)?)
+    };
+    let reply = receipt().map_err(|why| Why::NoReceipt(Box::new(why)))?;
     strict::<Answer>(&reply).map_err(|_| Why::MalformedReply)
 }
 

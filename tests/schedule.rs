@@ -2145,6 +2145,85 @@ fn review_3_a_seat_that_cannot_take_a_firing_uses_its_tries_and_its_person_is_to
 }
 
 #[test]
+fn a_failed_scheduled_start_keeps_paths_out_of_both_notices() {
+    let sb = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let daemon = sb.atmd_with(FAST, |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    let d = Desk {
+        daemon: Some(daemon),
+        sb,
+        env: FAST,
+    };
+    d.seat("lead");
+    d.atm(&["seat", "update", "lead", "--manage"]);
+    d.start("lead");
+    d.seat("worker");
+    let forbidden = d.sb.user_home().join(".ssh/schedule-grant");
+    fs::create_dir_all(&forbidden).unwrap();
+    fs::write(
+        d.sb.paths.seat_config(&"worker".parse().unwrap()),
+        format!(
+            "dir = '{}'\n[sandbox]\nro = ['{}']\n",
+            d.sb.dir.path().display(),
+            forbidden.display()
+        ),
+    )
+    .unwrap();
+    d.atm(&[
+        "schedule",
+        "add",
+        "worker",
+        "--for",
+        "lead",
+        "--in",
+        "1s",
+        "say agent",
+    ]);
+    d.atm(&["schedule", "add", "worker", "--in", "1s", "say owner"]);
+    let mut agent = None;
+    let mut owner = None;
+    until("both failed firing notices", || {
+        let stored = d.stored();
+        agent = stored
+            .iter()
+            .find(|m| m.notice && m.body.starts_with("s1 failed after 3 tries"))
+            .cloned();
+        owner = stored
+            .into_iter()
+            .find(|m| m.notice && m.body.starts_with("s2 failed after 3 tries"));
+        agent.is_some() && owner.is_some()
+    });
+    let agent = agent.unwrap();
+    let owner = owner.unwrap();
+    assert_eq!(agent.to.to_string(), "lead");
+    assert_eq!(owner.to.to_string(), person());
+    let reason = "worker could not be started; the owner can see why in atm schedule list";
+    for (notice, id, text) in [(agent, "s1", "say agent"), (owner, "s2", "say owner")] {
+        assert_eq!(
+            notice.body,
+            format!(r#"{id} failed after 3 tries ({reason}); worker did not do: "{text}""#)
+        );
+    }
+    let path = forbidden.to_str().unwrap();
+    let detail = format!("worker could not be started: forbidden mount path {path}:");
+    assert!(fs::read_to_string(log.path()).unwrap().contains(&detail));
+    assert_eq!(d.atm(&["schedule", "list"]).matches(&detail).count(), 2);
+
+    let command = r#""$ATM" schedule list worker"#;
+    d.atm(&[
+        "send",
+        "lead",
+        "--blocker",
+        &format!("run {command} ; say listed"),
+    ]);
+    let listed = d.ran(command);
+    assert!(listed.contains(reason), "{listed}");
+    assert!(!listed.contains(path), "{listed}");
+}
+
+#[test]
 fn a_manage_throwaway_can_list_but_cannot_change_schedules() {
     let d = Desk::new();
     let me = person();

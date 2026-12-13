@@ -1,7 +1,7 @@
 //! The one isolation setting. Everything atmd runs for an agent is made ready here, so no launch
 //! path can build a command without asking it.
 
-use super::{internal, refused, sandbox_error, Daemon};
+use super::{internal, refused, seat, Daemon};
 use crate::seats::SeatStore;
 use atm_core::{
     id::{AgentId, SeatName},
@@ -400,7 +400,7 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
             }
             resolved.prepare()
         })
-        .map_err(sandbox_error)?;
+        .map_err(|err| seat::request_sandbox_error(manager.and(agent.seat), err))?;
     if replacement
         .is_some_and(|(_, target)| prepared.grants.active_login.as_deref() != Some(target))
     {

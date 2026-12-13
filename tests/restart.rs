@@ -319,6 +319,87 @@ fn a_failed_restart_leaves_the_seat_stopped_and_notifies_the_requester() {
 }
 
 #[test]
+fn forbidden_restart_grants_are_private_to_the_daemon_and_owner() {
+    let sb = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    for (name, lead) in [
+        ("lead", None),
+        ("agent-target", Some("lead")),
+        ("owner-target", Some("lead")),
+    ] {
+        sb.call(
+            "seat.new",
+            json!({"name": name, "lead": lead, "manage": name == "lead"}),
+        )
+        .unwrap();
+        atm(&sb, &["start", "--seat", name]);
+    }
+    let forbidden = sb.user_home().join(".ssh/restart-grant");
+    fs::create_dir_all(&forbidden).unwrap();
+    let alias = sb.dir.path().join("grant-alias");
+    std::os::unix::fs::symlink(&forbidden, &alias).unwrap();
+    for name in ["agent-target", "owner-target"] {
+        fs::write(
+            sb.paths.seat_config(&name.parse().unwrap()),
+            format!(
+                "lead = 'lead'\ndir = '{}'\n[sandbox]\nro = ['{}']\n",
+                sb.dir.path().display(),
+                alias.display()
+            ),
+        )
+        .unwrap();
+    }
+    let mut turn = ask(
+        &sb,
+        "lead",
+        r#"run "$ATM" restart agent-target ; say requested"#,
+    );
+    assert_eq!(answer(&mut turn).body, "requested");
+    atm(&sb, &["restart", "owner-target"]);
+    let mut agent = None;
+    let mut owner = None;
+    until("both failed restart notices", || {
+        let messages = stored(&sb);
+        agent = messages
+            .iter()
+            .find(|m| m.notice && m.body.starts_with("Could not restart agent-target:"))
+            .cloned();
+        owner = messages
+            .into_iter()
+            .find(|m| m.notice && m.body.starts_with("Could not restart owner-target:"));
+        agent.is_some() && owner.is_some()
+    });
+    let agent = agent.unwrap();
+    assert_eq!(agent.to, Address::Agent("lead".into()));
+    assert_eq!(
+        agent.body,
+        "Could not restart agent-target: ask the owner to check the atmd log"
+    );
+    let owner = owner.unwrap();
+    assert!(matches!(owner.to, Address::Person(_)));
+    let detail = owner
+        .body
+        .strip_prefix("Could not restart owner-target: ")
+        .unwrap();
+    assert!(
+        detail.starts_with(&format!("forbidden mount path {}:", forbidden.display())),
+        "{detail}"
+    );
+    let log = fs::read_to_string(log.path()).unwrap();
+    let expected = format!("atmd: seat 'agent-target' refused: {detail}");
+    assert_eq!(
+        log.lines().filter(|line| *line == expected).count(),
+        1,
+        "{log}"
+    );
+    assert!(record(&sb, "agent-target").is_none());
+    assert!(record(&sb, "owner-target").is_none());
+}
+
+#[test]
 fn stop_can_supersede_a_pending_restart() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);

@@ -46,6 +46,9 @@ pub struct Schedule {
     /// The current open occurrence's result, kept once for all its tries (not in the list view).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_result: Option<CheckResult>,
+    /// Private detail for the latest occurrence if its last try could not start the seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_failure: Option<String>,
 }
 
 impl Schedule {
@@ -73,6 +76,7 @@ impl Schedule {
             };
             o.status = how(late_ms);
             self.check_result = None;
+            self.start_failure = None;
         }
     }
 
@@ -147,7 +151,15 @@ impl Schedule {
         }
     }
 
-    pub fn view(&self, tz: &TimeZone, now: u64) -> ScheduleView {
+    pub fn view(&self, tz: &TimeZone, now: u64, for_person: bool) -> ScheduleView {
+        let mut occurrence = self.occurrence.clone();
+        if for_person {
+            if let (Some(detail), Some(o)) = (&self.start_failure, &mut occurrence) {
+                if let Status::Failed { why, .. } = &mut o.status {
+                    why.clone_from(detail);
+                }
+            }
+        }
         ScheduleView {
             id: self.id.to_string(),
             seat: self.seat.clone(),
@@ -160,7 +172,7 @@ impl Schedule {
             say: self.say,
             paused: self.paused,
             next: self.next,
-            occurrence: self.occurrence.clone(),
+            occurrence,
             words: self.when.words(tz, now),
         }
     }
@@ -298,6 +310,7 @@ impl Diary {
             s.next = s.when.next_after(now, &zone(&s.tz));
             if s.open().is_none() {
                 s.check_result = None;
+                s.start_failure = None;
                 let status = if s.check.is_some() {
                     Status::Checking
                 } else {
@@ -411,6 +424,7 @@ mod tests {
             next,
             occurrence: None,
             check_result: None,
+            start_failure: None,
         }
     }
 

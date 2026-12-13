@@ -1425,6 +1425,69 @@ fn managers_start_only_their_reports_unless_seated_without_a_lead() {
     assert_eq!(other.lead.as_deref(), Some("elsewhere"));
 }
 
+#[test]
+fn agent_seat_starts_log_forbidden_paths_only_in_atmd_stderr() {
+    let sandbox = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sandbox.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    let work = sandbox.dir.path();
+    new_seat(
+        &sandbox,
+        json!({"name": "chief", "dir": work, "manage": true}),
+    );
+    start(&sandbox, json!({"seat": "chief", "dir": work}));
+
+    for (name, setting, refusal) in [
+        (
+            "bad-ro",
+            "ro",
+            "the seat's sandbox settings are not allowed for this caller",
+        ),
+        (
+            "bad-login",
+            "logins",
+            "privilege escalation refused: seat login grants could not be verified",
+        ),
+    ] {
+        new_seat(
+            &sandbox,
+            json!({"name": name, "lead": "chief", "dir": work}),
+        );
+        let forbidden = sandbox.user_home().join(".ssh").join(name);
+        fs::create_dir_all(&forbidden).unwrap();
+        let alias = work.join(name);
+        std::os::unix::fs::symlink(&forbidden, &alias).unwrap();
+        // An owner can hand-edit seat.toml; the stored path need not name the forbidden target.
+        fs::write(
+            sandbox.paths.seat_config(&name.parse().unwrap()),
+            format!(
+                "lead = 'chief'\n[sandbox]\n{setting} = ['{}']\n",
+                alias.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            agent_runs(&sandbox, "chief", &format!(r#""$ATM" start --seat {name}"#)),
+            format!("1: atm: {refusal}")
+        );
+        let logged = fs::read_to_string(log.path()).unwrap();
+        let detail = error(&sandbox, json!({"seat": name, "dir": work}), "refused");
+        assert!(
+            detail.starts_with(&format!("forbidden mount path {}:", forbidden.display())),
+            "{detail}"
+        );
+        let expected = format!("atmd: seat '{name}' refused: {detail}");
+        assert_eq!(
+            logged.lines().filter(|line| *line == expected).count(),
+            1,
+            "{logged}"
+        );
+        assert!(!sandbox.paths.agent(&agent_id(name)).exists());
+    }
+}
+
 /// Task i8: a manager starts a seat only within its own bounds: no MCP it does not have, no folder outside its grants.
 /// A refused start writes nothing, neither the seat's runtime nor anything in its folders.
 #[test]
@@ -1451,12 +1514,16 @@ fn manager_agent_cannot_start_existing_seat_with_ungranted_mcps_or_wider_dir() {
         agent_runs(&sandbox, "chief", &seat_start("tooled")),
         "1: atm: privilege escalation refused: MCP 'probe' is not granted to caller"
     );
+    let refused = "1: atm: the seat's sandbox settings are not allowed for this caller";
+    assert_eq!(agent_runs(&sandbox, "chief", &seat_start("wide")), refused);
+    // A wider workdir supplied at start must also pass the caller's bounds.
     assert_eq!(
-        agent_runs(&sandbox, "chief", &seat_start("wide")),
-        format!(
-            "1: atm: privilege escalation refused: writable path {} is outside caller's writable grants",
-            sub_b.display()
-        )
+        agent_runs(
+            &sandbox,
+            "chief",
+            &format!(r#""$ATM" start --seat fine --dir {}"#, sub_b.display()),
+        ),
+        refused
     );
     for name in ["tooled", "wide"] {
         assert!(!sandbox.paths.agent(&agent_id(name)).exists(), "{name}");
@@ -1475,10 +1542,7 @@ fn manager_agent_cannot_start_existing_seat_with_ungranted_mcps_or_wider_dir() {
         "chief",
         &format!(r#""$ATM" start --seat wide --dir {}"#, sub_a.display()),
     );
-    assert!(
-        narrowed.contains(&format!("writable path {} is outside", sub_b.display())),
-        "{narrowed}"
-    );
+    assert_eq!(narrowed, refused);
     assert!(!sandbox.paths.agent(&agent_id("wide")).exists());
 }
 

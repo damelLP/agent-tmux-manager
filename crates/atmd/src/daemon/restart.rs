@@ -55,7 +55,8 @@ pub(super) fn restart(
                 "cannot restart {id}: it has no running delivery worker; use atm stop and atm start --seat"
             ))
         })?;
-    checked_config(d, &record)?;
+    let for_agent = matches!(caller, Caller::Agent(..));
+    checked_config(d, &record, for_agent)?;
     let (ready, wait) = mpsc::channel();
     run.prepare_restart(&id, ready)?;
 
@@ -68,7 +69,7 @@ pub(super) fn restart(
         let result = wait
             .recv()
             .map_err(|_| refused("its delivery worker ended before the restart"))
-            .and_then(|()| replace(&daemon, &record));
+            .and_then(|()| replace(&daemon, &record, for_agent));
         worker.finish_restart();
         match result {
             Ok(()) => eprintln!("atmd: restarted {}", record.id),
@@ -85,7 +86,7 @@ pub(super) fn restart(
     Ok(RestartResult { id: id.to_string() })
 }
 
-fn replace(d: &Arc<Daemon>, old: &Record) -> Result<(), WireError> {
+fn replace(d: &Arc<Daemon>, old: &Record, for_agent: bool) -> Result<(), WireError> {
     let id = &old.id;
     let _claim = loop {
         if let Some(claim) = d.claim(id) {
@@ -101,14 +102,21 @@ fn replace(d: &Arc<Daemon>, old: &Record) -> Result<(), WireError> {
         .ok_or_else(|| refused("its run changed before the restart"))?;
     // Reload once the turn ends, but validate the new harness before we stop anything. Start uses this exact
     // configuration, even if seat.toml is edited by hand while the old process is stopping.
-    let cfg = checked_config(d, &record)?;
+    let cfg = checked_config(d, &record, for_agent)?;
     let outcome = stop::stop_claimed(d, &record)?;
     if outcome.lock_killed {
         return Err(refused(
             "a read-only box lock detached; inspect the replaced file before starting again",
         ));
     }
-    start::restart_claimed(d, &record, cfg)?;
+    start::restart_claimed(d, &record, cfg).map_err(|error| {
+        match record.seat.as_ref().filter(|_| for_agent) {
+            Some(name) => {
+                seat::logged_refusal(name, error.message, start::BACKGROUND_START_REFUSAL)
+            }
+            None => error,
+        }
+    })?;
     notice(d, Address::Agent(id.to_string()), FRESH.into());
     Ok(())
 }
@@ -173,25 +181,31 @@ pub(super) fn after_reload(d: &Arc<Daemon>, record: &Record) -> Option<BootFailu
                 .map(str::trim)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let body = format!("Could not start {name} again after atmd restarted: {reason}");
-            eprintln!("atmd: {body}");
+            let prefix = format!("Could not start {name} again after atmd restarted");
+            eprintln!("atmd: {prefix}: {reason}");
             Some(BootFailure {
                 id: record.id.clone(),
                 lead,
-                body,
+                body: format!("{prefix}: {}", start::BACKGROUND_START_REFUSAL),
             })
         }
     }
 }
 
-fn checked_config(d: &Daemon, record: &Record) -> Result<SeatConfig, WireError> {
+fn checked_config(d: &Daemon, record: &Record, for_agent: bool) -> Result<SeatConfig, WireError> {
     let name = record
         .seat
         .as_ref()
         .ok_or_else(|| refused("only a seat can restart"))?;
     let cfg = SeatStore::new(d.config().paths.clone())
         .load_config(name)
-        .map_err(seat::seat_error)?;
+        .map_err(|error| {
+            if for_agent {
+                seat::agent_store_error(name, error)
+            } else {
+                seat::seat_error(error)
+            }
+        })?;
     check_harness(cfg.harness.as_deref().unwrap_or("claude"))?;
     Ok(cfg)
 }

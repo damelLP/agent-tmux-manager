@@ -3,7 +3,7 @@
 use super::{
     available_harness, harness_kind, internal,
     isolation::{self, Job, Ready},
-    route, sandbox_error, seat, stop, watch, Caller, Claim, Daemon,
+    route, seat, stop, watch, Caller, Claim, Daemon,
 };
 use crate::harness::{self, SoulDelivery};
 use crate::launcher::{self, Report, Spec};
@@ -18,7 +18,7 @@ use atm_core::paths::Paths;
 use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
-use atm_sandbox::{HarnessKind, SandboxConfig, SeatMounts};
+use atm_sandbox::{HarnessKind, SandboxConfig, SandboxError, SeatMounts};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
@@ -31,6 +31,9 @@ use std::time::Duration;
 
 /// Give explicit starts a short chance to catch a failed initialization after exec.
 const EARLY_EXIT: Duration = Duration::from_secs(2);
+
+/// A background start can fail with diagnostics that are only safe for the owner or daemon log.
+pub(super) const BACKGROUND_START_REFUSAL: &str = "ask the owner to check the atmd log";
 
 #[derive(Clone, Copy)]
 enum Startup<'a> {
@@ -248,11 +251,15 @@ fn launch_claimed(
     let replacement = startup.replacement();
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness = available_harness(p.harness.as_deref().unwrap_or("claude"))?;
+    let seat_name = seat.as_ref().map(|seat| &seat.name);
     if !p.dir.is_absolute() || !p.dir.is_dir() {
-        return Err(super::invalid_params(format!(
-            "no such folder: {}",
-            p.dir.display()
-        )));
+        let detail = format!("no such folder: {}", p.dir.display());
+        return Err(match manager.and(seat_name) {
+            Some(name) => {
+                seat::logged_refusal(name, detail, "the seat's working folder is not available")
+            }
+            None => super::invalid_params(detail),
+        });
     }
     if !d.config().isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
         return Err(super::refused(
@@ -266,10 +273,10 @@ fn launch_claimed(
     p.harness = Some(harness.id().into());
     // Shared by ordinary starts, scheduled starts and rollover replacements. Validate before
     // modifying the previous run's files or starting a process.
-    let soul = if let Some(seat) = &seat {
+    let soul = if let Some(name) = seat_name {
         SeatStore::new(d.config().paths.clone())
-            .load_soul(&seat.name)
-            .map_err(seat::seat_error)?
+            .load_soul(name)
+            .map_err(|err| seat::request_store_error(name, manager, err))?
     } else {
         None
     };
@@ -359,7 +366,6 @@ fn launch_claimed(
         )
         .transpose()
         .inspect_err(clear_on_error)?;
-    let seat_name = seat.as_ref().map(|seat| &seat.name);
     if let Some(name) = seat_name.filter(|_| mounts.is_none()) {
         ensure_seat_files(d, name).inspect_err(clear_on_error)?;
     }
@@ -405,16 +411,18 @@ fn select_box_logins(
             sandbox: p.sandbox.clone(),
             ..SeatConfig::default()
         };
-        seat::check_seat_escalation(d, manager, &asked, &seat.mcps)?;
+        seat::check_seat_escalation(d, manager, &seat.name, &asked, &seat.mcps)?;
     }
+    let agent_seat = manager.and(seat.map(|seat| &seat.name));
+    let login_error = |err| seat::request_sandbox_error(agent_seat, err);
     let home = &d.config().host_home;
     let paths = &d.config().paths;
     let kind = harness_kind(harness);
     let list = match replacement {
         Some((old, _)) => old.grants.logins.clone(),
         None => {
-            inherit_login(manager, kind, &mut p.sandbox, home, paths)?;
-            atm_sandbox::login_list(&p.sandbox, home, paths).map_err(sandbox_error)?
+            inherit_login(manager, kind, &mut p.sandbox, home, paths).map_err(login_error)?;
+            atm_sandbox::login_list(&p.sandbox, home, paths).map_err(login_error)?
         }
     };
     if let Some(manager) = manager {
@@ -424,13 +432,13 @@ fn select_box_logins(
             .as_deref()
             .map(|path| atm_sandbox::check_login_dir(path, home, paths))
             .transpose()
-            .map_err(sandbox_error)?;
+            .map_err(login_error)?;
         atm_sandbox::check_login_grants(
             &manager.grants,
             Some(kind),
             custom.iter().chain(list.iter().flatten()),
         )
-        .map_err(sandbox_error)?;
+        .map_err(login_error)?;
     }
     let mut mount = p.sandbox.clone();
     mount.logins = None;
@@ -453,7 +461,7 @@ fn select_box_logins(
     } else if !(manager.is_none() && p.auth_explicit && mount.auth_dir.is_some()) {
         let actual = match &mount.auth_dir {
             Some(path) => {
-                Some(atm_sandbox::check_login_dir(path, home, paths).map_err(sandbox_error)?)
+                Some(atm_sandbox::check_login_dir(path, home, paths).map_err(login_error)?)
             }
             // A missing default cannot match an existing canonical login. Let ordinary
             // runtime/box validation report it in its usual order.
@@ -796,7 +804,9 @@ fn with_seat(
     let store = SeatStore::new(d.config().paths.clone());
     let cfg = {
         let _tree = manager.map(|_| d.lock_seat_tree());
-        let cfg = store.load_config(name).map_err(seat::seat_error)?;
+        let cfg = store
+            .load_config(name)
+            .map_err(|err| seat::request_store_error(name, manager, err))?;
         if let Some(manager) = manager {
             let allowed = manager.seat.as_ref().is_some_and(|own| {
                 store.load_config(own).is_ok_and(|cfg| cfg.lead.is_none())
@@ -830,11 +840,12 @@ fn with_seat_config(
     let (skills, mcps) = if !d.config().isolation.confines() {
         (Vec::new(), Vec::new())
     } else {
-        let skills = store.resolve_skills(name, &cfg).map_err(seat::seat_error)?;
-        let mcps = store.resolve_mcps(name, &cfg).map_err(seat::seat_error)?;
+        let store_error = |err| seat::request_store_error(name, manager, err);
+        let skills = store.resolve_skills(name, &cfg).map_err(store_error)?;
+        let mcps = store.resolve_mcps(name, &cfg).map_err(store_error)?;
         seat::refuse_personal(&cfg.sandbox)?;
         if let Some(manager) = manager {
-            seat::check_seat_escalation(d, manager, &cfg, &mcps)?;
+            seat::check_seat_escalation(d, manager, name, &cfg, &mcps)?;
         }
         (skills, mcps)
     };
@@ -880,16 +891,14 @@ pub(super) fn inherit_login(
     cfg: &mut SandboxConfig,
     home: &Path,
     paths: &Paths,
-) -> Result<(), WireError> {
+) -> Result<(), SandboxError> {
     if let Some(parent) = manager
         .filter(|p| p.grants.harness == Some(kind))
         .and_then(|p| p.grants.logins.as_ref())
     {
         if cfg.logins.is_none() {
             cfg.logins = Some(match cfg.auth_dir.take() {
-                Some(p) => {
-                    vec![atm_sandbox::check_login_dir(&p, home, paths).map_err(sandbox_error)?]
-                }
+                Some(p) => vec![atm_sandbox::check_login_dir(&p, home, paths)?],
                 None => parent.clone(),
             });
         }

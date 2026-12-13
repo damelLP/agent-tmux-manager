@@ -314,8 +314,8 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
 
     let mut restarted = sb.atmd(&[]);
     let expected = [
-        "Could not start worker again after atmd restarted: no such folder:",
-        "Could not start invalid again after atmd restarted: invalid seat config: cannot read seat.toml",
+        "Could not start worker again after atmd restarted: ask the owner to check the atmd log",
+        "Could not start invalid again after atmd restarted: ask the owner to check the atmd log",
     ];
     until(
         "the restored lead to get both failure notices",
@@ -324,8 +324,7 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
             let stored = notices(&sb, "z-lead");
             let delivered = sb.logged("text");
             expected.iter().all(|s| {
-                stored.iter().any(|m| m.body.starts_with(s))
-                    && delivered.iter().any(|line| line.contains(s))
+                stored.iter().any(|m| m.body == *s) && delivered.iter().any(|line| line.contains(s))
             })
         },
     );
@@ -339,14 +338,18 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
     let lead_started = stderr
         .find("atmd: started z-lead again after restart")
         .unwrap();
-    assert!(expected
+    let logged = [
+        "Could not start worker again after atmd restarted: no such folder:",
+        "Could not start invalid again after atmd restarted: invalid seat config: cannot read seat.toml",
+    ];
+    assert!(logged
         .iter()
         .all(|reason| stderr.find(reason).unwrap() < lead_started));
     assert!(!stderr.contains("not-a-boolean"));
     assert!(notices(&sb, "z-lead")
         .iter()
         .all(|m| !m.body.contains("not-a-boolean")));
-    for reason in expected
+    for reason in logged
         .into_iter()
         .chain(["Could not start deleted again after atmd restarted: seat 'deleted' not found"])
     {

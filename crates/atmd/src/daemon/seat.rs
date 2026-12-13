@@ -65,11 +65,12 @@ fn check_lead(store: &SeatStore, caller: &Record, lead: &AgentId) -> Result<(), 
 pub(crate) fn check_seat_escalation(
     d: &Daemon,
     caller: &Record,
+    name: &SeatName,
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
 ) -> Result<(), WireError> {
     check_resolved_mcps(caller, resolved_mcps, &[])?;
-    check_sandbox_grants(d, caller, target_cfg, false, None)
+    check_sandbox_grants(d, caller, name, target_cfg, false)
 }
 
 fn check_resolved_mcps(
@@ -110,29 +111,20 @@ fn check_resolved_mcps(
 fn check_sandbox_grants(
     d: &Daemon,
     caller: &Record,
+    name: &SeatName,
     target_cfg: &SeatConfig,
     repair_missing_dir: bool,
-    request_seat: Option<&SeatName>,
 ) -> Result<(), WireError> {
     let c = d.config();
     if c.isolation.grants_bind_nothing(caller) {
         return Ok(());
     }
-    // Starts retain their existing errors; seat requests hide host-derived detail.
-    let grant_error = |err| match request_seat {
-        Some(name) => request_sandbox_error(name, err),
-        None => sandbox_error(err),
-    };
-    let harness =
-        Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude")).map_err(|err| {
-            match request_seat {
-                Some(name) => logged_refusal(name, err, "the seat's harness is not recognized"),
-                None => invalid_params(err),
-            }
-        })?;
+    let grant_error = |err| request_sandbox_error(Some(name), err);
+    let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
+        .map_err(|err| logged_refusal(name, err, "the seat's harness is not recognized"))?;
     let (dir, missing) = match target_cfg.dir.as_deref() {
         Some(path) => {
-            check_seat_path("dir", path, request_seat)?;
+            check_seat_path("dir", path, Some(name))?;
             if repair_missing_dir {
                 missing_workdir(path, &c.host_home).map_or_else(
                     || (path.to_path_buf(), None),
@@ -147,7 +139,7 @@ fn check_sandbox_grants(
         None => (caller.dir.clone(), None),
     };
     for path in target_cfg.sandbox.ro.iter().chain(&target_cfg.sandbox.rw) {
-        check_seat_path("sandbox path", path, request_seat)?;
+        check_seat_path("sandbox path", path, Some(name))?;
     }
     if let Some(projected) = &missing {
         // Denied roots are properties of the full path, not just its existing parent.
@@ -184,7 +176,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             &d.config().host_home,
             &d.config().paths,
         )
-        .map_err(|err| login_refusal(&params.name, caller, err))?;
+        .map_err(|err| login_refusal(&params.name, caller, sandbox_error(err)))?;
     }
     validate_logins(d, &params.name, caller, harness.id(), &mut params.sandbox)?;
     refuse_personal(&params.sandbox)?;
@@ -255,12 +247,20 @@ fn log_refusal(name: &SeatName, detail: impl std::fmt::Display) {
     eprintln!("atmd: seat '{name}' refused: {detail}");
 }
 
-fn logged_refusal(name: &SeatName, detail: impl std::fmt::Display, message: &str) -> WireError {
+pub(super) fn logged_refusal(
+    name: &SeatName,
+    detail: impl std::fmt::Display,
+    message: &str,
+) -> WireError {
     log_refusal(name, detail);
     super::refused(message)
 }
 
-fn request_sandbox_error(name: &SeatName, err: SandboxError) -> WireError {
+/// Hide host-derived details only on requests from an agent for a seat.
+pub(super) fn request_sandbox_error(name: Option<&SeatName>, err: SandboxError) -> WireError {
+    let Some(name) = name else {
+        return sandbox_error(err);
+    };
     match &err {
         SandboxError::BadLogins(_) | SandboxError::AgentState(_) | SandboxError::Escalation(_) => {
             sandbox_error(err)
@@ -433,7 +433,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
             if let Some(run) = d.registry().get(&(&params.name).into()).map_err(internal)? {
                 if !d.config().isolation.grants_bind_nothing(caller) {
                     atm_sandbox::check_bounds(&caller.grants, &run.grants)
-                        .map_err(|err| request_sandbox_error(name, err))?;
+                        .map_err(|err| request_sandbox_error(Some(name), err))?;
                 }
                 if run.mcps.iter().any(|mcp| !caller.mcps.contains(mcp)) {
                     return Err(super::refused(
@@ -460,7 +460,7 @@ fn prepare_candidate(
 ) -> Result<PreparedSeatWrite, WireError> {
     if let Some(caller) = caller {
         check_requested_mcps(caller, &cfg.mcps, retained)?;
-        check_sandbox_grants(d, caller, &cfg, false, Some(name))?;
+        check_sandbox_grants(d, caller, name, &cfg, false)?;
     }
     let prepared = store
         .prepare_write(name, cfg)
@@ -939,7 +939,7 @@ fn check_existing_seat_bounds(
                 ..
             }
     );
-    check_sandbox_grants(d, caller, cfg, repair_missing_dir, Some(name))
+    check_sandbox_grants(d, caller, name, cfg, repair_missing_dir)
 }
 
 fn check_requested_mcps(
@@ -1003,22 +1003,31 @@ fn check_seat_path(
     Ok(())
 }
 
-fn request_store_error(name: &SeatName, caller: Option<&Record>, error: SeatError) -> WireError {
+pub(super) fn request_store_error(
+    name: &SeatName,
+    caller: Option<&Record>,
+    error: SeatError,
+) -> WireError {
     if caller.is_some() {
-        let message = match &error {
-            SeatError::BadConfig(_) | SeatError::ConfigToml { .. } | SeatError::Io(_) => {
-                "the seat's files could not be checked or written"
-            }
-            SeatError::RelativeDir(_) => "dir must be absolute or ~-prefixed",
-            SeatError::InvalidSoul { reason, .. } => {
-                log_refusal(name, &error);
-                return invalid_params(format!("soul.md {reason}"));
-            }
-            _ => return seat_error(error),
-        };
-        return logged_refusal(name, error, message);
+        agent_store_error(name, error)
+    } else {
+        seat_error(error)
     }
-    seat_error(error)
+}
+
+pub(super) fn agent_store_error(name: &SeatName, error: SeatError) -> WireError {
+    let message = match &error {
+        SeatError::BadConfig(_) | SeatError::ConfigToml { .. } | SeatError::Io(_) => {
+            "the seat's files could not be checked or written"
+        }
+        SeatError::RelativeDir(_) => "dir must be absolute or ~-prefixed",
+        SeatError::InvalidSoul { reason, .. } => {
+            log_refusal(name, &error);
+            return invalid_params(format!("soul.md {reason}"));
+        }
+        _ => return seat_error(error),
+    };
+    logged_refusal(name, error, message)
 }
 
 pub(crate) fn seat_error(error: SeatError) -> WireError {

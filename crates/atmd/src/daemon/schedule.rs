@@ -183,7 +183,7 @@ impl Scheduler {
         let state = self.lock();
         let live = state.diary.schedules.iter();
         live.filter(|s| s.seat == seat && s.live())
-            .map(|s| s.view(&zone(&s.tz), now))
+            .map(|s| s.view(&zone(&s.tz), now, false))
             .collect()
     }
 
@@ -571,7 +571,7 @@ impl Scheduler {
                 d.schedules().lock().starting.remove(&seat);
                 if let Err(why) = started {
                     eprintln!("atmd: starting {seat} for a schedule: {why}");
-                    d.schedules().cannot_take(&seat, &why);
+                    d.schedules().cannot_take(&seat, &why, true);
                 }
             }
         });
@@ -590,14 +590,19 @@ impl Scheduler {
         let handled = d.router().agent(seat).is_some_and(|handle| !handle.gone());
         if !handled && matches!(d.registry().get(seat), Ok(Some(_))) {
             let why = format!("{seat} is running but cannot be given messages");
-            self.cannot_take(seat, &why);
+            self.cannot_take(seat, &why, false);
         }
     }
 
     /// Nothing can give `seat` its firings, or read their ends: a failed try for each stored one, whatever its
     /// stage (a delivery that stopped after the turn began leaves it with nobody to see it end). Notices are
     /// owed, and stored by the next look.
-    fn cannot_take(&self, seat: &str, why: &str) {
+    fn cannot_take(&self, seat: &str, why: &str, start_failed: bool) {
+        // The seat can read its notices in history even when they're addressed to a person.
+        let safe = start_failed.then(|| {
+            format!("{seat} could not be started; the owner can see why in atm schedule list")
+        });
+        let reason = safe.as_deref().unwrap_or(why);
         let now = now_ms();
         let mut state = self.lock();
         let gap = millis(self.gap);
@@ -606,11 +611,12 @@ impl Scheduler {
             let Some(attempt) = s.open().and_then(|o| o.status.with_seat()).cloned() else {
                 continue;
             };
-            if s.failed_try(why, now, gap) {
+            if s.failed_try(reason, now, gap) {
+                s.start_failure = start_failed.then(|| why.to_owned());
                 notices.push(FiringNotice {
                     to: s.for_.clone(),
                     reply_to: Some(attempt.message),
-                    body: render::failed(&s.id.to_string(), seat, why, &s.text),
+                    body: render::failed(&s.id.to_string(), seat, reason, &s.text),
                 });
             }
         }
@@ -800,6 +806,7 @@ impl Scheduler {
             next: Some(next),
             occurrence: None,
             check_result: None,
+            start_failure: None,
         };
         let view = {
             let mut state = self.lock();
@@ -815,7 +822,7 @@ impl Scheduler {
                 return Err(internal(format!("cannot save the schedule: {error}")));
             }
             let added = state.diary.get(id).ok_or_else(|| internal("lost"))?;
-            added.view(&tz, now)
+            added.view(&tz, now, matches!(caller, Caller::Person(_)))
         };
         drop(claim);
         // A confirmation when a seat sets one for a person, unless during a firing's turn (goal 5's receipt).
@@ -852,8 +859,11 @@ impl Scheduler {
             p.seat.as_ref().is_none_or(|seat| &s.seat == seat)
                 && own.is_none_or(|own| s.seat == own.as_str())
         });
+        let for_person = matches!(caller, Caller::Person(_));
         Ok(ScheduleList {
-            schedules: shown.map(|s| s.view(&zone(&s.tz), now)).collect(),
+            schedules: shown
+                .map(|s| s.view(&zone(&s.tz), now, for_person))
+                .collect(),
         })
     }
 
@@ -871,7 +881,11 @@ impl Scheduler {
             let removed = diary
                 .remove(id)
                 .ok_or_else(|| not_found(format!("no schedule '{id}'")))?;
-            Ok(removed.view(&zone(&removed.tz), now_ms()))
+            Ok(removed.view(
+                &zone(&removed.tz),
+                now_ms(),
+                matches!(caller, Caller::Person(_)),
+            ))
         })
     }
 
@@ -1339,6 +1353,7 @@ mod tests {
                     say: false,
                     check: None,
                     check_result: None,
+                    start_failure: None,
                     paused: false,
                     next: None,
                     occurrence: Some(Occurrence {

@@ -296,9 +296,14 @@ fn atm_made(mark: &str, pid: &str) -> bool {
     !mark.is_empty() && mark == pid
 }
 
+#[cfg(test)]
+pub(super) mod test_server;
+
 fn output(args: &[impl AsRef<OsStr>]) -> Result<Output, String> {
-    Command::new("tmux")
-        .args(args)
+    let mut tmux = Command::new("tmux");
+    #[cfg(test)]
+    test_server::bind(&mut tmux)?;
+    tmux.args(args)
         .output()
         .map_err(|e| format!("cannot run tmux: {e}"))
 }
@@ -639,6 +644,15 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_refuses_to_run_without_a_private_test_server() {
+        let t = Tmux { pane: "%0".into() };
+        assert_eq!(
+            t.panes(),
+            Err("no private tmux server set for this test".into())
+        );
+    }
 
     fn pane(id: &str, part: &str, pin: &str) -> Pane {
         Pane {

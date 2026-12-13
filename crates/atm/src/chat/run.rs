@@ -949,6 +949,9 @@ fn default_widths(width: u16) -> Option<(u16, u16, u16)> {
 }
 
 #[cfg(test)]
+mod layout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::chat::app::Mode;

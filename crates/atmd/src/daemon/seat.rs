@@ -3,7 +3,7 @@
 use super::{
     available_harness, harness_kind, internal, invalid_params, sandbox_error, Caller, Claim, Daemon,
 };
-use crate::seats::{merge_update, SeatError, SeatStore};
+use crate::seats::{config_for_new, merge_update, PreparedSeatWrite, SeatError, SeatStore};
 use atm_core::harness::{Harness, HarnessChoiceKind};
 use atm_core::id::{AgentId, SeatName, ValidId};
 use atm_core::paths::expand_tilde;
@@ -14,7 +14,7 @@ use atm_protocol::{
     SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
     WireError,
 };
-use atm_sandbox::SandboxConfig;
+use atm_sandbox::{SandboxConfig, SandboxError};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -68,16 +68,14 @@ pub(crate) fn check_seat_escalation(
     target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
 ) -> Result<(), WireError> {
-    check_seat_grants(d, caller, target_cfg, resolved_mcps, &[], false)
+    check_resolved_mcps(caller, resolved_mcps, &[])?;
+    check_sandbox_grants(d, caller, target_cfg, false, None)
 }
 
-fn check_seat_grants(
-    d: &Daemon,
+fn check_resolved_mcps(
     caller: &Record,
-    target_cfg: &SeatConfig,
     resolved_mcps: &[ResolvedMcp],
     retained: &[ValidId],
-    repair_missing_dir: bool,
 ) -> Result<(), WireError> {
     for mcp in resolved_mcps {
         if mcp.source == McpSource::Local {
@@ -106,16 +104,35 @@ fn check_seat_grants(
             ));
         }
     }
+    Ok(())
+}
 
+fn check_sandbox_grants(
+    d: &Daemon,
+    caller: &Record,
+    target_cfg: &SeatConfig,
+    repair_missing_dir: bool,
+    request_seat: Option<&SeatName>,
+) -> Result<(), WireError> {
     let c = d.config();
     if c.isolation.grants_bind_nothing(caller) {
         return Ok(());
     }
-    let harness = Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude"))
-        .map_err(invalid_params)?;
+    // Starts retain their existing errors; seat requests hide host-derived detail.
+    let grant_error = |err| match request_seat {
+        Some(name) => request_sandbox_error(name, err),
+        None => sandbox_error(err),
+    };
+    let harness =
+        Harness::parse(target_cfg.harness.as_deref().unwrap_or("claude")).map_err(|err| {
+            match request_seat {
+                Some(name) => logged_refusal(name, err, "the seat's harness is not recognized"),
+                None => invalid_params(err),
+            }
+        })?;
     let (dir, missing) = match target_cfg.dir.as_deref() {
         Some(path) => {
-            check_seat_path("dir", path)?;
+            check_seat_path("dir", path, request_seat)?;
             if repair_missing_dir {
                 missing_workdir(path, &c.host_home).map_or_else(
                     || (path.to_path_buf(), None),
@@ -130,12 +147,12 @@ fn check_seat_grants(
         None => (caller.dir.clone(), None),
     };
     for path in target_cfg.sandbox.ro.iter().chain(&target_cfg.sandbox.rw) {
-        check_seat_path("sandbox path", path)?;
+        check_seat_path("sandbox path", path, request_seat)?;
     }
     if let Some(projected) = &missing {
         // Denied roots are properties of the full path, not just its existing parent.
         atm_sandbox::check_grant_location(projected, &c.host_home, &c.paths)
-            .map_err(sandbox_error)?;
+            .map_err(grant_error)?;
     }
 
     let mut grants = super::isolation::seat_grants(
@@ -145,11 +162,11 @@ fn check_seat_grants(
         target_cfg.manage,
         &target_cfg.sandbox,
     )
-    .map_err(sandbox_error)?;
+    .map_err(grant_error)?;
     // Also check the intended old writable root. The resolver has checked its real
     // ancestor as a conservative stand-in, alongside every explicit grant.
     grants.writable.extend(missing);
-    atm_sandbox::check_bounds(&caller.grants, &grants).map_err(sandbox_error)
+    atm_sandbox::check_bounds(&caller.grants, &grants).map_err(grant_error)
 }
 
 pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatView, WireError> {
@@ -167,80 +184,119 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
             &d.config().host_home,
             &d.config().paths,
         )
-        .map_err(|_| login_refusal())?;
+        .map_err(|err| login_refusal(&params.name, caller, err))?;
     }
-    validate_logins(d, caller, harness.id(), &mut params.sandbox)?;
+    validate_logins(d, &params.name, caller, harness.id(), &mut params.sandbox)?;
     refuse_personal(&params.sandbox)?;
     let _claim = claim_seat(d, &params.name)?;
-    let _tree = d.lock_seat_tree();
-    if let Some(record) = d.registry().get(&(&params.name).into()).map_err(internal)? {
-        return Err(WireError::new(
-            code::CONFLICT,
-            format!(
-                "{} is already running (pid {})",
-                params.name, record.agent.pid
-            ),
-        ));
-    }
     let store = SeatStore::new(d.config().paths.clone());
-    if store.exists(&params.name) {
-        return Err(seat_error(SeatError::AlreadyExists(
-            params.name.to_string(),
-        )));
+    let name = &params.name;
+    check_new_slot(d, &store, caller, name)?;
+    if let Some((caller, lead)) = caller.zip(params.lead.as_ref()) {
+        check_lead(&store, caller, lead)?;
     }
+    if caller.is_none() {
+        check_folder_grants(d, &params.sandbox.ro, &params.sandbox.rw)?;
+    }
+    let prepared = prepare_candidate(d, &store, caller, name, config_for_new(&params), &[])?;
+
+    let _tree = d.lock_seat_tree();
+    check_new_slot(d, &store, caller, name)?;
     if let Some(caller) = caller {
         if let Some(lead) = &params.lead {
             check_lead(&store, caller, lead)?;
         }
-        match std::fs::symlink_metadata(d.config().paths.seat(&params.name)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(internal(error)),
-            Ok(_) => return Err(super::refused("seat directory already exists")),
-        }
         // Filling a missing lead would bring existing seats under the new seat's lead chain.
         if let Some(seat) = store
             .list_names()
-            .map_err(seat_error)?
+            .map_err(|err| request_store_error(name, Some(caller), err))?
             .into_iter()
-            .find(|name| store.load_lead(name).as_deref() == Some(params.name.as_str()))
+            .find(|seat| store.load_lead(seat).as_deref() == Some(name.as_str()))
         {
             return Err(super::refused(format!(
-                "cannot create seat '{}': seat '{seat}' names it as lead",
-                params.name
+                "cannot create seat '{name}': seat '{seat}' names it as lead"
             )));
         }
-        let target_cfg = SeatConfig {
-            summary: params.summary.clone(),
-            lead: params.lead.clone(),
-            section: None,
-            voice: params.voice.clone(),
-            harness: params.harness.clone(),
-            model: params.model.clone(),
-            effort: params.effort.clone(),
-            dir: params.dir.clone(),
-            skills: params.skills.clone(),
-            mcps: params.mcps.clone(),
-            manage: params.manage,
-            sandbox: params.sandbox.clone(),
-        };
-        check_requested_mcps(caller, &target_cfg.mcps, &[])?;
-        let resolved_mcps = store
-            .resolve_mcps(&params.name, &target_cfg)
-            .map_err(seat_error)?;
-        check_seat_escalation(d, caller, &target_cfg, &resolved_mcps)?;
-    } else {
-        check_folder_grants(d, &params.sandbox.ro, &params.sandbox.rw)?;
     }
-    let view = store.create(&params).map_err(seat_error)?;
+    let view = store
+        .write_new(&params, prepared)
+        .map_err(|err| request_store_error(name, caller, err))?;
     Ok(for_caller(from, view))
 }
 
-fn login_refusal() -> WireError {
-    super::refused("agent callers can only choose allowed logins for their own harness")
+fn check_new_slot(
+    d: &Daemon,
+    store: &SeatStore,
+    caller: Option<&Record>,
+    name: &SeatName,
+) -> Result<(), WireError> {
+    if let Some(record) = d.registry().get(&name.into()).map_err(internal)? {
+        return Err(WireError::new(
+            code::CONFLICT,
+            format!("{} is already running (pid {})", name, record.agent.pid),
+        ));
+    }
+    if store.exists(name) {
+        return Err(seat_error(SeatError::AlreadyExists(name.to_string())));
+    }
+    if caller.is_some() {
+        match fs::symlink_metadata(d.config().paths.seat(name)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(request_store_error(name, caller, error.into())),
+            Ok(_) => return Err(super::refused("seat directory already exists")),
+        }
+    }
+    Ok(())
+}
+
+const SANDBOX_REFUSAL: &str = "the seat's sandbox settings are not allowed for this caller";
+
+fn log_refusal(name: &SeatName, detail: impl std::fmt::Display) {
+    eprintln!("atmd: seat '{name}' refused: {detail}");
+}
+
+fn logged_refusal(name: &SeatName, detail: impl std::fmt::Display, message: &str) -> WireError {
+    log_refusal(name, detail);
+    super::refused(message)
+}
+
+fn request_sandbox_error(name: &SeatName, err: SandboxError) -> WireError {
+    match &err {
+        SandboxError::BadLogins(_) | SandboxError::AgentState(_) | SandboxError::Escalation(_) => {
+            sandbox_error(err)
+        }
+        SandboxError::BadGitIdentity(_) => {
+            logged_refusal(name, err, "invalid git identity: expected 'Name <email>'")
+        }
+        SandboxError::ReservedEnv(_) => {
+            logged_refusal(name, err, "[sandbox].env has a reserved or invalid key")
+        }
+        SandboxError::SeatLoginPreview(cause) => logged_refusal(name, cause, &err.to_string()),
+        SandboxError::CheckSetup { reason, cause } => logged_refusal(name, cause, reason),
+        SandboxError::MissingDir { .. }
+        | SandboxError::MissingBinary { .. }
+        | SandboxError::ForbiddenPath { .. }
+        | SandboxError::ReadGrantEscalation(_)
+        | SandboxError::WriteGrantEscalation(_)
+        | SandboxError::Io { .. } => logged_refusal(name, err, SANDBOX_REFUSAL),
+    }
+}
+
+fn login_refusal(name: &SeatName, caller: Option<&Record>, err: WireError) -> WireError {
+    if caller.is_some() {
+        logged_refusal(
+            name,
+            err.message,
+            "agent callers can only choose allowed logins for their own harness",
+        )
+    } else {
+        err
+    }
 }
 
 fn validate_logins(
     d: &Daemon,
+    name: &SeatName,
     caller: Option<&Record>,
     harness: &str,
     sandbox: &mut SandboxConfig,
@@ -251,13 +307,7 @@ fn validate_logins(
     }) {
         return Ok(());
     }
-    let login_error = |err| {
-        if caller.is_some() {
-            login_refusal()
-        } else {
-            sandbox_error(err)
-        }
-    };
+    let login_error = |err| login_refusal(name, caller, sandbox_error(err));
     sandbox.logins =
         atm_sandbox::login_list(sandbox, &c.host_home, &c.paths).map_err(login_error)?;
     let custom = sandbox
@@ -322,20 +372,50 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
     if let Some(sandbox) = &params.sandbox {
         refuse_personal(sandbox)?;
     }
-    let _claim = claim_seat(d, &params.name)?;
-    let _tree = d.lock_seat_tree();
+    let name = &params.name;
+    let _claim = claim_seat(d, name)?;
     let store = SeatStore::new(d.config().paths.clone());
-    let metadata = metadata_only(&params);
-    let operation = ExistingSeatOp::Update {
-        metadata,
-        replaces_dir: params.dir.is_some(),
-    };
-    let existing_cfg = authorize_existing_seat(d, &store, caller, &params.name, operation)?;
-    let retained = if caller.is_some() && metadata {
-        existing_cfg.mcps.clone()
+    let existing_cfg = read_existing_seat(&store, caller, name)?;
+    let retained = if metadata_only(&params) {
+        existing_cfg.mcps.as_slice()
     } else {
-        Vec::new()
+        &[]
     };
+    let prepared = (|| {
+        if let Some(caller) = caller {
+            check_existing_seat_bounds(
+                d,
+                &store,
+                caller,
+                name,
+                &existing_cfg,
+                retained,
+                ExistingSeatOp::Update {
+                    replaces_dir: params.dir.is_some(),
+                },
+            )?;
+        }
+        let mut merged_cfg = merge_update(existing_cfg.clone(), &params).map_err(seat_error)?;
+        validate_logins(
+            d,
+            name,
+            caller,
+            merged_cfg.harness.as_deref().unwrap_or("claude"),
+            &mut merged_cfg.sandbox,
+        )?;
+        if caller.is_none() {
+            if params.sandbox.is_some() {
+                check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
+            } else {
+                // Stale existing grants must not block unrelated person updates.
+                check_folder_grants(d, &params.ro_add, &params.rw_add)?;
+            }
+        }
+        prepare_candidate(d, &store, caller, name, merged_cfg, retained)
+    })();
+
+    let _tree = d.lock_seat_tree();
+    recheck_existing_seat(&store, caller, name, &existing_cfg)?;
     if let Some(caller) = caller {
         if let Some(lead) = &params.lead {
             let lead = lead
@@ -353,7 +433,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
             if let Some(run) = d.registry().get(&(&params.name).into()).map_err(internal)? {
                 if !d.config().isolation.grants_bind_nothing(caller) {
                     atm_sandbox::check_bounds(&caller.grants, &run.grants)
-                        .map_err(sandbox_error)?;
+                        .map_err(|err| request_sandbox_error(name, err))?;
                 }
                 if run.mcps.iter().any(|mcp| !caller.mcps.contains(mcp)) {
                     return Err(super::refused(
@@ -363,30 +443,32 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
             }
         }
     }
-    let mut merged_cfg = merge_update(existing_cfg, &params).map_err(seat_error)?;
-    validate_logins(
-        d,
-        caller,
-        merged_cfg.harness.as_deref().unwrap_or("claude"),
-        &mut merged_cfg.sandbox,
-    )?;
-    if let Some(caller) = caller {
-        check_requested_mcps(caller, &merged_cfg.mcps, &retained)?;
-        let merged_mcps = store
-            .resolve_mcps(&params.name, &merged_cfg)
-            .map_err(seat_error)?;
-        check_seat_grants(d, caller, &merged_cfg, &merged_mcps, &retained, false)?;
-    } else if params.sandbox.is_some() {
-        check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
-    } else {
-        // Stale existing grants must not block unrelated person updates.
-        check_folder_grants(d, &params.ro_add, &params.rw_add)?;
-    }
     let mut view = store
-        .write_update(&params, merged_cfg)
-        .map_err(seat_error)?;
-    view.running = is_running(d, &params.name)?;
+        .write_update(&params, prepared?)
+        .map_err(|err| request_store_error(name, caller, err))?;
+    view.running = is_running(d, name)?;
     Ok(for_caller(from, view))
+}
+
+fn prepare_candidate(
+    d: &Daemon,
+    store: &SeatStore,
+    caller: Option<&Record>,
+    name: &SeatName,
+    cfg: SeatConfig,
+    retained: &[ValidId],
+) -> Result<PreparedSeatWrite, WireError> {
+    if let Some(caller) = caller {
+        check_requested_mcps(caller, &cfg.mcps, retained)?;
+        check_sandbox_grants(d, caller, &cfg, false, Some(name))?;
+    }
+    let prepared = store
+        .prepare_write(name, cfg)
+        .map_err(|err| request_store_error(name, caller, err))?;
+    if let Some(caller) = caller {
+        check_resolved_mcps(caller, &prepared.mcps, retained)?;
+    }
+    Ok(prepared)
 }
 
 pub fn show(d: &Daemon, from: &Caller, params: SeatShowParams) -> Result<SeatView, WireError> {
@@ -413,10 +495,16 @@ pub fn choices(
 ) -> Result<SeatChoicesResult, WireError> {
     let caller = from.manager("seats")?;
     let store = SeatStore::new(d.config().paths.clone());
-    let cfg = {
+    let name = &params.name;
+    let cfg = read_existing_seat(&store, caller, name)?;
+    let bounds = caller.map_or(Ok(()), |caller| {
+        check_existing_seat_bounds(d, &store, caller, name, &cfg, &[], ExistingSeatOp::Choices)
+    });
+    {
         let _tree = d.lock_seat_tree();
-        authorize_existing_seat(d, &store, caller, &params.name, ExistingSeatOp::Choices)?
-    };
+        recheck_existing_seat(&store, caller, name, &cfg)?;
+        bounds?;
+    }
 
     let running = d
         .registry()
@@ -698,19 +786,23 @@ pub fn me(d: &Daemon, from: &Caller) -> Result<MeResult, WireError> {
 
 pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResult, WireError> {
     let caller = editor(from, &params.name)?;
-    let _claim = claim_seat(d, &params.name)?;
-    let _tree = d.lock_seat_tree();
+    let name = &params.name;
+    let _claim = claim_seat(d, name)?;
     let store = SeatStore::new(d.config().paths.clone());
-    if let Some(caller) = caller {
-        authorize_existing_seat(
-            d,
-            &store,
-            Some(caller),
-            &params.name,
-            ExistingSeatOp::Remove,
-        )?;
-    } else if !store.exists(&params.name) {
-        return Err(seat_error(SeatError::NotFound(params.name.to_string())));
+    let checked = if let Some(caller) = caller {
+        let cfg = read_existing_seat(&store, Some(caller), name)?;
+        let bounds =
+            check_existing_seat_bounds(d, &store, caller, name, &cfg, &[], ExistingSeatOp::Remove);
+        Some((cfg, bounds))
+    } else {
+        None
+    };
+    let _tree = d.lock_seat_tree();
+    if let Some((cfg, bounds)) = checked {
+        recheck_existing_seat(&store, caller, name, &cfg)?;
+        bounds?;
+    } else if !store.exists(name) {
+        return Err(seat_error(SeatError::NotFound(name.to_string())));
     }
     if let Some(record) = d.registry().get(&(&params.name).into()).map_err(internal)? {
         return Err(WireError::new(
@@ -733,7 +825,9 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
         ));
     }
 
-    let removed = store.remove(&params.name).map_err(seat_error)?;
+    let removed = store
+        .remove(name)
+        .map_err(|err| request_store_error(name, caller, err))?;
     Ok(SeatRmResult {
         name: params.name,
         removed,
@@ -741,38 +835,36 @@ pub fn rm(d: &Daemon, from: &Caller, params: SeatRmParams) -> Result<SeatRmResul
 }
 
 enum ExistingSeatOp {
-    Update { metadata: bool, replaces_dir: bool },
+    Update { replaces_dir: bool },
     Remove,
     Choices,
 }
 
-/// Authorizes an existing-seat operation (`update`, `rm`, `choices`) and loads its config.
-///
-/// For agent callers, verifies ancestry (`check_below`, which walks the `lead` chain via
-/// `SeatStore::is_above` and swallows parse/IO errors) before exposing config-load errors,
-/// redacts unreadable-config errors to fixed text, and checks existing seat grants/MCP bounds.
-/// For `seat.choices`, grant and sandbox `REFUSED` errors are also redacted to fixed text
-/// (detail only in `atm.log`) so host paths never reach agent callers.
-fn authorize_existing_seat(
-    d: &Daemon,
+/// Verify ancestry before surfacing any config-load errors to an agent.
+fn read_existing_seat(
     store: &SeatStore,
     caller: Option<&Record>,
     name: &SeatName,
-    operation: ExistingSeatOp,
 ) -> Result<SeatConfig, WireError> {
     if let Some(caller) = caller {
         check_below(store, caller, name)?;
-        let cfg = load_for_mutation(store, name, true)?;
-        let retained = if matches!(operation, ExistingSeatOp::Update { metadata: true, .. }) {
-            cfg.mcps.as_slice()
-        } else {
-            &[]
-        };
-        check_existing_seat_bounds(d, store, caller, name, &cfg, retained, operation)?;
-        Ok(cfg)
-    } else {
-        load_for_mutation(store, name, false)
     }
+    load_for_mutation(store, name, caller.is_some())
+}
+
+/// Recheck ancestry and the config snapshot under the tree lock before using the preflight result.
+fn recheck_existing_seat(
+    store: &SeatStore,
+    caller: Option<&Record>,
+    name: &SeatName,
+    snapshot: &SeatConfig,
+) -> Result<(), WireError> {
+    if &read_existing_seat(store, caller, name)? != snapshot {
+        return Err(super::refused(
+            "the seat changed while it was being checked",
+        ));
+    }
+    Ok(())
 }
 
 /// Returns the canonical existing ancestor and the projected old workdir below it.
@@ -812,16 +904,12 @@ fn load_for_mutation(
         .load_config(name)
         .map_err(|err| match (is_agent, &err) {
             (true, SeatError::NotFound(_)) | (false, _) => seat_error(err),
-            (true, _) => {
-                eprintln!("atmd: seat '{name}' config is unreadable: {err}");
-                WireError::new(code::REFUSED, "seat config is unreadable")
-            }
+            (true, _) => logged_refusal(name, err, "seat config is unreadable"),
         })
 }
 
 /// Checks existing grants before mutation or choices lookup. A metadata-only patch can retain
-/// owner-granted shared MCPs. For `seat.choices`, `REFUSED` grant and sandbox errors
-/// return fixed text while logging details only to `atm.log`.
+/// owner-granted shared MCPs. Agent-facing sandbox errors never include host paths.
 fn check_existing_seat_bounds(
     d: &Daemon,
     store: &SeatStore,
@@ -831,22 +919,18 @@ fn check_existing_seat_bounds(
     retained: &[ValidId],
     operation: ExistingSeatOp,
 ) -> Result<(), WireError> {
-    let redact_refusal = |err: WireError| {
+    let mcp_refusal = |err: WireError| {
         if matches!(operation, ExistingSeatOp::Choices) {
-            eprintln!(
-                "atmd: seat.choices refused for seat '{name}': {}",
-                err.message
-            );
-            WireError::new(code::REFUSED, "seat grants exceed caller's grants")
+            logged_refusal(name, err.message, "seat grants exceed caller's grants")
         } else {
             err
         }
     };
-    check_requested_mcps(caller, &cfg.mcps, retained).map_err(redact_refusal)?;
-    let mcps = store.resolve_mcps(name, cfg).map_err(|err| {
-        eprintln!("atmd: cannot verify MCPs of seat '{name}': {err}");
-        WireError::new(code::REFUSED, "seat config is unreadable")
-    })?;
+    check_requested_mcps(caller, &cfg.mcps, retained).map_err(mcp_refusal)?;
+    let mcps = store
+        .resolve_mcps(name, cfg)
+        .map_err(|err| logged_refusal(name, err, "seat config is unreadable"))?;
+    check_resolved_mcps(caller, &mcps, retained).map_err(mcp_refusal)?;
     let repair_missing_dir = matches!(
         operation,
         ExistingSeatOp::Remove
@@ -855,17 +939,7 @@ fn check_existing_seat_bounds(
                 ..
             }
     );
-    check_seat_grants(d, caller, cfg, &mcps, retained, repair_missing_dir).map_err(|err| {
-        if err.code == code::REFUSED {
-            redact_refusal(err)
-        } else {
-            eprintln!(
-                "atmd: cannot verify grants of seat '{name}': {}",
-                err.message
-            );
-            WireError::new(code::REFUSED, "seat config is unreadable")
-        }
-    })
+    check_sandbox_grants(d, caller, cfg, repair_missing_dir, Some(name))
 }
 
 fn check_requested_mcps(
@@ -900,26 +974,59 @@ fn check_folder_grants(d: &Daemon, ro: &[PathBuf], rw: &[PathBuf]) -> Result<(),
         return Ok(());
     }
     for path in ro.iter().chain(rw) {
-        check_seat_path("sandbox path", path)?;
+        check_seat_path("sandbox path", path, None)?;
         atm_sandbox::check_grant_dir(path, &d.config().host_home, &d.config().paths)
             .map_err(sandbox_error)?;
     }
     Ok(())
 }
 
-fn check_seat_path(label: &str, path: &Path) -> Result<(), WireError> {
+fn check_seat_path(
+    label: &str,
+    path: &Path,
+    request_seat: Option<&SeatName>,
+) -> Result<(), WireError> {
     if !path.is_absolute() && !path.starts_with("~") {
-        return Err(invalid_params(format!(
+        let detail = format!(
             "{label} '{}' must be absolute or ~-prefixed",
             path.display()
-        )));
+        );
+        return Err(match request_seat {
+            Some(name) => logged_refusal(
+                name,
+                detail,
+                &format!("{label} must be absolute or ~-prefixed"),
+            ),
+            None => invalid_params(detail),
+        });
     }
     Ok(())
+}
+
+fn request_store_error(name: &SeatName, caller: Option<&Record>, error: SeatError) -> WireError {
+    if caller.is_some() {
+        let message = match &error {
+            SeatError::BadConfig(_) | SeatError::ConfigToml { .. } | SeatError::Io(_) => {
+                "the seat's files could not be checked or written"
+            }
+            SeatError::RelativeDir(_) => "dir must be absolute or ~-prefixed",
+            SeatError::InvalidSoul { reason, .. } => {
+                log_refusal(name, &error);
+                return invalid_params(format!("soul.md {reason}"));
+            }
+            _ => return seat_error(error),
+        };
+        return logged_refusal(name, error, message);
+    }
+    seat_error(error)
 }
 
 pub(crate) fn seat_error(error: SeatError) -> WireError {
     let code = match error {
         SeatError::BadConfig(_)
+        | SeatError::InvalidSetting(_)
+        | SeatError::RelativeDir(_)
+        | SeatError::InvalidSoul { .. }
         | SeatError::ConfigToml { .. }
         | SeatError::UnknownSkill(_)
         | SeatError::UnknownMcp(_) => code::INVALID_PARAMS,
@@ -1050,6 +1157,26 @@ mod tests {
 
         let owner_err = load_for_mutation(&store, &seat, false).unwrap_err();
         assert_eq!(owner_err.code, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn existing_seat_preflight_rejects_a_changed_config() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SeatStore::new(atm_core::paths::Paths::at(home.path()));
+        let name = "worker".parse().unwrap();
+        store
+            .create(&serde_json::from_value(serde_json::json!({"name": name})).unwrap())
+            .unwrap();
+        let snapshot = read_existing_seat(&store, None, &name).unwrap();
+        recheck_existing_seat(&store, None, &name, &snapshot).unwrap();
+        store
+            .update(
+                &serde_json::from_value(serde_json::json!({"name": name, "manage": true})).unwrap(),
+            )
+            .unwrap();
+        let err = recheck_existing_seat(&store, None, &name, &snapshot).unwrap_err();
+        assert_eq!(err.code, code::REFUSED);
+        assert_eq!(err.message, "the seat changed while it was being checked");
     }
 
     #[test]

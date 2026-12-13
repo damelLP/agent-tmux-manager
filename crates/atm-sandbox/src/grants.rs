@@ -44,7 +44,7 @@ pub(crate) fn check_subgrant(
 ) -> Result<(), SandboxError> {
     if !parent.manage {
         return Err(SandboxError::Escalation(
-            "caller is not allowed to manage agents".into(),
+            "caller is not allowed to manage agents",
         ));
     }
     check_bounds(parent, child)
@@ -60,7 +60,7 @@ pub fn check_login_grants<'a>(
 ) -> Result<(), SandboxError> {
     if parent.harness.is_none() || harness.is_none() {
         return Err(SandboxError::Escalation(
-            "cannot verify sandbox grants for this run".into(),
+            "cannot verify sandbox grants for this run",
         ));
     }
     if roots.any(|dir| {
@@ -71,7 +71,7 @@ pub fn check_login_grants<'a>(
             )
     }) {
         return Err(SandboxError::Escalation(
-            "agent callers cannot choose another auth_dir".into(),
+            "agent callers cannot choose another auth_dir",
         ));
     }
     Ok(())
@@ -82,23 +82,21 @@ pub(crate) fn check_bounds(
     child: &EffectiveGrants,
 ) -> Result<(), SandboxError> {
     if child.manage && !parent.manage {
-        return Err(SandboxError::Escalation(
-            "target has manage privileges".into(),
-        ));
+        return Err(SandboxError::Escalation("target has manage privileges"));
     }
     if parent.offline && !child.offline {
         return Err(SandboxError::Escalation(
-            "offline agent cannot start a networked agent".into(),
+            "offline agent cannot start a networked agent",
         ));
     }
     if child.personal && !parent.personal {
         return Err(SandboxError::Escalation(
-            "agent callers cannot show the owner's personal setup when they do not see it".into(),
+            "agent callers cannot show the owner's personal setup when they do not see it",
         ));
     }
     if child.has_wrapper {
         return Err(SandboxError::Escalation(
-            "agent callers cannot pass --wrapper".into(),
+            "agent callers cannot pass --wrapper",
         ));
     }
     check_login_grants(
@@ -118,15 +116,12 @@ pub(crate) fn check_bounds(
         .any(|(key, value)| parent.env.get(key) != Some(value))
     {
         return Err(SandboxError::Escalation(
-            "target environment exceeds caller's grants".into(),
+            "target environment exceeds caller's grants",
         ));
     }
     for path in &child.writable {
         if !parent.writable.iter().any(|root| path.starts_with(root)) {
-            return Err(SandboxError::Escalation(format!(
-                "writable path {} is outside caller's writable grants",
-                path.display()
-            )));
+            return Err(SandboxError::WriteGrantEscalation(path.clone()));
         }
     }
     for path in &child.readable {
@@ -136,10 +131,7 @@ pub(crate) fn check_bounds(
             .chain(&parent.writable)
             .any(|root| path.starts_with(root))
         {
-            return Err(SandboxError::Escalation(format!(
-                "readable path {} is outside caller's grants",
-                path.display()
-            )));
+            return Err(SandboxError::ReadGrantEscalation(path.clone()));
         }
     }
     Ok(())
@@ -186,8 +178,8 @@ mod tests {
         };
         assert_eq!(
             check_subgrant(&parent(), &child),
-            Err(SandboxError::Escalation(
-                "writable path /home/u/repo-other is outside caller's writable grants".into()
+            Err(SandboxError::WriteGrantEscalation(
+                "/home/u/repo-other".into()
             ))
         );
     }
@@ -200,8 +192,8 @@ mod tests {
         };
         assert_eq!(
             check_subgrant(&parent(), &child),
-            Err(SandboxError::Escalation(
-                "writable path /home/u/docs/subdir is outside caller's writable grants".into()
+            Err(SandboxError::WriteGrantEscalation(
+                "/home/u/docs/subdir".into()
             ))
         );
     }
@@ -214,8 +206,8 @@ mod tests {
         };
         assert_eq!(
             check_subgrant(&parent(), &child),
-            Err(SandboxError::Escalation(
-                "readable path /home/u/docs-other is outside caller's grants".into()
+            Err(SandboxError::ReadGrantEscalation(
+                "/home/u/docs-other".into()
             ))
         );
     }
@@ -230,7 +222,7 @@ mod tests {
             assert_eq!(
                 check_subgrant(&basic_grants(), &child),
                 Err(SandboxError::Escalation(
-                    "caller is not allowed to manage agents".into()
+                    "caller is not allowed to manage agents"
                 ))
             );
         }
@@ -246,7 +238,7 @@ mod tests {
         assert_eq!(
             check_subgrant(&parent, &child),
             Err(SandboxError::Escalation(
-                "offline agent cannot start a networked agent".into()
+                "offline agent cannot start a networked agent"
             ))
         );
         child.offline = true;
@@ -263,7 +255,6 @@ mod tests {
             check_subgrant(&parent(), &child),
             Err(SandboxError::Escalation(
                 "agent callers cannot show the owner's personal setup when they do not see it"
-                    .into()
             ))
         );
         let parent = EffectiveGrants {
@@ -293,7 +284,7 @@ mod tests {
         assert_eq!(
             check_subgrant(&parent, &wrapped),
             Err(SandboxError::Escalation(
-                "agent callers cannot pass --wrapper".into()
+                "agent callers cannot pass --wrapper"
             ))
         );
         for (harness, auth_dir) in [
@@ -308,7 +299,7 @@ mod tests {
             assert_eq!(
                 check_subgrant(&parent, &foreign_auth),
                 Err(SandboxError::Escalation(
-                    "agent callers cannot choose another auth_dir".into()
+                    "agent callers cannot choose another auth_dir"
                 ))
             );
         }
@@ -321,7 +312,7 @@ mod tests {
                 &child
             ),
             Err(SandboxError::Escalation(
-                "agent callers cannot choose another auth_dir".into()
+                "agent callers cannot choose another auth_dir"
             ))
         );
         assert_eq!(check_subgrant(&parent, &child), Ok(()));
@@ -360,7 +351,7 @@ mod tests {
     #[test]
     fn grants_recorded_without_a_harness_cannot_be_verified() {
         let unverified = Err(SandboxError::Escalation(
-            "cannot verify sandbox grants for this run".into(),
+            "cannot verify sandbox grants for this run",
         ));
         assert_eq!(
             check_subgrant(&parent(), &EffectiveGrants::default()),

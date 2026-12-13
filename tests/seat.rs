@@ -32,6 +32,14 @@ use support::Sandbox;
 
 static NEXT_RPC: AtomicUsize = AtomicUsize::new(1);
 
+fn assert_sandbox_refusal(err: WireError) {
+    assert_eq!(err.code, code::REFUSED, "{err:?}");
+    assert_eq!(
+        err.message,
+        "the seat's sandbox settings are not allowed for this caller"
+    );
+}
+
 const RPC_HELPER: &str = r#"
 import os, socket, sys
 with open(sys.argv[1], "rb") as f:
@@ -995,11 +1003,13 @@ fn an_agent_can_only_edit_its_subtree_and_keep_new_leads_in_it() {
         json!({"name": "child", "lead": null}),
         "an agent cannot remove a seat's lead",
     );
-    refused(
-        "seat.update",
-        json!({"name": "child", "lead": "nested"}),
-        "that lead would create a cycle",
-    );
+    for lead in ["nested", "child"] {
+        refused(
+            "seat.update",
+            json!({"name": "child", "lead": lead}),
+            "that lead would create a cycle",
+        );
+    }
     assert!(!sb.paths.seat(&"new".parse().unwrap()).exists());
     assert_eq!(
         ask("seat.new", json!({"name": "new", "lead": "nested"})).unwrap()["lead"],
@@ -1229,6 +1239,109 @@ fn seat_update_refuses_forbidden_folder_grants_without_saving() {
 }
 
 #[test]
+fn seat_requests_log_forbidden_paths_without_exposing_them_to_the_manager() {
+    let sb = Sandbox::scripted();
+    let log = sb.paths.root.join("atm.log");
+    fs::create_dir_all(&sb.paths.root).unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(fs::File::create(&log).unwrap());
+    });
+    let work = subfolder(&sb, "work");
+    let forbidden = sb.user_home().join(".ssh/private-seat-grant");
+    fs::create_dir_all(&forbidden).unwrap();
+    let alias = work.join("alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "manage": true, "dir": work}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "edit-child", "lead": "mgr", "dir": work}),
+    )
+    .unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "remove-child", "lead": "mgr", "dir": work, "sandbox": {"ro": [alias]}}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": work}))
+        .unwrap();
+
+    // A once-valid stored grant can become forbidden after its alias is repointed.
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&forbidden, &alias).unwrap();
+
+    let patch = json!({"name": "edit-child", "sandbox": {"ro": [alias]}});
+    for (method, params) in [
+        ("seat.update", patch.clone()),
+        (
+            "seat.new",
+            json!({"name": "new-child", "sandbox": {"ro": [alias]}}),
+        ),
+        ("seat.rm", json!({"name": "remove-child"})),
+    ] {
+        assert_sandbox_refusal(agent_call(&sb, "mgr", method, params).unwrap_err());
+    }
+    let logged = fs::read_to_string(&log).unwrap();
+    for name in ["edit-child", "new-child", "remove-child"] {
+        assert!(
+            logged.lines().any(|line| {
+                line.contains(&format!("seat '{name}' refused: forbidden mount path"))
+                    && line.contains(forbidden.to_str().unwrap())
+            }),
+            "no detailed refusal for {name}: {logged}"
+        );
+    }
+    assert!(sb
+        .paths
+        .seat_config(&"remove-child".parse().unwrap())
+        .exists());
+    assert!(!sb.paths.seat_config(&"new-child".parse().unwrap()).exists());
+    let owner_err = daemon_err(sb.call("seat.update", patch));
+    assert_eq!(owner_err.code, code::REFUSED);
+    assert!(owner_err.message.contains(forbidden.to_str().unwrap()));
+
+    // A lexical path error keeps its actionable reason, not the path. A drop
+    // typo only echoes a query the agent supplied, not anything from the host.
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({"name": "edit-child", "ro_add": ["relative"]}),
+    )
+    .unwrap_err();
+    assert_eq!(err.message, "sandbox path must be absolute or ~-prefixed");
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({"name": "edit-child", "drop": ["relative"]}),
+    )
+    .unwrap_err();
+    assert_eq!(err.message, "edit-child has no folder grant relative");
+
+    let limit = atm_core::seat::MAX_SOUL_BYTES;
+    let err = agent_call(
+        &sb,
+        "mgr",
+        "seat.update",
+        json!({"name": "edit-child", "soul": "x".repeat(limit + 1)}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::INVALID_PARAMS);
+    assert_eq!(
+        err.message,
+        format!("soul.md exceeds the {limit}-byte soul limit")
+    );
+    assert_eq!(
+        sb.call("seat.show", json!({"name": "edit-child"})).unwrap()["sandbox"]["ro"],
+        json!([])
+    );
+}
+
+#[test]
 fn manager_can_edit_metadata_but_not_behavior_on_a_seat_with_an_unheld_mcp() {
     let sb = Sandbox::scripted();
     let _daemon = sb.atmd(&[]);
@@ -1306,7 +1419,10 @@ fn manager_can_edit_metadata_but_not_behavior_on_a_seat_with_an_unheld_mcp() {
 #[test]
 fn manager_can_delegate_only_held_logins_for_its_harness() {
     let sb = Sandbox::scripted();
-    let _daemon = sb.atmd(&[]);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
     let roots = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let [a, b, other] = ["a", "b", "other"].map(|name| roots.path().join(name));
     for dir in [&a, &b, &other] {
@@ -1352,8 +1468,7 @@ fn manager_can_delegate_only_held_logins_for_its_harness() {
         json!({"name": "worker", "dir": &missing_work}),
     )
     .unwrap_err();
-    assert_eq!(err.code, code::INVALID_PARAMS);
-    assert!(err.message.contains("missing-work"), "{err:?}");
+    assert_sandbox_refusal(err);
 
     update(Value::Null).unwrap();
     assert!(saved()["sandbox"]["logins"].is_null());
@@ -1412,6 +1527,12 @@ fn manager_can_delegate_only_held_logins_for_its_harness() {
         "privilege escalation refused: seat login grants could not be verified"
     );
     assert_eq!(saved()["sandbox"]["logins"], json!([&other]));
+    let logged = fs::read_to_string(log.path()).unwrap();
+    assert_eq!(
+        logged.matches(other.to_str().unwrap()).count(),
+        1,
+        "{logged}"
+    );
 }
 
 #[test]
@@ -1618,11 +1739,7 @@ fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refuse
         json!({"name": "too-wide", "sandbox": {"rw": [sub_b]}}),
     )
     .unwrap_err();
-    assert_eq!(err.code, code::REFUSED);
-    assert!(
-        err.message.contains("privilege escalation refused"),
-        "{err:?}"
-    );
+    assert_sandbox_refusal(err);
     assert!(!sb.paths.seat(&"too-wide".parse().unwrap()).exists());
     assert!(!sub_b.join(".git/commondir").exists());
 
@@ -1676,12 +1793,7 @@ fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refuse
         json!({"name": "worker-seat", "ro_add": [sub_b]}),
         json!({"name": "worker-seat", "rw_add": [docs]}),
     ] {
-        let err = agent_call(&sb, "mgr", "seat.update", patch).unwrap_err();
-        assert_eq!(err.code, code::REFUSED);
-        assert!(
-            err.message.contains("privilege escalation refused"),
-            "{err:?}"
-        );
+        assert_sandbox_refusal(agent_call(&sb, "mgr", "seat.update", patch).unwrap_err());
     }
     assert_eq!(
         sb.call("seat.show", json!({"name": "worker-seat"}))
@@ -1776,7 +1888,10 @@ fn manager_agent_can_create_and_update_seat_within_grants_and_mcps_and_is_refuse
     )
     .unwrap_err();
     assert_eq!(err.code, code::REFUSED);
-    assert!(err.message.contains("offline"), "{err:?}");
+    assert_eq!(
+        err.message,
+        "privilege escalation refused: offline agent cannot start a networked agent"
+    );
     assert!(!sb.paths.seat(&"online-child".parse().unwrap()).exists());
 
     let offline_child: SeatView = serde_json::from_value(
@@ -1849,7 +1964,10 @@ fn manager_can_remove_or_repoint_a_seat_with_a_deleted_workdir() {
 #[test]
 fn missing_workdir_repair_checks_the_projected_path_for_forbidden_folders() {
     let sb = Sandbox::scripted();
-    let _daemon = sb.atmd(&[]);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
     let work = subfolder(&sb, "work");
     let home = sb.user_home();
     let old = home.join(".ssh/gone");
@@ -1876,11 +1994,11 @@ fn missing_workdir_repair_checks_the_projected_path_for_forbidden_folders() {
     registry.put(&record).unwrap();
 
     let err = agent_call(&sb, "mgr", "seat.rm", json!({"name": "guarded"})).unwrap_err();
-    assert_eq!(err.code, code::REFUSED);
+    assert_sandbox_refusal(err);
+    let logged = fs::read_to_string(log.path()).unwrap();
     assert!(
-        err.message
-            .contains("dot-directories inside home cannot be mounted"),
-        "{err:?}"
+        logged.contains("dot-directories inside home cannot be mounted"),
+        "{logged}"
     );
     assert!(sb.paths.seat(&"guarded".parse().unwrap()).exists());
 }
@@ -2626,20 +2744,9 @@ fn seat_choices_security_hides_corrupt_config_and_enforces_login_grants() {
     )
     .unwrap();
 
-    for (target, secret_path) in [
-        ("forbidden-ro-child", "FORBIDDEN_PATH_SENTINEL"),
-        ("wider-ro-child", "SECRET_RO_FOLDER"),
-    ] {
+    for target in ["forbidden-ro-child", "wider-ro-child"] {
         let err = agent_call(&sb, "alt-mgr", "seat.choices", json!({"name": target})).unwrap_err();
-        assert_eq!(err.code, code::REFUSED, "{target}: {err:?}");
-        assert_eq!(
-            err.message, "seat grants exceed caller's grants",
-            "{target}"
-        );
-        assert!(
-            !err.message.contains(secret_path) && !err.message.contains(".ssh"),
-            "{target} leaked host path: {err:?}"
-        );
+        assert_sandbox_refusal(err);
     }
     // Owner can still inspect forbidden-ro-child.
     let owner_forbidden: SeatChoicesResult = serde_json::from_value(

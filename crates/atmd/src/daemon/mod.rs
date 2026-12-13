@@ -533,7 +533,10 @@ fn sandbox_error(error: SandboxError) -> WireError {
         | SandboxError::ReservedEnv(_) => code::INVALID_PARAMS,
         SandboxError::ForbiddenPath { .. }
         | SandboxError::AgentState(_)
-        | SandboxError::Escalation(_) => code::REFUSED,
+        | SandboxError::Escalation(_)
+        | SandboxError::ReadGrantEscalation(_)
+        | SandboxError::WriteGrantEscalation(_)
+        | SandboxError::SeatLoginPreview(_) => code::REFUSED,
         SandboxError::Io { .. } | SandboxError::CheckSetup { .. } => code::INTERNAL,
     };
     WireError::new(code, error.to_string())

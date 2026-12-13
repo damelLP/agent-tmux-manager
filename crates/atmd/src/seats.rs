@@ -24,8 +24,15 @@ pub enum SeatError {
     AlreadyExists(String),
     #[error("seat '{0}' not found")]
     NotFound(String),
+    /// A config/file error that may include host paths or content.
     #[error("invalid seat config: {0}")]
     BadConfig(String),
+    #[error("invalid seat config: {0}")]
+    InvalidSetting(String),
+    #[error("invalid seat config: dir '{}' must be absolute or ~-prefixed", .0.display())]
+    RelativeDir(PathBuf),
+    #[error("invalid seat config: {} {reason}", path.display())]
+    InvalidSoul { path: PathBuf, reason: String },
     #[error("invalid seat config: {}: {error}", path.display())]
     ConfigToml {
         path: PathBuf,
@@ -132,6 +139,30 @@ pub(crate) fn merge_update(
         }
     }
     Ok(cfg)
+}
+
+pub(crate) fn config_for_new(params: &SeatNewParams) -> SeatConfig {
+    SeatConfig {
+        summary: params.summary.clone(),
+        lead: params.lead.clone(),
+        section: None,
+        voice: params.voice.clone(),
+        harness: params.harness.clone(),
+        model: params.model.clone(),
+        effort: params.effort.clone(),
+        dir: params.dir.clone(),
+        skills: params.skills.clone(),
+        mcps: params.mcps.clone(),
+        manage: params.manage,
+        sandbox: params.sandbox.clone(),
+    }
+}
+
+pub(crate) struct PreparedSeatWrite {
+    cfg: SeatConfig,
+    skills: Vec<ResolvedSkill>,
+    pub(crate) mcps: Vec<ResolvedMcp>,
+    toml_text: String,
 }
 
 /// Plain-file store for seats and the shared skill/MCP library under `<state>`.
@@ -611,35 +642,56 @@ impl SeatStore {
         }
     }
 
-    /// Creates a new seat folder and seeds its config, responsibilities, soul and handover files.
-    pub fn create(&self, params: &SeatNewParams) -> Result<SeatView, SeatError> {
+    /// Resolve the definition once, before the daemon takes the seat-tree lock.
+    pub(crate) fn prepare_write(
+        &self,
+        name: &SeatName,
+        cfg: SeatConfig,
+    ) -> Result<PreparedSeatWrite, SeatError> {
         reject_if_symlink(&self.paths.seats())?;
-        reject_if_symlink(&self.paths.seat(&params.name))?;
-        reject_if_symlink(&self.paths.seat_config(&params.name))?;
-        if self.exists(&params.name) {
-            return Err(SeatError::AlreadyExists(params.name.to_string()));
-        }
-
-        let cfg = SeatConfig {
-            summary: params.summary.clone(),
-            lead: params.lead.clone(),
-            section: None,
-            voice: params.voice.clone(),
-            harness: params.harness.clone(),
-            model: params.model.clone(),
-            effort: params.effort.clone(),
-            dir: params.dir.clone(),
-            skills: params.skills.clone(),
-            mcps: params.mcps.clone(),
-            manage: params.manage,
-            sandbox: params.sandbox.clone(),
-        };
-        validate_config(&params.name, &cfg)?;
-        let skills = self.resolve_skills(&params.name, &cfg)?;
-        let mcps = self.resolve_mcps(&params.name, &cfg)?;
+        reject_if_symlink(&self.paths.seat(name))?;
+        validate_config(name, &cfg)?;
+        let skills = self.resolve_skills(name, &cfg)?;
+        let mcps = self.resolve_mcps(name, &cfg)?;
         let toml_text =
             toml::to_string_pretty(&cfg).map_err(|e| SeatError::BadConfig(e.to_string()))?;
+        Ok(PreparedSeatWrite {
+            cfg,
+            skills,
+            mcps,
+            toml_text,
+        })
+    }
 
+    /// Creates a new seat folder and seeds its config, responsibilities, soul and handover files.
+    pub fn create(&self, params: &SeatNewParams) -> Result<SeatView, SeatError> {
+        self.check_create_target(&params.name)?;
+        let prepared = self.prepare_write(&params.name, config_for_new(params))?;
+        self.write_new(params, prepared)
+    }
+
+    fn check_create_target(&self, name: &SeatName) -> Result<(), SeatError> {
+        reject_if_symlink(&self.paths.seats())?;
+        reject_if_symlink(&self.paths.seat(name))?;
+        reject_if_symlink(&self.paths.seat_config(name))?;
+        if self.exists(name) {
+            return Err(SeatError::AlreadyExists(name.to_string()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_new(
+        &self,
+        params: &SeatNewParams,
+        prepared: PreparedSeatWrite,
+    ) -> Result<SeatView, SeatError> {
+        self.check_create_target(&params.name)?;
+        let PreparedSeatWrite {
+            cfg,
+            skills,
+            mcps,
+            toml_text,
+        } = prepared;
         if let Some(text) = &params.soul {
             validate_soul(&self.paths.seat_soul(&params.name), text.as_bytes())?;
         }
@@ -675,15 +727,22 @@ impl SeatStore {
     /// Patches an existing seat atomically without disturbing `notes/` or `skills/`.
     pub fn update(&self, params: &SeatUpdateParams) -> Result<SeatView, SeatError> {
         let cfg = merge_update(self.load_config(&params.name)?, params)?;
-        self.write_update(params, cfg)
+        let prepared = self.prepare_write(&params.name, cfg)?;
+        self.write_update(params, prepared)
     }
 
-    /// Writes the same prospective config that the caller has already checked.
+    /// Writes the same prospective config and returns the assets the caller has already checked.
     pub(crate) fn write_update(
         &self,
         params: &SeatUpdateParams,
-        cfg: SeatConfig,
+        prepared: PreparedSeatWrite,
     ) -> Result<SeatView, SeatError> {
+        let PreparedSeatWrite {
+            cfg,
+            skills,
+            mcps,
+            toml_text,
+        } = prepared;
         let existing_resp = self.load_responsibilities(&params.name)?;
         let responsibilities = params
             .responsibilities
@@ -691,11 +750,6 @@ impl SeatStore {
             .unwrap_or(&existing_resp)
             .clone();
 
-        validate_config(&params.name, &cfg)?;
-        let skills = self.resolve_skills(&params.name, &cfg)?;
-        let mcps = self.resolve_mcps(&params.name, &cfg)?;
-        let toml_text =
-            toml::to_string_pretty(&cfg).map_err(|e| SeatError::BadConfig(e.to_string()))?;
         let soul_bytes = match &params.soul {
             Some(text) => self.save_soul(&params.name, Some(text))?,
             None => self.soul_bytes(&params.name)?,
@@ -873,13 +927,13 @@ fn build_view(
 
 fn section_name(text: &str) -> Result<Option<String>, SeatError> {
     if text.contains(['\n', '\r', '\x0b', '\x0c', '\u{85}', '\u{2028}', '\u{2029}']) {
-        return Err(SeatError::BadConfig(
+        return Err(SeatError::InvalidSetting(
             "a section name must be one line".into(),
         ));
     }
     let name = text.trim();
     if name.chars().count() > 40 {
-        return Err(SeatError::BadConfig(
+        return Err(SeatError::InvalidSetting(
             "a section name must be at most 40 characters".into(),
         ));
     }
@@ -888,7 +942,7 @@ fn section_name(text: &str) -> Result<Option<String>, SeatError> {
 
 fn validate_config(name: &SeatName, cfg: &SeatConfig) -> Result<(), SeatError> {
     if cfg.lead.as_deref() == Some(name.as_str()) {
-        return Err(SeatError::BadConfig(format!(
+        return Err(SeatError::InvalidSetting(format!(
             "seat '{name}' cannot be its own lead"
         )));
     }
@@ -898,16 +952,13 @@ fn validate_config(name: &SeatName, cfg: &SeatConfig) -> Result<(), SeatError> {
         .as_ref()
         .is_some_and(|l| l.is_empty() || cfg.sandbox.auth_dir.is_some())
     {
-        return Err(SeatError::BadConfig(
+        return Err(SeatError::InvalidSetting(
             "use a nonempty login list or auth_dir, not both".into(),
         ));
     }
     if let Some(path) = cfg.dir.as_deref() {
         if !path.is_absolute() && !path.starts_with("~") {
-            return Err(SeatError::BadConfig(format!(
-                "dir '{}' must be absolute or ~-prefixed",
-                path.display()
-            )));
+            return Err(SeatError::RelativeDir(path.to_path_buf()));
         }
     }
     Ok(())
@@ -1029,7 +1080,10 @@ fn decode_utf8(path: &Path, bytes: Vec<u8>) -> Result<String, SeatError> {
 }
 
 fn validate_soul(path: &Path, bytes: &[u8]) -> Result<(), SeatError> {
-    let invalid = |why| SeatError::BadConfig(format!("{} {why}", path.display()));
+    let invalid = |reason| SeatError::InvalidSoul {
+        path: path.to_path_buf(),
+        reason,
+    };
     if bytes.len() > MAX_SOUL_BYTES {
         return Err(invalid(format!(
             "exceeds the {MAX_SOUL_BYTES}-byte soul limit"
@@ -1248,9 +1302,10 @@ mod tests {
         fs::write(&path, &exactly).unwrap();
         assert_eq!(store.load_soul(name).unwrap(), Some(exactly.clone()));
         fs::write(&path, format!("{exactly}!")).unwrap();
-        let err = store.load_soul(name).unwrap_err().to_string();
+        let err = store.load_soul(name).unwrap_err();
         assert!(
-            err.contains("soul.md") && err.contains(&format!("{MAX_SOUL_BYTES}-byte soul limit")),
+            matches!(&err, SeatError::InvalidSoul { path: found, reason }
+            if found == &path && reason == &format!("exceeds the {MAX_SOUL_BYTES}-byte soul limit")),
             "{err}"
         );
         assert_eq!(
@@ -1859,7 +1914,7 @@ mod tests {
         for bad_dir in ["rel/path", "", "~other/dir"] {
             let mut p = new_params("bad-dir");
             p.dir = Some(PathBuf::from(bad_dir));
-            assert!(matches!(store.create(&p), Err(SeatError::BadConfig(_))));
+            assert!(matches!(store.create(&p), Err(SeatError::RelativeDir(_))));
             assert!(!store.exists(&"bad-dir".parse().unwrap()));
         }
         let mut ok_tilde = new_params("tilde-seat");

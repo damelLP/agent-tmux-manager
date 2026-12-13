@@ -175,7 +175,14 @@ pub enum SandboxError {
     #[error("reserved environment variable '{0}' cannot be set in [sandbox].env")]
     ReservedEnv(String),
     #[error("privilege escalation refused: {0}")]
-    Escalation(String),
+    Escalation(&'static str),
+    #[error("privilege escalation refused: readable path {} is outside caller's grants", .0.display())]
+    ReadGrantEscalation(PathBuf),
+    #[error("privilege escalation refused: writable path {} is outside caller's writable grants", .0.display())]
+    WriteGrantEscalation(PathBuf),
+    /// A manager's preview must not display login paths; the original failure is for the daemon log.
+    #[error("privilege escalation refused: seat login grants could not be verified")]
+    SeatLoginPreview(#[source] Box<Self>),
     #[error("sandbox setup failed for {path}: {why}")]
     Io {
         path: PathBuf,
@@ -231,7 +238,10 @@ impl From<SandboxError> for CheckSetupError {
             }
             SandboxError::BadGitIdentity(_) => "the seat's Git identity is invalid",
             SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
-            SandboxError::Escalation(_) => "the check box would exceed the seat's grants",
+            SandboxError::Escalation(_)
+            | SandboxError::ReadGrantEscalation(_)
+            | SandboxError::WriteGrantEscalation(_)
+            | SandboxError::SeatLoginPreview(_) => "the check box would exceed the seat's grants",
             SandboxError::Io { .. } => "could not prepare the check box's mounts or scratch folder",
         };
         let cause = match err {
@@ -262,9 +272,10 @@ pub fn resolve(spec: &SandboxSpec) -> Result<Resolved<'_>, SandboxError> {
 }
 
 /// Projects grants for a seat manager without exposing paths from login validation failures.
+/// The original login error is available to the daemon for logging only.
 pub fn preview_seat_grants(spec: &SandboxSpec) -> Result<EffectiveGrants, SandboxError> {
-    bwrap::resolve(&bwrap::BoxSpec::from(spec), |_| {
-        SandboxError::Escalation("seat login grants could not be verified".into())
+    bwrap::resolve(&bwrap::BoxSpec::from(spec), |err| {
+        SandboxError::SeatLoginPreview(Box::new(err))
     })
     .map(|checked| checked.grants)
 }

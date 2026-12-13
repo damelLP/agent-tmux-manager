@@ -1,6 +1,6 @@
 //! Exit watcher and reload.
 
-use super::{restart, route, stop::cleanup, Daemon};
+use super::{restart, route, state::ExitClaim, stop::cleanup, Daemon};
 use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
 use crate::seat_runtime;
@@ -54,18 +54,13 @@ fn clean_exit(
     let io_error = |error: io::Error| error.to_string();
     let poll = Duration::from_millis(100);
     loop {
-        let Some(claim) = d.claim(id) else {
-            thread::sleep(poll);
-            continue;
-        };
-        // A stop/start may have replaced the record while we waited for the launcher or the claim.
-        let Some(record) = d
-            .registry()
-            .get(id)
-            .map_err(io_error)?
-            .filter(|r| r.launcher == launcher)
-        else {
-            return Ok(None);
+        let (claim, record) = match d.claim_exit(id, launcher).map_err(io_error)? {
+            ExitClaim::Busy => {
+                thread::sleep(poll);
+                continue;
+            }
+            ExitClaim::Stale => return Ok(None),
+            ExitClaim::Current(claim, record) => (claim, record),
         };
         // Check lock-detach kills BEFORE yielding to a pending restart or returning early for a
         // parked rollover run: a lock-killed seat must always be announced and never auto-restarted.
@@ -366,13 +361,13 @@ fn restore_dead(d: &Arc<Daemon>, dead: Vec<(AgentId, ProcId)>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
     use std::path::PathBuf;
 
-    fn test_record() -> Record {
+    pub(in crate::daemon) fn test_record() -> Record {
         Record {
             id: "reviewer".parse().unwrap(),
             harness: "claude".into(),

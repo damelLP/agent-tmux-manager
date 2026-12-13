@@ -401,7 +401,7 @@ fn serve(
             )
         } else {
             WireError::new(
-                code::INTERNAL,
+                code::CALLER_CHECK_FAILED,
                 "could not check the calling device's tailnet login",
             )
         };

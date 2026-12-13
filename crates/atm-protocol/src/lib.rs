@@ -59,6 +59,8 @@ pub mod code {
     pub const REFUSED: &str = "refused";
     /// A paired install's sealed reply when its owner has switched the link off.
     pub const PEER_OFF: &str = "off";
+    /// The door could not check the caller; nothing was stored.
+    pub const CALLER_CHECK_FAILED: &str = "caller_check_failed";
     pub const ALREADY_TAKEN: &str = "already_taken";
     pub const TIMEOUT: &str = "timeout";
     pub const INTERNAL: &str = "internal";

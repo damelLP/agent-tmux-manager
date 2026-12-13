@@ -108,6 +108,38 @@ fn resolved_default_login_is_the_one_mounted() {
 }
 
 #[test]
+fn ro_and_rw_grants_refuse_a_sensitive_folders_resolved_target() {
+    let host = Host::new();
+    let repo = host.work("repo");
+    let ssh = host.work("dotfiles/ssh");
+    let project = host.work("project");
+    symlink(&ssh, host.home.join(".ssh")).unwrap();
+
+    for config in [
+        SandboxConfig {
+            ro: vec![ssh.clone()],
+            ..SandboxConfig::default()
+        },
+        SandboxConfig {
+            rw: vec![ssh.clone()],
+            ..SandboxConfig::default()
+        },
+    ] {
+        let spec = host.spec(&repo, "", config);
+        assert!(
+            matches!(resolve(&spec), Err(SandboxError::ForbiddenPath { path, why })
+            if path == ssh && why.contains("sensitive folder ~/.ssh"))
+        );
+    }
+    let config = SandboxConfig {
+        ro: vec![project.clone()],
+        rw: vec![project],
+        ..SandboxConfig::default()
+    };
+    assert!(resolve(&host.spec(&repo, "", config)).is_ok());
+}
+
+#[test]
 fn default_login_missing_at_resolve_cannot_be_added_during_prepare() {
     let host = Host::new();
     let login = host.home.join(".claude");

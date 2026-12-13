@@ -18,7 +18,7 @@ use crate::harness::{
 };
 use crate::paths::{
     check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, interpreter_dir,
-    link_chain, overlaps, package_dir, venv_root, LinkChain,
+    link_chain, overlaps, package_dir, venv_root, LinkChain, TOOL_TREES,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -1277,7 +1277,7 @@ fn newest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
 
 /// Toolchain folders the box gets whole and read-only.
 fn tool_trees(home: &Path) -> Vec<PathBuf> {
-    [".rustup", ".nvm"]
+    TOOL_TREES
         .into_iter()
         .map(|tool| home.join(tool))
         .filter(|path| path.is_dir())

@@ -474,6 +474,8 @@ fn attempt(
                 }
                 code::CONFLICT => Attempt::Retry(Hold::Starting),
                 code::UNKNOWN_METHOD => Attempt::Retry(Hold::Unsupported),
+                // This attempt stored nothing; a previous attempt may still have delivered.
+                code::CALLER_CHECK_FAILED => Attempt::Retry(Hold::AtPeer),
                 // An unexpected authenticated error can follow commit (for example a failed hand-on).
                 _ => {
                     *possibly_delivered = true;

@@ -96,12 +96,23 @@ impl Desk {
         let pi = bin.join("pi");
         support::copy_executables(&[(Path::new(BIN), &claude), (Path::new(BIN), &pi)]);
         let override_path = state_override.as_ref().map(|dir| {
-            if matches!(location, StateLocation::ExternalAlias) {
-                let alias = home.join("state-alias");
-                symlink(dir.path(), &alias).unwrap();
-                alias
+            let state = if matches!(
+                location,
+                StateLocation::External | StateLocation::ExternalAlias
+            ) {
+                // A tool-tree alias to the state's parent must not also cover the workdir.
+                let state = dir.path().join("state");
+                fs::create_dir(&state).unwrap();
+                state
             } else {
                 dir.path().to_path_buf()
+            };
+            if matches!(location, StateLocation::ExternalAlias) {
+                let alias = home.join("state-alias");
+                symlink(&state, &alias).unwrap();
+                alias
+            } else {
+                state
             }
         });
         // Keep the XDG config separate from the short, private HOME under /tmp: login
@@ -279,6 +290,32 @@ fn start_refuses_a_saved_atm_config_login() {
 
     config_mount_refused(d.atm_output(&["start", "--seat", "reader"]), login);
     assert!(d.registry().get(&agent_id("reader")).unwrap().is_none());
+}
+
+#[test]
+fn boxed_agent_runs_from_a_relocated_nvm_package() {
+    let d = Desk::new();
+    let node = d.home.join("tools/nvm/versions/node/v24.0.0");
+    let package = node.join("lib/node_modules/demo");
+    fs::create_dir_all(&package).unwrap();
+    fs::create_dir(node.join("bin")).unwrap();
+    support::copy_executable(Path::new(BIN), &package.join("cli"));
+    symlink("../lib/node_modules/demo/cli", node.join("bin/claude")).unwrap();
+    symlink("tools/nvm", d.home.join(".nvm")).unwrap();
+    let claude = d.home.join("bin/claude");
+    fs::remove_file(&claude).unwrap();
+    symlink("../.nvm/versions/node/v24.0.0/bin/claude", claude).unwrap();
+
+    d.start("reader", &[]);
+    d.probe(
+        "reader",
+        &d.work,
+        &format!(
+            "test -x '{0}/cli'; ! chmod u+w '{0}/cli'",
+            package.display()
+        ),
+        "package is read-only",
+    );
 }
 
 #[test]

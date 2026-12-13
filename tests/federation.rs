@@ -627,7 +627,7 @@ fn refused_login() -> Value {
 }
 
 fn retry_login() -> Value {
-    json!({"error":{"code":"internal","message":"could not check the calling device's tailnet login"}})
+    json!({"error":{"code":"caller_check_failed","message":"could not check the calling device's tailnet login"}})
 }
 
 #[test]
@@ -860,7 +860,7 @@ fi
     );
     assert!(stored(&south).is_empty());
     assert!(!stored(&north).iter().any(|m| m.notice));
-    fs::write(ready, "").unwrap();
+    fs::write(&ready, "").unwrap();
     assert!(ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
     assert!(
         next_matching(&mut there, |m| m.body == "wait for lookup to recover")
@@ -869,6 +869,22 @@ fi
     );
     assert_eq!(stored(&south).len(), 1);
     assert!(!stored(&north).iter().any(|m| m.notice));
+
+    wait_peer(&north, "south", |peer| peer["queue"].is_null());
+    fs::remove_file(ready).unwrap();
+    let mut here = follow(&north);
+    ok_atm(&north, &["send", &to, "lookup failed before off"]);
+    wait_peer(&north, "south", |peer| {
+        peer["queue"]["held"]["kind"] == "at_peer"
+    });
+    ok_atm(&south, &["peer", "off", "north"]);
+    south_lists_north(&north);
+    let notice = next_matching(&mut here, |m| m.notice);
+    assert_eq!(
+        notice.body,
+        "south has switched this link off; not delivered"
+    );
+    assert_eq!(stored(&south).len(), 1);
 }
 
 #[test]
@@ -4816,6 +4832,39 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
         .get("peer_holds")
         .is_some()
     {}
+}
+
+#[test]
+fn a_caller_check_failure_does_not_clear_uncertainty_from_an_unknown_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let deliveries = AtomicUsize::new(0);
+    let port = answering_with(NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        assert_eq!(request["method"], "deliver");
+        let (code, message) = match deliveries.fetch_add(1, Ordering::Relaxed) {
+            // Simulate a wire code from a newer receiver that this sender does not know.
+            0 => ("unknown_future_error", "first attempt failed"),
+            1 => ("caller_check_failed", "caller check failed"),
+            _ => ("off", "link off"),
+        };
+        json!({"error": {"code": code, "message": message}})
+    });
+    let sb = north_of(port);
+    let daemon = start(&sb, &[]);
+    let mut history = follow(&sb);
+    ok_atm(&sb, &["send", "reviewer@south", "possibly stored"]);
+    wait_held(&daemon, &sb, "south", "at_peer");
+    south_lists_north(&sb);
+    daemon.line("atmd: peer 'south' gave a delivery error: caller check failed");
+    south_lists_north(&sb);
+    let notice = next_matching(&mut history, |m| m.notice);
+    assert_eq!(
+        notice.body,
+        "south has switched this link off; delivery is uncertain"
+    );
 }
 
 #[test]

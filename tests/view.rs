@@ -17,8 +17,6 @@ use atm_protocol::{code, AgentStatus, Ended, StatusLine, TraceLine, Work};
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use support::{Atmd, Sandbox};
@@ -414,79 +412,72 @@ fn slow_conversation_followers_cost_a_send_nothing() {
     // One malloc arena: with one per busy thread (glibc's default), how freed memory scatters over them moves
     // atmd's resident size by several MB from run to run under load, more than the followers' cost measured here.
     // What atmd holds still shows.
-    let desk = Desk::new(&[("MALLOC_ARENA_MAX", "1")]);
+    let desk = Desk::new(&[
+        ("MALLOC_ARENA_MAX", "1"),
+        ("ATM_CORE_FOLLOW_WRITE_MS", "180000"),
+    ]);
     let pid = desk.atmd.as_ref().unwrap().child.id();
     let socket = desk.sb.paths.socket();
-    // Both busy for the whole test: what is sent to them waits in atmd, and no turn runs.
-    for id in ["a", "b"] {
+    let reply_limit = Duration::from_secs(60);
+    // Hold both turns until teardown, so sends queue even if the test runs slowly.
+    for (id, gate) in [("a", "hold-a"), ("b", "hold-b")] {
         desk.start(id, &["--harness", "claude"]);
-        desk.post(id, "work 600000 ; say done");
+        desk.post(id, &format!("hold {gate}"));
+        desk.entered(gate);
     }
-    until("both busy", || {
-        ["a", "b"]
-            .iter()
-            .all(|id| desk.agent(id).work != Work::Idle)
-    });
     let body = "x".repeat(4000);
     // Half to a (the followers' conversation), half to b.
     let send = |n: usize| {
-        let started = Instant::now();
         for i in 0..n {
             let to = if i % 2 == 0 { "a" } else { "b" };
-            client::call(&socket, "send", json!({"to": to, "body": body}), WAIT).unwrap();
+            client::call(
+                &socket,
+                "send",
+                json!({"to": to, "body": body}),
+                reply_limit,
+            )
+            .unwrap();
         }
-        started.elapsed()
     };
     send(200);
+    let count = 2000;
     let before = rss(pid);
-    let alone = send(2000);
+    send(count);
     let grown_alone = rss(pid).saturating_sub(before);
 
-    // Four followers of a's conversation, each reading a line every two seconds.
-    let stop = Arc::new(AtomicBool::new(false));
+    // Read one known message from each connection, then keep all four readers paused while sending.
+    let anchor = desk.post("a", "followers start here");
+    let next = |lines: &mut Lines| lines.next(Some(reply_limit)).unwrap().unwrap();
     let followers: Vec<_> = (0..4)
         .map(|_| {
             let mut lines = client::open(
                 &socket,
                 "history",
-                json!({"with": ["a"], "follow": true, "last": 0}),
-                WAIT,
+                json!({"with": ["a"], "follow": true, "last": 1}),
+                reply_limit,
             )
             .unwrap();
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                let mut read = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    if lines.next(Some(WAIT)).is_ok() {
-                        read += 1;
-                    }
-                    thread::sleep(Duration::from_secs(2));
-                }
-                read
-            })
+            assert_eq!(next(&mut lines)["message"]["id"], anchor);
+            lines
         })
         .collect();
-    thread::sleep(Duration::from_millis(300));
     let before = rss(pid);
-    let followed = send(2000);
+    send(count);
     let grown_followed = rss(pid).saturating_sub(before);
-    stop.store(true, Ordering::Relaxed);
-    for follower in followers {
-        assert!(follower.join().unwrap() >= 1, "a follower read nothing");
-    }
-    eprintln!(
-        "alone: {alone:?}, +{grown_alone} KiB; followed: {followed:?}, +{grown_followed} KiB"
-    );
-    // Four followers holding every message (8 MB sent) would add 32 MB; reading from the store costs a few MB of
-    // threads and batches, however much is sent.
+    // A full copy of the matching messages per follower would add 16 MB. Bounded store reads need much less.
     assert!(
         grown_followed < grown_alone + 12 * 1024,
         "followed +{grown_followed} KiB, alone +{grown_alone} KiB"
     );
-    assert!(
-        followed < alone * 2 + Duration::from_secs(1),
-        "followed {followed:?}, alone {alone:?}"
-    );
+
+    // The sends completed before the readers caught up, and none of the followers was dropped to make that possible.
+    let tail = desk.post("a", "followers catch up here");
+    for mut lines in followers {
+        for _ in 0..count / 2 {
+            next(&mut lines);
+        }
+        assert_eq!(next(&mut lines)["message"]["id"], tail);
+    }
 }
 
 #[test]

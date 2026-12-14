@@ -31,7 +31,10 @@ fn create_folder(runtime: Option<&Path>, temp: &Path) -> Option<PathBuf> {
                 .map(|()| dir)
         })
     };
-    runtime.and_then(under).or_else(|| under(temp))
+    runtime
+        .filter(|base| base.is_absolute())
+        .and_then(under)
+        .or_else(|| under(temp))
 }
 
 pub fn clear() {
@@ -70,5 +73,17 @@ mod tests {
             0o700
         );
         assert!(!missing.exists());
+
+        let parents = ["", "."].map(|base| {
+            let dir = create_folder(Some(Path::new(base)), temp.path()).unwrap();
+            // Clean up even if a regression put the scratch directory in the current directory.
+            fs::remove_dir(&dir).unwrap();
+            dir.parent().map(Path::to_path_buf)
+        });
+        assert_eq!(
+            parents,
+            [Some(temp.path().to_owned()), Some(temp.path().to_owned())],
+            "empty and relative runtime bases must not create scratch in the current directory"
+        );
     }
 }

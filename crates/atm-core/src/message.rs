@@ -14,7 +14,7 @@ pub struct Message {
     pub body: String,
     /// The id of an earlier message this one answers or follows up.
     pub reply_to: Option<MessageId>,
-    /// Other originals settled by the same stop notice; `reply_to` is still its conversation anchor.
+    /// Other originals settled by the same answer or notice; `reply_to` is still its conversation anchor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_answers: Vec<MessageId>,
     /// The earlier message this one replaces without delivering it.

@@ -328,7 +328,7 @@ class Fake:
                         run_command(arg, text)
                     elif verb == "work":
                         self.stop.wait(int(arg) / 1000)
-                    elif verb in ("gate", "hold") or (verb == "deaf" and not arg.isdecimal()):
+                    elif verb in ("gate", "hold") or (verb in ("deaf", "think") and not arg.isdecimal()):
                         # `hold` is a gate with no expiry; the test controls teardown.
                         if not wait_gate(arg, self.stop, expires=verb != "hold") and not self.stop.is_set():
                             raise FailedTurn(f"gate {arg} was not released")

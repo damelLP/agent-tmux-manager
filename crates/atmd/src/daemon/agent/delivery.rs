@@ -176,14 +176,15 @@ impl Facts for Inbox<'_> {
     }
 }
 
-/// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. It goes
-/// to `id`'s sender, or for a firing to the schedule's `for`.
+/// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. One
+/// answer also settles any attached additions. It goes to `id`'s sender, or for a firing to the schedule's `for`.
 pub(in crate::daemon) fn respond(
     ctx: &Ctx,
     me: &Address,
     id: &MessageId,
     body: String,
     notice: bool,
+    also_answers: Vec<MessageId>,
 ) -> io::Result<()> {
     if let Some(m) = ctx.store.get(id).filter(|m| !m.withdrawn) {
         // Rule C: output can be replayed after a reply reached the store but before we saved the cursor.
@@ -191,18 +192,21 @@ pub(in crate::daemon) fn respond(
         // Finish the accepted turn even if its sender was removed mid-turn. The answer belongs in history;
         // the bridge, not atmd, decides whether it can still forward it.
         ctx.delivery.post(|| {
-            ctx.store.append_unless_answered(Draft {
-                firing: None,
-                from: me.clone(),
-                to: m.answer_to().clone(),
-                body,
-                reply_to: Some(m.id),
-                blocker: false,
-                fyi: false,
-                notice,
-                final_text: !notice,
-                sent_at: None,
-            })
+            ctx.store.append_answer(
+                Draft {
+                    firing: None,
+                    from: me.clone(),
+                    to: m.answer_to().clone(),
+                    body,
+                    reply_to: Some(m.id),
+                    blocker: false,
+                    fyi: false,
+                    notice,
+                    final_text: !notice,
+                    sent_at: None,
+                },
+                also_answers,
+            )
         })?;
     }
     Ok(())
@@ -419,7 +423,7 @@ pub(in crate::daemon) fn tell_owed(
 /// Stores a notice about a firing from `me`, and hands it on: as the answer to the firing when it points at one.
 pub(in crate::daemon) fn tell(ctx: &Ctx, me: &Address, notice: FiringNotice) -> io::Result<()> {
     if let Some(id) = &notice.reply_to {
-        return respond(ctx, me, id, notice.body, true);
+        return respond(ctx, me, id, notice.body, true, Vec::new());
     }
     tell_owed(ctx, me, notice)
 }

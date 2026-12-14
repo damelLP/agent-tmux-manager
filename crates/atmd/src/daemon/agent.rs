@@ -985,7 +985,7 @@ impl Worker {
                         if let Some(command) = self.ctx.command(&message) {
                             if let Some(why) = self.cannot_run(command) {
                                 self.state.tracker.forget(&marker);
-                                respond(&self.ctx, &self.me, &id, why, true)?;
+                                respond(&self.ctx, &self.me, &id, why, true, Vec::new())?;
                                 continue;
                             }
                             let line = self.dialect.line(&marker, command, false);
@@ -1010,6 +1010,7 @@ impl Worker {
                 }
                 Action::Answer {
                     to,
+                    also_answers,
                     text,
                     error,
                     by,
@@ -1023,7 +1024,14 @@ impl Worker {
                         // A command that ends well with nothing to say (claude's `/clear`, `/compact`) is done: the
                         // turn's answer, not a notice, which a waiting sender would take for a failure.
                         if text.trim().is_empty() {
-                            respond(&self.ctx, &self.me, &to, format!("{command} done"), false)?;
+                            respond(
+                                &self.ctx,
+                                &self.me,
+                                &to,
+                                format!("{command} done"),
+                                false,
+                                also_answers,
+                            )?;
                             continue;
                         }
                     }
@@ -1046,7 +1054,7 @@ impl Worker {
                         None if notice => render::no_answer(&self.id, error.as_deref()),
                         None => text,
                     };
-                    respond(&self.ctx, &self.me, &to, body, notice)?;
+                    respond(&self.ctx, &self.me, &to, body, notice, also_answers)?;
                 }
                 Action::Drop { id, why } => {
                     // A firing the harness would not take: a failed try of its schedule, told only after the last.
@@ -1060,6 +1068,7 @@ impl Worker {
                         &id,
                         render::undeliverable(&self.id, &why),
                         true,
+                        Vec::new(),
                     )?;
                 }
             }
@@ -1094,7 +1103,7 @@ impl Worker {
         }
         let batched = !text.is_empty();
         text.push_str(&self.render_message(message, how, intro && !batched, brief.as_ref())?);
-        let line = self.dialect.line(marker, &text, how == How::Slip);
+        let line = self.dialect.line(marker, &text, how.is_slip());
         if batched
             && self.dialect.write_policy() == WritePolicy::HoldUncertain
             && self.state.pipe.fit_line(line.len()).is_err()
@@ -1102,7 +1111,7 @@ impl Worker {
             // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
             self.state.tracker.return_unsent_fyis(marker);
             let text = self.render_message(message, how, intro, brief.as_ref())?;
-            Ok(self.dialect.line(marker, &text, how == How::Slip))
+            Ok(self.dialect.line(marker, &text, how.is_slip()))
         } else {
             Ok(line)
         }

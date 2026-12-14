@@ -334,11 +334,11 @@ impl Store {
         self.append_answer(draft, Vec::new())
     }
 
-    /// A stop notice records every unanswered ID in the same durable append.
+    /// A grouped answer records the anchor and any other unanswered IDs in the same durable append.
     pub(crate) fn append_answer(
         &self,
         draft: Draft,
-        also_answers: Vec<MessageId>,
+        mut also_answers: Vec<MessageId>,
     ) -> io::Result<Option<Message>> {
         let id = draft.reply_to.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -348,19 +348,24 @@ impl Store {
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let include_explicit = !(draft.final_text && draft.to.kind() == AddressKind::Person);
-        let answered = if also_answers.is_empty() {
-            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
-                asked == id
-            })
-        } else {
-            // For a grouped notice, scan history once, not once per pending ID.
-            let ids: HashSet<_> = std::iter::once(id).chain(&also_answers).collect();
-            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
-                ids.contains(asked)
-            })
-        };
-        if answered {
+        if answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+            asked == id
+        }) {
             return Ok(None);
+        }
+        if !also_answers.is_empty() {
+            // A direct reply to an addition settles just that addition, not the anchor or the other IDs.
+            let mut pending: HashSet<_> = also_answers.iter().copied().collect();
+            for answer in state
+                .messages
+                .iter()
+                .filter(|m| !m.withdrawn && m.from == draft.from)
+            {
+                for id in answer.answer_ids() {
+                    pending.remove(id);
+                }
+            }
+            also_answers.retain(|id| pending.contains(id));
         }
         let message = self.append_locked(
             &mut state,

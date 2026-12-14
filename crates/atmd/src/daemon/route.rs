@@ -209,7 +209,7 @@ fn route(d: &Daemon, message: &Message) -> bool {
             .map(|id| d.store().original(*id))
             .collect();
         // A waiting send takes its place away under this lock, so the answer is in its channel before it
-        // leaves, or it finds no channel here. A stop notice can settle other sends from the same sender too.
+        // leaves, or it finds no channel here. A grouped answer can settle other sends from the same sender too.
         let mut waiters = d
             .router()
             .waiters

@@ -13,8 +13,9 @@ export ATM_SOCKET=/nonexistent
 
 cd "$(dirname "$0")/.."
 cargo build
-ATM=$PWD/target/debug/atm
-ATMD=$PWD/target/debug/atmd
+BIN=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd -P)
+ATM=$BIN/atm
+ATMD=$BIN/atmd
 ME=@$(id -un)
 
 HARNESSES=()
@@ -202,9 +203,16 @@ answer() {
 quiet_on() { grep -qE '"quiet_until":[0-9]' "$ATM_CORE_HOME/agents/$1/delivery.json" 2>/dev/null; }
 answered() { [ -n "$(answer "$1" .id)" ]; }
 
-# stopped_notice ID: the history with `a` shows the "a stopped before answering" notice about ID.
-stopped_notice() {
-  "$ATM" history a 2>/dev/null | grep -Eq "^m[0-9]+  a  a stopped before answering  \(reply to $1\)$"
+# grouped_stop_notice FIRST SECOND: a single notice from a settles both messages to it.
+grouped_stop_notice() {
+  store | jq -es --arg first "$1" --arg second "$2" --arg me "$ME" '
+    [.[] | select(.from == "a" and .notice)] as $notices
+    | ($notices | length) == 1
+      and $notices[0].to == $me
+      and $notices[0].reply_to == $first
+      and $notices[0].also_answers == [$second]
+      and $notices[0].body == "a stopped before answering: \($first), \($second)"
+  ' >/dev/null
 }
 
 # slip_path ID END AT1: ID, a blocker slipped into a running turn, was answered by the slip line's typed
@@ -268,26 +276,33 @@ line_2() {
   STATUS=PASS
 }
 
-# 3. A blocker sent while the first turn runs is answered before that turn ends, with the slip line's
-# `atm send --reply-to`; the first reply survives.
+# 3. A blocker from the same person adds to the current turn, and a single final text answers both messages.
 line_3() {
-  local m1 out end at1 r1 typed
+  local m1 m2 out r1
   start_agent a || return 1
-  post a "$FIRST" || return 1
+  post a $'Run this shell command exactly:\ntouch ready; while [ ! -e release ]; do sleep 0.2; done\nThen reply with exactly: first' || return 1
   m1=$MSG_ID
-  sleep 3
-  ask blocker a --blocker "$QUESTION"
+  wait_for 120 test -e "$WORK/ready" || { WHY="a did not enter the tool gate"; return 1; }
+  ask blocker a --blocker 'After the command ends, include both the word first and the answer to 2+2 in the same final text.'
+  wait_for 120 blocker_received || { WHY="the harness did not receive the blocker in the open turn"; return 1; }
+  touch "$WORK/release"
   wait_for 180 ended blocker || { WHY="the blocker's command did not end within 180 s"; return 1; }
-  wait_for 180 answered "$m1" || { WHY="no reply to $m1 within 180 s"; return 1; }
   out=$(cat "$LINE_DIR/blocker.out")
-  end=$(cat "$LINE_DIR/blocker.end")
   r1=$(answer "$m1" .body)
-  at1=$(answer "$m1" .at)
   WHY="blocker printed: $(tr '\n' '|' <<<"$out") (exit $(cat "$LINE_DIR/blocker.rc")); reply to $m1: '$r1'"
-  sent_id "$out" && [ "$(sed -n 2p <<<"$out")" = "a: 4" ] || return 1
-  [[ $r1 == *first* ]] || return 1
-  slip_path "$MSG_ID" "$end" "$at1" || return 1
+  sent_id "$out" || return 1
+  m2=$MSG_ID
+  [[ $r1 == *first* && $r1 == *4* ]] || return 1
+  [ "$out" = "$m2 sent to a"$'\n'"a: $r1" ] || return 1
+  [ "$(answer "$m1" .final_text)" = true ] || return 1
+  [ "$(answer "$m1" '.also_answers[0]')" = "$m2" ] || return 1
+  [ "$(store | jq -rs '[.[] | select(.from == "a")] | length')" -eq 1 ] || return 1
   STATUS=PASS
+}
+
+blocker_received() {
+  jq -e 'any(.tracker.written[]; .received and (.addition_to != null))' \
+    "$ATM_CORE_HOME/agents/a/delivery.json" >/dev/null 2>&1
 }
 
 # 4. a, asked by the person, finds b with atm list, asks it, and uses the answer.
@@ -348,22 +363,20 @@ line_6() {
   STATUS=PASS
 }
 
-# 7. atm stop with a plain message waiting behind a running turn: both senders are told.
+# 7. atm stop with another message from the same sender waiting behind a running turn: one notice settles both.
 line_7() {
   local m1 m2 out
   start_agent a || return 1
-  post a "$FIRST" || return 1
+  post a $'Run this shell command exactly:\ntouch ready; while [ ! -e release ]; do sleep 0.2; done' || return 1
   m1=$MSG_ID
-  sleep 3
+  wait_for 120 test -e "$WORK/ready" || { WHY="a did not enter the tool gate"; return 1; }
   post a "$SECOND" || return 1
   m2=$MSG_ID
-  sleep 2
   ! answered "$m1" || { WHY="$m1 was answered before the stop; its turn was not running"; return 1; }
   out=$("$ATM" stop a 2>&1) || true
   [ "$out" = "a stopped" ] || { WHY="stop said: $out"; return 1; }
-  wait_for 10 stopped_notice "$m1" || { WHY="no 'a stopped before answering' about $m1 (the running turn)"; return 1; }
-  wait_for 10 stopped_notice "$m2" || { WHY="no 'a stopped before answering' about $m2 (the waiting one)"; return 1; }
-  WHY="history has 'a stopped before answering' about $m1 and $m2"
+  wait_for 30 grouped_stop_notice "$m1" "$m2" || { WHY="no single stop notice settling $m1 and $m2"; return 1; }
+  WHY="one stop notice replies to $m1 and also answers $m2"
   STATUS=PASS
 }
 
@@ -388,12 +401,13 @@ line_8() {
   STATUS=PASS
 }
 
-# 9. a asks the person a plain question and keeps working; the person's answer, sent with --blocker, slips in
-# and a confirms it with the slip line's `atm send --reply-to` before its turn ends.
+# 9. In a visitor's turn, a asks the owner a plain question and keeps working. The owner's answer, sent with
+# --blocker, slips in; a confirms it with the slip line's `atm send --reply-to` before its turn ends.
 line_9() {
   local m1 q out end at1
   start_agent a || return 1
-  post a "Run: $(atm_shown) send $ME 'Which colour should I use, red or blue?'. Then run: sleep 20. Then reply with exactly: first" || return 1
+  "$ATM" person add visitor --reach a >/dev/null || { WHY="could not add the visitor"; return 1; }
+  post --as @visitor a "Run: $(atm_shown) send $ME 'Which colour should I use, red or blue?'. Then run: sleep 20. Then reply with exactly: first" || return 1
   m1=$MSG_ID
   wait_for 120 asked_me || { WHY="a did not message $ME within 120 s"; return 1; }
   q=$(asked_me_id)

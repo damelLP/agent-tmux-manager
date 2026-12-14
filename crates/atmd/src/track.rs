@@ -34,6 +34,7 @@ pub enum Action {
     },
     Answer {
         to: MessageId,
+        also_answers: Vec<MessageId>,
         text: String,
         error: Option<String>,
         /// The turn was interrupted, by this caller.
@@ -79,7 +80,10 @@ impl Waiting {
 struct Written {
     marker: String,
     id: MessageId,
+    /// Save additions as slips with an optional anchor, so an older daemon can still resume them as slips.
     how: How,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addition_to: Option<MessageId>,
     intro: bool,
     /// Context in this frame that is only taken when the harness takes the starter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -98,6 +102,19 @@ struct Written {
 struct Turn {
     starter: Option<MessageId>,
     slipped: Vec<MessageId>,
+    /// The slips shown as additions to this starter, not to an earlier turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additions: Vec<MessageId>,
+}
+
+impl Turn {
+    fn new(starter: Option<MessageId>) -> Self {
+        Self {
+            starter,
+            slipped: Vec::new(),
+            additions: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -551,7 +568,7 @@ impl Tracker {
         self.starter().or_else(|| {
             self.written
                 .iter()
-                .find(|entry| entry.how != How::Slip)
+                .find(|entry| !entry.how.is_slip())
                 .map(|entry| &entry.id)
         })
     }
@@ -565,10 +582,7 @@ impl Tracker {
     /// open turn, and what it takes in meanwhile joins it.
     pub fn begin_own(&mut self) {
         if !self.open() {
-            self.turn = TurnState::Open(Turn {
-                starter: None,
-                slipped: Vec::new(),
-            });
+            self.turn = TurnState::Open(Turn::new(None));
         }
     }
 
@@ -690,18 +704,18 @@ impl Tracker {
                     self.introduced |= entry.intro;
                     match &mut self.turn {
                         // A step can arrive before the receipt that identifies this turn's starter.
-                        TurnState::Open(turn)
-                            if turn.starter.is_none() && entry.how != How::Slip =>
-                        {
+                        TurnState::Open(turn) if turn.starter.is_none() && !entry.how.is_slip() => {
                             turn.starter = Some(entry.id);
                         }
-                        TurnState::Open(turn) => turn.slipped.push(entry.id),
+                        TurnState::Open(turn) => {
+                            turn.slipped.push(entry.id);
+                            if entry.addition_to.is_some() && entry.addition_to == turn.starter {
+                                turn.additions.push(entry.id);
+                            }
+                        }
                         // Also a slip the harness took only after its turn ended: it started the next one.
                         TurnState::Idle { .. } => {
-                            self.turn = TurnState::Open(Turn {
-                                starter: Some(entry.id),
-                                slipped: Vec::new(),
-                            })
+                            self.turn = TurnState::Open(Turn::new(Some(entry.id)));
                         }
                     }
                 }
@@ -756,6 +770,7 @@ impl Tracker {
                 }
                 // Only a blocker is asked again: a message urgent only because it answers one was seen, and
                 // nobody waits on it. After an interrupt every unanswered slip is: the turn was cut short.
+                // Keep additions here as a fallback. `due` skips them once the grouped answer is stored.
                 let again = turn
                     .slipped
                     .into_iter()
@@ -766,7 +781,8 @@ impl Tracker {
                     .map(|id| Waiting::new(id, true, false));
                 self.waiting.splice(0..0, again);
                 // A turn the harness began itself answers nobody. A firing's end always settles the firing.
-                // A person still gets successful final text after an explicit mid-turn reply.
+                // A person still gets successful final text after an explicit mid-turn reply, but an empty
+                // final doesn't send a no-answer notice when the starter was already answered.
                 let has_final = by.is_none() && error.is_none() && !text.trim().is_empty();
                 let ends = |id: &MessageId| {
                     facts.message(id).is_some_and(|m| {
@@ -776,11 +792,21 @@ impl Tracker {
                                     || !facts.answered(id)))
                     })
                 };
-                let Some(starter) = turn.starter.filter(ends) else {
-                    return Vec::new();
+                let mut also_answers = if has_final {
+                    turn.additions
+                } else {
+                    Vec::new()
                 };
+                let to = turn.starter.filter(ends).or_else(|| {
+                    // An agent that already got a reply to the starter should not get another reply to it.
+                    // The final text still answers any additions, so anchor it on the first one still owed.
+                    let first = also_answers.iter().position(|id| unanswered(id, facts))?;
+                    Some(also_answers.remove(first))
+                });
+                let Some(to) = to else { return Vec::new() };
                 vec![Action::Answer {
-                    to: starter,
+                    to,
+                    also_answers,
                     text,
                     error,
                     by,
@@ -859,7 +885,7 @@ impl Tracker {
         };
         // Slips written into a turn that has ended, and that the harness has neither taken nor given back since:
         // it dropped them without saying so (its answer lost, or late). They wait again, in their places.
-        if idle >= UNTAKEN_MS && self.written.iter().all(|entry| entry.how == How::Slip) {
+        if idle >= UNTAKEN_MS && self.written.iter().all(|entry| entry.how.is_slip()) {
             let dropped: Vec<String> = self.written.iter().map(|e| e.marker.clone()).collect();
             for marker in dropped {
                 self.withdraw(&marker);
@@ -934,6 +960,10 @@ impl Tracker {
             }
             return Vec::new();
         }
+        let starter = self.starter().and_then(|id| facts.message(id)).filter(|m| {
+            // A firing or a bare command settles separately from ordinary messages.
+            m.wants_answer() && m.firing.is_none() && !facts.is_command(m)
+        });
         let mut actions = Vec::new();
         for (entry, message) in waiting {
             // Editing does not reset how long the message has waited through quiet.
@@ -950,7 +980,19 @@ impl Tracker {
                 && !shut
                 && (!quiet || forced)
             {
-                actions.push(self.write(entry, How::Slip, false, Vec::new()));
+                let how = match &starter {
+                    Some(starter)
+                        if message.blocker
+                            && message.wants_answer()
+                            && message.from == starter.from =>
+                    {
+                        How::Addition {
+                            starter: starter.id,
+                        }
+                    }
+                    _ => How::Slip,
+                };
+                actions.push(self.write(entry, how, false, Vec::new()));
             } else {
                 self.waiting.push(entry);
             }
@@ -966,7 +1008,9 @@ impl Tracker {
             .map(|entry| Action::Write {
                 marker: entry.marker.clone(),
                 id: entry.id,
-                how: entry.how,
+                how: entry
+                    .addition_to
+                    .map_or(entry.how, |starter| How::Addition { starter }),
                 intro: entry.intro,
             })
             .collect()
@@ -1049,13 +1093,18 @@ impl Tracker {
     /// Record a write of message `id` under a new marker. A command goes as its bare text, so with no intro.
     fn write(&mut self, entry: Waiting, how: How, command: bool, fyis: Vec<Waiting>) -> Action {
         let id = entry.id;
-        let intro = how != How::Slip && !command && !self.introduced;
+        let intro = !how.is_slip() && !command && !self.introduced;
         self.seq += 1;
         let marker = format!("{:08x}-0000-4000-8000-{:012x}", self.seq, id.number());
+        let (saved_how, addition_to) = match how {
+            How::Addition { starter } => (How::Slip, Some(starter)),
+            _ => (how, None),
+        };
         self.written.push(Written {
             marker: marker.clone(),
             id,
-            how,
+            how: saved_how,
+            addition_to,
             intro,
             fyis,
             received: false,
@@ -1142,10 +1191,7 @@ mod tests {
     }
 
     fn blocker(number: u64) -> Message {
-        Message {
-            blocker: true,
-            ..plain(number)
-        }
+        from(number, "@esme", true)
     }
 
     fn received(message: Message) -> Message {
@@ -1226,17 +1272,22 @@ mod tests {
                         let how = match how {
                             How::Start => "start",
                             How::Slip => "slip",
+                            How::Addition { .. } => "addition",
                             How::Again => "again",
                         };
                         format!("{how} {id}{}", if intro { " intro" } else { "" })
                     }
                     Action::Answer {
                         to,
+                        also_answers,
                         text,
                         error,
                         by,
                     } => {
                         let mut shown = format!("answer {to}: {text}");
+                        for id in also_answers {
+                            shown += &format!(" (also {id})");
+                        }
                         if let Some(error) = error {
                             shown += &format!(" (error: {error})");
                         }
@@ -1848,13 +1899,96 @@ mod tests {
     }
 
     #[test]
-    fn the_final_text_answers_the_starter() {
-        let mut b = Bench::new(vec![plain(1), blocker(2)]);
+    fn the_final_text_answers_the_starter_and_its_taken_additions_after_restart() {
+        let mut b = Bench::new(vec![
+            plain(1),
+            from(2, "@ada", true),
+            from(3, "@ada", true),
+            blocker(4),
+        ]);
+        b.open("m1");
+        for id in ["m2", "m3", "m4"] {
+            b.offer(id);
+        }
+        assert_eq!(b.due(0), ["addition m2", "addition m3", "slip m4"]);
+        b.taken("m2");
+        b.taken("m4");
+        let checkpoint = serde_json::to_value(&b.tracker).unwrap();
+        // A daemon without addition support can still read the written mode as a slip.
+        assert_eq!(checkpoint["written"][0]["how"], "Slip");
+        assert_eq!(checkpoint["written"][0]["addition_to"], "m1");
+        b.tracker = serde_json::from_value(checkpoint).unwrap();
+        assert_eq!(
+            b.tracker.resume(),
+            [Action::Write {
+                marker: b.markers["m3"].clone(),
+                id: "m3".parse().unwrap(),
+                how: How::Addition {
+                    starter: "m1".parse().unwrap()
+                },
+                intro: false,
+            }]
+        );
+        b.taken("m3");
+        assert_eq!(b.answered("done"), ["answer m1: done (also m2) (also m3)"]);
+        b.world
+            .answered
+            .extend(["m2", "m3"].map(|id| id.parse::<MessageId>().unwrap()));
+        assert_eq!(b.due(0), ["again m4"]);
+    }
+
+    #[test]
+    fn an_addition_without_a_final_answer_still_gets_a_turn() {
+        let mut b = Bench::new(vec![plain(1), from(2, "@ada", true)]);
         b.open("m1");
         b.offer("m2");
-        assert_eq!(b.due(0), ["slip m2"]);
+        assert_eq!(b.due(0), ["addition m2"]);
         b.taken("m2");
-        assert_eq!(b.answered("done"), ["answer m1: done"]);
+        b.world.answered.insert("m1".parse().unwrap());
+        assert_eq!(b.answered("  "), NOTHING);
+        assert_eq!(b.due(0), ["again m2"]);
+    }
+
+    #[test]
+    fn an_interrupted_or_failed_turn_does_not_settle_its_additions() {
+        for interrupted in [false, true] {
+            let mut b = Bench::new(vec![plain(1), from(2, "@ada", true)]);
+            b.open("m1");
+            b.offer("m2");
+            assert_eq!(b.due(0), ["addition m2"]);
+            b.taken("m2");
+            if interrupted {
+                b.tracker
+                    .interrupt(Address::Agent("chief".into()), None, None);
+                assert_eq!(
+                    b.aborted(),
+                    ["answer m1:  (error: aborted) (interrupted by chief)"]
+                );
+            } else {
+                let failed = Event::Answered {
+                    text: String::new(),
+                    error: Some("overloaded".into()),
+                };
+                assert_eq!(b.event(failed), ["answer m1:  (error: overloaded)"]);
+            }
+            assert_eq!(b.due(0), ["again m2"]);
+            b.taken("m2");
+            assert_eq!(b.answered("done"), ["answer m2: done"]);
+        }
+    }
+
+    #[test]
+    fn an_addition_taken_too_late_does_not_join_another_starters_answer() {
+        let mut b = Bench::new(vec![plain(1), blocker(2), from(3, "@ada", true)]);
+        b.open("m1");
+        b.offer("m2");
+        b.offer("m3");
+        assert_eq!(b.due(0), ["slip m2", "addition m3"]);
+        assert_eq!(b.answered("one"), ["answer m1: one"]);
+        b.taken("m2");
+        b.taken("m3");
+        assert_eq!(b.answered("two"), ["answer m2: two"]);
+        assert_eq!(b.due(0), ["again m3"]);
     }
 
     #[test]
@@ -1891,6 +2025,36 @@ mod tests {
         b.world.answered.insert("m1".parse().unwrap());
         assert_eq!(b.answered("as I said"), NOTHING);
         assert!(!b.tracker.busy());
+    }
+
+    #[test]
+    fn after_replying_to_an_agent_starter_the_final_anchors_on_the_first_unanswered_addition() {
+        let mut b = Bench::new(vec![
+            from(1, "writer", false),
+            from(2, "writer", true),
+            from(3, "writer", true),
+            from(4, "writer", true),
+        ]);
+        b.open("m1");
+        for id in ["m2", "m3", "m4"] {
+            b.offer(id);
+        }
+        assert_eq!(b.due(0), ["addition m2", "addition m3", "addition m4"]);
+        for id in ["m2", "m3", "m4"] {
+            b.taken(id);
+        }
+        for id in ["m1", "m2"] {
+            b.world.answered.insert(id.parse().unwrap());
+        }
+        assert_eq!(
+            b.answered("final"),
+            ["answer m3: final (also m2) (also m4)"]
+        );
+        // The store omits the already-answered m2 and settles the rest.
+        b.world
+            .answered
+            .extend(["m3", "m4"].map(|id| id.parse::<MessageId>().unwrap()));
+        assert_eq!(b.due(0), NOTHING);
     }
 
     #[test]
@@ -1966,7 +2130,7 @@ mod tests {
                 blocker: true,
                 ..follow_up(2)
             };
-            let mut b = Bench::new(vec![plain(1), answer, asked(asked_blocker)]);
+            let mut b = Bench::new(vec![from(1, "@esme", false), answer, asked(asked_blocker)]);
             b.open("m1");
             b.offer("m2");
             assert_eq!(b.due(0), ["slip m2"]);
@@ -2008,6 +2172,7 @@ mod tests {
             b.tracker.event(failed, &b.world),
             [Action::Answer {
                 to: "m1".parse().unwrap(),
+                also_answers: Vec::new(),
                 text: String::new(),
                 error: Some("overloaded".into()),
                 by: None,
@@ -2023,6 +2188,7 @@ mod tests {
             b.tracker.event(empty, &b.world),
             [Action::Answer {
                 to: "m2".parse().unwrap(),
+                also_answers: Vec::new(),
                 text: String::new(),
                 error: None,
                 by: None,

@@ -2773,13 +2773,14 @@ fn remote_blockers_and_fyis_wait_for_a_remote_turn_but_a_local_slip_keeps_its_fe
         remote.contains("remote fyi waits") && remote.contains("who is waiting for your answer"),
         "{remote}"
     );
-    for body in [
-        "say local slip into owner turn",
-        "say local slip into remote turn",
-    ] {
-        let slip = frame(body);
-        assert!(slip.contains("who cannot go on until you answer"), "{slip}");
-    }
+    let addition = frame("say local slip into owner turn");
+    assert!(
+        addition.contains("covers both")
+            && addition.contains("Neither case needs a separate reply"),
+        "{addition}"
+    );
+    let slip = frame("say local slip into remote turn");
+    assert!(slip.contains("who cannot go on until you answer"), "{slip}");
     assert!(
         frames
             .iter()

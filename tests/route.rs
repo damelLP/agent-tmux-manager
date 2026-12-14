@@ -67,7 +67,10 @@ impl Desk {
 
     /// Sends and keeps the connection, on which the answer comes.
     fn open(&self, to: &str, body: &str, blocker: bool) -> (Sent, Lines) {
-        let params = json!({"to": to, "body": body, "blocker": blocker, "wait": true});
+        self.open_send(json!({"to": to, "body": body, "blocker": blocker, "wait": true}))
+    }
+
+    fn open_send(&self, params: Value) -> (Sent, Lines) {
         let mut lines = client::open(&self.sb.paths.socket(), "send", params, WAIT).unwrap();
         let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
         assert!(sent.waiting);
@@ -119,6 +122,22 @@ impl Desk {
     /// The first line each agent was shown for each message it took.
     fn got(&self) -> Vec<String> {
         self.sb.logged("got")
+    }
+
+    fn wait_at_gate(&self, name: &str) {
+        let entered = self.sb.dir.path().join(format!("{name}.entered"));
+        until(&format!("the harness to enter {name}"), || entered.exists());
+    }
+
+    fn wait_queued(&self, count: usize) {
+        until("the mid-turn inputs to reach the harness", || {
+            self.sb
+                .logged("in")
+                .iter()
+                .filter(|line| line.ends_with(" busy"))
+                .count()
+                >= count
+        });
     }
 
     fn status_when(&self, agent: &str, matches: impl Fn(&AgentStatus) -> bool) {
@@ -804,51 +823,179 @@ fn reply_to_refusals_and_the_old_method() {
 }
 
 #[test]
-fn an_agents_send_reply_to_answers_a_slipped_blocker() {
+fn a_direct_reply_settles_an_addition_before_final_text() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
-    until("a's turn", || desk.got().len() == 1);
-    // `$ID` is the message the fake is playing: here the blocker slipped into its turn.
+    let (_, mut first) = desk.open("a", "hold replying ; say done", false);
+    desk.wait_at_gate("replying");
     let (blocker, mut slipped) = desk.open(
         "a",
         "run $ATM send --reply-to $ID 'go left' ; say side",
         true,
     );
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("replying.release"), "").unwrap();
     let reply = answer(&mut slipped);
     assert_eq!(reply.body, "go left");
     assert!(!reply.blocker && !reply.notice && !reply.final_text);
-    assert_eq!(answer(&mut first).body, "side\ndone");
-
-    // The blocker was answered with `send --reply-to`, so it gets no turn of its own.
-    let (_, after) = desk.ask("a", "say after");
-    assert_eq!(after.body, "after");
+    let final_reply = answer(&mut first);
+    assert_eq!(final_reply.body, "side\ndone");
+    assert!(final_reply.also_answers.is_empty());
+    desk.status_when("a", |a| a.work == Work::Idle);
     assert_eq!(desk.replies_to(&blocker.id), [reply]);
-    assert_eq!(desk.got().len(), 3, "{:?}", desk.got());
+    assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
 }
 
 #[test]
-fn a_persons_urgent_message_slips_in_without_waiting() {
+fn a_same_sender_blocker_adds_to_the_turn_but_a_different_sender_gets_a_reply() {
+    for (same_sender, wait) in [(true, false), (true, true), (false, true)] {
+        let desk = Desk::new(&[]);
+        desk.start("a");
+        desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+        let (starter, mut first) = desk.open("a", "hold followup ; say done", false);
+        desk.wait_at_gate("followup");
+        let mut params = json!({"to": "a", "body": "say side", "blocker": true, "wait": wait});
+        if !same_sender {
+            params["as"] = json!("@visitor");
+        }
+        let (sent, other) = if wait {
+            let (sent, lines) = desk.open_send(params);
+            (sent, Some(lines))
+        } else {
+            let sent: Sent = serde_json::from_value(desk.sb.call("send", params).unwrap()).unwrap();
+            assert!(!sent.waiting);
+            (sent, None)
+        };
+        desk.wait_queued(1);
+        fs::write(desk.sb.dir.path().join("followup.release"), "").unwrap();
+        let reply = answer(&mut first);
+        assert_eq!(reply.body, "side\ndone");
+        assert_eq!(reply.reply_to, Some(starter.id));
+        assert!(reply.final_text && !reply.notice);
+        let second = other.map(|mut lines| answer(&mut lines));
+        desk.status_when("a", |a| a.work == Work::Idle);
+
+        let got = desk.got();
+        if same_sender {
+            assert_eq!(got.len(), 2, "{got:?}");
+            assert!(
+                got[1].contains("covers both")
+                    && got[1].contains("Neither case needs a separate reply"),
+                "{got:?}"
+            );
+            assert_eq!(reply.also_answers, [sent.id]);
+            if wait {
+                assert_eq!(second.as_ref(), Some(&reply));
+            }
+            let stored = desk.stored();
+            assert_eq!(stored.len(), 3, "{stored:?}");
+            assert_eq!(stored.last(), Some(&reply));
+        } else {
+            assert_eq!(got.len(), 3, "{got:?}");
+            assert!(
+                got[1].contains("who cannot go on until you answer. Answer now"),
+                "{got:?}"
+            );
+            assert!(
+                got[2].contains("who is still waiting for an answer to this"),
+                "{got:?}"
+            );
+            assert!(reply.also_answers.is_empty());
+            let second = second.unwrap();
+            assert_eq!(second.to.to_string(), "@visitor");
+            assert_eq!(second.reply_to, Some(sent.id));
+            assert_eq!(second.body, "side");
+        }
+    }
+}
+
+#[test]
+fn two_same_sender_additions_survive_a_daemon_restart_and_share_one_answer() {
+    let mut desk = Desk::new(&[]);
+    desk.start("a");
+    // The harness takes the second message at the first gap, but won't take the third before atmd restarts.
+    let (starter, _) = desk.open("a", "hold first-gap ; hold second-gap ; say done", false);
+    desk.wait_at_gate("first-gap");
+    let (second, _) = desk.open("a", "say second", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("first-gap.release"), "").unwrap();
+    desk.wait_at_gate("second-gap");
+    let (third, _) = desk.open("a", "say third", true);
+    desk.wait_queued(2);
+    desk.restart();
+    let id = starter.id.to_string();
+    desk.status_when(
+        "a",
+        |a| matches!(&a.work, Work::Working { message: Some(active), .. } if active == &id),
+    );
+    fs::write(desk.sb.dir.path().join("second-gap.release"), "").unwrap();
+    desk.status_when("a", |a| a.work == Work::Idle);
+
+    let got = desk.got();
+    assert_eq!(got.len(), 3, "{got:?}");
+    for line in &got[1..] {
+        assert!(
+            line.contains(&format!("adding to {}", starter.id)),
+            "{got:?}"
+        );
+        assert!(
+            line.contains("Neither case needs a separate reply"),
+            "{got:?}"
+        );
+    }
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    let reply = stored.last().unwrap();
+    assert_eq!(reply.body, "second\nthird\ndone");
+    assert!(reply.final_text && !reply.notice);
+    assert_eq!(reply.reply_to, Some(starter.id));
+    assert_eq!(reply.also_answers, [second.id, third.id]);
+}
+
+#[test]
+fn an_addition_taken_after_the_turn_answers_only_its_own_message() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
-    until("a's turn", || desk.got().len() == 1);
-    // As from a talk pane: a blocker's urgency, and the command does not wait.
-    let sent = desk
-        .sb
-        .call(
-            "send",
-            json!({"to": "a", "body": "say side", "blocker": true}),
-        )
-        .unwrap();
-    let sent: Sent = serde_json::from_value(sent).unwrap();
-    assert!(!sent.waiting);
-    // Taken at the turn's next gap, as any blocker.
-    assert_eq!(answer(&mut first).body, "side\ndone");
-    // Not answered in that turn, so it gets a turn of its own, whose final text answers it.
-    until("an answer to the urgent message", || {
-        desk.replies_to(&sent.id).iter().any(|m| m.body == "side")
-    });
+    // Unlike a tool gap, the end of thinking leaves the queued input for the next turn.
+    let (starter, mut first) = desk.open("a", "think late ; say first", false);
+    desk.wait_at_gate("late");
+    let (sent, mut second) = desk.open("a", "say second", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("late.release"), "").unwrap();
+    let early = answer(&mut first);
+    let late = answer(&mut second);
+    assert_eq!(early.body, "first");
+    assert_eq!(early.reply_to, Some(starter.id));
+    assert!(early.also_answers.is_empty());
+    assert_eq!(late.body, "second");
+    assert_eq!(late.reply_to, Some(sent.id));
+    let got = desk.got();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got[1].contains("If this starts a new turn, answer only this message"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn an_empty_final_notice_does_not_settle_an_addition() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (starter, mut first) = desk.open("a", "hold empty", false);
+    desk.wait_at_gate("empty");
+    let (sent, mut second) = desk.open("a", "tool Bash no final text", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("empty.release"), "").unwrap();
+    let notice = answer(&mut first);
+    assert_eq!(notice.reply_to, Some(starter.id));
+    assert!(notice.notice && notice.also_answers.is_empty());
+    assert_eq!(answer(&mut second).reply_to, Some(sent.id));
+    let got = desk.got();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(
+        got[2].contains("who is still waiting for an answer to this"),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -868,6 +1015,63 @@ fn a_person_gets_the_final_text_after_a_mid_turn_reply() {
     assert_eq!((&final_reply.from, &final_reply.to), (&agent("a"), &me()));
     assert_eq!(final_reply.body, "final");
     assert!(final_reply.final_text && !final_reply.notice);
+}
+
+#[test]
+fn a_final_after_replying_to_an_agent_starter_still_answers_its_addition() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    // Shell quoting keeps a's script intact: the fake splits its own steps at literal " ; ".
+    let starter = r#""hold agent-turn $(printf '\073') run \$ATM send --reply-to \$ID progress $(printf '\073') say final""#;
+    let (_, mut sender) = desk.open(
+        "b",
+        &format!("run $ATM send a {starter} ; hold send-addition ; run $ATM send a --blocker 'say addition' ; say sender done"),
+        false,
+    );
+    desk.wait_at_gate("agent-turn");
+    fs::write(desk.sb.dir.path().join("send-addition.release"), "").unwrap();
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("agent-turn.release"), "").unwrap();
+    assert_eq!(answer(&mut sender).body, "sender done");
+
+    let stored = desk.stored();
+    let asks: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("b") && m.to == agent("a") && m.reply_to.is_none())
+        .collect();
+    assert_eq!(asks.len(), 2, "{stored:?}");
+    let replies: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("a") && m.to == agent("b"))
+        .collect();
+    assert_eq!(replies.len(), 2, "{stored:?}");
+    assert_eq!(replies[0].reply_to, Some(asks[0].id));
+    assert_eq!(replies[0].body, "progress");
+    assert!(!replies[0].final_text);
+    assert_eq!(replies[1].reply_to, Some(asks[1].id));
+    assert_eq!(replies[1].body, "addition\nfinal");
+    assert!(replies[1].final_text && !replies[1].notice);
+    assert!(desk
+        .got()
+        .iter()
+        .any(|line| line.contains(&format!("adding to {}", asks[0].id))));
+}
+
+#[test]
+fn an_empty_final_notifies_only_if_no_reply_was_sent() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, progress) = desk.ask("a", "run $ATM send --reply-to $ID progress");
+    assert_eq!(progress.body, "progress");
+    assert!(!progress.final_text && !progress.notice);
+
+    // The next turn can't finish before atmd has processed the empty final from the first.
+    let (empty, notice) = desk.ask("a", "tool Bash no final text");
+    assert_eq!(desk.replies_to(&sent.id), [progress]);
+    assert_eq!(notice.reply_to, Some(empty.id));
+    assert!(notice.notice);
+    assert_eq!(notice.body, "a's turn ended without an answer");
 }
 
 #[test]
@@ -948,8 +1152,9 @@ fn quiet_holds_a_blocker_end_to_end() {
     });
     let held = asked.elapsed();
     assert!(held >= timeout - Duration::from_millis(20), "{held:?}");
-    assert_eq!(answer(&mut first).body, "side\ndone");
-    assert_eq!(answer(&mut slipped).body, "side");
+    let reply = answer(&mut first);
+    assert_eq!(reply.body, "side\ndone");
+    assert_eq!(answer(&mut slipped), reply);
 }
 
 #[test]

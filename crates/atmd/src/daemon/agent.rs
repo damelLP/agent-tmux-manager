@@ -998,7 +998,9 @@ impl Worker {
                                 self.state.tracker.return_unsent_fyis(&marker);
                                 self.track_event(Event::Refused {
                                     marker,
-                                    why: format!("could not make the images readable: {error}"),
+                                    why: format!(
+                                        "could not make the attachments readable: {error}"
+                                    ),
                                 })?;
                                 continue;
                             }
@@ -1154,7 +1156,30 @@ impl Worker {
             .reply_to
             .as_ref()
             .and_then(|id| self.ctx.store.get(id));
+        let mut unboxed = None;
+        let mut files_unavailable = false;
+        if !message.files.is_empty() {
+            let exposed = if self.record.unboxed {
+                crate::attachments::unboxed_body(&self.ctx.paths, message).map(|body| {
+                    let mut local = message.clone();
+                    local.body = body;
+                    unboxed = Some(local);
+                })
+            } else {
+                crate::attachments::expose(&self.ctx.paths, &self.record.id, message)
+            };
+            if let Err(error) = exposed {
+                if !message.fyi {
+                    return Err(error);
+                }
+                files_unavailable = true;
+            }
+        }
+        let message = unboxed.as_ref().unwrap_or(message);
         let mut text = render::shown(message, about.as_ref(), how, intro, &view);
+        if files_unavailable {
+            text.push_str("\n> [FYI files unavailable]");
+        }
         if let Err(error) = crate::images::show(
             &self.ctx.paths,
             &self.record.id,

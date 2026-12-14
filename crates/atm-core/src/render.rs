@@ -639,6 +639,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: u64::try_from(
                 "2025-12-07T00:05:42Z"
                     .parse::<Timestamp>()

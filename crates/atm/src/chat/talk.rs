@@ -732,6 +732,7 @@ impl Talk {
                 wait: false,
                 fyi: false,
                 images: Vec::new(),
+                files: Vec::new(),
             },
             None => send_params(c, &agent, body.to_owned(), hold, self.picked),
         };
@@ -1709,6 +1710,7 @@ fn send_params(
         wait: false,
         fyi: false,
         images: Vec::new(),
+        files: Vec::new(),
     }
 }
 

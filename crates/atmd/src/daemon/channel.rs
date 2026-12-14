@@ -102,11 +102,11 @@ impl Scoped {
     /// person then receives is a message to them and is read, though it can carry the schedule's text or
     /// what its check found: the answer, the text of a `--say` schedule, a notice that a run failed or the
     /// seat was busy.
-    pub(super) fn can_read(&self, d: &Daemon, message: &Message) -> bool {
+    pub(super) fn can_read(&self, d: &Daemon, message: &Message, owner: Option<&Address>) -> bool {
         message.firing.is_none()
             && [&message.from, &message.to]
                 .into_iter()
-                .any(|side| self.speaks_for(d, side))
+                .any(|side| Some(side) == owner || self.speaks_for(d, side))
     }
 }
 
@@ -526,11 +526,21 @@ pub(super) fn dispatch_voice(
 ) -> io::Result<()> {
     match method {
         "me" => out.result(&channel.me(d, Some(owner))),
-        "send" | "send.as" => with_params(params, out, |p, out| {
-            route::send_voice(d, channel, &owner, method == "send.as", p, out)
-        }),
+        "send" | "send.as" | "send.attach" => {
+            with_params(params, out, |p: atm_protocol::SendParams, out| {
+                if let Err(error) = super::check_files(method, &p) {
+                    return out.error(error);
+                }
+                let as_guest = method == "send.as" || (method == "send.attach" && p.as_.is_some());
+                route::send_voice(d, channel, &owner, as_guest, p, out)
+            })
+        }
         "history" => with_params(params, out, |p, out| {
             read::channel_history(d, channel, Some(&owner), p, out)
+        }),
+        "history.file" => with_params(params, out, |p, out| {
+            let owner = Address::Person(owner.to_string());
+            super::file::visible_file(d, p, |m| channel.can_read(d, m, Some(&owner)), out)
         }),
         "seat.show" => with_params(params, out, |p, out| match seat::show_channel(d, p) {
             Ok(view) => out.result(&view),

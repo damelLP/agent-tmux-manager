@@ -794,6 +794,200 @@ fn an_owner_voice_channel_can_relay_but_cannot_manage_atm() {
 }
 
 #[test]
+fn only_owner_voice_can_read_files_in_its_conversations() {
+    let d = Desk::new();
+    let path = d.0.dir.path().join("report.txt");
+    fs::write(&path, "report bytes\n").unwrap();
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let ids = {
+        let store = Store::open(&d.0.paths.root).unwrap();
+        [owner.as_str(), "@ada", "@bob"].map(|to| {
+            store
+                .append(Draft {
+                    from: "writer".parse().unwrap(),
+                    to: to.parse().unwrap(),
+                    body: format!("[file] {}", path.display()),
+                    reply_to: None,
+                    firing: None,
+                    blocker: false,
+                    fyi: false,
+                    notice: false,
+                    final_text: false,
+                    sent_at: None,
+                })
+                .unwrap()
+                .id
+                .to_string()
+        })
+    };
+    let mut daemon = d.0.atmd(&[]);
+    d.0.call("start", json!({"id": "writer", "dir": d.0.dir.path()}))
+        .unwrap();
+    for person in ["ada", "bob"] {
+        d.atm(&["person", "add", person, "--reach", "writer"]);
+    }
+    let [own, guest, unrelated] = ids;
+    let get = |id| ["history", "file", id, path.to_str().unwrap()];
+    let commands = [
+        ("file owner", get(&own)),
+        ("file guest", get(&guest)),
+        ("file unrelated", get(&unrelated)),
+    ];
+    d.voice("relay", Some(&["ada"]), "voice-files", &commands);
+    d.atm(&["channel", "start", "relay"]);
+    d.ready("relay", "voice-files");
+    for label in ["file owner", "file guest"] {
+        assert_eq!(d.tried("relay", "voice-files", label), "0: report bytes");
+    }
+    assert_eq!(
+        d.tried("relay", "voice-files", "file unrelated"),
+        format!("1: atm: no message {unrelated}")
+    );
+    d.atm(&["channel", "stop", "relay"]);
+    d.trying("relay", Some(&["ada"]), "guest-only", &commands);
+    d.atm(&["channel", "start", "relay"]);
+    d.ready("relay", "guest-only");
+    assert_eq!(
+        d.tried("relay", "guest-only", "file guest"),
+        "1: atm: channel 'relay' may not use 'history.file'"
+    );
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
+fn owner_voice_can_attach_files_and_images_without_widening_guest_reach() {
+    let d = Desk::new();
+    let mut daemon = d.0.atmd(&[]);
+    let work = d.0.dir.path();
+    let file = work.join("report.csv");
+    let image = work.join("plot.png");
+    fs::write(&file, "name,value\na,1\n").unwrap();
+    fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    let file = file.to_str().unwrap();
+    let image = image.to_str().unwrap();
+    for id in ["reader", "other"] {
+        d.0.call("start", json!({"id": id, "dir": work})).unwrap();
+    }
+    for person in ["ada", "bob"] {
+        d.atm(&["person", "add", person, "--reach", "reader"]);
+    }
+    let commands = [
+        (
+            "owner file",
+            vec!["send", "--attach", file, "reader", "owner file"],
+        ),
+        (
+            "guest file",
+            vec![
+                "send",
+                "--as",
+                "@ada",
+                "--sent-at",
+                "123",
+                "--attach-file",
+                file,
+                "reader",
+                "guest file",
+            ],
+        ),
+        (
+            "owner picture",
+            vec!["send", "--attach", image, "reader", "owner picture"],
+        ),
+        (
+            "guest picture",
+            vec![
+                "send",
+                "--as",
+                "@ada",
+                "--attach",
+                image,
+                "reader",
+                "guest picture",
+            ],
+        ),
+        (
+            "wrong seat",
+            vec![
+                "send",
+                "--as",
+                "@ada",
+                "--attach",
+                file,
+                "other",
+                "wrong seat",
+            ],
+        ),
+        (
+            "wrong sender",
+            vec![
+                "send",
+                "--as",
+                "@bob",
+                "--attach",
+                file,
+                "reader",
+                "wrong sender",
+            ],
+        ),
+        (
+            "wait",
+            vec!["send", "--wait", "--attach", file, "reader", "wait"],
+        ),
+    ];
+    d.voice("relay", Some(&["ada"]), "attachments", &commands);
+    d.atm(&["channel", "start", "relay"]);
+    d.ready("relay", "attachments");
+    let tried = |label| d.tried("relay", "attachments", label);
+    for label in ["owner file", "guest file", "owner picture", "guest picture"] {
+        let result = tried(label);
+        assert!(
+            result.starts_with("0: ") && result.ends_with(" sent to reader"),
+            "{label}: {result}"
+        );
+    }
+    assert_eq!(tried("wrong seat"), "1: atm: @ada may not reach other");
+    assert!(tried("wrong sender").starts_with("1: atm: channel 'relay' may not speak as @bob"));
+    assert!(tried("wait")
+        .starts_with("1: atm: a channel speaking for the owner may only send plain messages"));
+
+    let owner = format!("@{}", atmd::procid::own_login().unwrap());
+    let relayed: Vec<_> = fs::read_to_string(d.0.paths.log())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Message>(line).unwrap())
+        .filter(|m| {
+            m.via_channel
+                .as_ref()
+                .is_some_and(|ch| ch.as_str() == "relay")
+        })
+        .map(|m| (m.from.to_string(), m.files.len(), m.images.len(), m.sent_at))
+        .collect();
+    assert_eq!(
+        relayed,
+        [
+            (owner.clone(), 1, 0, None),
+            ("@ada".into(), 1, 0, Some(123)),
+            (owner, 0, 1, None),
+            ("@ada".into(), 0, 1, None),
+        ]
+    );
+
+    d.atm(&["channel", "stop", "relay"]);
+    d.trying("relay", Some(&["ada"]), "guest-only", &commands);
+    d.atm(&["channel", "start", "relay"]);
+    d.ready("relay", "guest-only");
+    assert_eq!(
+        d.tried("relay", "guest-only", "guest file"),
+        "1: atm: channel 'relay' may not use 'send.attach'"
+    );
+    assert!(d
+        .tried("relay", "guest-only", "guest picture")
+        .starts_with("1: atm: channel 'relay' sends plain messages only"));
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
 fn owner_voice_follows_the_pinned_owner_and_guest_threads_separately() {
     let d = Desk::new();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());

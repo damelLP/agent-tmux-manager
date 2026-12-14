@@ -571,6 +571,171 @@ test "$private" = yes
 }
 
 #[test]
+fn files_are_copied_before_ack_and_readable_only_in_the_receiving_box() {
+    let d = Desk::new();
+    d.start("reader", &[]);
+    d.start("other", &[]);
+    let name = "quarterly report.PDF";
+    let source = d.home.join(name);
+    let bytes = atm_core::limits::MAX_IMAGE_TOTAL + 1;
+    let expected = d.work.join("expected.bin");
+    fs::write(&expected, b"%PDF-1.7\0\xff\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&expected)
+        .unwrap()
+        .set_len(bytes)
+        .unwrap();
+    fs::copy(&expected, &source).unwrap();
+    let picture = d.home.join("preview");
+    fs::write(&picture, b"GIF89a").unwrap();
+    let oversized = d.home.join("oversized");
+    fs::write(&oversized, b"GIF89a").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized)
+        .unwrap()
+        .set_len(atm_core::limits::MAX_IMAGE + 1)
+        .unwrap();
+    let rejected = d.atm_output(&[
+        "send",
+        "--attach",
+        oversized.to_str().unwrap(),
+        "reader",
+        "too large",
+    ]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("the limit is 10 MB"));
+    let unknown = d.home.join("untyped");
+    fs::write(&unknown, b"x").unwrap();
+
+    let failed = d.atm_output(&[
+        "send",
+        "--attach",
+        source.to_str().unwrap(),
+        "--attach",
+        "absent.pdf",
+        "reader",
+        "not delivered",
+    ]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot open attachment 2"));
+    assert_eq!(
+        fs::read_dir(d.paths.message_images()).unwrap().count(),
+        2,
+        "only the two inboxes should exist"
+    );
+
+    let reply = d.atm(&[
+        "send",
+        "--wait",
+        "--attach",
+        source.to_str().unwrap(),
+        "--attach",
+        picture.to_str().unwrap(),
+        "--attach",
+        unknown.to_str().unwrap(),
+        "reader",
+        "Files attached",
+    ]);
+    let id = reply.split_whitespace().next().unwrap();
+    assert_eq!(id, "m1", "the failed send must not append a message");
+    fs::remove_file(source).unwrap();
+    fs::remove_file(unknown).unwrap();
+    fs::remove_file(picture).unwrap();
+    let base = format!("{}/files-{id}", atm_sandbox::BOX_IMAGES);
+    let boxed = format!("{base}/1/{name}");
+    let other = format!("{base}/2/untyped");
+    let history = d.atm(&["history", "reader", "--json"]);
+    let body = history
+        .lines()
+        .map(|line| serde_json::from_str::<atm_core::message::Message>(line).unwrap())
+        .find(|message| message.id.to_string() == id)
+        .unwrap()
+        .body;
+    assert!(
+        body.lines().any(|line| line
+            == format!("[file] {name} ({bytes} bytes, application/pdf) saved to {boxed}")),
+        "{body}"
+    );
+    assert!(
+        body.lines().any(|line| line
+            == format!("[file] untyped (1 bytes, application/octet-stream) saved to {other}")),
+        "{body}"
+    );
+    assert!(reply.contains("[Image #1:"), "{reply}");
+    d.probe("reader", &d.work, &format!("cmp -s expected.bin '{boxed}'; test \"$(wc -c < '{other}')\" = 1; ! chmod u+w '{boxed}'"), "read-only");
+    let socket = d.paths.socket();
+    d.probe(
+        "other",
+        &d.work,
+        &format!(r#"test ! -e '{boxed}'; test ! -e '{other}'
+python3 - <<'PY'
+import json, socket
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect({socket:?})
+    request = {{'id': 'boxed', 'method': 'send.attach', 'params': {{'to': 'reader', 'body': 'no', 'files': ['/absent.pdf']}}}}
+    sock.sendall(json.dumps(request).encode() + b'\n')
+    error = json.loads(sock.makefile().readline())['error']
+    assert error == {{'code': 'refused', 'message': 'only people can send file attachments'}}, error
+PY"#),
+        "private",
+    );
+}
+
+#[test]
+fn attach_file_stores_oversized_jpegs_and_misnamed_pngs_as_plain_files() {
+    let d = Desk::new();
+    d.start("reader", &[]);
+    let jpeg = d.work.join("original.jpg");
+    let mislabeled = d.work.join("notes.png");
+    let bytes = atm_core::limits::MAX_IMAGE + 1;
+    fs::write(&jpeg, b"\xff\xd8\xff\xe0").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&jpeg)
+        .unwrap()
+        .set_len(bytes)
+        .unwrap();
+    fs::write(&mislabeled, b"notes\n").unwrap();
+    let jpeg = jpeg.to_str().unwrap();
+    let mislabeled = mislabeled.to_str().unwrap();
+    let rejected = d.atm_output(&["send", "--attach", jpeg, "reader", "not delivered"]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("the limit is 10 MB"));
+    let rejected = d.atm_output(&["send", "--attach", mislabeled, "reader", "not delivered"]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("is not a PNG, JPEG, GIF or WebP"));
+
+    let sent = d.atm(&[
+        "send",
+        "--attach-file",
+        jpeg,
+        "--attach-file",
+        mislabeled,
+        "reader",
+        "Original files",
+    ]);
+    let id = sent.split_whitespace().next().unwrap();
+    assert_eq!(id, "m1");
+    let history = d.atm(&["history", "reader", "--json"]);
+    let message: atm_core::message::Message =
+        serde_json::from_str(history.lines().next().unwrap()).unwrap();
+    assert_eq!(message.id.to_string(), id);
+    assert!(message.images.is_empty());
+    let base = format!("{}/files-{id}", atm_sandbox::BOX_IMAGES);
+    assert_eq!(message.body, format!("Original files\n[file] original.jpg ({bytes} bytes, image/jpeg) saved to {base}/1/original.jpg\n[file] notes.png (6 bytes, image/png) saved to {base}/2/notes.png"));
+    d.probe(
+        "reader",
+        &d.work,
+        &format!(
+            "cmp -s original.jpg '{base}/1/original.jpg'; cmp -s notes.png '{base}/2/notes.png'"
+        ),
+        "originals",
+    );
+}
+
+#[test]
 fn images_are_person_only_and_private_to_the_receiving_run() {
     let mut d = Desk::new();
     d.start("reader", &[]);

@@ -43,7 +43,7 @@ pub(crate) fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, St
                 "{label} is attached but has no label in the message"
             ));
         }
-        let mut file = open_image(Path::new(path))
+        let mut file = open_attachment(Path::new(path))
             .map_err(|err| format!("{label} cannot be opened: {err}"))?;
         let len = file
             .metadata()
@@ -95,7 +95,15 @@ pub(crate) fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, St
     Ok(images)
 }
 
-fn open_image(path: &Path) -> io::Result<File> {
+/// Classify a local attachment by signature, without following links or opening special files.
+/// On send, the daemon independently checks the bytes it copies.
+pub fn attachment_is_picture(path: &Path) -> io::Result<bool> {
+    let mut header = Vec::new();
+    open_attachment(path)?.take(12).read_to_end(&mut header)?;
+    Ok(image_type(&header).is_some())
+}
+
+pub(crate) fn open_attachment(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::Error::other("the path must be absolute"));
     }
@@ -156,7 +164,7 @@ pub(crate) fn load(folder: &Path, id: MessageId, image: &Image) -> io::Result<Ve
     }
     let path = std::path::absolute(folder.join(filename(id, image)?))?;
     let mut data = Vec::new();
-    open_image(&path)?
+    open_attachment(&path)?
         .take(image.bytes + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 != image.bytes || image_type(&data) != Some(image.media_type.as_str()) {

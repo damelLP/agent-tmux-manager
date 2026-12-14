@@ -41,6 +41,9 @@ pub struct Message {
     /// message has any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// Other attachments, in the order of their `[file]` lines appended by atmd.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attachment>,
     /// When the store received it, in milliseconds since the Unix epoch.
     pub at: u64,
     /// When the sender says it was sent, in milliseconds since the Unix epoch.
@@ -96,6 +99,14 @@ pub struct Image {
     /// The N of its `[Image #N]` label.
     pub number: u32,
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`: read from the file itself (see `image_type`).
+    pub media_type: String,
+    pub bytes: u64,
+}
+
+/// Metadata for a local attachment kept in the message store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
     pub media_type: String,
     pub bytes: u64,
 }
@@ -304,6 +315,7 @@ mod tests {
             notice: false,
             final_text: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 1,
             sent_at: None,
             via_channel: None,

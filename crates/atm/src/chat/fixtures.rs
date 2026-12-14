@@ -94,6 +94,7 @@ pub fn message(id: &str, from: &str, to: &str, body: &str) -> Message {
         edits: None,
         withdrawn: false,
         images: Vec::new(),
+        files: Vec::new(),
         at: 0,
         sent_at: None,
     }

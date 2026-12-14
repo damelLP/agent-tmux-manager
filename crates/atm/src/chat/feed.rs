@@ -34,6 +34,7 @@ const USAGE_WAIT: Duration = Duration::from_secs(15);
 
 /// What the threads tell the drawing thread.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // History is a common update; don't allocate a box for every message.
 pub enum Update {
     Status(StatusLine),
     Usage(Result<Vec<UsageRow>, String>),

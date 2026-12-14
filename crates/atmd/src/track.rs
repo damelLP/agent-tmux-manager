@@ -1135,6 +1135,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 0,
             sent_at: None,
         }

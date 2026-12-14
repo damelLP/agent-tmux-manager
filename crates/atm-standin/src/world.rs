@@ -751,6 +751,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at,
             sent_at: None,
         })
@@ -897,6 +898,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 edits: None,
                 withdrawn: false,
                 images: Vec::new(),
+                files: Vec::new(),
                 at: now,
                 sent_at: None,
             };
@@ -999,6 +1001,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                     edits: None,
                     withdrawn: false,
                     images: Vec::new(),
+                    files: Vec::new(),
                     at: now,
                     sent_at: None,
                 });
@@ -1149,6 +1152,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
             edits: None,
             withdrawn: false,
             images: images.iter().map(|p| p.info.clone()).collect(),
+            files: Vec::new(),
             at: now,
             sent_at: p.sent_at.map(|sent_at| sent_at.min(now)),
         };
@@ -1351,6 +1355,7 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
                 withdrawn: false,
                 edits: None,
                 images: Vec::new(),
+                files: Vec::new(),
                 firing: None,
                 at: now,
                 sent_at: None,
@@ -1762,6 +1767,7 @@ mod tests {
             wait: false,
             fyi: false,
             images: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -2115,6 +2121,7 @@ mod tests {
             wait: false,
             fyi: false,
             images: Vec::new(),
+            files: Vec::new(),
         };
         w.send(&me(), &p, NOW).unwrap();
         assert!(agent(&w.status(), "designer3").blocked.is_empty());

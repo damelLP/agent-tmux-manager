@@ -7,7 +7,7 @@
 use super::channel::{voice_refused, Scoped};
 use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
-use crate::{harness, images, store::Store};
+use crate::{attachments, harness, images, store::Store};
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{AgentId, MessageId, ValidId};
 use atm_core::limits::MAX_BODY;
@@ -306,8 +306,8 @@ pub(super) fn send_as(
     }
 }
 
-/// An owner-voice channel may relay a plain message to a named local agent, with the original timestamp.
-/// No flags besides `--as` (guests only) and `--sent-at` grant it any other delivery mode.
+/// An owner-voice channel may relay a plain message and its attachments to a local agent,
+/// optionally as a listed guest and with the original timestamp.
 pub(super) fn send_voice(
     d: &Arc<Daemon>,
     channel: &Scoped,
@@ -338,17 +338,13 @@ pub(super) fn send_voice(
 }
 
 fn plain_channel_send(params: &SendParams) -> bool {
-    !(params.blocker
-        || params.wait
-        || params.fyi
-        || params.edits.is_some()
-        || !params.images.is_empty())
+    !(params.blocker || params.wait || params.fyi || params.edits.is_some())
 }
 
 fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
-    if !plain_channel_send(params) {
+    if !plain_channel_send(params) || !params.images.is_empty() || !params.files.is_empty() {
         return Err(refused(format!(
-            "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or pictures",
+            "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or attachments",
             channel.name
         )));
     }
@@ -364,7 +360,9 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
     // otherwise naming someone else's message would pick the recipient.
     if let Some(id) = &params.reply_to {
         let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
-        if !earlier.is_some_and(|m| channel.can_read(d, &m) && (m.from == from || m.to == from)) {
+        if !earlier
+            .is_some_and(|m| channel.can_read(d, &m, None) && (m.from == from || m.to == from))
+        {
             return Err(refused(format!("{id} is not a message to or from {from}")));
         }
     }
@@ -399,6 +397,10 @@ fn deliver(
         Ok(images) => images,
         Err(why) => return out.error(invalid_params(why)),
     };
+    let files = match attachments::Staged::copy(&d.config().paths.message_images(), &params.files) {
+        Ok(files) => files,
+        Err(error) => return out.error(invalid_params(error)),
+    };
     // `blocker` is urgency only: a person's message from a talk pane is urgent and does not wait.
     let waiting = params.wait;
     // A person can interrupt a wait. An agent's command must return before its harness gives up on it, and
@@ -417,7 +419,7 @@ fn deliver(
         final_text: false,
         sent_at: params.sent_at,
     };
-    let posted = post(d, draft, waiting, &images, via_channel);
+    let posted = post(d, draft, waiting, &images, files.as_ref(), via_channel);
     let Posted {
         message,
         waiter,
@@ -461,6 +463,9 @@ fn edit(d: &Daemon, caller: &Caller, id: &str, params: &SendParams) -> Result<Me
     }
     if !params.images.is_empty() {
         return Err(refused("a message with pictures can't be edited"));
+    }
+    if !params.files.is_empty() {
+        return Err(refused("an edit cannot attach files"));
     }
     sendable(&params.body)?;
     let edit = Edit {
@@ -511,6 +516,12 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
+    if !old.files.is_empty() {
+        return Err(refused(format!(
+            "{} has file attachments and can't be edited",
+            edit.id
+        )));
+    }
     if old.fyi && atm_core::message::slash_line(&edit.body).is_some() {
         return Err(refused(
             "an FYI edit cannot be a bare slash command; send the command separately without --fyi",
@@ -542,6 +553,7 @@ fn post<'a>(
     draft: Draft,
     waiting: bool,
     images: &[images::Imported],
+    files: Option<&attachments::Staged>,
     via_channel: Option<&ValidId>,
 ) -> Result<Posted<'a>, WireError> {
     let _gate = d
@@ -570,8 +582,14 @@ fn post<'a>(
     }
     let message = d
         .store()
-        .append_images(draft, images, via_channel.cloned())
-        .map_err(internal)?;
+        .append_attachments(draft, images, files, via_channel.cloned())
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                invalid_params(error)
+            } else {
+                internal(error)
+            }
+        })?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
     hand_on(d, &message).map_err(internal)?;
     Ok(Posted {
@@ -677,7 +695,7 @@ pub(super) fn end_peer_waits(
 
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.
 pub(super) fn tell(d: &Daemon, draft: Draft) -> Result<Message, WireError> {
-    post(d, draft, false, &[], None).map(|posted| posted.message)
+    post(d, draft, false, &[], None, None).map(|posted| posted.message)
 }
 
 fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {
@@ -704,7 +722,11 @@ fn recipient(
     params: &SendParams,
     caller: Option<&Caller>,
 ) -> Result<(Address, Option<Message>), WireError> {
-    sendable(&params.body)?;
+    if params.files.is_empty() || !params.body.trim().is_empty() {
+        sendable(&params.body)?;
+    } else if params.body.len() > MAX_BODY {
+        return Err(invalid_params("message too long"));
+    }
     let (to, earlier) = match (&params.to, &params.reply_to) {
         (Some(to), None) => (Address::parse_wire(to).map_err(invalid_params)?, None),
         (None, Some(id)) => {
@@ -723,6 +745,9 @@ fn recipient(
         }
     }
     authorize_pair(d, from, &to)?;
+    if !params.files.is_empty() && !matches!(to, Address::Agent(_)) {
+        return Err(refused("file attachments can only be sent to local agents"));
+    }
     match &to {
         Address::Group(_) => return Err(refused("groups are not built yet")),
         Address::Person(_) => (),
@@ -741,6 +766,14 @@ fn recipient(
             if !params.images.is_empty() && !d.config().paths.image_inbox(&record.id).is_dir() {
                 return Err(invalid_params(format!(
                     "{id} was started before images were supported; restart it to send it pictures"
+                )));
+            }
+            if !params.files.is_empty()
+                && !record.unboxed
+                && !d.config().paths.image_inbox(&record.id).is_dir()
+            {
+                return Err(refused(format!(
+                    "{id} has no attachment inbox; restart it to send it files"
                 )));
             }
         }

@@ -14,20 +14,21 @@ use atm_core::paths::Paths;
 use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
-    AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HistoryLine, HistoryParams,
-    InterruptParams, Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult,
-    PeerState, PeerSwitchParams, PeerSwitchResult, PersonAssistantParams, PersonEntry,
-    PersonListEntry, PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams,
-    RestartResult, SeatChoice, SeatChoicesParams, SeatChoicesResult, SeatNewParams, SeatRmParams,
-    SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
-    StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult,
-    TraceLine, TraceParams, Work,
+    code, AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HistoryFileLine,
+    HistoryFileParams, HistoryLine, HistoryParams, InterruptParams, Interrupted, ListParams,
+    ListResult, MeResult, PeerHold, PeerListResult, PeerState, PeerSwitchParams, PeerSwitchResult,
+    PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams, PersonTzParams,
+    QuietParams, QuietResult, RestartParams, RestartResult, SeatChoice, SeatChoicesParams,
+    SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
+    SeenParams, SeenResult, SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody,
+    StepBodyParams, StopParams, StopResult, TraceLine, TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
     ScheduleList, ScheduleListParams, ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status,
     UpdateInstallParams, UpdateStarted, UsageRow, VersionResult, WhenText,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
@@ -550,6 +551,15 @@ struct SendArgs {
     /// Deliver with the recipient's next turn, without waking it or asking for a reply
     #[arg(long)]
     fyi: bool,
+    /// Attach a local file; repeat for more files.
+    ///
+    /// PNG, JPEG, GIF and WebP extensions select the picture path; without an extension, use the content signature.
+    /// Other files are plain attachments. Pictures are limited to 10 MiB each and 20 MiB together.
+    #[arg(long, value_name = "PATH", conflicts_with = "edits")]
+    attach: Vec<PathBuf>,
+    /// Always attach as a plain file, regardless of extension or content; repeat for more files. No picture size limits
+    #[arg(long, value_name = "PATH", conflicts_with = "edits")]
+    attach_file: Vec<PathBuf>,
     /// The message: words joined by spaces, or with --reply-to/--edits one quoted argument [default: stdin]
     #[arg(value_name = "TEXT")]
     text: Vec<String>,
@@ -577,7 +587,13 @@ struct TraceArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_precedence_over_arg = true
+)]
 struct HistoryArgs {
+    #[command(subcommand)]
+    part: Option<HistoryPart>,
     /// One address: your conversation with it. Two: their conversation with each other
     #[arg(num_args = 0..=2, value_name = "ADDRESS")]
     with: Vec<String>,
@@ -593,6 +609,24 @@ struct HistoryArgs {
     /// Print each message as one JSON object per line (a stable format: connector contract 1)
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum HistoryPart {
+    /// Read a file named by a stored message
+    #[command(
+        after_help = "Exit 3: not on that message's [file] line.\nExit 4: outside the sender's folders."
+    )]
+    File {
+        #[arg(value_name = "MSG")]
+        id: atm_core::id::MessageId,
+        /// The path exactly as shown on the line, or with ~/ spelled out
+        #[arg(value_name = "PATH")]
+        path: String,
+        /// Save raw bytes to FILE instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
 }
 
 impl Cli {
@@ -702,7 +736,7 @@ fn run(
             } else {
                 addressed(s.to, s.reply_to.as_deref(), s.text)?
             };
-            let params = SendParams {
+            let mut params = SendParams {
                 as_: s.as_,
                 sent_at: s.sent_at,
                 to,
@@ -714,12 +748,16 @@ fn run(
                 wait: s.wait || (s.blocker && !s.no_wait),
                 fyi: s.fyi,
                 images: Vec::new(),
+                files: Vec::new(),
             };
             if let Some(why) = params.fyi_conflict() {
                 return Err(why.to_owned());
             }
-            // An old daemon must refuse, not silently wake the seat or use the owner's login.
-            let method = if params.fyi {
+            add_attachments(&mut params, s.attach, s.attach_file)?;
+            // An old daemon must refuse, not silently drop files, wake the seat or use the owner's login.
+            let method = if !params.files.is_empty() {
+                "send.attach"
+            } else if params.fyi {
                 "send.fyi"
             } else if params.as_.is_some() {
                 "send.as"
@@ -727,7 +765,22 @@ fn run(
                 "send"
             };
             let mut lines = open(paths, method, &params, FIRST_LINE_WAIT)?;
-            let sent: Sent = next(&mut lines, Some(FIRST_LINE_WAIT))?;
+            let sent: Sent = if params.files.is_empty() {
+                next(&mut lines, Some(FIRST_LINE_WAIT))?
+            } else {
+                match lines.next(None) {
+                    Err(client::CallError::Daemon(error)) if error.code == code::UNKNOWN_METHOD => {
+                        return Err(
+                            "this atmd does not support file attachments; update atmd".into()
+                        );
+                    }
+                    Err(error) => return Err(error.to_string()),
+                    Ok(None) => return Err("atmd closed without answering".into()),
+                    Ok(Some(result)) => {
+                        serde_json::from_value(result).map_err(|e| e.to_string())?
+                    }
+                }
+            };
             if let Some(why) = &sent.queued {
                 say(
                     out,
@@ -813,6 +866,14 @@ fn run(
             }
         }
         Command::History(h) => {
+            if let Some(HistoryPart::File {
+                id,
+                path,
+                out: dest,
+            }) = h.part
+            {
+                return history_file(paths, HistoryFileParams { id, path }, dest.as_deref(), out);
+            }
             let params = HistoryParams {
                 with: h.with,
                 last: h.last,
@@ -2519,6 +2580,113 @@ fn person_line(entry: impl Into<PersonListEntry>) -> String {
     line
 }
 
+fn add_attachments(
+    params: &mut SendParams,
+    paths: Vec<PathBuf>,
+    plain: Vec<PathBuf>,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let inputs = paths
+        .into_iter()
+        .map(|path| (path, false))
+        .chain(plain.into_iter().map(|path| (path, true)));
+    for (position, (path, force_plain)) in inputs.enumerate() {
+        let absolute =
+            std::path::absolute(&path).map_err(|e| format!("invalid attachment path: {e}"))?;
+        let image = if force_plain {
+            false
+        } else if let Some(ext) = absolute.extension() {
+            ext.to_str().is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp"
+                )
+            })
+        } else {
+            atmd::attachment_is_picture(&absolute)
+                .map_err(|e| format!("cannot open attachment {}: {e}", position + 1))?
+        };
+        let path = absolute
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "attachment paths must be UTF-8".to_owned())?;
+        if image {
+            let number = u32::try_from(params.images.len() + 1).map_err(|e| e.to_string())?;
+            write!(params.body, "\n[Image #{number}]").map_err(|e| e.to_string())?;
+            params.images.push(atm_protocol::SendImage { number, path });
+        } else {
+            params.files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn history_file(
+    paths: &Paths,
+    params: HistoryFileParams,
+    dest: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<ExitCode, String> {
+    let params = serde_json::to_value(params).map_err(|e| e.to_string())?;
+    let mut lines = client::open(&paths.socket(), "history.file", params, FIRST_LINE_WAIT)
+        .map_err(|e| e.to_string())?;
+    let header = match lines.next(Some(FIRST_LINE_WAIT)) {
+        Ok(line) => line,
+        Err(client::CallError::Daemon(e)) if e.code == code::FILE_NOT_NAMED => {
+            eprintln!("atm: {}", e.message);
+            return Ok(ExitCode::from(3));
+        }
+        Err(client::CallError::Daemon(e)) if e.code == code::FILE_OUTSIDE_FOLDERS => {
+            eprintln!("atm: {}", e.message);
+            return Ok(ExitCode::from(4));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let invalid = "atmd returned an incomplete or invalid file";
+    let Some(HistoryFileLine::File { bytes, .. }) =
+        header.and_then(|value| serde_json::from_value(value).ok())
+    else {
+        return Err(invalid.into());
+    };
+
+    // Don't replace an output file until the complete stream has been checked.
+    let disk = |e| format!("cannot save file: {e}");
+    let mut staged = if let Some(dest) = dest {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Some(tempfile::NamedTempFile::new_in(parent).map_err(disk)?)
+    } else {
+        None
+    };
+    let writer: &mut dyn Write = match &mut staged {
+        Some(file) => file,
+        None => out,
+    };
+    let mut remaining = bytes;
+    while let Some(value) = lines.next(None).map_err(|e| e.to_string())? {
+        let HistoryFileLine::Chunk(chunk) = serde_json::from_value(value).map_err(|_| invalid)?
+        else {
+            return Err(invalid.into());
+        };
+        let chunk = STANDARD.decode(chunk).map_err(|_| invalid)?;
+        if chunk.is_empty() || chunk.len() as u64 > remaining {
+            return Err(invalid.into());
+        }
+        writer.write_all(&chunk).map_err(disk)?;
+        remaining -= chunk.len() as u64;
+    }
+    if remaining != 0 {
+        return Err(invalid.into());
+    }
+    writer.flush().map_err(disk)?;
+    if let (Some(file), Some(dest)) = (staged, dest) {
+        file.persist(dest).map_err(|e| disk(e.error))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn say(out: &mut impl Write, line: impl Display) -> Result<(), String> {
     writeln!(out, "{line}").map_err(|e| format!("cannot print: {e}"))
 }
@@ -2726,6 +2894,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 5,
             sent_at: None,
         }

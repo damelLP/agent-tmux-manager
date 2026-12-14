@@ -681,7 +681,7 @@ fn file_responses_wait_for_the_exact_daemon_stream_and_encode_attachment_names()
 
     let h = Http::new();
     let owner = format!("{LOGIN}Cookie: {}\r\n", h.pair());
-    let route = "/api/files/m1?path=%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
+    let route = "/api/files/m1?path=~%2Fdemo%2Fr%C3%A9sum%C3%A9+%26%2B.html";
     let daemon = UnixListener::bind(&h.app.daemon.socket).unwrap();
     let (written, staged) = mpsc::channel();
     let (release, held) = mpsc::channel();
@@ -715,7 +715,7 @@ fn file_responses_wait_for_the_exact_daemon_stream_and_encode_attachment_names()
             let (mut socket, request) = receive("history.file");
             assert_eq!(
                 request.params,
-                json!({"id":"m1","path":"/demo/résumé &+.html"})
+                json!({"id":"m1","path":"~/demo/résumé &+.html"})
             );
             if name == "refused.txt" {
                 writeln!(

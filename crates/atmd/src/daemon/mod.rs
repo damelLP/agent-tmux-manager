@@ -353,6 +353,16 @@ fn handle(daemon: &Arc<Daemon>, stream: UnixStream, accepted: who::Accepted) -> 
     }
 }
 
+fn check_files(method: &str, params: &SendParams) -> Result<(), WireError> {
+    match (method == "send.attach", params.files.is_empty()) {
+        (true, true) => Err(invalid_params(
+            "send.attach requires a non-empty files list",
+        )),
+        (false, false) => Err(invalid_params("use send.attach for file attachments")),
+        _ => Ok(()),
+    }
+}
+
 fn dispatch(
     daemon: &Arc<Daemon>,
     request: Request,
@@ -424,14 +434,19 @@ fn dispatch(
         "trace.step" => invoke(params, |p| view::step_body(daemon, &caller, p)),
         "interrupt" => invoke(params, |p| view::interrupt(daemon, &caller, p)),
         "seen" => invoke(params, |p| view::seen(daemon, &caller.address(), p)),
-        "send" | "send.as" | "send.fyi" => {
+        "send" | "send.as" | "send.fyi" | "send.attach" => {
             let Some(fields) = params.as_object() else {
                 return out.error(invalid_params("Send parameters must be an object"));
             };
             // SendParams treats an absent field like []. Check presence before decoding so agents
             // are refused even when they explicitly send an empty array.
-            if matches!(caller, Caller::Agent(..)) && fields.contains_key("images") {
-                return out.error(invalid_params("Only people can send images"));
+            if matches!(caller, Caller::Agent(..)) {
+                if method == "send.attach" || fields.contains_key("files") {
+                    return out.error(refused("only people can send file attachments"));
+                }
+                if fields.contains_key("images") {
+                    return out.error(invalid_params("Only people can send images"));
+                }
             }
             return with_params(params, &mut out, |p: SendParams, out| {
                 if method == "send.as" && p.as_.is_none() {
@@ -439,6 +454,9 @@ fn dispatch(
                 }
                 if method == "send.fyi" && !p.fyi {
                     return out.error(invalid_params("give --fyi"));
+                }
+                if let Err(error) = check_files(&method, &p) {
+                    return out.error(error);
                 }
                 route::send(daemon, &caller, p, out)
             });

@@ -105,6 +105,68 @@ fn atm_utc(e: &Env, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[test]
+fn file_send_fails_explicitly_on_an_old_daemon() {
+    let e = env();
+    std::fs::write(e.work.join("report.pdf"), b"%PDF-1.7").unwrap();
+    let daemon = serve_once(
+        &e.root,
+        json!({"id":"atm", "error":{
+            "code":"unknown_method", "message":"unknown method"
+        }}),
+    );
+    let got = atm_utc(&e, &["send", "--attach", "report.pdf", "reader", "hello"]);
+    let request = daemon.join().unwrap();
+    assert_eq!(request["method"], "send.attach");
+    assert_eq!(
+        request["params"]["files"],
+        json!([e.work.join("report.pdf")])
+    );
+    assert_eq!(got.status.code(), Some(1), "{got:?}");
+    assert!(got.stdout.is_empty());
+    assert_eq!(
+        got.stderr,
+        b"atm: this atmd does not support file attachments; update atmd\n"
+    );
+}
+
+#[test]
+fn send_help_explains_attachment_selection_and_limits() {
+    let e = env();
+    let got = atm_utc(&e, &["send", "--help"]);
+    assert!(got.status.success(), "{got:?}");
+    let out = String::from_utf8(got.stdout).unwrap();
+    let help = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("PNG, JPEG, GIF and WebP extensions select the picture path; without an extension, use the content signature."), "{out}");
+    assert!(
+        help.contains("Pictures are limited to 10 MiB each and 20 MiB together"),
+        "{out}"
+    );
+    assert!(help.contains("--attach-file <PATH> Always attach as a plain file, regardless of extension or content"), "{out}");
+}
+
+#[test]
+fn an_extensionless_gif_uses_the_existing_image_wire_format() {
+    let e = env();
+    std::fs::write(e.work.join("preview"), b"GIF89a").unwrap();
+    let daemon = serve_once(
+        &e.root,
+        json!({"id":"1", "result":{
+            "id":"m1", "to":"reader", "waiting":false
+        }}),
+    );
+    let got = atm_utc(&e, &["send", "--attach", "preview", "reader", "hello"]);
+    let request = daemon.join().unwrap();
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(request["method"], "send");
+    assert_eq!(
+        request["params"]["images"],
+        json!([{"number": 1, "path": e.work.join("preview")}])
+    );
+    assert_eq!(request["params"]["body"], "hello\n[Image #1]");
+    assert!(request["params"].get("files").is_none());
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1868,6 +1930,7 @@ fn history_json_line_format() {
         final_text: false,
         firing: None,
         images: vec![],
+        files: vec![],
         at: 5,
         sent_at: None,
     };

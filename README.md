@@ -153,6 +153,22 @@ does not save while a `[!]` row is still ticked: untick it first.
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
 
+## Reading message files
+
+`atm history file MSG PATH [--out FILE]` reads raw bytes from a file named on an agent's `[file] PATH` line.
+Use the exact path, or spell out `~/` as the daemon's home. Without `--out`, the bytes go to stdout.
+Exit 3 means the message did not name that file; exit 4 means it is outside the sender's folders.
+
+## Sending files
+
+`atm send --attach PATH NAME "text"` attaches a file to a message for a local agent. PNG, JPEG, GIF and WebP
+extensions select the picture path (10 MiB each, 20 MiB together); a file without an extension is checked
+for a picture signature. `atm send --attach-file PATH NAME "text"` always copies the original as a plain
+file, even for large photos or documents named `.png`. Plain files have no size cap, and the message names
+where they were saved in the recipient's inbox. Repeat either option to attach more files. After `atm`
+reports the send, you can remove the originals. If atmd is too old to handle plain file attachments, the
+send fails.
+
 ## Sending without waking an agent
 
 `atm send --fyi NAME "text"` queues a message without waking the agent or asking for a reply.
@@ -667,7 +683,8 @@ mistakes and text that steers it, not hostile code: the bridge still runs as you
 
 Set `scope = "speaks-for-owner"` in a `[[channel]]` table to let the bridge relay plain messages from you to
 local agents without managing ATM. An optional `people` list also allows it to relay for those listed guests,
-subject to their reach. It can read and follow your conversations and theirs, run `atm me`, and read a seat's
+subject to their reach. Either kind of relay may use `atm send --attach` or `atm send --attach-file`. It can read and follow your
+conversations and theirs, use `atm history file` for files named there, run `atm me`, and read a seat's
 folder and voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
 `via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
 restricts ATM requests, not what code running as your login can do. Omit `scope` to keep the existing behavior.

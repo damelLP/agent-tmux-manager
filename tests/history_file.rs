@@ -113,6 +113,9 @@ fn person_reads_exact_file_bytes_across_chunks_from_a_running_throwaway() {
     start(&sb, "writer");
 
     assert!(read_file(&sb, id, &path, &bytes) > 1);
+    let got = sb.atm(&["history", "file", &id.to_string(), path.to_str().unwrap()]);
+    assert!(got.status.success(), "{got:?}");
+    assert!(got.stdout == bytes, "stdout changed file bytes");
     sb.call("stop", json!({"id": "writer"})).unwrap();
     rejected(&sb, id, &path, code::REFUSED);
 }
@@ -126,23 +129,114 @@ fn requires_a_whole_exact_line_in_an_agent_message() {
     fs::write(&other, b"other").unwrap();
     let s = store(&sb);
     let refusals = [
-        (seed(&s, "writer", path.display().to_string()), &path),
-        (seed(&s, "writer", format!("see {}", marker(&path))), &path),
-        (seed(&s, "writer", format!("{} ", marker(&path))), &path),
-        (seed(&s, "writer", marker(&other)), &path),
-        (seed(&s, "@visitor", marker(&path)), &path),
+        (
+            seed(&s, "writer", path.display().to_string()),
+            &path,
+            code::FILE_NOT_NAMED,
+        ),
+        (
+            seed(&s, "writer", format!("see {}", marker(&path))),
+            &path,
+            code::FILE_NOT_NAMED,
+        ),
+        (
+            seed(&s, "writer", format!("{} ", marker(&path))),
+            &path,
+            code::FILE_NOT_NAMED,
+        ),
+        (
+            seed(&s, "writer", marker(&other)),
+            &path,
+            code::FILE_NOT_NAMED,
+        ),
+        (seed(&s, "@visitor", marker(&path)), &path, code::REFUSED),
         (
             seed(&s, "writer", "[file] report.html".into()),
             &PathBuf::from("report.html"),
+            code::REFUSED,
         ),
     ];
     let _daemon = sb.atmd(&[]);
     start(&sb, "writer");
 
     rejected(&sb, "m9999".parse().unwrap(), &path, code::NOT_FOUND);
-    for (id, requested) in refusals {
-        rejected(&sb, id, requested, code::REFUSED);
+    for (id, requested, code) in refusals {
+        rejected(&sb, id, requested, code);
     }
+}
+
+#[test]
+fn cli_reports_two_fixed_refusals() {
+    let sb = Sandbox::new();
+    unboxed(&sb);
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    let path = work.join("a report.bin");
+    let outside = sb.dir.path().join("outside.bin");
+    let bytes = b"\0\xffdata\n";
+    fs::write(&path, bytes).unwrap();
+    fs::write(&outside, bytes).unwrap();
+    let s = store(&sb);
+    let id = seed(&s, "writer", "[file] ~/work/a report.bin".into()).to_string();
+    let outside_id = seed(&s, "writer", marker(&outside)).to_string();
+    let _daemon = sb.atmd(&[]);
+    sb.call("start", json!({"id": "writer", "dir": work}))
+        .unwrap();
+
+    for requested in ["~/work/a report.bin", path.to_str().unwrap()] {
+        let got = sb.atm(&["history", "file", &id, requested, "--out", "result.bin"]);
+        assert!(got.status.success(), "{got:?}");
+        assert!(got.stdout.is_empty());
+        assert_eq!(fs::read(sb.dir.path().join("result.bin")).unwrap(), bytes);
+    }
+    for (id, path, code, text) in [
+        (&id, &outside, 3, "not on that message's [file] line"),
+        (&outside_id, &outside, 4, "outside the sender's folders"),
+    ] {
+        let got = sb.atm(&[
+            "history",
+            "file",
+            id,
+            path.to_str().unwrap(),
+            "--out",
+            "result.bin",
+        ]);
+        assert_eq!(got.status.code(), Some(code), "{got:?}");
+        assert_eq!(got.stderr, format!("atm: {text}\n").as_bytes());
+        assert!(got.stdout.is_empty());
+        assert_eq!(fs::read(sb.dir.path().join("result.bin")).unwrap(), bytes);
+    }
+    let help = sb.atm(&["history", "file", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help.contains("Exit 3:") && help.contains("Exit 4:"),
+        "{help}"
+    );
+}
+
+#[test]
+fn daemon_expands_only_the_leading_home_marker_without_normalizing_the_rest() {
+    let sb = Sandbox::new();
+    unboxed(&sb);
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    let path = work.join("report.bin");
+    fs::write(&path, b"report").unwrap();
+    let s = store(&sb);
+    let absolute = seed(&s, "writer", marker(&path));
+    let other = "~other/work/report.bin";
+    let other_id = seed(&s, "writer", format!("[file] {other}"));
+    let _daemon = sb.atmd(&[]);
+    sb.call("start", json!({"id": "writer", "dir": work}))
+        .unwrap();
+
+    read_file(&sb, absolute, Path::new("~/work/report.bin"), b"report");
+    for alias in ["~//work/report.bin", "~/work/./report.bin", other] {
+        rejected(&sb, absolute, Path::new(alias), code::FILE_NOT_NAMED);
+    }
+    rejected(&sb, other_id, Path::new(other), code::REFUSED);
+    rejected(&sb, other_id, &path, code::FILE_NOT_NAMED);
 }
 
 #[test]
@@ -178,7 +272,6 @@ fn refuses_outside_paths_links_special_files_and_state_even_when_unboxed() {
     let s = store(&sb);
     let allowed_id = seed(&s, "writer", marker(&allowed));
     let refusals = [
-        outside.clone(),
         sb.dir
             .path()
             .join("..")
@@ -190,10 +283,10 @@ fn refuses_outside_paths_links_special_files_and_state_even_when_unboxed() {
         root_link.join("report.html"),
         fifo,
         sb.dir.path().join("bin"),
-        state_alias.join("private.txt"),
-        state,
     ]
     .map(|path| (seed(&s, "writer", marker(&path)), path));
+    let outside = [outside, state_alias.join("private.txt"), state]
+        .map(|path| (seed(&s, "writer", marker(&path)), path));
     let _daemon = sb.atmd(&[("ATM_CORE_HOME", state_alias.to_str().unwrap())]);
     sb.call(
         "start",
@@ -203,6 +296,9 @@ fn refuses_outside_paths_links_special_files_and_state_even_when_unboxed() {
 
     for (id, path) in refusals {
         rejected(&sb, id, &path, code::REFUSED);
+    }
+    for (id, path) in outside {
+        rejected(&sb, id, &path, code::FILE_OUTSIDE_FOLDERS);
     }
     assert_eq!(read_file(&sb, allowed_id, &allowed, b""), 0);
 }
@@ -241,14 +337,14 @@ fn uses_running_bounds_then_current_seat_configuration_after_stop() {
     .unwrap();
 
     for (id, path) in [&seat_work, &configured_ro] {
-        rejected(&sb, *id, path, code::REFUSED);
+        rejected(&sb, *id, path, code::FILE_OUTSIDE_FOLDERS);
     }
     for (id, path) in [&run_work, &run_ro, &shared_rw] {
         read_file(&sb, *id, path, b"report");
     }
     sb.call("stop", json!({"id": "writer"})).unwrap();
     for (id, path) in [&run_work, &run_ro] {
-        rejected(&sb, *id, path, code::REFUSED);
+        rejected(&sb, *id, path, code::FILE_OUTSIDE_FOLDERS);
     }
     for (id, path) in [&seat_work, &configured_ro, &shared_rw] {
         read_file(&sb, *id, path, b"report");

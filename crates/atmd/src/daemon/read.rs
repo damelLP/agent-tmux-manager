@@ -83,14 +83,7 @@ pub(super) fn channel_history(
         Err(error) => return out.error(invalid_params(error)),
     };
     let owner = owner.map(|id| Address::Person(id.to_string()));
-    let visible = |m: &Message| {
-        // A firing is an internal instruction, not a message in a person's conversation.
-        let for_owner = m.firing.is_none()
-            && owner
-                .as_ref()
-                .is_some_and(|owner| &m.from == owner || &m.to == owner);
-        for_owner || channel.can_read(d, m)
-    };
+    let visible = |m: &Message| channel.can_read(d, m, owner.as_ref());
     // Do not let a voice channel use the cursor lookup to confirm an unrelated message exists.
     if let Some(after) = params
         .after

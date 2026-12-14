@@ -101,14 +101,14 @@ atm-cli = { workspace = true }
 atm-core = { workspace = true }
 atm-protocol = { workspace = true }
 atmd = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
 atm-sandbox = { workspace = true }
-base64 = { workspace = true }
 libc = { workspace = true }
 sha2 = { workspace = true }
-tempfile = { workspace = true }

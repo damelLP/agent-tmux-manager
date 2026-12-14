@@ -1,9 +1,11 @@
 //! The message store: one append-only file, `<root>/messages/log.jsonl`.
 
+use crate::attachments::{self, Staged};
 use crate::images::{self, Imported};
 use crate::pulse::Pulse;
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{MessageId, StoreId, ValidId};
+use atm_core::limits::{MAX_BODY, MAX_LINE};
 use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
 use sha2::{Digest, Sha256};
@@ -36,7 +38,8 @@ struct State {
 }
 
 #[derive(Default)]
-struct AppendDetails {
+struct AppendDetails<'a> {
+    files: Option<&'a Staged>,
     edits: Option<MessageId>,
     also_answers: Vec<MessageId>,
     origin: Option<Origin>,
@@ -183,13 +186,14 @@ impl Store {
     }
 
     pub fn append(&self, draft: Draft) -> io::Result<Message> {
-        self.append_images(draft, &[], None)
+        self.append_attachments(draft, &[], None, None)
     }
 
-    pub(crate) fn append_images(
+    pub(crate) fn append_attachments(
         &self,
         draft: Draft,
         images: &[Imported],
+        files: Option<&Staged>,
         via_channel: Option<ValidId>,
     ) -> io::Result<Message> {
         let message = self.append_locked(
@@ -197,6 +201,7 @@ impl Store {
             draft,
             images,
             AppendDetails {
+                files,
                 via_channel,
                 ..AppendDetails::default()
             },
@@ -376,7 +381,7 @@ impl Store {
         state: &mut State,
         draft: Draft,
         images: &[Imported],
-        details: AppendDetails,
+        details: AppendDetails<'_>,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -385,13 +390,32 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let at = u64::try_from(at.as_millis()).map_err(io::Error::other)?;
+        let id = MessageId::new(state.messages.len() as u64 + 1)
+            .ok_or_else(|| io::Error::other("message id exhausted"))?;
+        let mut body = draft.body;
+        let files = details
+            .files
+            .map_or(&[][..], |staged| staged.files.as_slice());
+        if !files.is_empty() {
+            body.push_str(&attachments::lines(
+                Path::new(atm_sandbox::BOX_IMAGES),
+                id,
+                files,
+            ));
+            if body.len() > MAX_BODY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "message with attachment lines is too long",
+                ));
+            }
+        }
         let message = Message {
-            id: MessageId::new(state.messages.len() as u64 + 1)
-                .ok_or_else(|| io::Error::other("message id exhausted"))?,
+            id,
             from: draft.from,
             to: draft.to,
-            body: draft.body,
+            body,
             images: images.iter().map(|image| image.info.clone()).collect(),
+            files: files.to_vec(),
             reply_to: draft.reply_to,
             also_answers: details.also_answers,
             edits: details.edits,
@@ -408,6 +432,13 @@ impl Store {
         };
         let mut line = serde_json::to_vec(&message)?;
         line.push(b'\n');
+        // Keep the encoded metadata within one history reply, with room for its envelope.
+        if details.files.is_some() && line.len() > MAX_LINE - 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoded message with attachments is too long",
+            ));
+        }
         let identity = state
             .messages
             .is_empty()
@@ -418,6 +449,12 @@ impl Store {
         if let Err(error) = images::save(&self.images, message.id, images) {
             images::discard(&self.images, message.id, images);
             return Err(error);
+        }
+        if let Some(staged) = details.files {
+            if let Err(error) = staged.publish(&self.images, id) {
+                images::discard(&self.images, id, images);
+                return Err(error);
+            }
         }
         if let Err(error) = state
             .log
@@ -432,7 +469,10 @@ impl Store {
             {
                 state.good_len = None;
             } else {
-                images::discard(&self.images, message.id, images);
+                images::discard(&self.images, id, images);
+                if details.files.is_some() {
+                    attachments::discard(&self.images, id);
+                }
             }
             return Err(error);
         }

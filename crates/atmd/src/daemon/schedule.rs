@@ -1387,6 +1387,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             firing: Some(Firing {
                 schedule: "s1".parse().unwrap(),
                 for_: Address::Person("ada".into()),

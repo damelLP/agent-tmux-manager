@@ -57,6 +57,8 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     pub const CONFLICT: &str = "conflict";
     pub const REFUSED: &str = "refused";
+    pub const FILE_NOT_NAMED: &str = "file_not_named";
+    pub const FILE_OUTSIDE_FOLDERS: &str = "file_outside_folders";
     /// `status` is refused because the caller is a scheduled check. The CLI can use `list` instead.
     pub const CHECK_STATUS_REFUSED: &str = "check_status_refused";
     /// A paired install's sealed reply when its owner has switched the link off.
@@ -578,6 +580,9 @@ pub struct SendParams {
     /// Pictures to go with the message. From a person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SendImage>,
+    /// Absolute paths of other attachments. Use `send.attach`, never `send`, so old daemons fail closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl SendParams {
@@ -678,7 +683,8 @@ pub enum HistoryImageLine {
     Chunk(String),
 }
 
-/// Parameters of `history.file`: a stored message and the exact absolute path in its `[file]` line.
+/// Parameters of `history.file`: a stored message and the path in its `[file]` line.
+/// `~/` may be spelled out as the daemon's host home.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HistoryFileParams {
     pub id: MessageId,
@@ -1559,6 +1565,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 5,
             sent_at: None,
         };

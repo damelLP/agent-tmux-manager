@@ -1280,7 +1280,7 @@ fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
     let starter = w
         .ctx
         .store
-        .append_images(
+        .append_attachments(
             Draft {
                 from: Address::Person("sender".into()),
                 to: w.me.clone(),
@@ -1294,6 +1294,7 @@ fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
                 sent_at: None,
             },
             &images,
+            None,
             None,
         )
         .unwrap();
@@ -1327,7 +1328,7 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
     let fyi = w
         .ctx
         .store
-        .append_images(
+        .append_attachments(
             Draft {
                 from: Address::Person("sender".into()),
                 to: w.me.clone(),
@@ -1341,6 +1342,7 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
                 sent_at: None,
             },
             &images,
+            None,
             None,
         )
         .unwrap();

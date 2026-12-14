@@ -175,6 +175,7 @@ pub enum Effect {
     ChooseSkills(SeatName),
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
+    CreateQuickSeat,
     BriefNewSeat(SeatName),
     ReadUsage,
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
@@ -855,17 +856,33 @@ impl App {
         vec![Effect::RenameSection { head, text }]
     }
 
+    fn can_create_seat(&mut self) -> bool {
+        if self.common.in_tmux {
+            return true;
+        }
+        if self.kind() != Kind::Talk {
+            self.common.say("creation needs a Talk pane");
+            return false;
+        }
+        if self.common.pinned.is_some() {
+            self.common.say("run Talk without an id to create an agent");
+            return false;
+        }
+        true
+    }
+
+    pub fn quick_chat(&mut self) -> Vec<Effect> {
+        if !self.can_create_seat() {
+            return Vec::new();
+        }
+        self.common.mode = Mode::CreatingSeat;
+        vec![Effect::CreateQuickSeat]
+    }
+
     /// Ask what to name an agent in this section, or a new section head.
     pub fn new_seat(&mut self, new_section: bool) -> Vec<Effect> {
-        if !self.common.in_tmux {
-            if self.kind() != Kind::Talk {
-                self.common.say("creation needs a Talk pane");
-                return Vec::new();
-            }
-            if self.common.pinned.is_some() {
-                self.common.say("run Talk without an id to create an agent");
-                return Vec::new();
-            }
+        if !self.can_create_seat() {
+            return Vec::new();
         }
         let Some(selected) = self.common.status().cloned() else {
             self.common.say("select an agent to copy defaults from");
@@ -2202,6 +2219,7 @@ impl App {
             ("v", "second talk pane, pinned"),
             ("=", "default layout back"),
             ("o O", "new agent in this section / new section"),
+            ("C", "start a quick chat"),
             ("w", "open a pane of your own: atm-chat-NAME on PATH"),
             (":q", "quit this pane (or :quit)"),
             (":qa", "quit chat in this window (or :qall)"),
@@ -3646,6 +3664,7 @@ mod tests {
         let proposal = Box::new(Proposal {
             name: "new-agent".parse().unwrap(),
             config: Default::default(),
+            responsibilities: String::new(),
             section_title: None,
             start_dir: "/work".into(),
         });
@@ -3680,6 +3699,53 @@ mod tests {
         a.common.agents.push(status("new-agent", Work::Idle));
         assert_eq!(a.tick(0), [Effect::BriefNewSeat(proposal.name.clone())]);
         assert!(a.tick(0).is_empty());
+    }
+
+    #[test]
+    fn quick_chat_needs_no_selection_and_ignores_a_second_c_during_creation() {
+        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
+            let mut a = App::new(kind, None, true);
+            let c = key(KeyCode::Char('C'));
+            assert_eq!(a.key(c), [Effect::CreateQuickSeat]);
+            assert_eq!(a.common.mode, Mode::CreatingSeat);
+            assert!(a.key(c).is_empty());
+            assert_eq!(a.common.mode, Mode::CreatingSeat);
+            let name: SeatName = "quick-1".parse().unwrap();
+            a.update(Update::SeatCreated(Ok(Some(name.clone()))));
+            assert!(a.key(c).is_empty());
+            assert_eq!(a.common.mode, Mode::FinishingSeat(name));
+            a.key(key(KeyCode::Esc));
+            assert_eq!(a.common.mode, Mode::Normal);
+            a.common.agents.push(status("quick-1", Work::Idle));
+            assert!(
+                a.tick(0).is_empty(),
+                "Esc leaves the agent running without focusing it"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_chat_uses_the_same_standalone_rules_as_o() {
+        for (kind, pin, reason) in [
+            (Kind::Agents, None, "creation needs a Talk pane"),
+            (Kind::Trace, None, "creation needs a Talk pane"),
+            (Kind::Profile, None, "creation needs a Talk pane"),
+            (
+                Kind::Talk,
+                Some("chief".into()),
+                "run Talk without an id to create an agent",
+            ),
+        ] {
+            let mut a = App::new(kind, pin, false);
+            assert!(a.key(key(KeyCode::Char('C'))).is_empty());
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(a.common.said, Some(Err(reason.into())));
+        }
+        let mut a = App::new(Kind::Talk, None, false);
+        assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+        a.update(Update::SeatCreated(Err("seat refused".into())));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(text(&a.footer(31).0), "NORMAL  seat refused");
     }
 
     #[test]

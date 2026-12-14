@@ -196,6 +196,11 @@ name. `atm seat update NAME --section TEXT` does the same.
 In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
 Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
+In Normal mode, press `C` (or run `atm chat new` in a shell) to start a boxed quick chat with its message box open.
+The agent is named `quick-N` and gets its own `~/atm-quick/quick-N` folder. It can read system files such as
+`/etc` and `/var/log` and write only in that folder; it cannot see your home folder, running processes or services.
+Quitting `atm chat new` leaves the agent running. Stop it with `dd` in the agents list or `atm stop quick-N`
+from a shell.
 `w` opens the list of [panes of your own](#panes-of-your-own).
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
 In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).

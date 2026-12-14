@@ -2130,6 +2130,44 @@ fn chat_name_runs_atm_chat_name_from_path() {
 }
 
 #[test]
+fn chat_new_prints_a_refusal_and_exits_without_drawing() {
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![
+            vec![result(json!({"kind": "person", "address": "@ana"}))],
+            vec![result(json!({"agents": [{
+                "id": "quick-1", "harness": "claude", "work": {"state": "idle"}, "interrupt": true
+            }]}))],
+            vec![json!({"id": "1", "error": {"code": "not_found", "message": "no seat"}})],
+            vec![result(json!({"end": true}))],
+            vec![json!({"id": "1", "error": {"code": "refused", "message": "seat refused"}})],
+        ],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_atm"))
+        .args(["chat", "new"])
+        .env_clear()
+        .env("HOME", &e.work)
+        .env("ATM_CORE_HOME", &e.root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stderr), "atm: seat refused\n");
+    assert!(out.stdout.is_empty());
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["me", "status", "seat.show", "history", "seat.new"],
+    );
+    assert_eq!(requests[2]["params"]["name"], "quick-2");
+    assert_eq!(requests[4]["params"]["name"], "quick-2");
+    assert!(!e.work.join("atm-quick/quick-2").exists());
+}
+
+#[test]
 fn trace_reads_further_back_and_prints_a_steps_result() {
     let e = env();
     let mut lines = a_turn();

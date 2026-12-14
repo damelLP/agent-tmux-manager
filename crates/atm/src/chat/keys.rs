@@ -210,6 +210,7 @@ impl App {
                 KeyCode::Char('=') => self.layout_default(),
                 KeyCode::Char('o') if !alt => self.new_seat(false),
                 KeyCode::Char('O') if !alt => self.new_seat(true),
+                KeyCode::Char('C') if !alt => self.quick_chat(),
                 KeyCode::Char('w') if !alt => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
                 KeyCode::Char('i') => self.write(),

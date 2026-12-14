@@ -3386,6 +3386,7 @@ mod tests {
         let proposal = Box::new(Proposal {
             name: "helper".parse().unwrap(),
             config: Default::default(),
+            responsibilities: String::new(),
             section_title: None,
             start_dir: "/work".into(),
         });

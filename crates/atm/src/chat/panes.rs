@@ -16,11 +16,12 @@ use std::time::Duration;
 /// Names `atm chat` keeps for itself: a program named `atm-chat-talk` does not replace the talk part. Every
 /// command of `atm chat` is here, the hidden ones the popups run (`name-seat`, `choose`) and clap's own `help`
 /// included: a test beside the commands fails when one is missing.
-pub const BUILT_IN: [&str; 8] = [
+pub const BUILT_IN: [&str; 9] = [
     "agents",
     "talk",
     "trace",
     "profile",
+    "new",
     "focus",
     "name-seat",
     "choose",

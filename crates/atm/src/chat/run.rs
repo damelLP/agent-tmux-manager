@@ -89,7 +89,15 @@ pub fn layout(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     // The caller's pane is not ours to kill, even though we lay out new ones around it. It is the talk part.
-    run_part(paths, Kind::Talk, None, commands, show_layout)
+    run_part(paths, Kind::Talk, None, commands, false, show_layout)
+}
+
+fn home() -> Result<Option<PathBuf>, String> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| format!("cannot resolve HOME: {e}"))
 }
 
 /// This same `atm`, started with the same state and settings selection.
@@ -99,15 +107,10 @@ fn launch(paths: &Paths) -> Result<Launch, String> {
         .map(|_| std::path::absolute(&paths.root))
         .transpose()
         .map_err(|e| format!("cannot resolve ATM_CORE_HOME: {e}"))?;
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(std::path::absolute)
-        .transpose()
-        .map_err(|e| format!("cannot resolve HOME: {e}"))?;
     Ok(Launch {
         exe: std::env::current_exe().map_err(|e| format!("cannot find this atm: {e}"))?,
         atm_core_home,
-        home,
+        home: home()?,
         xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
         path: std::env::var_os("PATH"),
     })
@@ -121,7 +124,20 @@ pub fn part(
     pinned: Option<String>,
     commands: Vec<String>,
 ) -> Result<(), String> {
-    run_part(paths, kind, pinned, commands, |_| Ok(None))
+    run_part(paths, kind, pinned, commands, false, |_| Ok(None))
+}
+
+/// Create first so that a refusal goes to stderr without taking over the terminal.
+pub fn new_chat(paths: &Paths, commands: Vec<String>) -> Result<(), String> {
+    let name = seat_create::quick(&paths.socket(), home()?.as_deref(), None)?;
+    run_part(
+        paths,
+        Kind::Talk,
+        Some(name.to_string()),
+        commands,
+        true,
+        |_| Ok(None),
+    )
 }
 
 fn run_part(
@@ -129,6 +145,7 @@ fn run_part(
     kind: Kind,
     pinned: Option<String>,
     commands: Vec<String>,
+    write_at_start: bool,
     setup: impl FnOnce(&Launch) -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     if let Some(id) = &pinned {
@@ -197,6 +214,10 @@ fn run_part(
         cursor_bar: None,
         marks: Marks::default(),
     };
+    if write_at_start {
+        runner.follow();
+        runner.app.write();
+    }
     let outcome = runner.run(&mut terminal, &rx);
     runner.voice.clear();
     scratch::clear();
@@ -512,6 +533,22 @@ impl Runner<'_> {
                 };
                 if let Err(why) = start() {
                     self.app.update(Update::SeatCreated(Err(why)));
+                }
+            }
+            Effect::CreateQuickSeat => {
+                let running = self
+                    .app
+                    .common
+                    .agents
+                    .iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                if let Err(e) =
+                    seat_create::create_quick(socket, self.launch.home.clone(), running, tx)
+                {
+                    self.app.update(Update::SeatCreated(Err(format!(
+                        "cannot start seat creation: {e}"
+                    ))));
                 }
             }
             Effect::BriefNewSeat(name) => {

@@ -340,6 +340,8 @@ enum ChatPart {
     },
     /// The selected agent's skills and access
     Profile,
+    /// Start a quick chat with the message box open
+    New,
     /// Print the agent selected in this tmux window, for a pane of your own to follow; with ID, select it
     Focus {
         /// Select this agent in the window
@@ -1098,6 +1100,7 @@ fn run(
                 Some(ChatPart::Talk { id }) => chat::part(paths, chat::Kind::Talk, id, commands)?,
                 Some(ChatPart::Trace { id }) => chat::part(paths, chat::Kind::Trace, id, commands)?,
                 Some(ChatPart::Profile) => chat::part(paths, chat::Kind::Profile, None, commands)?,
+                Some(ChatPart::New) => chat::new_chat(paths, commands)?,
                 Some(ChatPart::Focus { id, follow, json }) => {
                     chat::focus(paths, id, follow, json, out)?
                 }

@@ -416,6 +416,125 @@ fn only_the_paired_owner_reads_usage_and_other_requests_keep_running() {
     status.read_to_string(&mut String::new()).unwrap();
 }
 
+#[test]
+fn push_routes_require_the_paired_owner_and_own_page() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let key = "/api/push/key";
+    let sub = "/api/push/subscribe";
+    let off = "/api/push/unsubscribe";
+    let post = format!("{POST}Cookie: {cookie}\r\n");
+    let own = format!("{post}Content-Type: application/json\r\n");
+    let other = own.replace("person@example.test", "other@example.test");
+    let cross = format!("{own}Sec-Fetch-Site: same-site\r\n");
+    let no_origin = format!("{LOGIN}Cookie: {cookie}\r\nContent-Type: application/json\r\n");
+    for (method, path, headers, status) in [
+        ("GET", key, LOGIN, 401),
+        ("POST", sub, POST, 401),
+        ("POST", off, POST, 401),
+        ("GET", key, &other, 403),
+        ("POST", sub, &other, 403),
+        ("POST", off, &other, 403),
+        ("GET", key, &cross, 403),
+        ("POST", sub, &cross, 403),
+        ("POST", off, &cross, 403),
+        ("POST", sub, &no_origin, 403),
+        ("GET", sub, &own, 405),
+        ("POST", key, &own, 405),
+        ("POST", sub, &post, 415),
+        ("POST", off, &post, 415),
+        ("POST", sub, &own, 400),
+        ("POST", off, &own, 400),
+    ] {
+        let reply = h.raw(method, path, HOST, headers, "{}");
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
+    }
+}
+
+#[test]
+fn push_routes_return_a_public_key_and_refuse_an_unlisted_address() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let h = Http::new();
+    let cookie = h.pair();
+    let own = format!("{POST}Cookie: {cookie}\r\nContent-Type: application/json\r\nSec-Fetch-Site: same-origin\r\n");
+    let read_key = || {
+        let reply = h.raw("GET", "/api/push/key", HOST, &own, "");
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with("HTTP/1.1 200") && headers.contains("Cache-Control: no-store"),
+            "{reply}"
+        );
+        let key: String = serde_json::from_str(body).unwrap();
+        let bytes = URL_SAFE_NO_PAD.decode(key).unwrap();
+        assert_eq!(bytes.len(), 65);
+        assert_eq!(bytes.first(), Some(&4));
+        bytes
+    };
+    assert_eq!(read_key(), read_key());
+    let reply = h.raw(
+        "POST",
+        "/api/push/subscribe",
+        HOST,
+        &own,
+        &push::test_subscription("https://other.example.test/made-up").to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(reply.ends_with(r#"{"error":"push service address is not allowed"}"#));
+    let endpoint = "https://fcm.googleapis.com/fcm/send/made-up";
+    let mut invalid = push::test_subscription(endpoint);
+    invalid["keys"]["auth"] = json!("AA");
+    let reply = h.raw(
+        "POST",
+        "/api/push/subscribe",
+        HOST,
+        &own,
+        &invalid.to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(reply.ends_with(r#"{"error":"invalid push subscription keys"}"#));
+    let reply = h.raw(
+        "POST",
+        "/api/push/subscribe",
+        HOST,
+        &own,
+        &push::test_subscription(endpoint).to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let reply = h.raw(
+        "POST",
+        "/api/push/unsubscribe",
+        HOST,
+        &own,
+        &json!({"endpoint": endpoint}).to_string(),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+#[test]
+fn push_does_not_save_after_unpair_even_if_the_request_passed_the_initial_gate() {
+    let h = Http::new();
+    let cookie = h.pair();
+    let own = format!(
+        "{POST}Cookie: {cookie}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\n"
+    );
+    let input = push::test_subscription("https://fcm.googleapis.com/fcm/send/made-up").to_string();
+    let mut stream =
+        BufReader::new(h.start("POST", "/api/push/subscribe", HOST, &own, input.len(), ""));
+    let mut ready = String::new();
+    while !ready.ends_with("\r\n\r\n") {
+        assert_ne!(stream.read_line(&mut ready).unwrap(), 0);
+    }
+    assert!(ready.starts_with("HTTP/1.1 100"), "{ready}");
+    h.app.pairing.clear().unwrap();
+    let _new_cookie = h.pair();
+    stream.get_mut().write_all(input.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    let state = fs::read_to_string(h.app.state.join("pairing.json")).unwrap();
+    assert!(!state.contains("made-up"));
+}
+
 /// The update routes: the web server's own refusals first, with no daemon there to ask, then what it asks of
 /// the daemon and what it hands back.
 #[test]
@@ -646,7 +765,7 @@ fn file_answers_have_their_own_policy_and_require_the_paired_owner() {
         }
     };
     let page = h.raw("GET", "/", HOST, LOGIN, "");
-    assert!(page.lines().any(|line| line == "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'"));
+    assert!(page.lines().any(|line| line == "Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'"));
     for route in [route, "/api/docs/m1?path=%2Fdemo%2Fnotes.md"] {
         for (headers, code) in [(LOGIN, 401), (&other, 403)] {
             let response = h.raw("GET", route, HOST, headers, "");
@@ -1689,6 +1808,286 @@ for (const code of [401, 403]) {
 }
 
 #[test]
+fn push_worker_and_switch_are_served_under_same_origin_csp() {
+    let h = Http::new();
+    for path in ["/sw.js", "/push.js"] {
+        let reply = h.raw("GET", path, HOST, LOGIN, "");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains("Content-Type: text/javascript; charset=utf-8"));
+        assert!(reply.contains("Cache-Control: no-store"));
+        assert!(reply.contains("worker-src 'self'"));
+    }
+    let page = h.raw("GET", "/", HOST, LOGIN, "");
+    assert!(page.contains("worker-src 'self'"));
+    assert!(page.contains("data-do=\"push\" aria-label=\"Notifications\""));
+}
+
+#[test]
+fn push_sheet_shows_five_states_and_asks_permission_only_from_turn_on() {
+    if !node_available() {
+        return;
+    }
+    let push = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets/push.js");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const { pushPanel } = await import(pathToFileURL(process.argv[1]).href);
+const endpoint = 'https://fcm.googleapis.com/fcm/send/made-up';
+const keys = { p256dh: 'fixture', auth: 'fixture' };
+const calls = [];
+let fail, current = null;
+const local = {
+  endpoint, toJSON: () => ({ endpoint, keys }),
+  async unsubscribe() { calls.push('browser off'); current = null; return true; },
+};
+const registration = { pushManager: {
+  async getSubscription() { return current; },
+  async subscribe(options) {
+    calls.push('browser on');
+    assert.equal(options.userVisibleOnly, true);
+    assert.deepEqual([...options.applicationServerKey], [4, 255]);
+    return current = local;
+  },
+} };
+const serviceWorker = {
+  async register(url) { assert.equal(url, '/sw.js'); },
+  async getRegistration(url) { assert.equal(url, '/'); return registration; },
+  ready: Promise.resolve(registration),
+};
+Object.defineProperty(globalThis, 'navigator', { value: { serviceWorker } });
+globalThis.Notification = { permission: 'default', async requestPermission() { calls.push('permission'); return this.permission = 'granted'; } };
+const make = () => pushPanel({
+  key: async () => 'BP8',
+  subscribe: async value => { calls.push(['save', value]); if (fail) throw fail; },
+  unsubscribe: async value => { calls.push(['remove', value]); },
+  changed() {}, closeIcon: 'x',
+});
+const check = (panel, message, button) => {
+  const html = panel.markup();
+  assert.ok(html.includes(message), `${message}: ${html}`);
+  assert.deepEqual([...html.matchAll(/data-do="pushswitch"[^>]*>([^<]+)</g)].map(x => x[1]), button ? [button] : []);
+};
+let sheet = make();
+await sheet.open();
+check(sheet, 'Add this page to your home screen first (Share, then Add to Home Screen), then open it from there', null);
+globalThis.PushManager = class {};
+Notification.permission = 'denied';
+sheet = make();
+await sheet.open();
+check(sheet, "Notifications are blocked for this page in the phone's settings", null);
+Notification.permission = 'default';
+sheet = make();
+await sheet.open();
+check(sheet, 'Notifications are off', 'Turn on');
+const html = sheet.markup();
+const privacy = html.indexOf("Notifications travel through your phone maker's push service (Apple or Google). It sees when one arrives, not what it says.");
+assert.ok(privacy >= 0 && privacy < html.indexOf('Turn on'));
+assert.deepEqual(calls, [], 'opening the sheet never asks permission or subscribes');
+const enabling = sheet.toggle();
+assert.deepEqual(calls, ['permission'], 'permission is asked directly from the tap');
+await enabling;
+check(sheet, 'Notifications are on for this device', 'Turn off');
+assert.deepEqual(calls.splice(0), ['permission', 'browser on', ['save', { endpoint, keys }]]);
+await sheet.toggle();
+check(sheet, 'Notifications are off', 'Turn on');
+assert.deepEqual(calls.splice(0), [['remove', { endpoint }], 'browser off']);
+fail = Object.assign(new Error('push service address is not allowed'), { status: 400 });
+await sheet.toggle();
+check(sheet, 'The server refused this push service address', null);
+assert.equal(current, null, 'a refused browser subscription is not left active');
+fail = null;
+await sheet.open();
+await sheet.toggle();
+assert.equal(current, local);
+calls.length = 0;
+sheet.clear();
+assert.equal(current, local, 'a transient failure does not remove browser permission or subscription');
+const retiring = sheet.retire();
+await sheet.open();
+await retiring;
+assert.deepEqual(calls, ['browser off'], 'confirmed unpair retires the local subscription without prompting');
+check(sheet, 'Notifications are off', 'Turn on');
+"#,
+        &[&push],
+    );
+}
+
+#[test]
+fn push_worker_shows_a_fallback_and_opens_the_conversation() {
+    if !node_available() {
+        return;
+    }
+    let sw = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets/sw.js");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const listeners = {}, shown = [], opened = [], focused = [], posted = [];
+let windows = [];
+globalThis.self = {
+  location: { origin: 'https://desk.example.test' },
+  addEventListener(kind, listener) { listeners[kind] = listener; },
+  registration: { async showNotification(title, options) { shown.push({title, ...options}); } },
+  clients: {
+    async matchAll() { return windows; },
+    async openWindow(url) { opened.push(url); },
+  },
+};
+await import(pathToFileURL(process.argv[1]).href);
+async function event(kind, fields) {
+  let work;
+  listeners[kind]({ ...fields, waitUntil(value) { work = value; } });
+  assert.ok(work, `${kind} keeps the worker alive`);
+  await work;
+}
+await event('push', { data: { json: () => ({ agent: 'reviewer' }) } });
+assert.deepEqual(shown[0], { title: 'reviewer', body: 'New message', tag: 'reviewer', renotify: true,
+  icon: '/icon-192.png', data: { agent: 'reviewer' } });
+await event('push', { data: { json() { throw Error('unreadable'); } } });
+assert.equal(shown[1].title, 'atm');
+assert.equal(shown[1].body, 'New message');
+let closed = 0;
+const notification = { data: shown[0].data, close() { closed++; } };
+await event('notificationclick', { notification });
+assert.deepEqual(opened, ['https://desk.example.test/#/reviewer']);
+windows = [{ url: 'https://desk.example.test/#/other', async focus() { focused.push(true); }, postMessage(value) { posted.push(value); } }];
+await event('notificationclick', { notification });
+assert.equal(closed, 2);
+assert.equal(focused.length, 1);
+assert.equal(opened.length, 1);
+assert.deepEqual(posted, [{ type: 'push-open', agent: 'reviewer' }]);
+"#,
+        &[&sw],
+    );
+}
+
+#[test]
+fn notification_links_open_stopped_conversations_once() {
+    if !node_available() {
+        return;
+    }
+    let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/web/assets");
+    run_node_module(
+        r#"
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+const appUrl = pathToFileURL(process.argv[1]);
+const origin = 'https://desk.example.test';
+const settle = () => new Promise(setImmediate);
+const live = id => ({ id, state: 'idle', untaken: [] });
+let run = 0;
+async function mount(hash) {
+  const find = selector => {
+    if (selector === '.usage-sheet') return null;
+    if (!nodes.has(selector)) nodes.set(selector, element());
+    return nodes.get(selector);
+  };
+  const empty = { querySelector: () => null, querySelectorAll: () => [] };
+  const element = () => ({ ...empty, dataset: {}, classList: { toggle() {} },
+    addEventListener() {}, setAttribute() {}, remove() {}, blur() {},
+    replaceChildren(content) { this.innerHTML = content?.html() ?? ''; },
+  });
+  const nodes = new Map(), frames = [], events = {}, worker = {}, entries = [];
+  const reads = [];
+  let at = -1, status;
+  function setEntry(state, hash) {
+    entries[at] = { state, hash };
+    location.hash = hash;
+  }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+    serviceWorker: { addEventListener(kind, fn) { worker[kind] = fn; } },
+  } });
+  Object.assign(globalThis, {
+    document: { body: { style: { setProperty() {} } }, querySelector: find, addEventListener() {}, createElement: () => {
+      const template = {}; template.content = { ...empty, html: () => template.innerHTML }; return template;
+    } },
+    window: {}, innerWidth: 500, innerHeight: 800, matchMedia: query => ({ matches: query.includes('< 700px') }),
+    addEventListener: (kind, fn) => { events[kind] = fn; }, setTimeout: () => 0, setInterval: () => 0,
+    location: { origin, hash }, history: {
+      get state() { return entries[at]?.state; },
+      replaceState(state, unused, hash) { if (at < 0) at = 0; setEntry(state, hash); },
+      pushState(state, unused, hash) { at++; setEntry(state, hash); entries.length = at + 1; },
+      go(delta) { at += delta; location.hash = entries[at].hash; events.popstate(); },
+    },
+    requestAnimationFrame(fn) { return frames.push(fn); },
+  });
+  const emit = (stream, kind, data) => stream.enqueue(new TextEncoder().encode(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`));
+  globalThis.fetch = async path => {
+    if (path === '/api/status') return { ok: true, body: new ReadableStream({ start(c) { status = c; } }) };
+    if (path.startsWith('/api/history/')) {
+      reads.push(path);
+      const id = decodeURIComponent(path.split('/').at(-1).split('?')[0]);
+      return { ok: true, body: new ReadableStream({ start(c) {
+        emit(c, 'message', { id: 'm1', from: id, to: '@owner', at: 1000, html: 'Saved conversation' });
+      } }) };
+    }
+    return { ok: true, json: async () => path === '/api/session' ? true : {} };
+  };
+  const flush = async () => { await settle(); for (const frame of frames.splice(0)) frame(); };
+  await import(`${appUrl.href}?test=${++run}`);
+  await flush();
+  return { reads, find, flush,
+    notice: agent => worker.message({ source: { scriptURL: `${origin}/sw.js` }, data: { type: 'push-open', agent } }),
+    status: async (...ids) => {
+      emit(status, 'status', { me: '@owner', agents: ids.map(live), groups: [{ ids }], working: 0 });
+      await flush();
+    },
+  };
+}
+function expectStopped(page, id) {
+  assert.equal(location.hash, `#/${id}`);
+  assert.equal(page.find('#app').dataset.screen, 'talk');
+  assert.match(page.find('#talk-head').innerHTML, new RegExp(`<h1>${id}</h1>`));
+  assert.match(page.find('#status').innerHTML, /stopped$/);
+  assert.match(page.find('#msgs').innerHTML, /Saved conversation/);
+  assert.ok(page.reads.includes(`/api/history/${id}?last=50`));
+}
+
+const cold = await mount('#/stopped'); // The worker's openWindow URL.
+assert.deepEqual(cold.reads, [], 'do not decide before the first snapshot');
+await cold.status('running');
+expectStopped(cold, 'stopped');
+await cold.status('running', 'stopped');
+assert.match(cold.find('#status').innerHTML, /idle$/, 'the normal live update replaces the stopped entry');
+history.go(-1);
+await cold.status('running', 'stopped');
+assert.equal(location.hash, '#/', 'a consumed initial link does not re-open');
+assert.deepEqual(cold.reads, ['/api/history/stopped?last=50']);
+
+const open = await mount('#/running');
+await open.status('running');
+open.notice('stopped'); // The worker's focused-tab message; no further status needed.
+await open.flush();
+expectStopped(open, 'stopped');
+open.notice('<bad>');
+await open.flush();
+assert.equal(location.hash, '#/');
+assert.equal(open.find('#app').dataset.screen, 'agents');
+await open.status('running');
+assert.deepEqual(open.reads, ['/api/history/running?last=50', '/api/history/stopped?last=50']);
+
+const early = await mount('#/');
+early.notice('stopped');
+await early.flush();
+assert.deepEqual(early.reads, [], 'worker message waits for the first snapshot too');
+await early.status('running');
+expectStopped(early, 'stopped');
+
+const malformed = await mount('#/%3Cbad%3E');
+await malformed.status('running');
+assert.equal(location.hash, '#/');
+assert.equal(malformed.find('#app').dataset.screen, 'agents');
+assert.deepEqual(malformed.reads, []);
+"#,
+        &[&assets_dir.join("app.js")],
+    );
+}
+
+#[test]
 fn crossing_messages_sit_under_the_day_they_arrived() {
     if !node_available() {
         return;
@@ -1772,7 +2171,7 @@ function element(action) {
     closest(selector) { return selector === '[data-do]' && action ? this : null; },
   };
 }
-const nodes = new Map([['#usage-meter', element('usage')], ['#update-mark', element('update')]]);
+const nodes = new Map([['#usage-meter', element('usage')], ['#update-mark', element('update')], ['#push-bell', element('push')]]);
 let dialog;
 function find(selector) {
   if (selector === '.usage-sheet') return dialog;
@@ -1863,6 +2262,19 @@ assert.equal(active(), 'close');
 click(document.activeElement);
 assert.equal(dialog, null);
 assert.equal(document.activeElement, meter, 'Close restores focus to the meter');
+
+// The notification sheet shares the focus behavior even if this browser cannot receive push.
+const bell = find('#push-bell');
+bell.focus();
+click(bell);
+await settle();
+assert.deepEqual(dialog.actions, ['close']);
+assert.equal(active(), 'close');
+assert.equal(key('Tab'), true);
+assert.equal(active(), 'close');
+key('Escape');
+assert.equal(dialog, null);
+assert.equal(document.activeElement, bell);
 
 // The update sheet is held the same way, and its two taps send the commit that was shown.
 const mark = find('#update-mark');

@@ -947,7 +947,25 @@ device early. Pairing state lives in `$XDG_STATE_HOME/atm-web/` (default `~/.loc
 location must be inside your home directory, but outside ATM's state and agent mounts. If you set
 `XDG_STATE_HOME`, use the same value for `atmd` and your pairing shell.
 
-On Android, use the browser's install or add-to-home-screen option at the HTTPS address to open `atm` as an app.
+### Phone notifications
+
+While `atm web` is running, it can notify your phone of new messages that are still unread after a few
+seconds, even when the page is closed. Tap a notification to open that agent's conversation.
+
+- **iPhone or iPad:** At the HTTPS address, tap **Share → Add to Home Screen**. Open `atm` from the home
+  screen and pair it there.
+- **Android:** Open and pair the HTTPS page in a browser that supports push. You can also use the browser's
+  install or add-to-home-screen option to open `atm` as an app.
+
+On each device, tap the bell above the agents, tap **Turn on**, and allow notifications when asked.
+
+Your phone's push service (such as Apple or Google) receives the subscription address, the time and size
+of each push, and a signed token with a contact address. The body is encrypted for your phone and contains
+only the agent's name, never the message text. There is no separate account to set up. Set `push_contact`
+under `[web]` to a `mailto:` or `https:` contact if needed; the default is `mailto:atm@example.com`.
+A push service may refuse a contact it does not accept. `atm web unpair` removes every subscription.
+After pairing again (after `atm web unpair` or the 90-day expiry), tap **Turn on** in the bell sheet to
+restore notifications.
 
 ## People's time zones
 

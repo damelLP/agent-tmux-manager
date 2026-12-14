@@ -14,8 +14,8 @@ use std::{
 };
 use tiny_http::Request;
 
-const CHECK: Duration = Duration::from_millis(250);
-const RETRY: Duration = Duration::from_secs(1);
+pub(super) const CHECK: Duration = Duration::from_millis(250);
+pub(super) const RETRY: Duration = Duration::from_secs(1);
 const SESSION_CHECK: Duration = Duration::from_secs(1);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 

@@ -1,8 +1,12 @@
-//! One pending local code, and the hashes and expiry times of paired devices. The shell commands
-//! and HTTP server share this file, not a network API for generating or revoking codes.
+//! One pending local code, and the hashes, expiry times and push subscriptions of paired devices.
+//! The shell commands and HTTP server share this file, not an API for issuing or revoking codes.
 
-use super::private;
+use super::{
+    private,
+    push::{self, Subscription},
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use p256::SecretKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,8 +40,23 @@ struct Code {
 struct Device {
     hash: [u8; 32],
     until: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subscriptions: Vec<Subscription>,
 }
 
+pub(super) enum PushChange {
+    Subscribe(Subscription),
+    Unsubscribe(String),
+}
+
+/// A delivery snapshot. Only this pairing and these exact subscription keys can be
+/// revoked by the result of sending to it.
+pub(super) struct PushTarget {
+    hash: [u8; 32],
+    pub subscription: Subscription,
+}
+
+#[derive(Clone)]
 pub(super) struct Pairing {
     root: PathBuf,
 }
@@ -98,6 +117,7 @@ impl Pairing {
         state.devices.push(Device {
             hash: digest(&token),
             until: now + COOKIE_LIFE,
+            subscriptions: Vec::new(),
         });
         self.save(&state)?;
         Ok(Some(cookie(&token)))
@@ -114,6 +134,127 @@ impl Pairing {
         let hash = digest(token);
         self.load()
             .is_ok_and(|state| find(&state, &hash, now).is_some())
+    }
+
+    pub fn push_key(&self, header: Option<&str>) -> io::Result<Option<SecretKey>> {
+        let Some(hash) = token(header).map(digest) else {
+            return Ok(None);
+        };
+        let _lock = self.lock()?;
+        if find(&self.load()?, &hash, now()).is_none() {
+            return Ok(None);
+        }
+        push::key(&self.root).map(Some)
+    }
+
+    pub fn update_push(&self, header: Option<&str>, change: PushChange) -> io::Result<bool> {
+        self.update_push_at(header, change, now)
+    }
+
+    fn update_push_at(
+        &self,
+        header: Option<&str>,
+        change: PushChange,
+        clock: impl FnOnce() -> u64,
+    ) -> io::Result<bool> {
+        let Some(hash) = token(header).map(digest) else {
+            return Ok(false);
+        };
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let now = clock();
+        state.devices.retain(|d| d.until > now);
+        // Body reads run outside the lock. Reauthorize against this snapshot, not the one
+        // from before reading the request, so an in-flight request cannot undo an unpair.
+        let Some(index) = find(&state, &hash, now) else {
+            return Ok(false);
+        };
+        if let PushChange::Subscribe(new) = &change {
+            // A repeated subscription is a replacement, even from a newly paired browser.
+            for device in &mut state.devices {
+                device
+                    .subscriptions
+                    .retain(|old| old.endpoint != new.endpoint);
+            }
+        }
+        let Some(device) = state.devices.get_mut(index) else {
+            return Ok(false);
+        };
+        match change {
+            PushChange::Subscribe(new) => device.subscriptions.push(new),
+            PushChange::Unsubscribe(endpoint) => {
+                device.subscriptions.retain(|old| old.endpoint != endpoint);
+            }
+        }
+        self.save(&state)?;
+        Ok(true)
+    }
+
+    pub fn push_targets(&self) -> io::Result<Option<(SecretKey, Vec<PushTarget>)>> {
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let now = now();
+        let before = state.devices.len();
+        state.devices.retain(|d| d.until > now);
+        if state.devices.len() != before {
+            self.save(&state)?;
+        }
+        let targets: Vec<_> = state
+            .devices
+            .into_iter()
+            .flat_map(|device| {
+                device
+                    .subscriptions
+                    .into_iter()
+                    .map(move |subscription| PushTarget {
+                        hash: device.hash,
+                        subscription,
+                    })
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((push::key(&self.root)?, targets)))
+    }
+
+    /// Recheck the exact subscription before starting the send. Only start the child in
+    /// this closure; never write its body or wait for it with the pairing lock held.
+    pub fn start_push<T>(
+        &self,
+        target: &PushTarget,
+        start: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let _lock = self.lock()?;
+        let now = now();
+        if !self.load()?.devices.iter().any(|device| {
+            same(&device.hash, &target.hash)
+                && device.until > now
+                && device.subscriptions.contains(&target.subscription)
+        }) {
+            return Ok(None);
+        }
+        start().map(Some)
+    }
+
+    pub fn remove_gone_push(&self, target: &PushTarget) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let now = now();
+        if let Some(device) = state
+            .devices
+            .iter_mut()
+            .find(|d| same(&d.hash, &target.hash) && d.until > now)
+        {
+            let before = device.subscriptions.len();
+            device
+                .subscriptions
+                .retain(|sub| sub != &target.subscription);
+            if device.subscriptions.len() != before {
+                self.save(&state)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -140,12 +281,10 @@ impl Pairing {
     }
 
     fn save(&self, state: &State) -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&mut file, state)?;
-        file.write_all(b"\n")?;
-        file.as_file().sync_all()?;
-        file.persist(self.root.join(FILE))?;
-        File::open(&self.root)?.sync_all()
+        private::replace(&self.root, FILE, |file| {
+            serde_json::to_writer(&mut *file, state)?;
+            file.write_all(b"\n")
+        })
     }
 }
 
@@ -153,7 +292,7 @@ pub(super) fn from_dir(dir: &Path) -> Result<Pairing, String> {
     Pairing::open(dir.to_owned()).map_err(|e| format!("web pairing: {e}"))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -231,6 +370,95 @@ fn cookie(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const ENDPOINT: &str = "https://fcm.googleapis.com/fcm/send/made-up";
+
+    fn paired_at(pairing: &Pairing, at: u64) -> String {
+        let code = pairing.issue_at(at).unwrap();
+        let cookie = pairing.exchange_at(Some(&code), at).unwrap().unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
+    fn subscribe(endpoint: &str) -> PushChange {
+        PushChange::Subscribe(serde_json::from_value(push::test_subscription(endpoint)).unwrap())
+    }
+
+    #[test]
+    fn push_subscriptions_follow_the_pairing_that_saved_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairing = Pairing::open(dir.path().to_owned()).unwrap();
+        let first = paired_at(&pairing, 100);
+        let second = paired_at(&pairing, 101);
+        let update = |cookie: &str, change| {
+            assert!(pairing
+                .update_push_at(Some(cookie), change, || 101)
+                .unwrap());
+        };
+        let disk = dir.path().join(FILE);
+        // A pairing created before push has no subscriptions field.
+        assert!(!fs::read_to_string(&disk).unwrap().contains("subscriptions"));
+        update(&first, subscribe(ENDPOINT));
+        update(&first, subscribe(ENDPOINT));
+        assert_eq!(pairing.load().unwrap().devices[0].subscriptions.len(), 1);
+        update(&second, subscribe(ENDPOINT));
+        update(&first, PushChange::Unsubscribe(ENDPOINT.into()));
+        let state = pairing.load().unwrap();
+        assert!(state.devices[0].subscriptions.is_empty());
+        assert!(same(
+            &state.devices[1].hash,
+            &digest(token(Some(&second)).unwrap())
+        ));
+        assert_eq!(state.devices[1].subscriptions.len(), 1);
+        assert_eq!(state.devices[1].subscriptions[0].endpoint, ENDPOINT);
+        let data = fs::read_to_string(&disk).unwrap();
+        assert!(!data.contains(token(Some(&second)).unwrap()));
+        assert_eq!(
+            fs::metadata(&disk).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        update(&second, PushChange::Unsubscribe(ENDPOINT.into()));
+        assert!(pairing.load().unwrap().devices[1].subscriptions.is_empty());
+        update(&first, subscribe(ENDPOINT));
+        update(
+            &second,
+            subscribe("https://fcm.googleapis.com/fcm/send/second"),
+        );
+        let expired = 100 + COOKIE_LIFE;
+        assert!(!pairing
+            .update_push_at(Some(&first), subscribe(ENDPOINT), || expired)
+            .unwrap());
+        paired_at(&pairing, expired);
+        let state = pairing.load().unwrap();
+        assert_eq!(state.devices.len(), 2);
+        assert_eq!(state.devices[0].subscriptions.len(), 1);
+        assert!(state.devices[1].subscriptions.is_empty());
+        assert!(!fs::read_to_string(&disk).unwrap().contains(ENDPOINT));
+        pairing.clear().unwrap();
+        assert!(pairing.load().unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn gone_push_does_not_change_an_expired_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pairing = Pairing::open(dir.path().to_owned()).unwrap();
+        let cookie = paired_at(&pairing, now());
+        assert!(pairing
+            .update_push(Some(&cookie), subscribe(ENDPOINT))
+            .unwrap());
+        let (_, targets) = pairing.push_targets().unwrap().unwrap();
+        let target = targets.first().unwrap();
+        {
+            let _lock = pairing.lock().unwrap();
+            let mut state = pairing.load().unwrap();
+            state.devices[0].until = 0;
+            pairing.save(&state).unwrap();
+        }
+        let file = dir.path().join(FILE);
+        let before = fs::read(&file).unwrap();
+        pairing.remove_gone_push(target).unwrap();
+        assert_eq!(fs::read(file).unwrap(), before);
+    }
 
     #[test]
     fn one_time_code_expiry_and_attempt_budget() {

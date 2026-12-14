@@ -9,6 +9,12 @@ pub(super) struct Config {
     pub port: u16,
     public_url: Option<String>,
     login: Option<String>,
+    #[serde(default = "default_push_contact")]
+    pub push_contact: String,
+}
+
+fn default_push_contact() -> String {
+    "mailto:atm@example.com".into()
 }
 
 impl Config {
@@ -26,6 +32,9 @@ impl Config {
     }
 
     pub fn policy(&self, port: u16) -> Result<Policy, String> {
+        if !self.push_contact.starts_with("mailto:") && !self.push_contact.starts_with("https:") {
+            return Err("[web].push_contact must start with mailto: or https:".into());
+        }
         let login = self
             .login
             .as_deref()
@@ -162,6 +171,23 @@ mod tests {
             error,
             format!("[web] in {}: it must be a regular file", path.display())
         );
+    }
+
+    #[test]
+    fn push_contact_defaults_and_rejects_other_schemes() {
+        let config: Config = toml::from_str("port = 0").unwrap();
+        assert_eq!(config.push_contact, "mailto:atm@example.com");
+        for (value, valid) in [
+            ("mailto:push@example.test", true),
+            ("https://example.test/push", true),
+            ("http://example.test/push", false),
+            ("push@example.test", false),
+            ("", false),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("port = 0\npush_contact = '{value}'")).unwrap();
+            assert_eq!(config.policy(0).is_ok(), valid, "{value}");
+        }
     }
 
     #[test]

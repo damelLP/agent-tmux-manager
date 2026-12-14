@@ -73,6 +73,7 @@ pub(super) struct Usage {
     at: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct Daemon {
     pub socket: PathBuf,
     pub uploads: PathBuf,

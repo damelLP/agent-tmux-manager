@@ -434,15 +434,45 @@ fn seat_update_refuses_a_working_folder_that_holds_atm_config_without_saving() {
 }
 
 #[test]
-fn owner_can_update_a_seat_to_an_existing_or_missing_working_folder() {
+fn owner_cannot_create_or_update_a_seat_with_a_file_as_its_working_folder() {
     let d = Desk::new();
+    let config = d.paths.seat_config(&"reader".parse().unwrap());
+    let file = d.work.join("not-a-folder");
+    let file_arg = file.to_str().unwrap();
+    d.atm(&["seat", "new", "future", "--dir", file_arg]);
+    fs::write(&file, "a regular file").unwrap();
+    let refused = |args: &[&str]| {
+        let out = d.atm_output(args);
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "atm: the seat's working folder is not available\n"
+        );
+    };
+
+    refused(&["seat", "new", "reader", "--dir", file_arg]);
+    assert!(!config.exists());
     d.atm(&["seat", "new", "reader", "--dir", "."]);
+    let before = fs::read(&config).unwrap();
+    refused(&["seat", "update", "reader", "--dir", file_arg]);
+    assert_eq!(fs::read(&config).unwrap(), before);
+    refused(&["start", "--seat", "future"]);
+}
+
+#[test]
+fn owner_can_save_an_existing_or_missing_working_folder() {
+    let d = Desk::new();
     let store = SeatStore::new(d.paths.clone());
     let seat = "reader".parse().unwrap();
     let project = d.home.join("project");
     let future = d.home.join("future");
     fs::create_dir(&project).unwrap();
     assert!(!future.exists());
+    d.atm(&["seat", "new", "reader", "--dir", future.to_str().unwrap()]);
+    assert_eq!(
+        store.load_config(&seat).unwrap().dir.as_ref(),
+        Some(&future)
+    );
 
     for dir in [&project, &future] {
         d.atm(&["seat", "update", "reader", "--dir", dir.to_str().unwrap()]);

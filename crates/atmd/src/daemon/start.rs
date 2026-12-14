@@ -418,6 +418,49 @@ pub(super) fn saved_start(name: &SeatName, fallback_dir: PathBuf) -> StartParams
     }
 }
 
+pub(super) enum WorkingFolder<'a> {
+    Save(&'a SeatName),
+    Start {
+        seat: Option<&'a SeatName>,
+        redact: bool,
+    },
+}
+
+/// Saving a seat may name a future folder, but launching always needs it now.
+pub(super) fn check_working_folder(
+    dir: &Path,
+    use_for: WorkingFolder<'_>,
+) -> Result<(), WireError> {
+    let not_a_folder = if dir.is_absolute() {
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => true,
+            Err(err) => match err.kind() {
+                io::ErrorKind::NotFound if matches!(use_for, WorkingFolder::Save(_)) => {
+                    return Ok(())
+                }
+                io::ErrorKind::NotADirectory => true,
+                _ => false,
+            },
+        }
+    } else {
+        false
+    };
+    // A file gets the same refusal on save and start. Keep the owner-only path
+    // diagnosis for missing folders, including restart and recovery failures.
+    let seat_name = match use_for {
+        WorkingFolder::Save(name) => Some(name),
+        WorkingFolder::Start { seat, redact } => seat.filter(|_| redact || not_a_folder),
+    };
+    let detail = format!("no such folder: {}", dir.display());
+    Err(match seat_name {
+        Some(name) => {
+            seat::logged_refusal(name, detail, "the seat's working folder is not available")
+        }
+        None => super::invalid_params(detail),
+    })
+}
+
 /// Owner starts and update preflight build the same launch plan. Check-only mode writes generated
 /// settings only to its private runtime folder; it never creates live seat files.
 #[allow(clippy::too_many_arguments)]
@@ -436,17 +479,13 @@ fn plan_start(
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness = available_harness(p.harness.as_deref().unwrap_or("claude"))?;
     let seat_name = seat.as_ref().map(|seat| &seat.name);
-    if !p.dir.is_absolute() || !p.dir.is_dir() {
-        let detail = format!("no such folder: {}", p.dir.display());
-        return Err(
-            match seat_name.filter(|_| check_only || manager.is_some()) {
-                Some(name) => {
-                    seat::logged_refusal(name, detail, "the seat's working folder is not available")
-                }
-                None => super::invalid_params(detail),
-            },
-        );
-    }
+    check_working_folder(
+        &p.dir,
+        WorkingFolder::Start {
+            seat: seat_name,
+            redact: check_only || manager.is_some(),
+        },
+    )?;
     if !c.isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
         return Err(super::refused(
             "a boxed agent cannot start an unboxed agent",

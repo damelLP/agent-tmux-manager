@@ -263,7 +263,7 @@ impl Launch {
 /// another process (`respawn-pane`) keeps the mark, which no longer names its process. A pane that cannot be
 /// marked is killed here: `Tmux::close` kills only a marked one.
 fn made(pane: String) -> Result<String, String> {
-    marked(
+    marked_split(
         pane,
         |pane| {
             let pid = run(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?;
@@ -271,6 +271,23 @@ fn made(pane: String) -> Result<String, String> {
         },
         |pane| run(&["kill-pane", "-t", pane]).map(drop),
     )
+}
+
+/// Accepts only a pane id from `split-window` before issuing any command that targets it.
+fn marked_split(
+    pane: String,
+    mark: impl FnOnce(&str) -> Result<(), String>,
+    close: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    if !pane
+        .strip_prefix('%')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "tmux split-window returned an invalid pane id: {pane:?}"
+        ));
+    }
+    marked(pane, mark, close)
 }
 
 /// `pane`, just opened, once `mark` has marked it. One that cannot be marked is closed again: without atm's own
@@ -792,6 +809,36 @@ mod tests {
         let poll = parse_poll(&format!("chief\t1\t1\t1\t0\t1\t1\t{why}")).unwrap();
         assert_eq!(poll.focus.as_deref(), Some("chief"));
         assert!(poll.shown && poll.insert && poll.quit);
+    }
+
+    #[test]
+    fn split_output_that_is_not_a_pane_id_is_never_targeted() {
+        for printed in ["", "1", "%", "%1 x", "%1\n%2", "%１"] {
+            let mut marked = false;
+            let mut closed = false;
+            let result = marked_split(
+                printed.into(),
+                |_| {
+                    marked = true;
+                    Err("mark failed".into())
+                },
+                |_| {
+                    closed = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (result, marked, closed),
+                (
+                    Err(format!(
+                        "tmux split-window returned an invalid pane id: {printed:?}"
+                    )),
+                    false,
+                    false,
+                ),
+                "printed {printed:?}"
+            );
+        }
     }
 
     #[test]

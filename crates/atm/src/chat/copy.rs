@@ -141,14 +141,24 @@ pub fn paint(buffer: &mut Buffer, rows: &[Row], selection: &Selection) {
 /// worked.
 pub fn to_clipboard(text: &str, asked: bool) -> Result<(), String> {
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    clipboard_with(text, asked, set, |program| Command::new(program))
+}
+
+fn clipboard_with(
+    text: &str,
+    asked: bool,
+    set: impl Fn(&str) -> bool,
+    command: impl Fn(&str) -> Command,
+) -> Result<(), String> {
+    let send = |program, args: &[&str]| hand(program, args, text, &command);
     let mut ways = Vec::new();
     if set("TMUX") {
-        ways.push(hand("tmux", &["load-buffer", "-w", "-"], text));
+        ways.push(send("tmux", &["load-buffer", "-w", "-"]));
     }
     if set("WAYLAND_DISPLAY") {
-        ways.push(hand("wl-copy", &[], text));
+        ways.push(send("wl-copy", &[]));
     } else if set("DISPLAY") {
-        ways.push(hand("xclip", &["-selection", "clipboard", "-i"], text));
+        ways.push(send("xclip", &["-selection", "clipboard", "-i"]));
     }
     if asked || ways.iter().any(Result::is_ok) {
         return Ok(());
@@ -160,9 +170,19 @@ pub fn to_clipboard(text: &str, asked: bool) -> Result<(), String> {
 }
 
 /// Runs `program` with `text` as its input.
-fn hand(program: &str, args: &[&str], text: &str) -> Result<(), String> {
+fn hand(
+    program: &str,
+    args: &[&str],
+    text: &str,
+    command: &impl Fn(&str) -> Command,
+) -> Result<(), String> {
+    if cfg!(test) {
+        return Err(format!(
+            "cannot run {program}: clipboard programs are disabled in tests"
+        ));
+    }
     // The display's programs stay behind to hand the text over: they must not hold this part's terminal.
-    let mut child = Command::new(program)
+    let mut child = command(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -303,6 +323,26 @@ mod tests {
             })
             .collect();
         assert_eq!(lit, [4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn clipboard_programs_are_refused_in_tests() {
+        for (tmux, display, first) in [
+            (true, "WAYLAND_DISPLAY", "tmux"),
+            (true, "DISPLAY", "tmux"),
+            (false, "WAYLAND_DISPLAY", "wl-copy"),
+            (false, "DISPLAY", "xclip"),
+        ] {
+            let set = |name: &str| name == display || tmux && name == "TMUX";
+            // Fail before even constructing a command if the clipboard guard regresses.
+            let command = |program: &str| panic!("test tried to run clipboard program {program}");
+            assert_eq!(
+                clipboard_with("copied text", false, set, command),
+                Err(format!(
+                    "cannot run {first}: clipboard programs are disabled in tests"
+                ))
+            );
+        }
     }
 
     #[test]

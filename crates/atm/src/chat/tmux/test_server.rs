@@ -23,7 +23,8 @@ pub(super) fn bind(tmux: &mut Command) -> Result<(), String> {
             "HOME",
             socket.parent().ok_or("test socket needs a directory")?,
         )
-        // A non-UTF-8 tmux client can replace list-panes' literal tab separators with underscores.
+        // The chat runs inside tmux, which treats a client with TMUX set as UTF-8. The fixture clears TMUX,
+        // so use a UTF-8 locale to reproduce the chat's client behavior.
         .env("LC_ALL", "C.UTF-8")
         .env("SHELL", "/bin/sh")
         .env(

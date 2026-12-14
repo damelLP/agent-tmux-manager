@@ -103,7 +103,7 @@ url = "https://speech.example"
 # voice = "clear-voice"  # optional: a voice listed by your speech server
 ```
 
-Use the HTTP or HTTPS base URL of the speech server, with the same URL rules as `[transcribe]`. Calls request Ogg/Opus from `/v1/audio/speech` and split long replies into smaller speech requests. On each call the bridge reads the routed agent’s seat voice via `atm seat show AGENT --json`. It prefers that voice, then `[speak].voice`, then `default`. Named voices must appear in the speech server’s `/health` list; the built-in `default` never needs a check. Changing a seat voice takes effect on the next call without restarting. The optional `voices` list does not change this selection. Missing or invalid `[speak]` leaves the bridge running and uses the text fallback. libopus is built from bundled source; no system libopus package is needed.
+Use the HTTP or HTTPS base URL of the speech server, with the same URL rules as `[transcribe]`. Calls request Ogg/Opus from `/v1/audio/speech`. The bridge can play the first sentence while preparing the rest of the reply, and splits long replies into smaller speech requests. On each call the bridge reads the routed agent’s seat voice via `atm seat show AGENT --json`. It prefers that voice, then `[speak].voice`, then `default`. Named voices must appear in the speech server’s `/health` list; the built-in `default` never needs a check. Changing a seat voice takes effect on the next call without restarting. The optional `voices` list does not change this selection. Missing or invalid `[speak]` leaves the bridge running and uses the text fallback. libopus is built from bundled source; no system libopus package is needed.
 
 ### Measure call latency without a phone
 

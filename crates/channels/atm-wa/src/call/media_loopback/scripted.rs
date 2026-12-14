@@ -13,7 +13,7 @@ use tokio::{
     sync::oneshot,
     time::{MissedTickBehavior, interval, sleep},
 };
-use whatsapp_rust::voip::audio::WA_FRAME_SAMPLES;
+use whatsapp_rust::voip::audio::{WA_FRAME_SAMPLES, WA_SAMPLE_RATE};
 
 use super::*;
 use crate::call::wav;
@@ -25,7 +25,8 @@ use crate::call::wav;
 const UTTERANCE: &[u8] = include_bytes!("utterance.pcm");
 const WORDS: &str = "please read the next page";
 const REPLY: &str = "I'll read the next page. It describes how to plant seeds in spring and explains why giving each seed a little room makes it easier for the new roots to grow.";
-const STAGES: [&str; 12] = [
+const AUDIBLE_PEAK: u16 = 400; // Benchmark detector, not a production VAD or trimming rule.
+const STAGES: [&str; 17] = [
     "Whisper request starts (speculative on preview)",
     "VAD confirms speech end",
     "Transcript back (may precede VAD confirmation)",
@@ -36,6 +37,11 @@ const STAGES: [&str; 12] = [
     "Whisper request to transcript (interval)",
     "Whisper work before VAD confirmation (overlap)",
     "Agent reply to first audio ready (interval)",
+    "Agent reply to first audible peer audio (interval)",
+    "SDK handoff to audible peer (interval)",
+    "Decoded PCM before first nonzero sample (interval)",
+    "Decoded PCM below peer detector (interval)",
+    "SDK to audible less decoded quiet (estimate)",
     "Agent wait (interval)",
     "First audible peer frame minus agent wait",
 ];
@@ -68,6 +74,14 @@ impl Run {
     }
 }
 
+fn pcm_onset(pcm: &[i16], threshold: u16) -> Duration {
+    let offset = pcm
+        .iter()
+        .take_while(|s| s.unsigned_abs() <= threshold)
+        .count();
+    Duration::from_secs_f64(offset as f64 / f64::from(WA_SAMPLE_RATE))
+}
+
 async fn scripted<H, S>(
     count: usize,
     delay: Duration,
@@ -93,6 +107,7 @@ where
     let (active, rx) = replies.open(route.clone());
     let (agent, mut agent_rx) = mpsc::unbounded_channel();
     let (samples, mut sample_rx) = mpsc::unbounded_channel();
+    let (onset, mut onset_rx) = mpsc::unbounded_channel();
     let next_id = AtomicU64::new(1);
     let media = tokio::spawn(turns::run(
         bridge.mic.clone(),
@@ -111,7 +126,16 @@ where
                 .await
             }
         },
-        render,
+        move |text| {
+            let (rendered, onset) = (render(text), onset.clone());
+            async move {
+                let pcm = rendered.await?;
+                onset
+                    .send((pcm_onset(&pcm, 0), pcm_onset(&pcm, AUDIBLE_PEAK)))
+                    .unwrap();
+                Ok(pcm)
+            }
+        },
         timing::Reporter {
             samples: Some(samples),
         },
@@ -201,10 +225,15 @@ where
         // Ignore sub-audible codec noise instead of accepting any nonzero sample.
         let peer = frames
             .iter()
-            .find(|(at, pcm)| *at >= played && pcm.iter().any(|s| s.unsigned_abs() > 400))
+            .find(|(at, pcm)| *at >= played && pcm.iter().any(|s| s.unsigned_abs() > AUDIBLE_PEAK))
             .expect("scripted reply never reached peer playout")
             .0;
         let wait = reply.received - delivered;
+        let handoff_to_peer = peer - played;
+        let (digital_silence, decoded_quiet) = onset_rx
+            .try_recv()
+            .expect("no decoded speech onset for scripted turn");
+        while onset_rx.try_recv().is_ok() {} // Ignore later chunks; time the first decoded reply audio only.
         let requested = sample.requested.unwrap();
         let transcript = sample.transcript.unwrap();
         let ready = reply.ready.unwrap();
@@ -222,6 +251,11 @@ where
                 .min(transcript)
                 .saturating_duration_since(requested),
             ready - reply.received,
+            peer - reply.received,
+            handoff_to_peer,
+            digital_silence,
+            decoded_quiet,
+            handoff_to_peer.saturating_sub(decoded_quiet),
             wait,
             (peer - end).saturating_sub(wait),
         ]);
@@ -249,7 +283,8 @@ async fn recorded_call_with_fake_services() {
             Ok(WORDS.into())
         },
         |text| async move {
-            assert_eq!(text, REPLY);
+            let first = "I'll read the next page.";
+            assert!(text == first || text == REPLY.strip_prefix(first).unwrap().trim_start());
             speak::decode_ogg(&speak::test_ogg(1000., 20))
         },
     )

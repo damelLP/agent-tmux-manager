@@ -173,6 +173,7 @@ struct PendingReply {
     spoken: oneshot::Sender<()>,
     started: bool,
     timing: Option<timing::Reply>,
+    prepared: Option<Result<Vec<i16>>>,
 }
 
 struct Playback {
@@ -208,8 +209,7 @@ impl Output {
         self.error();
     }
 
-    // True only when a speech frame was accepted by the SDK's PCM source port.
-    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<bool> {
+    fn finish_slot(&mut self) {
         // Keep the last frame active for its full 60 ms slot, including padding.
         if self
             .speech
@@ -218,6 +218,10 @@ impl Output {
         {
             self.speech = None;
         }
+    }
+
+    // True only when a speech frame was accepted by the SDK's PCM source port.
+    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<bool> {
         let frame = if let Some(speech) = &self.speech {
             speech.next_frame()
         } else if self.error_frames != 0 {
@@ -323,10 +327,17 @@ where
                 recognizing = Some(SpeechRequest::start(recognize(wav(pcm))));
             }
         }
-        if rendering.is_none() && audio.speech.is_none() {
-            if let Some(chunk) = pending.as_mut().and_then(|reply| reply.chunks.pop_front()) {
+        if rendering.is_none()
+            && let Some(reply) = pending.as_mut()
+            && reply.prepared.is_none()
+        {
+            // Prepare the next chunk during playback. Leave it in the reply until the
+            // current PCM has played, so request latency and failures can't cut its tail.
+            if let Some(chunk) = reply.chunks.pop_front() {
                 rendering = Some(Box::pin(render(chunk)));
-            } else if let Some(reply) = pending.take() {
+            } else if audio.speech.is_none()
+                && let Some(reply) = pending.take()
+            {
                 // Mark delivered only after every chunk has played, not when curl returns.
                 let _ = reply.spoken.send(());
             }
@@ -338,6 +349,21 @@ where
         let delivery = delivering.as_mut().map(|(job, _)| job.as_mut());
         tokio::select! {
             _ = output.tick() => {
+                audio.finish_slot();
+                if audio.speech.is_none()
+                    && let Some(prepared) = pending.as_mut().and_then(|reply| reply.prepared.take())
+                {
+                    match prepared {
+                        Ok(pcm) => audio.speech = Some(Playback { pcm, offset: 0 }),
+                        Err(error) => {
+                            audio.speech_failed(&error);
+                            // Follower sends the original (whole) reply as text.
+                            if let Some(timing) = pending.take().and_then(|reply| reply.timing) {
+                                timings.finished(timing, false, delivering.is_some());
+                            }
+                        }
+                    }
+                }
                 if audio.tick(&mic)?
                     && let Some(reply) = pending.as_mut().and_then(|reply| reply.timing.take())
                 {
@@ -392,7 +418,9 @@ where
                 let Some(mut reply) = reply else { bail!("call reply queue closed") };
                 timings.received(&mut reply.timing);
                 match speak::chunks(&reply.text) {
-                    Ok(chunks) => pending = Some(PendingReply { chunks, spoken: reply.spoken, started: false, timing: Some(reply.timing) }),
+                    Ok(chunks) => pending = Some(PendingReply {
+                        chunks, spoken: reply.spoken, started: false, timing: Some(reply.timing), prepared: None,
+                    }),
                     Err(error) => {
                         audio.speech_failed(&error);
                         timings.finished(reply.timing, false, delivering.is_some());
@@ -405,25 +433,16 @@ where
                     anyhow::ensure!(!pcm.is_empty(), "no decoded speech audio");
                     Ok(pcm)
                 });
-                match result {
-                    Ok(pcm) => {
-                        vad.discard_utterance();
-                        if confirmed.is_none() { recognizing = None; }
-                        let Some(reply) = pending.as_mut() else {
-                            bail!("call speech rendered without a pending reply");
-                        };
-                        reply.started = true;
-                        if let Some(timing) = reply.timing.as_mut() { timing.ready(); }
-                        audio.speech = Some(Playback { pcm, offset: 0 });
-                    }
-                    Err(error) => {
-                        audio.speech_failed(&error);
-                        // Follower sends the original (whole) reply as text.
-                        if let Some(timing) = pending.take().and_then(|reply| reply.timing) {
-                            timings.finished(timing, false, delivering.is_some());
-                        }
-                    }
+                let Some(reply) = pending.as_mut() else {
+                    bail!("call speech rendered without a pending reply");
+                };
+                if result.is_ok() && !reply.started {
+                    vad.discard_utterance();
+                    if confirmed.is_none() { recognizing = None; }
+                    reply.started = true;
+                    if let Some(timing) = reply.timing.as_mut() { timing.ready(); }
                 }
+                reply.prepared = Some(result);
             }
         }
     }
@@ -757,6 +776,110 @@ mod tests {
         })
         .await
         .unwrap();
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepares_the_next_sentence_during_playout_without_losing_the_first_tail() {
+        const FIRST: &str = "Start right here.";
+        const SECOND: &str = "Finish there!";
+        for fail in [false, true] {
+            let (mic, out) = async_channel::unbounded();
+            let (_input, speaker) = async_channel::bounded(4);
+            let (tx, rx) = mpsc::channel(1);
+            let (renders, mut requested) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(
+                mic,
+                speaker,
+                rx,
+                |_| async { Ok(String::new()) },
+                |text| async move { text.map(|_| None) },
+                move |text: String| {
+                    renders.send(text.clone()).unwrap();
+                    async move {
+                        if text == FIRST {
+                            Ok(vec![4321; 2 * WA_FRAME_SAMPLES + 1])
+                        } else {
+                            sleep(MIC_FRAME / 2).await;
+                            if fail {
+                                bail!("fake failure preparing the second sentence");
+                            }
+                            Ok(vec![3456; WA_FRAME_SAMPLES])
+                        }
+                    }
+                },
+                timing::Reporter::default(),
+            ));
+            let (spoken, mut ack) = oneshot::channel();
+            tx.send(Reply::new(format!("{FIRST} {SECOND}"), spoken, []))
+                .await
+                .unwrap();
+            assert_eq!(requested.recv().await.as_deref(), Some(FIRST));
+            let first = vec![4321; WA_FRAME_SAMPLES];
+            while out.recv().await.unwrap() != first {}
+            assert_eq!(
+                timeout(MIC_FRAME / 2, requested.recv())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(SECOND),
+                "the next request must start while the first is still playing"
+            );
+            assert_eq!(out.recv().await.unwrap(), first);
+            let mut tail = vec![0; WA_FRAME_SAMPLES];
+            tail[0] = 4321;
+            assert_eq!(out.recv().await.unwrap(), tail);
+            assert!(matches!(
+                ack.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let next = out.recv().await.unwrap();
+            if fail {
+                assert_eq!(next, tone_frame(260., 4000., 0, ERROR_FRAMES));
+                assert!(ack.await.is_err(), "request original text fallback");
+            } else {
+                assert_eq!(
+                    next,
+                    vec![3456; WA_FRAME_SAMPLES],
+                    "no inserted silent packet"
+                );
+                ack.await.unwrap();
+            }
+            worker.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leading_ellipsis_does_not_turn_a_spoken_reply_into_text_fallback() {
+        let (mic, out) = async_channel::unbounded();
+        let (_input, speaker) = async_channel::bounded(4);
+        let (tx, rx) = mpsc::channel(1);
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { Ok(String::new()) },
+            |text| async move { text.map(|_| None) },
+            |text: String| async move {
+                // Model a TTS server that cannot speak a punctuation-only chunk.
+                Ok(if text.chars().any(char::is_alphanumeric) {
+                    vec![4321; WA_FRAME_SAMPLES]
+                } else {
+                    Vec::new()
+                })
+            },
+            timing::Reporter::default(),
+        ));
+        let (spoken, ack) = oneshot::channel();
+        tx.send(Reply::new("... okay, here is the plan.".into(), spoken, []))
+            .await
+            .unwrap();
+        timeout(MIC_FRAME * 4, async {
+            ack.await.expect("unexpected text fallback");
+            while out.recv().await.unwrap() != [4321; WA_FRAME_SAMPLES] {}
+        })
+        .await
+        .expect("reply never reached the mic");
         worker.abort();
     }
 

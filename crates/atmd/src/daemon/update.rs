@@ -855,10 +855,10 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         details.push_str(&format!("\n{reason}"));
     }
     if !outcome.seat_warnings.is_empty() {
-        line.push_str(&format!(
-            "; stopped seat warnings: {}",
-            outcome.seat_warnings.join("; ")
-        ));
+        // A count only: the names can run to dozens and go in the details, or the line fills a phone screen.
+        let count = outcome.seat_warnings.len();
+        let plural = if count == 1 { "" } else { "s" };
+        line.push_str(&format!("; {count} stopped seat warning{plural}"));
         details.push_str(&format!(
             "\nStopped seat warnings:\n{}",
             outcome.seat_warnings.join("\n")
@@ -1529,6 +1529,15 @@ mod tests {
         let mut early = outcome(State::NotInstalled);
         early.version = None;
         assert_eq!(line(&early), "atm (0123456789ab) not installed");
+        // Stopped seat warnings are counted on the line; their text goes only in the details.
+        let mut warned = outcome(State::Live);
+        warned.seat_warnings = vec!["one: gone".to_owned(), "two: gone".to_owned()];
+        assert_eq!(
+            line(&warned),
+            "atm 1.2.3 (0123456789ab) live; 2 stopped seat warnings"
+        );
+        let details = words(&warned, &layout).1;
+        assert!(details.contains("\nStopped seat warnings:\none: gone\ntwo: gone\n"));
     }
 
     #[test]

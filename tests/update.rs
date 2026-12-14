@@ -1140,9 +1140,8 @@ fn the_daemon_says_once_how_an_update_ended() {
     let layout = left_by_an_updater(&rig.sb, &ended);
     let status = rig.sb.call("update.status", json!({})).unwrap();
     let summary = "Channels rebuilt: managed; not rebuilt: manual";
-    let owner_line = format!(
-        "atm 1.2.3 (0123456789ab) rolled back; stopped seat warnings: {warning}; {summary}"
-    );
+    let owner_line =
+        format!("atm 1.2.3 (0123456789ab) rolled back; 1 stopped seat warning; {summary}");
     assert_eq!(status["last"]["line"], owner_line);
     assert_eq!(
         rig.sb.call("update.report", json!({})).unwrap(),

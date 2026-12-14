@@ -665,6 +665,16 @@ folder and voice with `atm seat show`. Relayed messages keep their human sender 
 `via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
 restricts ATM requests, not what code running as your login can do. Omit `scope` to keep the existing behavior.
 
+```toml
+[[channel]]
+name = "phone"
+command = "/absolute/path/to/bridge"
+scope = "speaks-for-owner"
+people = ["ada"]
+```
+
+Names on a `people` line are bare, without the `@` that `atm send --as` takes.
+
 ### Building a connector
 
 A bridge to another service is a small program in any language. It needs two commands: `atm history --follow

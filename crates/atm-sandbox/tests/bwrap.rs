@@ -860,13 +860,14 @@ fn real_bwrap_worktree_prune_needs_the_host_but_not_a_stopped_box() {
     let repo = host.work("repo");
     let wt = host.home.join("wt");
     repo_with_worktree(&repo, &wt);
+    git(&repo, &["worktree", "add", "-q", "-b", "live", "live"]);
     fs::remove_dir_all(wt).unwrap();
 
     let script = r#"set -eu
 # Git reports a deletion failure without a nonzero exit status.
 LC_ALL=C git worktree prune --verbose --expire now >"$TMPDIR/prune.log" 2>&1
 cat "$TMPDIR/prune.log" >&2
-grep -Fq 'Device or resource busy' "$TMPDIR/prune.log"
+grep -Fq 'Read-only file system' "$TMPDIR/prune.log"
 test -d .git/worktrees/wt
 printf 'ready\n'
 read -r unused || :

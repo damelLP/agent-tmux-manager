@@ -333,8 +333,10 @@ reinstall from source with your chosen flags to keep a custom build.
 A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of your own is such
 a box too: run `atm` from a terminal outside it.
 
-Git metadata locks can prevent `git worktree prune` and `git worktree remove` inside an agent's box. Run
-those commands from a host terminal; you don't need to stop a running box to prune stale entries.
+A box in the main checkout can add and remove worktrees it creates during the run. Existing siblings'
+Git metadata is read-only, so use a host terminal to remove or prune them. A boxed linked checkout
+also needs a host terminal to add worktrees. Sibling worktree changes don't stop a box. Replacing
+protected metadata shared by the repository or used by the box's own checkout still stops it.
 
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between

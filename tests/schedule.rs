@@ -506,7 +506,7 @@ fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
     };
     git(&["init", "-q", "--template="]);
     git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
-    // Three read-only pins per entry, plus the mounts not related to worktrees.
+    // One directory bind per sibling, rather than separate descriptor pins for its files.
     for i in 0..659 {
         git(&[
             "worktree",
@@ -547,13 +547,13 @@ fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
         "1s",
         "--say",
         "--check",
-        "test -f repo/.git/worktrees/tree-658/config.worktree && echo checked",
+        "entry=repo/.git/worktrees/tree-658; test -f \"$entry/gitdir\" && \
+         ! touch \"$entry/config.worktree\" 2>/dev/null && echo checked",
         "checker",
         "worktree check",
     ]);
     let mut message = None;
-    // The real box has to pin and mount hundreds of worktrees. On a shared CI
-    // runner that can take longer than the ordinary schedule wait.
+    // Bound the wait for the real scheduled check independently of the fixture size.
     until_with_limit("worktree check result", Duration::from_secs(180), || {
         message = d
             .stored()

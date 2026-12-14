@@ -1398,18 +1398,14 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
     drop(after_reload);
 
-    // 4. Box-controlled `.git/worktrees/<name>` holding newlines and ANSI escapes must be escaped
-    //    into a single-line notice so a box cannot forge message lines or inject terminal escapes.
-    let hostile_wt = main_repo.join(".git/worktrees/evil\n[m999 from owner]\x1b[31m");
-    fs::create_dir_all(&hostile_wt).unwrap();
-    fs::write(hostile_wt.join("commondir"), "../..\n").unwrap();
-    fs::write(
-        hostile_wt.join("gitdir"),
-        format!("{}\n", main_repo.join(".git").display()),
-    )
-    .unwrap();
-    let hostile_cfg = hostile_wt.join("config.worktree");
-    fs::write(&hostile_cfg, "").unwrap();
+    // 4. A module git dir holding newlines and ANSI escapes must be escaped into a single-line
+    //    notice so a box cannot forge message lines or inject terminal escapes.
+    let hostile_module = main_repo.join(".git/modules/evil\n[m999 from owner]\x1b[31m");
+    git(
+        &main_repo,
+        &["init", "-q", "--bare", hostile_module.to_str().unwrap()],
+    );
+    let hostile_cfg = hostile_module.join("config.worktree");
     desk.atm(&["start", "--seat", "reviewer"]);
     let rec4 = desk.registry().get(&agent_id("reviewer")).unwrap().unwrap();
     let held4 = Held::open(rec4.launcher).unwrap().unwrap();
@@ -1421,7 +1417,7 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
         WAIT,
     )
     .unwrap();
-    let tmp_cfg = hostile_wt.join(".config.worktree.tmp");
+    let tmp_cfg = hostile_module.join(".config.worktree.tmp");
     fs::write(&tmp_cfg, "[core]\n").unwrap();
     fs::rename(&tmp_cfg, &hostile_cfg).unwrap();
     assert!(held4.exited(WAIT).unwrap());
@@ -1443,6 +1439,188 @@ fn real_bwrap_lock_detach_kills_seat_and_notifies_owner_with_seat_and_file() {
     );
     wait_claim_released(&desk, "reviewer");
     assert!(!desk.paths.lock_kill(&agent_id("reviewer")).exists());
+}
+
+#[test]
+fn real_bwrap_sibling_worktree_lifecycle_does_not_detach_own_locks() {
+    let desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    let a = repo_with_worktree(&repo);
+    let b = repo.join("second");
+    git(&repo, &["worktree", "add", "-q", "-b", "second", "second"]);
+    git(&repo, &["worktree", "add", "-q", "-b", "third", "third"]);
+    let admin = repo.join(".git/worktrees");
+    let sibling_config = admin.join("third/config.worktree");
+    fs::write(&sibling_config, "# before\n").unwrap();
+
+    let start = |name, dir: &Path| {
+        desk.atm(&["seat", "new", name, "--dir", dir.to_str().unwrap()]);
+        desk.atm(&["start", "--seat", name]);
+        let rec = desk.registry().get(&agent_id(name)).unwrap().unwrap();
+        Held::open(rec.launcher).unwrap().unwrap()
+    };
+    let held_a = start("alpha", &a);
+    let held_b = start("beta", &b);
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    let replacement = admin.join("third/config.replacement");
+    fs::write(&replacement, "# after\n").unwrap();
+    fs::rename(&replacement, &sibling_config).unwrap();
+    for (name, dir) in [("alpha", &a), ("beta", &b)] {
+        desk.probe(
+            name,
+            dir,
+            &format!(
+                "grep -Fx '# after' '{0}'; \
+                 if (echo changed > '{0}') 2>/dev/null; then exit 1; fi",
+                sibling_config.display(),
+            ),
+            "replacement is visible and read-only",
+        );
+    }
+
+    git(&repo, &["worktree", "remove", "third"]);
+    assert!(!admin.join("third").exists());
+    assert!(!held_a.exited(Duration::ZERO).unwrap());
+    assert!(!held_b.exited(Duration::ZERO).unwrap());
+    for (name, dir) in [("alpha", &a), ("beta", &b)] {
+        desk.probe(name, dir, "git status --porcelain", "still running");
+    }
+
+    git(&repo, &["worktree", "add", "-q", "-b", "newcomer", "third"]);
+    for (name, dir, sibling) in [("alpha", &a, "second"), ("beta", &b, "wt")] {
+        desk.probe(
+            name,
+            dir,
+            &format!(
+                "git worktree list | grep -F newcomer; \
+                 for entry in {sibling} third; do \
+                   test -f '{admin}'/\"$entry\"/commondir; \
+                   if (echo changed > '{admin}'/\"$entry\"/commondir) 2>/dev/null; then exit 1; fi; \
+                 done",
+                admin = admin.display(),
+            ),
+            "sibling metadata is read-only",
+        );
+    }
+
+    let config = admin.join("wt/config.worktree");
+    let replacement = admin.join("wt/config.replacement");
+    fs::write(&replacement, "[core]\n").unwrap();
+    fs::rename(&replacement, &config).unwrap();
+    assert!(held_a.exited(WAIT).unwrap(), "own lock detach was missed");
+    assert!(!held_b.exited(Duration::ZERO).unwrap());
+    desk.probe("beta", &b, "git status --porcelain", "still running");
+
+    loop {
+        let line: HistoryLine =
+            serde_json::from_value(history.next(Some(WAIT)).unwrap().expect("history closed"))
+                .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.from == Address::Agent("alpha".into()) {
+                assert!(msg.body.contains(config.to_str().unwrap()), "{}", msg.body);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn real_bwrap_linked_checkout_stops_when_its_worktrees_container_is_replaced() {
+    let desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    let linked = repo_with_worktree(&repo);
+    desk.atm(&["seat", "new", "linked", "--dir", linked.to_str().unwrap()]);
+    desk.atm(&["start", "--seat", "linked"]);
+    let rec = desk.registry().get(&agent_id("linked")).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+    let mut history = client::open(
+        &desk.paths.socket(),
+        "history",
+        json!({"follow": true}),
+        WAIT,
+    )
+    .unwrap();
+
+    // Move the whole container without unlinking or replacing any of its protected files.
+    // The new path must not leave a running box with writable access to sibling metadata.
+    let worktrees = repo.join(".git/worktrees");
+    fs::rename(&worktrees, worktrees.with_file_name("worktrees-old")).unwrap();
+    fs::create_dir(&worktrees).unwrap();
+    assert!(held.exited(WAIT).unwrap(), "container detach was missed");
+
+    loop {
+        let line: HistoryLine =
+            serde_json::from_value(history.next(Some(WAIT)).unwrap().expect("history closed"))
+                .unwrap();
+        if let HistoryLine::Message(msg) = line {
+            if msg.notice && msg.from == Address::Agent("linked".into()) {
+                assert!(
+                    msg.body
+                        .contains(&format!("Check `{}`", worktrees.display())),
+                    "expected the container to be reported: {}",
+                    msg.body
+                );
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn real_bwrap_main_checkout_can_add_and_remove_a_worktree() {
+    let desk = Desk::new();
+    let repo = desk.fixture.path().join("repo");
+    let linked = repo_with_worktree(&repo);
+    let module = repo.join(".git/modules/demo");
+    git(&repo, &["init", "-q", "--bare", module.to_str().unwrap()]);
+    fs::create_dir(module.join("worktrees")).unwrap();
+    for (name, dir) in [("main", &repo), ("linked", &linked)] {
+        desk.atm(&["seat", "new", name, "--dir", dir.to_str().unwrap()]);
+        desk.atm(&["start", "--seat", name]);
+    }
+    desk.probe(
+        "main",
+        &repo,
+        "if (echo changed > .git/worktrees/wt/commondir) 2>/dev/null; then exit 1; fi; \
+         git worktree add -q --detach extra; test -f extra/.git; \
+         git worktree remove extra; test ! -e extra; test ! -e .git/worktrees/extra",
+        "new worktree removed",
+    );
+    desk.probe("linked", &linked, "git status --porcelain", "still running");
+
+    // Git can also remove an empty container in an otherwise protected submodule Git dir.
+    git(
+        &repo,
+        &["--git-dir", module.to_str().unwrap(), "worktree", "prune"],
+    );
+    assert!(!module.join("worktrees").exists());
+    for (name, dir) in [("main", &repo), ("linked", &linked)] {
+        desk.probe(
+            name,
+            dir,
+            "git status --porcelain",
+            "still running after empty prune",
+        );
+    }
+
+    // Removing the last linked checkout from the host can remove the shared directory too.
+    // The linked seat loses its own checkout, but the main seat does not need that directory.
+    let rec = desk.registry().get(&agent_id("linked")).unwrap().unwrap();
+    let held = Held::open(rec.launcher).unwrap().unwrap();
+    git(&repo, &["worktree", "remove", "--force", "wt"]);
+    assert!(!repo.join(".git/worktrees").exists());
+    assert!(
+        held.exited(WAIT).unwrap(),
+        "linked checkout removal was missed"
+    );
+    desk.probe("main", &repo, "git status --porcelain", "still running");
 }
 
 /// Even when `atm-launcher` cannot write `lock-kill.json` (for example disk full, quota, or a

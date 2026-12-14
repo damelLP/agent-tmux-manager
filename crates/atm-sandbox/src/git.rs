@@ -1,8 +1,6 @@
-//! `.git` dir and worktree discovery plus the read-only lock list of everything in a git dir that can make host git
-//! run code: `config`, `hooks`, `commondir`, `config.worktree`, every linked worktree's entries, and submodule git dirs
-//! (Task s2; completed in s5 after security review).
+//! `.git` dir and worktree discovery plus read-only locks on shared and per-worktree Git metadata.
 
-use crate::paths::check_grant_dir;
+use crate::paths::{check_grant_dir, link_chain};
 use crate::SandboxError;
 use atm_core::paths::Paths;
 use std::fs::{self, File, OpenOptions};
@@ -13,9 +11,14 @@ const MAX_GITFILE_BYTES: u64 = 4096;
 /// Deepest `modules/` folder searched for submodule git dirs (names may hold `/`, and submodules nest).
 const MAX_MODULE_DEPTH: usize = 32;
 
+#[derive(Default)]
 pub(crate) struct GitProtection {
     pub extra_rw: Vec<PathBuf>,
     pub ro_locks: Vec<PathBuf>,
+    /// Containers of linked entries, which may not exist for standalone Git dirs.
+    pub worktree_dirs: Vec<PathBuf>,
+    /// A linked checkout needs to write its own index, HEAD and logs inside `worktrees/`.
+    pub worktree_rw: Option<PathBuf>,
 }
 
 /// Finds the git dir behind `writable_dir` and lists what to mount writable and what to lock read-only.
@@ -34,17 +37,20 @@ pub(crate) fn protect_git(
     hidden: &[PathBuf],
 ) -> Result<GitProtection, SandboxError> {
     let Some(found) = find_git(writable_dir, host_home, paths, hidden)? else {
-        return Ok(GitProtection {
-            extra_rw: Vec::new(),
-            ro_locks: Vec::new(),
-        });
+        return Ok(GitProtection::default());
     };
-    let mut ro_locks: Vec<PathBuf> = found.gitfile.into_iter().collect();
-    lock_git_dir(&found.git_dir, &mut ro_locks, 0)?;
-    Ok(GitProtection {
+    let mut protection = GitProtection {
         extra_rw: found.extra_rw,
-        ro_locks,
-    })
+        ro_locks: found.gitfile.into_iter().collect(),
+        worktree_dirs: Vec::new(),
+        worktree_rw: None,
+    };
+    lock_git_dir(&found.git_dir, &mut protection, 0)?;
+    if let Some(worktree) = found.worktree_gitdir {
+        lock_worktree(&worktree, &mut protection)?;
+        protection.worktree_rw = Some(worktree);
+    }
+    Ok(protection)
 }
 
 /// The backing git dirs [`protect_git`] would mount writable, found without writing anything (Task s10: grants are
@@ -65,6 +71,7 @@ struct FoundGit {
     gitfile: Option<PathBuf>,
     /// The git dir whose entries are locked: the repo's own, or a worktree's common one.
     git_dir: PathBuf,
+    worktree_gitdir: Option<PathBuf>,
     extra_rw: Vec<PathBuf>,
 }
 
@@ -97,6 +104,7 @@ fn find_git(
         return Ok(Some(FoundGit {
             gitfile: None,
             git_dir,
+            worktree_gitdir: None,
             extra_rw: Vec::new(),
         }));
     }
@@ -111,8 +119,17 @@ fn find_git(
     let canonical_writable =
         fs::canonicalize(writable_dir).map_err(|err| io_err(writable_dir, err))?;
     let gitfile = canonical_writable.join(".git");
-    let gitdir_target = parse_gitfile(&dot_git)?;
-    let worktree_gitdir = resolve_git_dir(&dot_git, &canonical_writable.join(gitdir_target))?;
+    let candidate = canonical_writable.join(parse_gitfile(&dot_git)?);
+    let chain = link_chain(&candidate)
+        .map_err(|err| forbidden(&dot_git, format!("invalid worktree git dir: {err}")))?;
+    // Pin the actual path Git opens, not a different path reached through a mutable link.
+    if chain.link_paths().next().is_some() {
+        return Err(forbidden(
+            &dot_git,
+            "worktree git dir passes through a symlink",
+        ));
+    }
+    let worktree_gitdir = chain.target;
     let common_gitdir = linked_worktree_common(&dot_git, &gitfile, &worktree_gitdir, hidden)?;
     check_grant_dir(&common_gitdir, host_home, paths)?;
 
@@ -125,6 +142,7 @@ fn find_git(
     Ok(Some(FoundGit {
         gitfile: Some(gitfile),
         git_dir: common_gitdir,
+        worktree_gitdir: Some(worktree_gitdir),
         extra_rw,
     }))
 }
@@ -292,8 +310,7 @@ fn resolve_common_dir(worktree_gitdir: &Path) -> Result<PathBuf, SandboxError> {
 
 /// Locks what can make host git run code from `git_dir` (a repo's own git dir, a worktree's common dir or a submodule's
 /// git dir): `config`, `hooks`, `commondir` and `config.worktree`, created first when missing so the box cannot create
-/// them; then the same entries of every linked worktree under `worktrees/`, then every submodule git dir under
-/// `modules/` (and each worktree's `modules/`), recursively.
+/// them. Records where linked entries live and recurses into submodule git dirs under `modules/`.
 ///
 /// Captured: git 2.56.1, 2026-12-02 — git follows `<gitdir>/commondir` to take config and hooks from another folder;
 /// an empty or folder `commondir` breaks git ("failed to read commondir"), while one holding `.` behaves exactly like
@@ -301,9 +318,10 @@ fn resolve_common_dir(worktree_gitdir: &Path) -> Result<PathBuf, SandboxError> {
 /// UNVERIFIED with that placeholder. An empty `config.worktree` is a valid, empty config.
 fn lock_git_dir(
     git_dir: &Path,
-    locks: &mut Vec<PathBuf>,
+    protection: &mut GitProtection,
     depth: usize,
 ) -> Result<(), SandboxError> {
+    let locks = &mut protection.ro_locks;
     locks.push(ensure_placeholder(
         &git_dir.join("config"),
         ".git/config",
@@ -329,40 +347,49 @@ fn lock_git_dir(
         false,
     )?);
 
-    for worktree in subdirs(&git_dir.join("worktrees"))? {
-        let refuse = |why: &str| forbidden(&worktree, format!("linked worktree entry {why}"));
-        if !fs::symlink_metadata(worktree.join("commondir")).is_ok_and(|meta| meta.is_file()) {
-            return Err(refuse(
-                "has no commondir (inspect it outside the box; use `git worktree prune` for stale entries)",
-            ));
-        }
-        if resolve_common_dir(&worktree)? != git_dir {
-            return Err(refuse("has a commondir that does not lead back here"));
-        }
-        locks.push(ensure_placeholder(
-            &worktree.join("commondir"),
-            "commondir",
-            false,
-        )?);
-        locks.extend(existing_regular_file(
-            &worktree.join("gitdir"),
-            "worktree gitdir",
-        )?);
-        locks.push(ensure_placeholder(
-            &worktree.join("config.worktree"),
-            "config.worktree",
-            false,
-        )?);
-        lock_modules(&worktree.join("modules"), locks, depth)?;
+    let worktrees = git_dir.join("worktrees");
+    match fs::symlink_metadata(&worktrees) {
+        Ok(meta) => verify_kind(&worktrees, &meta, "worktrees", true)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(io_err(&worktrees, err)),
     }
-    lock_modules(&git_dir.join("modules"), locks, depth)
+    // Do not create an empty container. Git removes it during routine prune/gc.
+    protection.worktree_dirs.push(worktrees);
+    lock_modules(&git_dir.join("modules"), protection, depth)
+}
+
+/// Reapply the file and module locks inside the linked entry that will be reopened writable.
+fn lock_worktree(worktree: &Path, protection: &mut GitProtection) -> Result<(), SandboxError> {
+    for name in ["commondir", "gitdir"] {
+        let path = worktree.join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|err| io_err(&path, err))?;
+        verify_kind(&path, &meta, name, false)?;
+        protection.ro_locks.push(path);
+    }
+    protection.ro_locks.push(ensure_placeholder(
+        &worktree.join("config.worktree"),
+        "config.worktree",
+        false,
+    )?);
+    lock_modules(&worktree.join("modules"), protection, 0)
+}
+
+/// When a container stays writable, bind its existing siblings read-only as directories.
+/// There is no need to inspect or pin individual files inside them.
+pub(crate) fn worktree_siblings(
+    worktrees: &Path,
+    reopened: &[PathBuf],
+) -> Result<Vec<PathBuf>, SandboxError> {
+    let mut siblings = subdirs(worktrees)?;
+    siblings.retain(|entry| !reopened.contains(entry));
+    Ok(siblings)
 }
 
 /// Submodule git dirs under `modules`: a folder holding `HEAD`, `objects/` and `refs/` (git's own test) is locked like
 /// any git dir; any other folder is a level of a submodule name holding `/` and is searched in turn.
 fn lock_modules(
     modules: &Path,
-    locks: &mut Vec<PathBuf>,
+    protection: &mut GitProtection,
     depth: usize,
 ) -> Result<(), SandboxError> {
     if depth >= MAX_MODULE_DEPTH {
@@ -382,9 +409,9 @@ fn lock_modules(
             })
         };
         if has("HEAD", false) && has("objects", true) && has("refs", true) {
-            lock_git_dir(&sub, locks, depth + 1)?;
+            lock_git_dir(&sub, protection, depth + 1)?;
         } else {
-            lock_modules(&sub, locks, depth + 1)?;
+            lock_modules(&sub, protection, depth + 1)?;
         }
     }
     Ok(())
@@ -402,14 +429,18 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>, SandboxError> {
     for entry in entries {
         let entry = entry.map_err(|err| io_err(dir, err))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|err| io_err(&path, err))?;
-        if meta.file_type().is_symlink() {
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(io_err(&path, err)),
+        };
+        if kind.is_symlink() {
             return Err(forbidden(
                 &path,
                 "a link inside a git dir's worktrees/ or modules/",
             ));
         }
-        if meta.is_dir() {
+        if kind.is_dir() {
             out.push(path);
         }
     }
@@ -453,19 +484,6 @@ fn ensure_placeholder(path: &Path, label: &str, is_dir: bool) -> Result<PathBuf,
         Err(err) => return Err(io_err(path, err)),
     }
     fs::canonicalize(path).map_err(|err| io_err(path, err))
-}
-
-fn existing_regular_file(path: &Path, label: &str) -> Result<Option<PathBuf>, SandboxError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            verify_kind(path, &meta, label, false)?;
-            Ok(Some(
-                fs::canonicalize(path).map_err(|err| io_err(path, err))?,
-            ))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(io_err(path, err)),
-    }
 }
 
 fn verify_kind(
@@ -568,6 +586,7 @@ mod tests {
         let prot = protect_git(tmp.path(), &home, &state).unwrap();
         assert!(prot.extra_rw.is_empty());
         assert!(prot.ro_locks.is_empty());
+        assert!(prot.worktree_dirs.is_empty());
     }
 
     #[test]
@@ -586,6 +605,8 @@ mod tests {
         assert_eq!(fs::read_to_string(git.join("config.worktree")).unwrap(), "");
         assert!(prot.extra_rw.is_empty());
         assert_eq!(prot.ro_locks, want);
+        assert_eq!(prot.worktree_dirs, [git.join("worktrees")]);
+        assert!(!git.join("worktrees").exists());
 
         // Re-running preserves existing contents.
         fs::write(
@@ -631,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn git_worktree_mounts_common_git_rw_and_locks_every_worktree_entry() {
+    fn git_worktree_mounts_common_git_rw_and_reopens_only_its_own_entry() {
         let tmp = tempfile::tempdir().unwrap();
         let (home, state) = roots(tmp.path());
         let repo = tmp.path().join("repo");
@@ -654,11 +675,12 @@ mod tests {
         assert_eq!(prot.extra_rw, vec![common.clone()]);
         let mut want = vec![gitfile];
         want.extend(["config", "hooks", "commondir", "config.worktree"].map(|n| common.join(n)));
-        for name in ["other", "wt"] {
-            let entry = common.join("worktrees").join(name);
-            want.extend(["commondir", "gitdir", "config.worktree"].map(|n| entry.join(n)));
-        }
+        let own = common.join("worktrees/wt");
+        want.extend(["commondir", "gitdir", "config.worktree"].map(|n| own.join(n)));
         assert_eq!(prot.ro_locks, want);
+        assert_eq!(prot.worktree_dirs, [common.join("worktrees")]);
+        assert_eq!(prot.worktree_rw, Some(own));
+        assert!(!common.join("worktrees/other/config.worktree").exists());
         assert_eq!(
             fs::read_to_string(common.join("worktrees/wt/config.worktree")).unwrap(),
             ""
@@ -696,7 +718,7 @@ mod tests {
         .unwrap();
         assert_refused(&plain, &home, &state, "plain .git with foreign commondir");
 
-        // Another worktree's entry rewritten, removed or linked.
+        // A bad sibling entry no longer prevents start: the entire container is read-only.
         let repo = tmp.path().join("repo");
         let wt = tmp.path().join("wt");
         repo_with_worktree(&repo, &wt);
@@ -710,24 +732,20 @@ mod tests {
                 "other",
             ],
         );
-        let other = repo.join(".git/worktrees/other");
-        let saved = fs::read_to_string(other.join("commondir")).unwrap();
-        fs::write(
-            other.join("commondir"),
-            format!("{}\n", elsewhere.display()),
-        )
-        .unwrap();
-        assert_refused(&wt, &home, &state, "other worktree's commondir rewritten");
-        fs::remove_file(other.join("commondir")).unwrap();
-        let err = protect_git(&wt, &home, &state).err().unwrap();
-        assert!(
-            matches!(&err, SandboxError::ForbiddenPath { why, .. } if why.contains("outside the box")),
-            "expected host-side cleanup guidance: {err}"
-        );
-        fs::write(other.join("commondir"), saved).unwrap();
+        let worktrees = repo.join(".git/worktrees");
+        fs::remove_file(worktrees.join("other/commondir")).unwrap();
         protect_git(&wt, &home, &state).unwrap();
-        symlink(&elsewhere, repo.join(".git/worktrees/planted")).unwrap();
-        assert_refused(&wt, &home, &state, "link in worktrees/");
+
+        // The selected worktree's path itself must not go through a mutable symlink.
+        let planted = worktrees.join("planted");
+        symlink(worktrees.join("wt"), &planted).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", planted.display())).unwrap();
+        assert_refused(&wt, &home, &state, "own gitdir is a symlink");
+
+        // A symlink is not a suitable mount point for the whole worktrees/ directory either.
+        fs::rename(&worktrees, repo.join(".git/old-worktrees")).unwrap();
+        symlink(elsewhere, &worktrees).unwrap();
+        assert_refused(&repo, &home, &state, "worktrees/ itself is a symlink");
     }
 
     #[test]
@@ -753,9 +771,15 @@ mod tests {
             let prot = protect_git(dir, &home, &state).unwrap();
             assert_eq!(prot.extra_rw.first(), extra);
             for git_dir in [&sub, &inner, &wt_sub] {
+                let locked = git_dir != &wt_sub || dir == &wt;
+                assert_eq!(
+                    prot.worktree_dirs.contains(&git_dir.join("worktrees")),
+                    locked
+                );
                 for name in ["config", "hooks", "commondir", "config.worktree"] {
-                    assert!(
+                    assert_eq!(
                         prot.ro_locks.contains(&git_dir.join(name)),
+                        locked,
                         "{}/{name}",
                         git_dir.display()
                     );

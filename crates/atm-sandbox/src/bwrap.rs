@@ -11,7 +11,7 @@
 //! Captured: bubblewrap 0.13.1, 2026-12-02 — `--bind-fd` / `--ro-bind-fd` mount an `O_PATH | O_NOFOLLOW` descriptor's
 //! object after its path was renamed away and replaced, and `bwrap` closes those descriptors before it runs the box.
 
-use crate::git::{backing_git_dirs, protect_git};
+use crate::git::{backing_git_dirs, protect_git, worktree_siblings};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{
     boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness, SHARED_PI_LOGIN,
@@ -735,6 +735,9 @@ pub(crate) fn prepare(
 
     // 2. Git: lock hooks and config of every writable repo; mount backing worktree git dirs writable.
     let mut git_locks = Vec::new();
+    let mut git_worktree_dirs = Vec::new();
+    let mut git_worktrees_rw = Vec::new();
+    let mut main_worktrees = None;
     let check_logins = if check.is_some() {
         &grants.hidden_logins[..]
     } else {
@@ -750,6 +753,35 @@ pub(crate) fn prepare(
         }
         for lock in git.ro_locks {
             push_unique(&mut git_locks, (lock.clone(), lock));
+        }
+        if writable == &dir && git.worktree_rw.is_none() {
+            // A main checkout has to create and remove worktrees from inside its box.
+            main_worktrees = git.worktree_dirs.first().cloned();
+        }
+        for worktrees in git.worktree_dirs {
+            push_unique(&mut git_worktree_dirs, worktrees);
+        }
+        if let Some(worktree) = git.worktree_rw {
+            push_unique(&mut git_worktrees_rw, worktree);
+        }
+    }
+    let mut git_worktrees_ro = Vec::new();
+    let mut git_sibling_binds = Vec::new();
+    for root in git_worktree_dirs {
+        // Seal only containers we need for a linked checkout. A standalone Git dir (including
+        // submodules) may have no container at all; if it does, Git can remove it when empty.
+        if Some(&root) != main_worktrees.as_ref()
+            && git_worktrees_rw
+                .iter()
+                .any(|entry| entry.parent() == Some(root.as_path()))
+        {
+            git_worktrees_ro.push(root);
+        } else {
+            git_sibling_binds.extend(
+                spec.check_diagnostic(worktree_siblings(&root, &git_worktrees_rw), |_| {
+                    "a writable folder's Git metadata could not be protected"
+                })?,
+            );
         }
     }
 
@@ -855,9 +887,8 @@ pub(crate) fn prepare(
             .map(|path| Mount::same(Kind::RoBindFd, path)),
     );
 
-    // Every writable mount, then the harness's private folders, then every read-only lock and a seat's masks, so no
-    // writable grant can cover a lock; then the harness's writable-again folders on top of its locks, and the last
-    // locks inside those.
+    // Every writable mount (including reopens inside read-only Git worktrees/), then the harness's private folders,
+    // then every file lock and a seat's masks; finally the harness's own reopens and the last locks inside those.
     let mut writable: Vec<(PathBuf, PathBuf)> = harness
         .as_ref()
         .map_or_else(Vec::new, |h| h.rw_binds.clone());
@@ -865,6 +896,7 @@ pub(crate) fn prepare(
         .chain(&rw)
         .chain(&git_rw)
         .chain(&seat_rw)
+        .chain(&git_worktrees_rw)
     {
         push_unique(&mut writable, (path.clone(), path.clone()));
     }
@@ -913,10 +945,34 @@ pub(crate) fn prepare(
     let binds = |list: Vec<(PathBuf, PathBuf)>, kind| {
         list.into_iter().map(move |(s, d)| Mount::new(kind, s, d))
     };
-    mounts.extend(binds(
-        pinned_shallowest_first(writable, &[&locks[..], &hidden[..]].concat()),
-        Kind::BindFd,
-    ));
+    let worktree_locks: Vec<_> = git_worktrees_ro
+        .iter()
+        .chain(&git_sibling_binds)
+        .map(|path| (path.clone(), path.clone()))
+        .collect();
+    let writable =
+        pinned_shallowest_first(writable, &[&locks[..], &hidden, &worktree_locks].concat());
+    // A broad writable grant (or its intermediate pins) must not restore sibling metadata.
+    // Only a validated linked checkout can reopen its entry beneath a read-only worktrees/.
+    let outside_siblings = |path: &Path| {
+        !git_sibling_binds
+            .iter()
+            .any(|entry| path.starts_with(entry))
+            && git_worktrees_ro.iter().all(|root| {
+                !path.starts_with(root)
+                    || git_worktrees_rw.iter().any(|entry| {
+                        entry.parent() == Some(root.as_path()) && path.starts_with(entry)
+                    })
+            })
+    };
+    let mut layers: Vec<_> = writable
+        .into_iter()
+        .filter(|(src, dst)| outside_siblings(src) && outside_siblings(dst))
+        .map(|(src, dst)| Mount::new(Kind::BindFd, src, dst))
+        .chain(binds(worktree_locks, Kind::RoBindFd))
+        .collect();
+    layers.sort_by_key(|mount| mount.dst.components().count());
+    mounts.extend(layers);
     mounts.extend(
         harness
             .iter()
@@ -993,7 +1049,11 @@ pub(crate) fn prepare(
             "a required mount could not be prepared for the check"
         })?;
     }
-    let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts));
+    let watch_paths = collect_watch_paths(
+        mounts.iter().chain(&tail_mounts),
+        &git_sibling_binds,
+        &git_worktrees_rw,
+    );
     let mut watch_locks = Vec::with_capacity(watch_paths.len());
     for (path, box_path) in watch_paths {
         let (dev, ino) = match pinned.get(&path) {
@@ -1168,15 +1228,21 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 /// - Under a host read-only bind (`Kind::RoBindFd`, such as agy's `~/.gemini/config/` or a `ro` grant holding a
 ///   hidden login): every hiding or overlaying child mount (`Tmpfs`, `SizedTmpfs`, `RoBindData`, or a `RoBindFd`
 ///   whose source differs from the host path, such as `/dev/null` or a seat MCP overlay), because a host rename
-///   there detaches the mask/overlay and exposes the owner's hidden file.
+///   there detaches the mask/overlay and exposes the owner's hidden file. Also watch a writable reopen beneath a
+///   read-only bind when it is an active entry beneath Git's read-only `worktrees/`.
 ///
 /// `box_mount_point` is `Some(dst)` only when `dst` is itself a protected mount point in the final mount table
 /// (`RoBindFd`, `Tmpfs`, `SizedTmpfs`, or `RoBindData`), and `None` for watched intermediate directories (such as
 /// `<repo>/.git` or `~/.claude/bin`). On `IN_Q_OVERFLOW`, `atm-launcher` verifies only `Some(dst)` entries against
 /// `/proc/<child_pid>/mountinfo` (moving an intermediate directory moves its leaf mounts, so checking the real mounts
 /// catches folder moves without false-killing intact boxes).
+///
+/// Sibling directory binds are not watched: the box sees metadata replacements live through the
+/// read-only directory, and Git may remove the entire sibling from the host.
 fn collect_watch_paths<'a>(
     mounts: impl IntoIterator<Item = &'a Mount>,
+    git_sibling_binds: &[PathBuf],
+    git_worktrees_rw: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1188,7 +1254,10 @@ fn collect_watch_paths<'a>(
             mount.kind,
             Kind::RoBindFd | Kind::Tmpfs | Kind::SizedTmpfs(_) | Kind::RoBindData(_)
         );
-        if is_protected {
+        let git_sibling = mount.kind == Kind::RoBindFd
+            && mount.src == mount.dst
+            && git_sibling_binds.contains(&mount.dst);
+        if is_protected && !git_sibling {
             let mut cursor = mount.dst.clone();
             let mut is_leaf = true;
             while let Some((kind, root_src, root_dst)) = active
@@ -1203,8 +1272,11 @@ fn collect_watch_paths<'a>(
                 let host_parent_watched = match kind {
                     Kind::BindFd => true,
                     Kind::RoBindFd => {
-                        is_leaf
-                            && (!matches!(mount.kind, Kind::RoBindFd) || mount.src != target_host)
+                        if is_leaf {
+                            !matches!(mount.kind, Kind::RoBindFd) || mount.src != target_host
+                        } else {
+                            git_worktrees_rw.contains(&cursor)
+                        }
                     }
                     _ => false,
                 };

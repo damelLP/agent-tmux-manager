@@ -46,23 +46,25 @@ pub fn classify<'i, 'm>(
         return Err("not a direct chat");
     }
     let sender = sender_number(source).ok_or("not a direct phone-number sender")?;
-    if info.edit != EditAttribute::Empty || message.edited_message.is_set() {
+    if info.edit != EditAttribute::Empty {
         return Err("edit");
     }
-    if message.protocol_message.is_set() {
-        return Err("not text");
-    }
-    let body = if let Some(vote) = poll_vote(message) {
+    let content = peel_ephemeral(message)?;
+    let body = if let Some(vote) = content.poll_update_message.as_option() {
         Inbound::PollVote(vote)
-    } else if let Some(audio) = voice_enabled.then(|| voice_note(message)).flatten() {
+    } else if let Some(audio) = content
+        .audio_message
+        .as_option()
+        .filter(|audio| voice_enabled && audio.ptt == Some(true))
+    {
         Inbound::Voice(audio)
     } else if let Some(file) = Attachment::from_message(message) {
         Inbound::File(file)
     } else {
-        let extended_text = message.extended_text_message.text.as_deref();
+        let extended_text = content.extended_text_message.text.as_deref();
         let text = match info.r#type {
             None | Some(StanzaMessageType::Text) => {
-                message.conversation.as_deref().or(extended_text)
+                content.conversation.as_deref().or(extended_text)
             }
             // WhatsApp labels link previews as media, but the body is still text.
             Some(StanzaMessageType::Media) => extended_text,
@@ -78,28 +80,33 @@ pub fn classify<'i, 'm>(
     Ok((sender, body))
 }
 
-fn poll_vote(mut message: &Message) -> Option<&PollUpdateMessage> {
-    while let Some(inner) = message.ephemeral_message.message.as_option() {
-        message = inner;
-        if message.edited_message.is_set() || message.protocol_message.is_set() {
-            return None;
-        }
-    }
-    message.poll_update_message.as_option()
-}
-
-fn voice_note(message: &Message) -> Option<&AudioMessage> {
+fn peel_ephemeral(mut message: &Message) -> Result<&Message, &'static str> {
     // Peel only disappearing-chat wrappers, not view-once or edit wrappers.
-    let mut body = message;
-    while let Some(inner) = body.ephemeral_message.message.as_option() {
-        body = inner;
-        if body.edited_message.is_set() || body.protocol_message.is_set() {
-            return None;
+    loop {
+        // Do not accept siblings of an own-device envelope either.
+        if message.device_sent_message.is_set() {
+            return Err("own send");
         }
+        if message.edited_message.is_set() {
+            return Err("edit");
+        }
+        if message.protocol_message.is_set() {
+            return Err("not text");
+        }
+        // The SDK can follow a sibling wrapper instead of checking this layer's payload.
+        if message.audio_message.view_once == Some(true)
+            || message.extended_text_message.view_once == Some(true)
+            || message.image_message.view_once == Some(true)
+            || message.video_message.view_once == Some(true)
+            || message.is_view_once()
+        {
+            return Err("view once");
+        }
+        let Some(inner) = message.ephemeral_message.message.as_option() else {
+            return Ok(message);
+        };
+        message = inner;
     }
-    body.audio_message
-        .as_option()
-        .filter(|audio| audio.ptt == Some(true) && !message.is_view_once())
 }
 
 pub fn mark_late<'m>(
@@ -190,7 +197,10 @@ mod tests {
     use super::*;
     use whatsapp_rust::waproto::whatsapp::{
         ContextInfo,
-        message::{ExtendedTextMessage, FutureProofMessage, ImageMessage, VideoMessage},
+        message::{
+            DeviceSentMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage,
+            ImageMessage, ProtocolMessage, VideoMessage,
+        },
     };
 
     fn info(sender: Jid) -> MessageInfo {
@@ -282,6 +292,132 @@ mod tests {
         let mut message = Message::default();
         message.extended_text_message = extended.into();
         assert_eq!(filter(&pn, &message), Ok(text));
+    }
+
+    fn ephemeral(message: Message) -> Message {
+        let mut wrapper = FutureProofMessage::default();
+        wrapper.message = message.into();
+        let mut wrapped = Message::default();
+        wrapped.ephemeral_message = wrapper.into();
+        wrapped
+    }
+
+    #[test]
+    fn accepts_plain_text_through_nested_ephemeral_wrappers() {
+        let pn = info(Jid::pn("200"));
+        let text = Message::default().with_conversation("hello");
+        assert_eq!(filter(&pn, &ephemeral(ephemeral(text))), Ok("hello"));
+    }
+
+    #[test]
+    fn accepts_ephemeral_media_link_preview_as_full_text() {
+        let mut pn = info(Jid::pn("200"));
+        pn.r#type = Some(StanzaMessageType::Media);
+        let url = "https://example.com/preview";
+        let text = "Read https://example.com/preview when you have time";
+        let mut extended = ExtendedTextMessage::default().with_text(text);
+        extended.matched_text = Some(url.into());
+        let mut message = Message::default();
+        message.extended_text_message = extended.into();
+        assert_eq!(filter(&pn, &ephemeral(message)), Ok(text));
+    }
+
+    #[test]
+    fn rejects_edits_and_protocol_messages_inside_ephemeral_wrappers() {
+        let pn = info(Jid::pn("200"));
+        let text = Message::default().with_conversation("do not forward");
+        let mut edited_layer = ephemeral(text.clone());
+        edited_layer.edited_message = FutureProofMessage::default().into();
+        assert!(classify(&pn, &ephemeral(edited_layer), false).is_err());
+
+        let mut protocol = text;
+        protocol.protocol_message = ProtocolMessage::default().into();
+        assert!(classify(&pn, &ephemeral(protocol), false).is_err());
+    }
+
+    #[test]
+    fn rejects_view_once_text_inside_ephemeral_wrappers() {
+        let pn = info(Jid::pn("200"));
+        let mut extended = ExtendedTextMessage::default().with_text("do not forward");
+        extended.view_once = Some(true);
+        let mut message = Message::default();
+        message.extended_text_message = extended.into();
+        assert!(classify(&pn, &ephemeral(message), false).is_err());
+    }
+
+    #[test]
+    fn rejects_device_sent_envelope_next_to_ephemeral_view_once_text() {
+        let pn = info(Jid::pn("200"));
+        let mut extended = ExtendedTextMessage::default().with_text("do not forward");
+        extended.view_once = Some(true);
+        let mut message = Message::default();
+        message.extended_text_message = extended.into();
+        let mut wrapped = ephemeral(message);
+        let mut synced = DeviceSentMessage::default();
+        synced.message = Message::default().with_conversation("own text").into();
+        wrapped.device_sent_message = synced.into();
+        assert_eq!(classify(&pn, &wrapped, false).err(), Some("own send"));
+        assert_eq!(
+            classify(&pn, &ephemeral(wrapped), false).err(),
+            Some("own send")
+        );
+    }
+
+    #[test]
+    fn rejects_inline_view_once_payload_next_to_spoiler_wrapper() {
+        let pn = info(Jid::pn("200"));
+        let mut spoiler = FutureProofMessage::default();
+        spoiler.message = Message::default().with_conversation("spoiler").into();
+        let mut message = Message::default();
+        message.spoiler_message = spoiler.into();
+
+        let mut text = message.clone();
+        let mut extended = ExtendedTextMessage::default().with_text("do not forward");
+        extended.view_once = Some(true);
+        text.extended_text_message = extended.into();
+        assert_eq!(
+            classify(&pn, &ephemeral(text), false).err(),
+            Some("view once")
+        );
+
+        let mut audio = AudioMessage::default();
+        audio.ptt = Some(true);
+        audio.view_once = Some(true);
+        message.audio_message = audio.into();
+        assert_eq!(
+            classify(&pn, &ephemeral(message), true).err(),
+            Some("view once")
+        );
+    }
+
+    #[test]
+    fn rejects_inline_view_once_image_next_to_spoiler_wrapper() {
+        let mut pn = info(Jid::pn("200"));
+        pn.r#type = Some(StanzaMessageType::Media);
+        let mut spoiler = FutureProofMessage::default();
+        spoiler.message = Message::default().with_conversation("spoiler").into();
+        let mut image = ImageMessage::default();
+        image.view_once = Some(true);
+        let mut message = Message::default();
+        message.spoiler_message = spoiler.into();
+        message.image_message = image.into();
+        assert_eq!(
+            classify(&pn, &ephemeral(message), false).err(),
+            Some("view once")
+        );
+    }
+
+    #[test]
+    fn rejects_document_alongside_device_sent_envelope() {
+        let pn = info(Jid::pn("200"));
+        let mut document = Message::default();
+        document.document_message = DocumentMessage::default().into();
+        document.device_sent_message = DeviceSentMessage::default().into();
+        let mut captioned = FutureProofMessage::default();
+        captioned.message = document.into();
+        let mut message = Message::default();
+        message.document_with_caption_message = captioned.into();
+        assert!(classify(&pn, &message, false).is_err());
     }
 
     #[test]

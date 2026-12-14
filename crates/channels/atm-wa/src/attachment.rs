@@ -34,7 +34,10 @@ impl<'m> Attachment<'m> {
         let mut body = message;
         let mut document_only = false;
         loop {
-            if body.edited_message.is_set() || body.protocol_message.is_set() || body.is_view_once()
+            if body.device_sent_message.is_set()
+                || body.edited_message.is_set()
+                || body.protocol_message.is_set()
+                || body.is_view_once()
             {
                 return None;
             }

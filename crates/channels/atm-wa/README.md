@@ -56,6 +56,10 @@ If you edit `[agents]` by hand, also run `atm person add NAME --reach AGENT` for
 
 Only the affected reply follower restarts. The new thread starts at its current tip, so switching back to a former assistant does not replay replies from the time away. Changing the top-level default `agent` requires a bridge restart; update reach for guests who use it.
 
+## Disappearing chats
+
+The bridge forwards texts from disappearing chats, including link previews. Forwarded texts stay in the agent's ATM history after the WhatsApp chat timer expires. The bridge does not forward view-once text.
+
 ## Receive voice notes
 
 To transcribe direct push-to-talk voice notes from the owner and registered people, install `curl`, then add a `[transcribe]` table to **ATM's** `config.toml`, not the config passed to `atm-wa --config`, and restart the bridge:

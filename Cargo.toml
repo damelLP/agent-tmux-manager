@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 publish.workspace = true
 description = "Real-time management dashboard for coding agents across tmux sessions"
-include = ["/src", "/tests", "/README.md", "/LICENSE"]
+include = ["/src", "/tests", "/scripts/install-service.sh", "/README.md", "/LICENSE"]
 
 [workspace]
 resolver = "2"

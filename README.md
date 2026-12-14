@@ -9,6 +9,7 @@ and its trace.
 Allow about five minutes on x86_64 Linux (Ubuntu or current Arch) if you already have a Claude subscription,
 not counting package upgrades or AppArmor setup. Commands with `sudo` need administrator access.
 Start in a host terminal as your normal user, not in a Flatpak terminal or a container.
+No Claude account? Do steps 1 and 2, then jump to [Quickstart without Claude](#quickstart-without-claude).
 
 1. **Install the dependencies.** On Ubuntu:
 
@@ -40,7 +41,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
 
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
    The `export` below handles its PATH warning. Ignore its `Start the daemon` hint until after you install
-   Claude Code; start `atmd` in step 4. For other install methods, see [Install](#install).
+   and sign in to your harness. For other install methods, see [Install](#install).
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | bash
@@ -81,6 +82,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
 
    The list is empty before you start an agent. As long as the command does not report an error, the daemon is
    ready. To keep finding the commands in new shells, add that `export` line to your shell startup file.
+   To keep `atmd` running after logout, see [Run atmd as a user service](#run-atmd-as-a-user-service).
 
 5. **Create and start a seat.** A seat saves the agent's settings; starting it makes the agent appear in
    `atm list`. Use a small folder under your home directory, not your home itself. With the default sandbox,
@@ -115,6 +117,69 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
   `atm start --seat hello`. For a namespace permission error, make sure you're in a host terminal, not a
   Flatpak terminal or a container. On Ubuntu, confirm the distro Bubblewrap package is current and see
   [Ubuntu namespace permission errors](#ubuntu-namespace-permission-errors).
+
+### Quickstart without Claude
+
+The default ATM install already supports these harnesses. Install and sign in to one **before** starting `atmd`:
+
+- **Antigravity CLI:** Follow [Google's CLI install steps](https://antigravity.google/docs/getting-started/#cli),
+  then run `agy login` and sign in with your Google account. Check with `agy login --status`.
+- **Pi:** [Install Pi](https://github.com/earendil-works/pi), run `pi`, and enter `/login`. Choose a provider you
+  have an account or API key for (for example, OpenAI Codex for a ChatGPT account), then exit Pi.
+- **Codex:** [Install Codex](https://developers.openai.com/codex/cli), run `codex login`, and sign in with
+  ChatGPT. Check with `codex login status`. ATM can start and stop Codex seats, but can't message them yet;
+  choose Antigravity or Pi to try `atm send` or `atm chat`.
+
+Start `atmd` as in step 4, with your chosen CLI on `PATH` instead of `claude`. In the second terminal:
+
+```sh
+mkdir -p "$HOME/atm-hello"
+atm seat new head --harness agy --dir "$HOME/atm-hello"
+atm start --seat head
+atm send --wait head 'Say hello in one sentence.'
+```
+
+For Pi, use `--harness pi`. For Codex, use `--harness codex` and skip `atm send`. The seat uses the
+harness's default model unless you pass `--model` (for Pi, see `pi --list-models` after login).
+To use chat instead of `atm send`, follow step 6 with `head` selected.
+
+## First run
+
+`atmd` is the background helper that starts agents and delivers messages. A seat is saved settings for an
+agent: its name, tools and working folder. By default each running agent is in a **box**. It can use its own
+folder and any folders you grant. It can also use its harness login and system tools, but the rest of your
+home folder is hidden.
+
+Try this in the terminal where you run `atm`, outside the box. Use `head` from the quickstart, or replace
+`head` with `hello` if you followed the Claude steps. You can also ask your setup agent to run these commands
+from outside the box.
+
+1. **Check what it can't see.** Ask the seat to run `ls ~/.ssh`. It should report that the folder isn't
+   visible. `atm send --wait` prints the reply; in `atm chat` you can type the same request instead.
+
+   ```sh
+   atm send --wait head 'Run ls ~/.ssh and tell me what happened.'
+   ```
+
+2. **Share a harmless folder.** Make a test folder outside the seat's working folder and grant read-only
+   access with `--ro`. When `atm list` shows the seat is idle, stop and start it again to apply the grant.
+
+   ```sh
+   mkdir -p "$HOME/atm-share"
+   printf 'hello from outside the box\n' > "$HOME/atm-share/note.txt"
+   atm seat update head --ro "$HOME/atm-share"
+   atm stop head
+   atm start --seat head
+   ```
+
+3. **Check what it can see now.** Ask the seat to read the note. It should report `hello from outside the box`.
+
+   ```sh
+   atm send --wait head 'Read ~/atm-share/note.txt and tell me what it says.'
+   ```
+
+When you're done, wait for the seat to be idle and run `atm stop head`. To remove its saved settings too,
+run `atm seat rm head`. This leaves the message history and your folders alone.
 
 ## Using atm chat
 
@@ -276,6 +341,35 @@ without it, `atmd` warns once and takes a weaker hold when it accepts the connec
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
 
+### Run atmd as a user service
+
+On a systemd Linux system, an optional user service keeps `atmd` running after logout and starts it at boot.
+Download the script and **preview first** as your normal user:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install-service.sh
+bash install-service.sh --dry-run
+```
+
+The preview shows the unit and the setup commands without changing anything. If `atmd` is running in a
+terminal, press Ctrl-C there before switching to the service. Then run:
+
+```sh
+bash install-service.sh
+atm list
+```
+
+If you installed ATM outside `~/.local/bin`, set `ATM_INSTALL_DIR` to its bin folder for both runs (for
+example, `ATM_INSTALL_DIR="$HOME/.cargo/bin"` for the default Cargo install). Run both from a shell that can
+find your harness on `PATH`. The service adds its folder along with ATM's bin folder and the usual system paths.
+If it can't find a newly installed harness later, preview again with `--dry-run --force`; apply with `--force`
+and restart with `systemctl --user restart atmd.service`.
+
+If enabling linger fails, an administrator may have to run `sudo loginctl enable-linger "$(id -un)"` so the
+service stays up outside login sessions. The script won't replace a different unit unless you pass `--force`.
+Review the preview with `--dry-run --force` before doing that. To stop the service and stop it starting at boot,
+run `systemctl --user disable --now atmd.service`.
+
 ### Ubuntu namespace permission errors
 
 On Ubuntu 24.04, `atm start --seat hello` can fail even with the updated Bubblewrap package. If it says
@@ -333,9 +427,9 @@ Don't turn off AppArmor or ATM sandboxing to get through setup.
 
 ## Updating from a checkout
 
-If you run `atmd` as a systemd user service named `atmd.service` and build it from a checkout, `atmd` can
-install one commit of that checkout's `main` for you and go back to the binaries it had if the new ones do not
-come up. Name the checkout in [`config.toml`](#chat-channels); no restart is needed:
+If you [run `atmd` as the `atmd.service` user service](#run-atmd-as-a-user-service) and build it from a
+checkout, `atmd` can install one commit of that checkout's `main` and roll back the binaries if the new ones
+fail to start. Name the checkout in [`config.toml`](#chat-channels); no restart is needed:
 
 ```toml
 [update]

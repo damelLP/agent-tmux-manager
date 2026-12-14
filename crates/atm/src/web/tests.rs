@@ -1404,6 +1404,7 @@ fn update_sheet_shows_what_atmd_read_and_sends_back_exactly_that_commit() {
         r#"
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
+import { test } from 'node:test';
 
 // The panel asks again with a timer. Keep the timers here and fire them by hand: nothing in this test waits.
 const timers = new Map();
@@ -1447,8 +1448,15 @@ assert.equal(distance({ commit: HEAD, ahead: null }, null), 'cannot be compared 
 }
 
 function makeMark() {
-  const attrs = new Map();
-  return { hidden: true, textContent: '', attrs, setAttribute(k, v) { attrs.set(k, v); } };
+  const attrs = new Map(), listeners = {};
+  let text = '';
+  return { hidden: true, scrollTop: 0, attrs, listeners,
+    get textContent() { return text; },
+    set textContent(value) { text = value; this.scrollTop = 0; },
+    getAttribute(k) { return attrs.get(k); },
+    setAttribute(k, v) { attrs.set(k, v); },
+    addEventListener(kind, fn) { listeners[kind] = fn; },
+  };
 }
 function deferred() {
   let resolve, reject;
@@ -1457,13 +1465,14 @@ function deferred() {
 }
 function rig({ open = true } = {}) {
   const calls = { look: [], status: [], install: [] }, mark = makeMark(), banner = makeMark(), bannerText = makeMark();
+  const bannerStatus = makeMark();
   const ask = kind => (...args) => { const d = deferred(); d.args = args; calls[kind].push(d); return d.promise; };
   const view = { open };
   const panel = updatePanel(mark, {
-    look: ask('look'), status: ask('status'), install: ask('install'), banner, bannerText,
+    look: ask('look'), status: ask('status'), install: ask('install'), banner, bannerText, bannerStatus,
     changed() {}, shown: () => view.open, closeIcon: 'x', esc,
   });
-  return { calls, mark, banner, bannerText, panel, view };
+  return { calls, mark, banner, bannerText, bannerStatus, panel, view };
 }
 const saved = new Map();
 Object.defineProperty(globalThis, 'localStorage', { value: {
@@ -1474,6 +1483,117 @@ Object.defineProperty(globalThis, 'localStorage', { value: {
 const status = (more = {}) => ({ version: '1.2.3', commit: LIVE, running: null, last: null, ...more });
 const candidate = (more = {}) => ({ ...status(), head: { commit: HEAD, subject: '<b>fix</b> & "more"', ahead: 3 }, ...more });
 const has = (panel, text) => panel.markup().includes(text);
+
+const result = { commit: HEAD, line: 'atm installed', run_id: 'first' };
+let selectedText = '';
+globalThis.getSelection = () => ({ toString: () => selectedText });
+const expanded = bannerText => bannerText.getAttribute('aria-expanded');
+async function showResult() {
+  const fixture = rig();
+  fixture.panel.start();
+  fixture.calls.status[0].resolve(status({ last: result }));
+  await settle();
+  assert.equal(fixture.banner.hidden, false);
+  assert.equal(expanded(fixture.bannerText), 'false');
+  assert.equal(fixture.bannerStatus.textContent, result.line);
+  return fixture;
+}
+for (const input of ['click', 'Enter', ' ']) {
+  await test(`update result toggles by ${input === ' ' ? 'Space' : input}`, async () => {
+    const { bannerText } = await showResult();
+    function press() {
+      if (input === 'click') {
+        assert.ok(bannerText.listeners.click, 'the result handles a click');
+        bannerText.listeners.click();
+        return;
+      }
+      let prevented = false;
+      assert.ok(bannerText.listeners.keydown, 'the result handles keyboard activation');
+      bannerText.listeners.keydown({ key: input, preventDefault() { prevented = true; }, stopPropagation() {} });
+      assert.equal(prevented, true, 'activation does not scroll the page or trigger another action');
+    }
+    press();
+    assert.equal(expanded(bannerText), 'true');
+    press();
+    assert.equal(expanded(bannerText), 'false');
+  });
+}
+
+await test('selecting result text does not collapse it or reset its scroll', async () => {
+  const { bannerText } = await showResult();
+  bannerText.listeners.click();
+  bannerText.scrollTop = 120;
+  selectedText = 'installed';
+  bannerText.listeners.click();
+  selectedText = '';
+  assert.deepEqual([expanded(bannerText), bannerText.scrollTop], ['true', 120]);
+});
+for (const [mod, key] of [['ctrlKey', ' '], ['metaKey', 'Enter'], ['altKey', 'Enter']]) {
+  await test(`the result leaves ${mod}+${key === ' ' ? 'Space' : key} alone`, async () => {
+    const { bannerText } = await showResult();
+    const handled = [];
+    bannerText.listeners.keydown({ key, [mod]: true,
+      preventDefault() { handled.push('preventDefault'); },
+      stopPropagation() { handled.push('stopPropagation'); },
+    });
+    assert.deepEqual({ handled, expanded: expanded(bannerText) }, { handled: [], expanded: 'false' });
+  });
+}
+
+await test('another status read of the same result preserves expansion and scroll', async () => {
+  const { calls, panel, bannerText } = await showResult();
+  bannerText.listeners.click();
+  bannerText.scrollTop = 120;
+  panel.start(); // Follow stops once the result is visible; ask again through the same status path.
+  calls.status[1].resolve(status({ last: { ...result, at: 10 } }));
+  await settle();
+  assert.equal(expanded(bannerText), 'true');
+  assert.equal(bannerText.scrollTop, 120);
+});
+await test('another result starts closed even with identical wording', async () => {
+  const { calls, panel, bannerText } = await showResult();
+  bannerText.listeners.click();
+  panel.start();
+  calls.status[1].resolve(status({ last: { ...result, run_id: 'second' } }));
+  await settle();
+  assert.equal(expanded(bannerText), 'false');
+});
+await test('a running update hides and collapses the result', async () => {
+  const { calls, panel, banner, bannerText } = await showResult();
+  bannerText.listeners.click();
+  panel.start();
+  calls.status[1].resolve(status({ last: result, running: { commit: HEAD, step: 'build' } }));
+  await settle();
+  const whileRunning = [banner.hidden, expanded(bannerText)];
+  fire();
+  calls.status[2].resolve(status({ last: { ...result, run_id: 'third' } }));
+  await settle();
+  assert.deepEqual(whileRunning, [true, 'false']);
+  assert.equal(banner.hidden, false);
+  assert.equal(expanded(bannerText), 'false');
+});
+await test('unpairing closes the result even if it is shown again', async () => {
+  const { calls, panel, banner, bannerText } = await showResult();
+  bannerText.listeners.click();
+  panel.clear();
+  assert.equal(banner.hidden, true);
+  assert.equal(bannerText.textContent, '');
+  assert.equal(expanded(bannerText), 'false');
+  panel.start();
+  calls.status[1].resolve(status({ last: result }));
+  await settle();
+  assert.equal(banner.hidden, false);
+  assert.equal(expanded(bannerText), 'false');
+});
+await test('dismiss collapses and still remembers the exact result', async () => {
+  const { panel, banner, bannerText } = await showResult();
+  bannerText.listeners.click();
+  panel.dismiss();
+  assert.equal(banner.hidden, true);
+  assert.equal(saved.get('atm.dismissed-update'), JSON.stringify([result.run_id, result.line]));
+  saved.clear();
+  assert.equal(expanded(bannerText), 'false');
+});
 
 // 1. The whole tap: what is shown, the second tap, the steps, the restart, the outcome line.
 {

@@ -601,7 +601,7 @@ const updater = updatePanel(updateMark, {
   look: async signal => (await get('/api/update', signal)).json(),
   status: async signal => (await get('/api/update/status', signal)).json(),
   install: (commit, signal) => request('/api/update/install', { commit }, signal),
-  banner: $('#update-result'), bannerText: $('#update-result-line'),
+  banner: $('#update-result'), bannerText: $('#update-result-line'), bannerStatus: $('#update-result-status'),
   changed: () => { if (S.sheet?.kind === 'update') drawSheet(); },
   closeIcon: icon('x'), esc,
 });

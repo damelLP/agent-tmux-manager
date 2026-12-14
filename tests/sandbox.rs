@@ -412,6 +412,45 @@ fn seat_new_refuses_a_working_folder_that_holds_atm_config() {
 }
 
 #[test]
+fn seat_update_refuses_a_working_folder_that_holds_atm_config_without_saving() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    let seat_config = d.paths.seat_config(&"reader".parse().unwrap());
+    let before = fs::read(&seat_config).unwrap();
+
+    config_mount_refused(
+        d.atm_output(&[
+            "seat",
+            "update",
+            "reader",
+            "--dir",
+            folder.to_str().unwrap(),
+        ]),
+        folder,
+    );
+    assert_eq!(fs::read(&seat_config).unwrap(), before);
+}
+
+#[test]
+fn owner_can_update_a_seat_to_an_existing_or_missing_working_folder() {
+    let d = Desk::new();
+    d.atm(&["seat", "new", "reader", "--dir", "."]);
+    let store = SeatStore::new(d.paths.clone());
+    let seat = "reader".parse().unwrap();
+    let project = d.home.join("project");
+    let future = d.home.join("future");
+    fs::create_dir(&project).unwrap();
+    assert!(!future.exists());
+
+    for dir in [&project, &future] {
+        d.atm(&["seat", "update", "reader", "--dir", dir.to_str().unwrap()]);
+        assert_eq!(store.load_config(&seat).unwrap().dir.as_ref(), Some(dir));
+    }
+}
+
+#[test]
 fn start_refuses_a_working_folder_that_holds_atm_config() {
     let d = Desk::with_state(StateLocation::XdgConfig);
     let config = d.paths.preferred_config();

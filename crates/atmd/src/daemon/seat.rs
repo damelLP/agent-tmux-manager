@@ -193,15 +193,7 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
         check_lead(&store, caller, lead)?;
     }
     if caller.is_none() {
-        let c = d.config();
-        if let Some(dir) = params.dir.as_deref().filter(|_| c.isolation.confines()) {
-            check_seat_path("dir", dir, None)?;
-            match atm_sandbox::check_grant_dir(dir, &c.host_home, &c.paths) {
-                // The owner can save a workdir before it exists; start still checks it.
-                Ok(_) | Err(SandboxError::MissingDir { .. }) => {}
-                Err(err) => return Err(sandbox_error(err)),
-            }
-        }
+        check_owner_workdir(d, params.dir.as_deref())?;
         check_folder_grants(d, &params.sandbox.ro, &params.sandbox.rw)?;
     }
     let prepared = prepare_candidate(d, &store, caller, name, config_for_new(&params), &[])?;
@@ -418,6 +410,7 @@ pub fn update(d: &Daemon, from: &Caller, params: SeatUpdateParams) -> Result<Sea
             &mut merged_cfg.sandbox,
         )?;
         if caller.is_none() {
+            check_owner_workdir(d, params.dir.as_ref().and_then(Option::as_deref))?;
             if params.sandbox.is_some() {
                 check_folder_grants(d, &merged_cfg.sandbox.ro, &merged_cfg.sandbox.rw)?;
             } else {
@@ -1010,6 +1003,19 @@ fn claim_seat<'a>(d: &'a Daemon, name: &str) -> Result<Claim<'a>, WireError> {
 
 fn is_running(d: &Daemon, name: &SeatName) -> Result<bool, WireError> {
     Ok(d.registry().get(&name.into()).map_err(internal)?.is_some())
+}
+
+fn check_owner_workdir(d: &Daemon, dir: Option<&Path>) -> Result<(), WireError> {
+    let c = d.config();
+    let Some(dir) = dir.filter(|_| c.isolation.confines()) else {
+        return Ok(());
+    };
+    check_seat_path("dir", dir, None)?;
+    match atm_sandbox::check_grant_dir(dir, &c.host_home, &c.paths) {
+        // The owner can save a workdir before it exists; start still checks it.
+        Ok(_) | Err(SandboxError::MissingDir { .. }) => Ok(()),
+        Err(err) => Err(sandbox_error(err)),
+    }
 }
 
 /// Person callers do not run `check_seat_escalation`, but new folder grants must

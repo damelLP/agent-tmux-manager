@@ -168,6 +168,29 @@ fn default_layout_keeps_named_panes_and_restores_a_closed_one_in_order() {
 }
 
 #[test]
+fn open_pane_reuses_a_live_pane_and_opens_one_after_it_closes() {
+    with_chat(200, 50, |talk, launch| {
+        let ids = || ask(&["list-panes", "-F", "#{pane_id}"]);
+        assert_eq!(open_pane(talk, launch, "one").unwrap(), "opened one");
+        let one = started("/atm-chat-one");
+        assert_eq!(value(&one, "#{@atm-pane} #{pane_active}"), "one 1");
+
+        talk.select(&talk.pane).unwrap();
+        let before = ids();
+        let notice = open_pane(talk, launch, "one").unwrap();
+        assert_eq!(ids(), before, "the window still has the same panes");
+        assert_eq!(value(&one, "#{pane_active}"), "1");
+        assert_eq!(notice, "one is open");
+
+        ask(&["kill-pane", "-t", &one]);
+        assert_eq!(open_pane(talk, launch, "one").unwrap(), "opened one");
+        let reopened = started("/atm-chat-one");
+        assert_ne!(reopened, one);
+        assert_eq!(value(&reopened, "#{@atm-pane} #{pane_active}"), "one 1");
+    });
+}
+
+#[test]
 fn open_pane_selects_the_new_pane_below_trace_or_else_talk() {
     for has_trace in [true, false] {
         with_chat(200, 50, |talk, launch| {

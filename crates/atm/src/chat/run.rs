@@ -707,16 +707,38 @@ impl Runner<'_> {
     }
 }
 
-/// `w`: opens `atm-chat-NAME` below the trace pane (else the talk pane, else this one) and moves the keyboard
-/// into it.
+/// `w`: selects an open `atm-chat-NAME` pane, or opens one below the trace pane (else talk, else this pane)
+/// and selects it.
 fn open_pane(t: &Tmux, launch: &Launch, name: &str) -> Result<String, String> {
-    let layout = classify(&t.panes()?, &t.pane);
+    choose_pane(
+        &t.panes()?,
+        &t.pane,
+        name,
+        |target| open_below(t, launch, target, name),
+        |pane| t.select(pane),
+    )
+}
+
+fn choose_pane(
+    panes: &[Pane],
+    caller: &str,
+    name: &str,
+    open: impl FnOnce(&str) -> Result<String, String>,
+    select: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    // Like the default layout, use the first live match in the list of panes.
+    if let Some(pane) = open_for(panes, name) {
+        select(pane)?;
+        return Ok(format!("{name} is open"));
+    }
+    let layout = classify(panes, caller);
     let target = layout
         .trace
-        .or(layout.talk)
-        .unwrap_or_else(|| t.pane.clone());
-    let pane = open_below(t, launch, &target, name)?;
-    t.select(&pane)?;
+        .as_deref()
+        .or(layout.talk.as_deref())
+        .unwrap_or(caller);
+    let pane = open(target)?;
+    select(&pane)?;
     Ok(format!("opened {name}"))
 }
 
@@ -960,6 +982,31 @@ mod tests {
     use ratatui::crossterm::event::KeyCode;
     use ratatui::layout::Position;
     use ratatui::Terminal;
+
+    #[test]
+    fn choosing_a_pane_selects_the_first_match_without_opening_another() {
+        let panes = ["%8", "%7"].map(|id| Pane {
+            id: id.into(),
+            part: String::new(),
+            pin: String::new(),
+            own: "diff".into(),
+        });
+        let mut selected = String::new();
+        assert_eq!(
+            choose_pane(
+                &panes,
+                "%2",
+                "diff",
+                |_| panic!("opened a duplicate"),
+                |pane| {
+                    selected = pane.to_owned();
+                    Ok(())
+                }
+            ),
+            Ok("diff is open".into())
+        );
+        assert_eq!(selected, "%8");
+    }
 
     #[test]
     fn each_named_pane_opens_below_the_named_pane_before_it() {

@@ -874,6 +874,7 @@ SSH connection.
 
 Any program named `atm-chat-NAME` on your `PATH` is a pane you can add to `atm chat`. Press `w` in any part,
 pick a name and press Enter: the program opens below the trace pane and the keyboard moves into it.
+If that named pane is already open in this window, `w` moves the keyboard there without opening another.
 `atm chat NAME` runs the same program in the pane you are in. The names of chat's own parts (`agents`, `talk`,
 `trace`, `profile`, `focus`) cannot be used.
 

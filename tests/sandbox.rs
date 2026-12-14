@@ -2199,6 +2199,75 @@ fn real_bwrap_pending_restart_does_not_restart_a_lock_killed_seat() {
     );
 }
 
+#[test]
+fn real_bwrap_lock_kill_notifies_the_owner_and_any_configured_lead_once() {
+    let desk = Desk::new();
+    let settings = desk.home.join(".claude/settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let replacement = settings.with_file_name(".settings.json.replace.tmp");
+
+    // Leave the lead running when the workers' shared default login loses its lock.
+    let lead_login = desk.home.join("lead-login");
+    fs::create_dir(&lead_login).unwrap();
+    desk.atm(&[
+        "seat",
+        "new",
+        "chief",
+        "--dir",
+        ".",
+        "--login",
+        lead_login.to_str().unwrap(),
+    ]);
+    desk.atm(&["start", "--seat", "chief"]);
+    let owner = Address::Person(own_login().expect("owner login name"));
+    let lead = Address::Agent("chief".into());
+
+    for (name, has_lead) in [("solo", false), ("worker", true)] {
+        let mut args = vec!["seat", "new", name, "--dir", "."];
+        if has_lead {
+            args.extend(["--lead", "chief"]);
+        }
+        desk.atm(&args);
+        desk.atm(&["start", "--seat", name]);
+        let id = agent_id(name);
+        let record = desk.registry().get(&id).unwrap().unwrap();
+        let held = Held::open(record.launcher).unwrap().unwrap();
+        fs::write(&replacement, "{}").unwrap();
+        fs::rename(&replacement, &settings).unwrap();
+
+        assert!(held.exited(WAIT).unwrap(), "{name} was not stopped");
+        // The watcher clears the killed marker after posting the notices.
+        until("the lock kill cleanup to finish", || {
+            desk.registry().get(&id).unwrap().is_none()
+                && !desk.paths.lock_watch_killed(&id).exists()
+        });
+
+        let mut history = client::open(&desk.paths.socket(), "history", json!({}), WAIT).unwrap();
+        let from = Address::Agent(name.into());
+        let mut notices = Vec::new();
+        while let Some(line) = history.next(Some(WAIT)).unwrap() {
+            if let HistoryLine::Message(msg) = serde_json::from_value(line).unwrap() {
+                if msg.notice && msg.from == from {
+                    notices.push(msg);
+                }
+            }
+        }
+        let (owner_notice, others) = notices.split_first().expect("no lock kill notice");
+        assert_eq!(owner_notice.to, owner);
+        assert!(owner_notice.body.contains("read-only box lock detached"));
+        if has_lead {
+            let [lead_notice] = others else {
+                panic!("expected one lead notice, got {others:?}")
+            };
+            assert_eq!(lead_notice.to, lead);
+            assert_eq!(lead_notice.body, owner_notice.body);
+        } else {
+            assert!(others.is_empty(), "unexpected notices: {others:?}");
+        }
+    }
+    assert!(desk.registry().get(&agent_id("chief")).unwrap().is_some());
+}
+
 /// A run parked for subscription rollover still announces a lock-detach kill to the owner instead
 /// of silently leaving the report unannounced.
 #[test]

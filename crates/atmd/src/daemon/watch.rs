@@ -1,12 +1,11 @@
 //! Exit watcher and reload.
 
-use super::{restart, route, state::ExitClaim, stop::cleanup, Daemon};
+use super::{agent, restart, route, state::ExitClaim, stop::cleanup, Daemon};
 use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
-use crate::seat_runtime;
+use crate::{seat_runtime, seats::SeatStore};
 use atm_core::address::Address;
 use atm_core::id::AgentId;
-use atm_core::message::Draft;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use atm_core::render::{check_command, one_line};
@@ -227,7 +226,7 @@ fn quote_notice(text: &str) -> String {
     out
 }
 
-/// Formats the single-line owner notice for a lock-detach kill, quoting and escaping box-controlled
+/// Formats the single-line notice for a lock-detach kill, quoting and escaping box-controlled
 /// path names (such as `.git/worktrees/<name>`) and reasons so they cannot add lines, inject
 /// terminal escapes, or spoof `atmd`'s advice.
 fn format_lock_kill_notice(record: &Record, report: &LockKillReport) -> String {
@@ -248,36 +247,38 @@ fn format_lock_kill_notice(record: &Record, report: &LockKillReport) -> String {
     }
 }
 
-/// Logs the lock-detach kill and sends the owner a notice naming the stopped seat/agent and the
-/// replaced path so the owner can inspect the file before running unboxed (covering the residual
-/// microsecond race between a host rename and `SIGKILL`).
-pub(super) fn notify_lock_kill(d: &Daemon, record: &Record, report: &LockKillReport) {
+/// Logs the lock-detach kill and tells the owner and, for a seat, its configured lead.
+/// The notice names the replaced path so it can be inspected before running unboxed.
+pub(super) fn notify_lock_kill(d: &Arc<Daemon>, record: &Record, report: &LockKillReport) {
     let body = format_lock_kill_notice(record, report);
     eprintln!("atmd: {body}");
-    let Some(owner) = own_login().map(Address::Person) else {
+    let owner = own_login().map(Address::Person);
+    if owner.is_none() {
         eprintln!(
             "atmd: cannot notify owner of lock kill for {}: no login name",
             record.id
         );
-        return;
-    };
-    let draft = Draft {
-        firing: None,
-        from: Address::Agent(record.id.to_string()),
-        to: owner,
-        body,
-        reply_to: None,
-        blocker: false,
-        fyi: false,
-        notice: true,
-        final_text: false,
-        sent_at: None,
-    };
-    if let Err(error) = route::tell(d, draft) {
-        eprintln!(
-            "atmd: cannot notify owner of lock kill for {}: {}",
-            record.id, error.message
-        );
+    }
+    let lead = record
+        .seat
+        .as_ref()
+        .and_then(|name| SeatStore::new(d.config().paths.clone()).load_lead(name))
+        .map(|lead| Address::Agent(lead.to_string()));
+    let from = Address::Agent(record.id.to_string());
+    let ctx = route::ctx(d);
+    for to in owner.into_iter().chain(lead) {
+        // A stopped lead keeps the notice in history without bouncing it to the killed seat.
+        let notice = agent::FiringNotice {
+            to: to.clone(),
+            reply_to: None,
+            body: body.clone(),
+        };
+        if let Err(error) = agent::tell_owed(&ctx, &from, notice) {
+            eprintln!(
+                "atmd: cannot notify {to} of lock kill for {}: {error}",
+                record.id
+            );
+        }
     }
 }
 

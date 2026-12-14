@@ -1,7 +1,7 @@
 //! The stand-in's whole state: one person, a cast of scripted agents, the message log and each agent's trace.
 //! Every call is given the time, so tests drive the clock. Seat profiles are read from the demo home.
 
-use crate::seats::Seats;
+use crate::seats::{claude_model_pick, Seats};
 use atm_core::address::Address;
 use atm_core::id::{BadId, MessageId, SeatName};
 use atm_core::limits::{MAX_IMAGE, MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL};
@@ -1163,6 +1163,9 @@ An unknown command: \(\underbrace{a+b}_{n} + x^2\).",
         let Some(agent) = self.agent(&id) else {
             return Err(WireError::new(code::INTERNAL, "agent vanished"));
         };
+        if let ("claude", Some(model)) = (agent.harness.as_str(), claude_model_pick(&p.body)) {
+            agent.model = Some(model.to_owned());
+        }
         let answers = agent
             .running
             .as_ref()
@@ -1798,6 +1801,44 @@ mod tests {
         assert_eq!(a.dir, new.dir);
         assert_eq!(a.harness, "codex");
         assert_eq!(a.work, Work::Idle);
+    }
+
+    #[test]
+    fn a_model_pick_changes_the_live_model_only_when_sent_to_claude() {
+        let mut w = world();
+        let pick: SeatUpdateParams = serde_json::from_value(serde_json::json!({
+            "name": "reviewer", "model": "claude-fable-5-2",
+        }))
+        .unwrap();
+        let saved = w.update_seat(pick).unwrap();
+        assert_eq!(saved.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(
+            agent(&w.status(), "reviewer").model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+
+        let command = "/model claude-fable-5-2";
+        let sent = w
+            .send(&me(), &send("reviewer", command, true), NOW)
+            .unwrap();
+        assert_eq!(sent.body, command);
+        assert_eq!(
+            agent(&w.status(), "reviewer").model.as_deref(),
+            Some("claude-fable-5-2")
+        );
+
+        for body in ["/model bogus", "/model claude-opus-5-5 please"] {
+            w.send(&me(), &send("reviewer", body, true), NOW).unwrap();
+        }
+        assert_eq!(
+            agent(&w.status(), "reviewer").model.as_deref(),
+            Some("claude-fable-5-2")
+        );
+        w.send(&me(), &send("pi-1", command, true), NOW).unwrap();
+        assert_eq!(
+            agent(&w.status(), "pi-1").model.as_deref(),
+            Some("openai-codex/gpt-5.6-luna")
+        );
     }
 
     #[test]

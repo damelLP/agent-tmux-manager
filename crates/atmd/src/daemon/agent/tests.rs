@@ -1,4 +1,4 @@
-use super::pipe_writer::Pending;
+use super::pipe_writer::{Pending, DEFAULT_CAPACITY};
 use super::*;
 use crate::store::Store;
 use crate::turns::Trace;
@@ -1228,34 +1228,97 @@ fn agy_uncertain_write_is_not_replayed_and_holds_later_lines() {
     }
 }
 
+fn deny_growth(_: &File, _: usize) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+fn simulate_growth(fifo: &Fifo, pipe: &mut PipeWriter) -> usize {
+    // Reserve real room, but simulate a smaller initial capacity. If the kernel cannot grant
+    // 256 KiB, the exercise scales down to the capacity already granted on open.
+    let _ = launcher::set_pipe_size(&fifo.reader, 2 * DEFAULT_CAPACITY);
+    let granted = launcher::pipe_size(&fifo.reader).unwrap();
+    pipe.capacity = granted / 2;
+    pipe.resize = Some(|fd, target| {
+        assert_eq!(target, launcher::pipe_size(fd).unwrap());
+        Ok(())
+    });
+    granted
+}
+
 #[cfg(feature = "agy")]
 #[test]
-fn agy_refuses_a_line_that_cannot_fit_without_poisoning_the_next_marker() {
+fn agy_grows_the_pipe_for_a_restored_line_and_delivers_it_in_one_write() {
     let mut fifo = Fifo::new();
     let mut w = fifo.agy(true);
+    let grown = simulate_growth(&fifo, &mut w.state.pipe);
+    let initial = w.state.pipe.capacity;
+    let body = "x".repeat(initial);
+    offer_blocker(&mut w, &body);
+    let frame = w.state.pipe.pending[0].line.clone();
+    assert!(frame.len() > initial && frame.len() <= grown);
+    w.checkpoint().unwrap();
+    // Restore the saved frames while retaining our private FIFO, so the test does not need
+    // to release the reserved pages and ask the kernel for them a second time.
+    let saved = load(&w.path).unwrap().unwrap();
+    w.state.pipe.pending = saved.pipe.pending;
+    // Occupied pipe (e.g. unread input from before restart): even after growth the large
+    // frame waits for empty, so nothing can read only a fragment of this frame.
+    w.state.pipe.fd.as_mut().unwrap().write_all(b"x").unwrap();
+    w.write_pending().unwrap();
+    assert_eq!(w.state.pipe.capacity, grown);
+    assert_eq!(launcher::pipe_unread(&fifo.reader).unwrap(), 1);
+    assert_eq!(w.state.pipe.pending[0].written, 0);
+    assert_eq!(fifo.read_pipe(), "x");
+    w.write_pending().unwrap();
+    assert_eq!(fifo.read_pipe(), frame);
+    assert!(w.state.pipe.is_empty());
+}
+
+#[test]
+fn claude_prefers_a_whole_frame_when_the_pipe_can_grow() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.worker(true);
+    let grown = simulate_growth(&fifo, &mut w.state.pipe);
+    let initial = w.state.pipe.capacity;
+    offer_blocker(&mut w, &"x".repeat(initial));
+    let frame = w.state.pipe.pending[0].line.clone();
+    assert!(frame.len() > initial && frame.len() <= grown);
+    w.write_pending().unwrap();
+    assert_eq!(w.state.pipe.capacity, grown);
+    assert_eq!(fifo.read_pipe(), frame);
+    assert!(w.state.pipe.is_empty());
+}
+
+#[cfg(feature = "agy")]
+#[test]
+fn agy_reports_denied_growth_once_without_poisoning_the_next_marker() {
+    let mut fifo = Fifo::new();
+    let mut w = fifo.agy(true);
+    w.state.pipe.resize = Some(deny_growth);
     let too_long = "x".repeat(w.state.pipe.capacity);
     let oversized = offer_blocker(&mut w, &too_long);
     w.write_pending().unwrap();
     assert_eq!(fifo.read_pipe(), "");
-    // The tracker's usual two retries also refuse the line without writing it.
-    for _ in 0..2 {
-        let facts = Inbox {
-            ctx: &w.ctx,
-            me: &w.me,
-        };
-        let actions = w.state.tracker.due(0, 5_000, &facts);
-        w.actions(actions).unwrap();
-        w.write_pending().unwrap();
-        assert_eq!(fifo.read_pipe(), "");
-    }
-    let skipped = w.ctx.store.after(1).pop().unwrap();
+    assert!(w.state.pipe.is_empty());
+    assert!(w.state.tracker.untaken().is_empty());
+
+    w.dispatch(now_ms()).unwrap();
+    w.write_pending().unwrap();
+    let replies = w.ctx.store.after(oversized.number());
+    assert_eq!(replies.len(), 1);
+    let skipped = &replies[0];
     assert_eq!(skipped.reply_to, Some(oversized));
-    assert!(skipped.notice && skipped.body.contains("too long for the agent's pipe"));
+    assert_eq!(skipped.to, Address::Person("sender".into()));
+    assert!(skipped.notice);
+    assert!(skipped.body.contains("per-user pipe budget is full"));
+    assert!(skipped.body.contains("fewer seats"));
+    assert!(skipped.body.contains("fs.pipe-user-pages-soft"));
+
     let next = offer_blocker(&mut w, "fits in the pipe");
     w.write_pending().unwrap();
     assert!(fifo.read_pipe().contains("fits in the pipe"));
     fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_FIRST}"));
-    let reply = w.ctx.store.after(3).pop().unwrap();
+    let reply = w.ctx.store.after(next.number()).pop().unwrap();
     assert_eq!(reply.reply_to, Some(next));
     assert_eq!(reply.body, "FIRST-A\n");
 }
@@ -1398,19 +1461,43 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
 
 #[cfg(feature = "agy")]
 #[test]
-fn agy_can_still_wake_when_the_passive_batch_cannot_fit() {
+fn agy_keeps_fyis_for_the_next_turn_when_the_first_batch_cannot_grow() {
     let mut fifo = Fifo::new();
     let mut w = fifo.agy(true);
-    let too_long = "x".repeat(w.state.pipe.capacity);
-    let fyi = offer_message(&mut w, &too_long, false, true);
+    launcher::set_pipe_size(&fifo.reader, launcher::page_size()).unwrap();
+    let capacity = launcher::pipe_size(&fifo.reader).unwrap();
+    w.state.pipe.capacity = capacity;
+    w.state.pipe.resize = Some(deny_growth);
+    let context_a = "a".repeat(capacity / 4);
+    let context_b = "b".repeat(capacity / 4);
+    let fyi_a = offer_message(&mut w, &context_a, false, true);
+    let fyi_b = offer_message(&mut w, &context_b, false, true);
     assert!(w.state.tracker.idle());
-    let wake = offer(&mut w, "wake without context", false);
+
+    // The starter fits alone, but adding both FYIs would need a resize that is denied.
+    let starter = "x".repeat(capacity / 2);
+    let wake = offer_blocker(&mut w, &starter);
     w.write_pending().unwrap();
     let line = fifo.read_pipe();
-    assert!(line.contains("wake without context") && !line.contains(&too_long));
+    assert!(line.contains(&starter));
+    assert!(!line.contains(&context_a) && !line.contains(&context_b));
     fifo.agy_output(&mut w, &format!("{AGY_INPUT_0}\n{AGY_FIRST}"));
-    assert_eq!(w.state.tracker.untaken(), [fyi]);
-    assert_eq!(w.ctx.store.after(2).pop().unwrap().reply_to, Some(wake));
+    assert_eq!(w.state.tracker.untaken(), [fyi_a, fyi_b]);
+    let first_reply = w.ctx.store.after(wake.number()).pop().unwrap();
+    assert_eq!(first_reply.reply_to, Some(wake));
+    assert!(!first_reply.notice);
+
+    // Still no extra pipe budget, but both FYIs fit alongside this shorter wake.
+    let next = offer_blocker(&mut w, "wake with context");
+    w.write_pending().unwrap();
+    let line = fifo.read_pipe();
+    assert!(line.contains(&context_a) && line.contains(&context_b));
+    assert!(line.contains("wake with context"));
+    fifo.agy_output(&mut w, &format!("{AGY_INPUT_2}\n{AGY_SECOND}"));
+    assert!(w.state.tracker.untaken().is_empty());
+    let second_reply = w.ctx.store.after(next.number()).pop().unwrap();
+    assert_eq!(second_reply.reply_to, Some(next));
+    assert!(!second_reply.notice);
 }
 
 #[test]
@@ -1452,21 +1539,48 @@ fn a_small_line_waits_intact_for_space() {
 }
 
 #[test]
-fn the_worker_uses_the_capacity_the_kernel_granted() {
-    let fifo = Fifo::new();
-    let original = launcher::pipe_size(&fifo.reader).unwrap();
-    let w = fifo.worker(true);
-    let max: usize = fs::read_to_string("/proc/sys/fs/pipe-max-size")
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let actual = launcher::pipe_size(&fifo.reader).unwrap();
-    assert_eq!(w.state.pipe.capacity, actual);
-    assert!(actual >= original);
-    if actual < max {
-        eprintln!("kernel left test FIFO at {actual} bytes instead of granting {max}");
+fn opening_many_fifos_does_not_reserve_the_maximum_for_each() {
+    let fifos: Vec<_> = (0..16).map(|_| Fifo::new()).collect();
+    let workers: Vec<_> = fifos.iter().map(|fifo| fifo.worker(true)).collect();
+    for (fifo, w) in fifos.iter().zip(workers) {
+        let actual = launcher::pipe_size(&fifo.reader).unwrap();
+        assert_eq!(w.state.pipe.capacity, actual);
+        assert!(actual <= DEFAULT_CAPACITY);
     }
+}
+
+#[test]
+fn opening_an_old_oversize_fifo_shrinks_it_without_losing_unread_data() {
+    let mut fifo = Fifo::new();
+    const LEGACY: usize = 1024 * 1024;
+    let mut pipe = PipeWriter::default();
+    let expected_actual = if launcher::set_pipe_size(&fifo.reader, LEGACY).is_ok() {
+        assert_eq!(launcher::pipe_size(&fifo.reader).unwrap(), LEGACY);
+        DEFAULT_CAPACITY
+    } else {
+        // Emulate the capacity reports if the host lacks headroom for the old 1 MiB.
+        // Still shrink a real FIFO and verify that its unread bytes survive.
+        let page = launcher::page_size();
+        launcher::set_pipe_size(&fifo.reader, 2 * page).unwrap();
+        pipe.size = Some(|fd| {
+            let size = launcher::pipe_size(fd)?;
+            Ok(if size == launcher::page_size() {
+                DEFAULT_CAPACITY
+            } else {
+                LEGACY
+            })
+        });
+        pipe.resize = Some(|fd, target| {
+            assert_eq!(target, DEFAULT_CAPACITY);
+            launcher::set_pipe_size(fd, launcher::page_size())
+        });
+        page
+    };
+    fifo.reader.write_all(b"unread\n").unwrap();
+    pipe.open(&fifo.record.input).unwrap();
+    assert_eq!(pipe.capacity, DEFAULT_CAPACITY);
+    assert_eq!(launcher::pipe_size(&fifo.reader).unwrap(), expected_actual);
+    assert_eq!(fifo.read_pipe(), "unread\n");
 }
 
 #[test]
@@ -2150,9 +2264,10 @@ fn a_control_line_that_may_have_gone_out_is_not_sent_again() {
 }
 
 #[test]
-fn a_known_partial_write_resumes_at_its_saved_cursor() {
+fn a_known_partial_write_after_denied_growth_resumes_at_its_saved_cursor() {
     let mut fifo = Fifo::new();
     let mut w = fifo.worker(true);
+    w.state.pipe.resize = Some(deny_growth);
     let line = "x".repeat(w.state.pipe.capacity) + "\n";
     w.state
         .pipe

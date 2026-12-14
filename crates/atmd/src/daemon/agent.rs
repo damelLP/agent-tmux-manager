@@ -1005,14 +1005,6 @@ impl Worker {
                                 continue;
                             }
                         };
-                        if self.too_long(&line) {
-                            self.state.tracker.return_unsent_fyis(&marker);
-                            self.track_event(Event::Refused {
-                                marker,
-                                why: "line is too long for the agent's pipe".into(),
-                            })?;
-                            continue;
-                        }
                         self.state.pipe.enqueue(&mut *self.dialect, marker, line);
                     }
                 }
@@ -1103,19 +1095,17 @@ impl Worker {
         let batched = !text.is_empty();
         text.push_str(&self.render_message(message, how, intro && !batched, brief.as_ref())?);
         let line = self.dialect.line(marker, &text, how == How::Slip);
-        if batched && self.too_long(&line) {
+        if batched
+            && self.dialect.write_policy() == WritePolicy::HoldUncertain
+            && self.state.pipe.fit_line(line.len()).is_err()
+        {
             // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
             self.state.tracker.return_unsent_fyis(marker);
             let text = self.render_message(message, how, intro, brief.as_ref())?;
-            Ok(self.dialect.line(marker, &text, false))
+            Ok(self.dialect.line(marker, &text, how == How::Slip))
         } else {
             Ok(line)
         }
-    }
-
-    fn too_long(&self, line: &str) -> bool {
-        self.dialect.write_policy() == WritePolicy::HoldUncertain
-            && self.state.pipe.too_long(line.len())
     }
 
     fn render_message(
@@ -1426,6 +1416,15 @@ impl Worker {
                     .withdraw_unsent(&mut *self.dialect, |p| p.marker == marker);
                 self.state.tracker.withdraw_unsent(&marker);
                 self.trace.sync(&self.state.tracker, &self.ctx.store);
+                continue;
+            }
+            if let Some((marker, why)) = self.state.pipe.fit_front(&mut *self.dialect) {
+                eprintln!("{}: refusing input {marker}: {why}", self.id);
+                let id = self.state.tracker.written_message(&marker);
+                self.state.tracker.forget(&marker);
+                if let Some(id) = id {
+                    self.actions(vec![Action::Drop { id, why }])?;
+                }
                 continue;
             }
             let Some(attempt) = self.state.pipe.prepare_write(policy)? else {

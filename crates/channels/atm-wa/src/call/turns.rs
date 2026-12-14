@@ -1,7 +1,7 @@
 //! Clocked PCM ports and the half-duplex conversation. HTTP/ATM I/O is polled alongside
 //! the media clocks, never awaited in a clock branch.
 
-use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
+use std::{collections::VecDeque, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
 use async_channel::{Receiver, Sender, TrySendError};
@@ -11,7 +11,12 @@ use tokio::{
 };
 use whatsapp_rust::voip::audio::WA_FRAME_SAMPLES;
 
-use super::{MIC_FRAME, PLAYOUT_FRAME, PLAYOUT_SAMPLES, speak, timing, tone_frame, wav};
+use super::{
+    Interaction, MIC_FRAME, PLAYOUT_FRAME, PLAYOUT_SAMPLES,
+    echo_ref::{EchoReference, EchoWords},
+    filler::Fillers,
+    speak, timing, tone_frame, wav,
+};
 use crate::atm::MessageId;
 
 // Tune on 16 kHz signed PCM, not on the Opus RTP clock.
@@ -28,6 +33,8 @@ const ONSET_FRAMES: usize = 3;
 const CONTEXT_FRAMES: usize = 5;
 const MAX_UTTERANCE_FRAMES: usize = 1500; // 30 s, even for continuous noise/speech.
 const ERROR_FRAMES: usize = 2;
+const BARGE_MIN_RMS: f64 = 300.;
+const BARGE_NOISE_RATIO: f64 = 5.;
 
 #[derive(Default)]
 struct Vad {
@@ -147,17 +154,24 @@ impl Vad {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SpeechDisposition {
+    Played,
+    Interrupted,
+}
+
 pub(super) struct Reply {
     pub text: String,
-    // Dropping this (e.g. hangup mid-reply) also requests text fallback.
-    pub spoken: oneshot::Sender<()>,
+    // An intentional interruption consumes the reply. Dropping this on failure
+    // (e.g. hangup mid-reply) instead requests the existing text fallback.
+    pub spoken: oneshot::Sender<SpeechDisposition>,
     timing: timing::Reply,
 }
 
 impl Reply {
     pub(super) fn new(
         text: String,
-        spoken: oneshot::Sender<()>,
+        spoken: oneshot::Sender<SpeechDisposition>,
         answers: impl IntoIterator<Item = MessageId>,
     ) -> Self {
         Self {
@@ -170,15 +184,16 @@ impl Reply {
 
 struct PendingReply {
     chunks: VecDeque<String>,
-    spoken: oneshot::Sender<()>,
+    spoken: oneshot::Sender<SpeechDisposition>,
     started: bool,
     timing: Option<timing::Reply>,
-    prepared: Option<Result<Vec<i16>>>,
+    prepared: Option<Result<Playback>>,
 }
 
 struct Playback {
-    pcm: Vec<i16>,
+    pcm: Arc<[i16]>,
     offset: usize,
+    words: Option<String>,
 }
 
 impl Playback {
@@ -196,12 +211,32 @@ impl Playback {
 #[derive(Default)]
 struct Output {
     speech: Option<Playback>,
+    filler: Option<Playback>,
+    filler_origin: Option<Instant>,
+    reply_words: EchoWords,
+    filler_words: EchoWords,
     error_frames: usize,
 }
 
 impl Output {
+    fn clear_filler(&mut self) {
+        self.filler = None;
+        self.filler_origin = None;
+    }
+
     fn error(&mut self) {
+        self.clear_filler();
         self.error_frames = ERROR_FRAMES;
+    }
+
+    fn offer_filler(&mut self, (text, pcm): (&str, Arc<[i16]>), speech_end: Instant) {
+        self.filler_words = EchoWords::default();
+        self.filler = Some(Playback {
+            pcm,
+            offset: 0,
+            words: Some(text.to_owned()),
+        });
+        self.filler_origin = Some(speech_end);
     }
 
     fn speech_failed(&mut self, error: &anyhow::Error) {
@@ -218,24 +253,51 @@ impl Output {
         {
             self.speech = None;
         }
+        if self
+            .filler
+            .as_ref()
+            .is_some_and(|clip| clip.offset >= clip.pcm.len())
+        {
+            self.clear_filler();
+        }
     }
 
-    // True only when a speech frame was accepted by the SDK's PCM source port.
-    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<bool> {
+    // True only when a real reply frame was accepted, never for filler.
+    fn tick(&mut self, mic: &Sender<Vec<i16>>, echo: Option<&mut EchoReference>) -> Result<bool> {
         let frame = if let Some(speech) = &self.speech {
             speech.next_frame()
         } else if self.error_frames != 0 {
             tone_frame(260., 4000., ERROR_FRAMES - self.error_frames, ERROR_FRAMES)
+        } else if let Some(clip) = &self.filler {
+            clip.next_frame()
         } else {
             vec![0; WA_FRAME_SAMPLES] // Keep DTX/comfort noise alive without beeps or ticks.
         };
+        let recorded = echo.map(|echo| (echo, EchoReference::outgoing(&frame)));
         match mic.try_send(frame) {
             Ok(()) => {
+                if let Some((echo, recorded)) = recorded {
+                    echo.accepted(recorded);
+                }
                 if let Some(speech) = &mut self.speech {
+                    if let Some(words) = speech.words.take() {
+                        self.reply_words.accepted(words);
+                    }
                     speech.offset = speech.offset.saturating_add(WA_FRAME_SAMPLES);
                     return Ok(true);
                 } else if self.error_frames != 0 {
                     self.error_frames -= 1;
+                } else if let Some(clip) = &mut self.filler {
+                    if let Some(words) = clip.words.take() {
+                        self.filler_words.accepted(words);
+                    }
+                    if let Some(end) = self.filler_origin.take() {
+                        eprintln!(
+                            "atm-wa: call: filler first_frame_ms={}",
+                            end.elapsed().as_millis()
+                        );
+                    }
+                    clip.offset = clip.offset.saturating_add(WA_FRAME_SAMPLES);
                 }
             }
             Err(TrySendError::Full(_)) => (), // Retry real audio on the next clock slot.
@@ -266,11 +328,107 @@ impl<F> SpeechRequest<F> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum FollowUp {
+    #[default]
+    None,
+    AwaitingId(Instant),
+    Linked(MessageId),
+}
+
+impl FollowUp {
+    fn resolve(&mut self, id: Option<MessageId>, played: Option<Instant>) {
+        if let Self::AwaitingId(onset) = *self {
+            *self = if played.is_none_or(|played| onset < played) {
+                id.map_or(Self::None, Self::Linked)
+            } else {
+                Self::None
+            };
+        }
+    }
+}
+
+struct Cut {
+    played: EchoWords,
+    reply: bool,
+}
+
+struct Capture {
+    pcm: Vec<i16>,
+    turn: timing::Turn,
+    follow_up: FollowUp,
+    cut: Option<Cut>,
+}
+
+struct Delivery<D> {
+    job: Pin<Box<D>>,
+    turn: timing::Turn,
+}
+
+fn follow_up_for<D>(delivering: Option<&Delivery<D>>, unanswered: Option<MessageId>) -> FollowUp {
+    if delivering.is_some() {
+        FollowUp::AwaitingId(Instant::now())
+    } else {
+        unanswered.map_or(FollowUp::None, FollowUp::Linked)
+    }
+}
+
+fn join_unsent<F>(
+    vad: &mut Vad,
+    confirmed: &mut Option<Capture>,
+    queued: &mut Option<Capture>,
+    recognizing: &mut Option<SpeechRequest<F>>,
+    follow_up: &mut FollowUp,
+    cut: &mut Option<Cut>,
+) {
+    let fits = |previous: &Capture| {
+        previous.pcm.len() + vad.pcm.len() < MAX_UTTERANCE_FRAMES * PLAYOUT_SAMPLES
+    };
+    let previous = if queued.is_some() {
+        queued.take_if(|previous| fits(previous))
+    } else {
+        let previous = confirmed.take_if(|previous| fits(previous));
+        if previous.is_some() {
+            *recognizing = None; // The speculative result only covered the first half.
+        }
+        previous
+    };
+    if let Some(Capture {
+        mut pcm,
+        turn,
+        follow_up: link,
+        cut: previous_cut,
+    }) = previous
+    {
+        pcm.append(&mut vad.pcm);
+        vad.pcm = pcm;
+        turn.discard();
+        *follow_up = link;
+        if cut.is_none() {
+            *cut = previous_cut;
+        }
+    }
+}
+
 // An idle job has no completion to select. Keep that branch pending without touching the other clocks.
 async fn await_job<F: Future>(job: Option<F>) -> F::Output {
     match job {
         Some(job) => job.await,
         None => std::future::pending().await,
+    }
+}
+
+pub(super) struct Options {
+    pub interaction: Interaction,
+    pub reporter: timing::Reporter,
+}
+
+impl From<timing::Reporter> for Options {
+    fn from(reporter: timing::Reporter) -> Self {
+        Self {
+            interaction: Interaction::default(),
+            reporter,
+        }
     }
 }
 
@@ -281,13 +439,25 @@ pub(super) async fn run<H, D, S>(
     recognize: impl Fn(Vec<u8>) -> H,
     deliver: impl Fn(Result<String>) -> D,
     render: impl Fn(String) -> S,
-    reporter: timing::Reporter,
+    options: impl Into<Options>,
 ) -> Result<()>
 where
     H: Future<Output = Result<String>>,
     D: Future<Output = Result<Option<MessageId>>>,
     S: Future<Output = Result<Vec<i16>>>,
 {
+    let Options {
+        interaction,
+        reporter,
+    } = options.into();
+    let mut echo = interaction.barge_in.then(EchoReference::default);
+    let mut fillers = (interaction.barge_in && interaction.call_filler).then(Fillers::default);
+    let mut warming: Option<(usize, Pin<Box<S>>)> = None;
+    let mut barge_preroll = VecDeque::new();
+    let mut barge_frames = 0;
+    let mut interrupted = false;
+    let mut cut = None;
+    let mut suppressed_echoes = 0_u32;
     let start = Instant::now();
     let mut input = interval_at(start + PLAYOUT_FRAME, PLAYOUT_FRAME);
     let mut output = interval_at(start, MIC_FRAME);
@@ -297,29 +467,64 @@ where
     let mut vad = Vad::default();
     let mut audio = Output::default();
     let mut recognizing = None;
-    let mut confirmed: Option<timing::Turn> = None;
-    let mut delivering: Option<(Pin<Box<D>>, timing::Turn)> = None;
-    let mut queued: Option<(Vec<i16>, timing::Turn)> = None; // At most one more completed utterance.
-    let mut rendering = None;
+    let mut confirmed: Option<Capture> = None;
+    let mut delivering: Option<Delivery<D>> = None;
+    let mut queued: Option<Capture> = None; // At most one more completed utterance.
+    let mut unanswered = None;
+    let mut follow_up = FollowUp::None;
+    let mut rendering: Option<(Pin<Box<S>>, Option<String>)> = None;
     let mut pending: Option<PendingReply> = None;
     let mut timings = timing::Replies::default();
     loop {
         if confirmed.is_some()
+            && delivering.is_none()
+            && (!interaction.barge_in || queued.is_some() || (vad.onset == 0 && barge_frames == 0))
             && let Some(SpeechRequest::Ready {
                 result, returned, ..
             }) = recognizing.take_if(|request| matches!(request, SpeechRequest::Ready { .. }))
-            && let Some(mut turn) = confirmed.take()
+            && let Some(Capture {
+                mut turn,
+                follow_up: link,
+                cut,
+                ..
+            }) = confirmed.take()
         {
+            if let Some(cut) = cut {
+                interrupted |= cut.reply;
+                if result.as_ref().is_ok_and(|text| cut.played.matches(text)) {
+                    // Lexical overlap can also be a real caller repeating or correcting us.
+                    // Ask for a repeat without relaying possible echo as an owner message.
+                    suppressed_echoes = suppressed_echoes.saturating_add(1);
+                    eprintln!("atm-wa: call: suppressed_echo_transcripts={suppressed_echoes}");
+                    audio.error();
+                    turn.discard();
+                    continue;
+                }
+            }
             if result.is_ok() {
                 turn.transcript(returned);
             }
-            delivering = Some((Box::pin(deliver(result)), turn));
+            let result = result.map(|mut text| {
+                if !text.trim().is_empty() {
+                    if let FollowUp::Linked(id) = link {
+                        text = format!("[Continues call message {id}.] {text}");
+                    }
+                    if interrupted {
+                        text = format!("[Caller interrupted the spoken reply.] {text}");
+                    }
+                }
+                text
+            });
+            delivering = Some(Delivery {
+                job: Box::pin(deliver(result)),
+                turn,
+            });
         }
         if recognizing.is_none() && delivering.is_none() {
-            if let Some((pcm, mut turn)) = queued.take() {
-                let request = SpeechRequest::start(recognize(wav(&pcm)));
-                turn.requested(request.requested());
-                confirmed = Some(turn);
+            if let Some(mut capture) = queued.take() {
+                let request = SpeechRequest::start(recognize(wav(&capture.pcm)));
+                capture.turn.requested(request.requested());
+                confirmed = Some(capture);
                 recognizing = Some(request);
             } else if let Some(pcm) = vad.preview() {
                 // Whisper can work during the rest of the pause, but its result (even an
@@ -334,27 +539,45 @@ where
             // Prepare the next chunk during playback. Leave it in the reply until the
             // current PCM has played, so request latency and failures can't cut its tail.
             if let Some(chunk) = reply.chunks.pop_front() {
-                rendering = Some(Box::pin(render(chunk)));
+                let words = interaction.barge_in.then(|| chunk.clone());
+                rendering = Some((Box::pin(render(chunk)), words));
             } else if audio.speech.is_none()
                 && let Some(reply) = pending.take()
             {
                 // Mark delivered only after every chunk has played, not when curl returns.
-                let _ = reply.spoken.send(());
+                let _ = reply.spoken.send(SpeechDisposition::Played);
             }
         }
+        if pending.is_some() || !replies.is_empty() {
+            warming = None; // Give real speech the server even if that cancels a warm-up clip.
+        } else if warming.is_none()
+            && let Some((index, text)) = fillers.as_mut().and_then(Fillers::next_request)
+        {
+            warming = Some((index, Box::pin(render(text))));
+        }
+        let warmup = warming.as_mut().map(|(_, job)| job.as_mut());
+        let speech = rendering.as_mut().map(|(job, _)| job.as_mut());
         let recognition = match recognizing.as_mut() {
             Some(SpeechRequest::Running(job, _)) => Some(job.as_mut()),
             _ => None,
         };
-        let delivery = delivering.as_mut().map(|(job, _)| job.as_mut());
+        let delivery = delivering.as_mut().map(|delivery| delivery.job.as_mut());
         tokio::select! {
             _ = output.tick() => {
                 audio.finish_slot();
+                if audio.filler_origin.is_some() && (vad.onset != 0 || !vad.pcm.is_empty()) {
+                    audio.clear_filler(); // The caller spoke again before the clip began.
+                }
                 if audio.speech.is_none()
-                    && let Some(prepared) = pending.as_mut().and_then(|reply| reply.prepared.take())
+                    && let Some(reply) = pending.as_mut()
+                    && (!interaction.barge_in || reply.started || (vad.pcm.is_empty() && vad.onset == 0 && barge_frames == 0))
+                    && let Some(prepared) = reply.prepared.take()
                 {
                     match prepared {
-                        Ok(pcm) => audio.speech = Some(Playback { pcm, offset: 0 }),
+                        Ok(playback) => {
+                            audio.clear_filler();
+                            audio.speech = Some(playback);
+                        },
                         Err(error) => {
                             audio.speech_failed(&error);
                             // Follower sends the original (whole) reply as text.
@@ -364,29 +587,109 @@ where
                         }
                     }
                 }
-                if audio.tick(&mic)?
-                    && let Some(reply) = pending.as_mut().and_then(|reply| reply.timing.take())
+                if audio.tick(&mic, echo.as_mut())?
+                    && let Some(reply) = pending.as_mut()
                 {
-                    timings.finished(reply, true, delivering.is_some());
+                    reply.started = true;
+                    if let Some(timing) = reply.timing.take() {
+                        if unanswered.is_some_and(|id| timing.answers(id)) {
+                            unanswered = None;
+                        }
+                        timings.finished(timing, true, delivering.is_some());
+                    }
                 }
             },
             _ = input.tick() => {
-                // Drain input even while speaking. No part of an interrupted utterance is
-                // forwarded after playback ends.
-                let frame: Option<[i16; PLAYOUT_SAMPLES]> = speaker.try_recv().ok().and_then(|f| f.try_into().ok());
-                if pending.as_ref().is_some_and(|reply| reply.started) {
+                let frame: [i16; PLAYOUT_SAMPLES] = speaker.try_recv().ok().and_then(|f| f.try_into().ok())
+                    .unwrap_or([0; PLAYOUT_SAMPLES]);
+                let playing_reply = pending.as_ref().is_some_and(|reply| reply.started);
+                if !interaction.barge_in && playing_reply {
+                    // Legacy half-duplex path: drain and discard mic while speaking.
                     vad.discard_utterance();
                     continue;
                 }
-                if let Some(utterance) = vad.push(frame.unwrap_or([0; PLAYOUT_SAMPLES])) {
-                    let mut turn = reporter.turn(utterance.speech_end, utterance.detected);
+                let background = vad.floor() * CONTINUE_RATIO;
+                let frame = if rms(&frame) >= background
+                    && echo.as_mut().is_some_and(|echo| echo.explains(&frame, background))
+                {
+                    [0; PLAYOUT_SAMPLES]
+                } else {
+                    frame
+                };
+                let playing_filler = audio.filler.as_ref().is_some_and(|clip| clip.offset != 0);
+                if interaction.barge_in && (playing_reply || playing_filler || audio.error_frames != 0) {
+                    let gate = (vad.floor() * BARGE_NOISE_RATIO).max(BARGE_MIN_RMS);
+                    if rms(&frame) >= gate {
+                        barge_frames += 1;
+                    } else {
+                        barge_frames = 0;
+                    }
+                    if barge_preroll.len() == CONTEXT_FRAMES + ONSET_FRAMES {
+                        barge_preroll.pop_front();
+                    }
+                    barge_preroll.push_back(frame);
+                    if barge_frames < ONSET_FRAMES {
+                        continue;
+                    }
+                    cut = if playing_reply {
+                        Some(Cut { played: std::mem::take(&mut audio.reply_words), reply: true })
+                    } else if playing_filler {
+                        Some(Cut { played: std::mem::take(&mut audio.filler_words), reply: false })
+                    } else {
+                        None
+                    };
+                    audio.speech = None;
+                    audio.clear_filler();
+                    audio.error_frames = 0;
+                    if playing_reply && let Some(reply) = pending.take() {
+                        rendering = None;
+                        let _ = reply.spoken.send(SpeechDisposition::Interrupted);
+                    }
+                    // Feed the real onset and its clean pre-roll into the existing VAD.
+                    for frame in barge_preroll.drain(..) {
+                        let _ = vad.push(frame);
+                    }
+                    follow_up = follow_up_for(delivering.as_ref(), unanswered);
+                    join_unsent(&mut vad, &mut confirmed, &mut queued, &mut recognizing, &mut follow_up, &mut cut);
+                    barge_frames = 0;
+                    continue;
+                }
+                let was_talking = !vad.pcm.is_empty();
+                if barge_frames != 0 {
+                    // A clip can end naturally before enough barge frames accumulate.
+                    for frame in barge_preroll.drain(..) {
+                        let _ = vad.push(frame);
+                    }
+                    barge_frames = 0;
+                }
+                barge_preroll.clear();
+                let utterance = vad.push(frame);
+                if interaction.barge_in && !was_talking && !vad.pcm.is_empty() {
+                    follow_up = follow_up_for(delivering.as_ref(), unanswered);
+                    join_unsent(&mut vad, &mut confirmed, &mut queued, &mut recognizing, &mut follow_up, &mut cut);
+                }
+                if let Some(utterance) = utterance {
+                    if cut.is_none() && confirmed.is_none() && queued.is_none()
+                        && pending.is_none() && replies.is_empty()
+                        && audio.filler.is_none() && audio.error_frames == 0
+                        && let Some(clip) = fillers.as_mut().and_then(Fillers::next_clip)
+                    {
+                        // Confirmed caller turn, before any real reply has arrived.
+                        audio.offer_filler(clip, utterance.speech_end);
+                    }
+                    let mut capture = Capture {
+                        pcm: utterance.pcm,
+                        turn: reporter.turn(utterance.speech_end, utterance.detected),
+                        follow_up: std::mem::take(&mut follow_up),
+                        cut: cut.take(),
+                    };
                     if confirmed.is_none() && utterance.preview_valid && let Some(request) = &recognizing {
-                        turn.requested(request.requested());
-                        confirmed = Some(turn); // Same PCM prefix; only trailing silence followed it.
+                        capture.turn.requested(request.requested());
+                        confirmed = Some(capture); // Same PCM prefix; only trailing silence followed it.
                     } else {
                         if confirmed.is_none() { recognizing = None; }
                         if queued.is_none() {
-                            queued = Some((utterance.pcm, turn));
+                            queued = Some(capture);
                         } else {
                             eprintln!("atm-wa: call: transcription queue full; dropping utterance");
                             audio.error();
@@ -394,6 +697,14 @@ where
                     }
                 } else if confirmed.is_none() && vad.preview().is_none() {
                     recognizing = None; // Speech resumed; drop the result or kill pending curl.
+                }
+            }
+            result = await_job(warmup) => {
+                if let Some((index, _)) = warming.take()
+                    && let Some(cache) = fillers.as_mut()
+                    && let Ok(pcm) = result
+                {
+                    cache.cache(index, pcm);
                 }
             }
             result = await_job(recognition) => {
@@ -410,12 +721,23 @@ where
                         None
                     }
                 };
-                if let Some((_, turn)) = delivering.take() {
-                    timings.sent(id, turn, pending.as_mut().and_then(|reply| reply.timing.as_mut()));
+                if let Some(delivery) = delivering.take() {
+                    let played = timings.sent(id, delivery.turn, pending.as_mut().and_then(|reply| reply.timing.as_mut()));
+                    if interaction.barge_in {
+                        follow_up.resolve(id, played);
+                        for capture in [confirmed.as_mut(), queued.as_mut()].into_iter().flatten() {
+                            capture.follow_up.resolve(id, played);
+                        }
+                        if let Some(id) = id {
+                            interrupted = false; // The caller's interruption reached the agent.
+                            unanswered = played.is_none().then_some(id);
+                        }
+                    }
                 }
             }
             reply = replies.recv(), if audio.error_frames == 0 && pending.is_none() => {
                 let Some(mut reply) = reply else { bail!("call reply queue closed") };
+                audio.reply_words = EchoWords::default();
                 timings.received(&mut reply.timing);
                 match speak::chunks(&reply.text) {
                     Ok(chunks) => pending = Some(PendingReply {
@@ -427,19 +749,21 @@ where
                     }
                 }
             }
-            result = await_job(rendering.as_mut()) => {
-                rendering = None;
+            result = await_job(speech) => {
+                let words = rendering.take().and_then(|(_, words)| words);
                 let result = result.and_then(|pcm| {
                     anyhow::ensure!(!pcm.is_empty(), "no decoded speech audio");
-                    Ok(pcm)
+                    Ok(Playback { pcm: pcm.into(), offset: 0, words })
                 });
                 let Some(reply) = pending.as_mut() else {
                     bail!("call speech rendered without a pending reply");
                 };
                 if result.is_ok() && !reply.started {
-                    vad.discard_utterance();
-                    if confirmed.is_none() { recognizing = None; }
-                    reply.started = true;
+                    if !interaction.barge_in {
+                        vad.discard_utterance();
+                        if confirmed.is_none() { recognizing = None; }
+                        reply.started = true;
+                    }
                     if let Some(timing) = reply.timing.as_mut() { timing.ready(); }
                 }
                 reply.prepared = Some(result);
@@ -682,6 +1006,278 @@ mod tests {
         );
         assert!(requests.try_recv().is_err());
         worker.abort();
+    }
+
+    fn interactive(call_filler: bool) -> Options {
+        Options {
+            interaction: Interaction {
+                barge_in: true,
+                call_filler,
+            },
+            reporter: timing::Reporter::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resumption_joins_unsent_audio_or_marks_the_already_sent_turn() {
+        for already_sent in [false, true] {
+            let (mic, _out) = async_channel::unbounded();
+            let (input, speaker) = async_channel::bounded(4);
+            let (_tx, rx) = mpsc::channel(1);
+            let (started, mut requests) = mpsc::unbounded_channel();
+            let (deliver, mut delivered) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(
+                mic,
+                speaker,
+                rx,
+                move |wav| {
+                    let (ready, result) = oneshot::channel();
+                    started.send((wav, ready)).unwrap();
+                    async move { Ok(result.await?) }
+                },
+                move |text: Result<String>| {
+                    deliver.send(text.unwrap()).unwrap();
+                    async { Ok(Some(MessageId::parse("m7").unwrap())) }
+                },
+                |_| async { bail!("unexpected reply") },
+                interactive(false),
+            ));
+            utterance(&input, 1400).await;
+            let (_, first) = requests.recv().await.unwrap();
+            // First VAD end already confirmed, regardless of whether ATM has the text.
+            sleep(END_PAUSE - PREVIEW_PAUSE + 2 * PLAYOUT_FRAME).await;
+            if already_sent {
+                first.send("first half".into()).unwrap();
+                assert_eq!(delivered.recv().await.as_deref(), Some("first half"));
+            } else {
+                assert!(delivered.try_recv().is_err());
+                assert!(!first.is_closed());
+                // Keep the preview result pending until the new utterance is recognized.
+                utterance(&input, 750).await;
+                assert!(
+                    first.is_closed(),
+                    "resumption must abandon the short preview"
+                );
+            }
+            if already_sent {
+                utterance(&input, 750).await;
+            }
+            let (wav, second) = timeout(END_PAUSE, requests.recv()).await.unwrap().unwrap();
+            let samples = wav[44..].as_chunks::<2>().0;
+            assert_eq!(samples.contains(&1400_i16.to_le_bytes()), !already_sent);
+            assert!(samples.contains(&750_i16.to_le_bytes()));
+            second.send("resumed words".into()).unwrap();
+            let expected = if already_sent {
+                "[Continues call message m7.] resumed words"
+            } else {
+                "resumed words"
+            };
+            assert_eq!(
+                timeout(END_PAUSE, delivered.recv())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert!(delivered.try_recv().is_err());
+            worker.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_reply_answering_the_current_message_ends_its_continuation() {
+        for (late_id, answers_current) in [(false, false), (true, false), (true, true)] {
+            let (mic, _out) = async_channel::unbounded();
+            let (input, speaker) = async_channel::bounded(4);
+            let (tx, rx) = mpsc::channel(1);
+            let (deliver, mut delivered) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(
+                mic,
+                speaker,
+                rx,
+                |_| async { Ok("caller words".into()) },
+                move |text: Result<String>| {
+                    let (receipt, result) = oneshot::channel();
+                    deliver.send((text.unwrap(), receipt)).unwrap();
+                    async move { Ok(Some(result.await?)) }
+                },
+                |_| async {
+                    Ok(std::iter::repeat_n([5000, -5000], WA_FRAME_SAMPLES / 2)
+                        .flatten()
+                        .collect())
+                },
+                interactive(false),
+            ));
+            let m1 = MessageId::parse("m1").unwrap();
+            let m2 = MessageId::parse("m2").unwrap();
+            utterance(&input, 1400).await;
+            let (first, receipt) = delivered.recv().await.unwrap();
+            assert_eq!(first, "caller words");
+            receipt.send(m1).unwrap();
+            utterance(&input, 1400).await;
+            let (second, receipt) = delivered.recv().await.unwrap();
+            assert_eq!(second, "[Continues call message m1.] caller words");
+            let mut receipt = Some(receipt);
+            if !late_id {
+                receipt.take().unwrap().send(m2).unwrap();
+            }
+            let (spoken, ack) = oneshot::channel();
+            let answers = [Some(m1), answers_current.then_some(m2)]
+                .into_iter()
+                .flatten();
+            tx.send(Reply::new("Earlier answer.".into(), spoken, answers))
+                .await
+                .unwrap();
+            assert_eq!(ack.await.unwrap(), SpeechDisposition::Played);
+            utterance(&input, 1400).await;
+            if let Some(receipt) = receipt {
+                // The third half has already resumed before the second send prints its ID.
+                sleep(END_PAUSE + Duration::from_millis(100)).await;
+                receipt.send(m2).unwrap();
+            }
+            let (third, _) = timeout(END_PAUSE + Duration::from_millis(200), delivered.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let expected = if answers_current {
+                "caller words"
+            } else {
+                "[Continues call message m2.] caller words"
+            };
+            assert_eq!(
+                third, expected,
+                "late_id={late_id} answers_current={answers_current}"
+            );
+            worker.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_reply_preempts_cached_filler_without_waiting_for_its_tail() {
+        let (mic, out) = async_channel::unbounded();
+        let (input, speaker) = async_channel::bounded(4);
+        let (tx, rx) = mpsc::channel(1);
+        let (heard, mut delivered) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { Ok("caller words".into()) },
+            move |_: Result<String>| {
+                heard.send(()).unwrap();
+                async { Ok(None) }
+            },
+            |text: String| async move {
+                match text.as_str() {
+                    "Mm" | "Let me see" | "One sec" => Ok(vec![1234; 12 * WA_FRAME_SAMPLES]),
+                    "Agent reply." => Ok(vec![4321; WA_FRAME_SAMPLES]),
+                    _ => bail!("unexpected speech request"),
+                }
+            },
+            interactive(true),
+        ));
+        utterance(&input, 1400).await;
+        delivered.recv().await.unwrap();
+        timeout(3 * MIC_FRAME, async {
+            while out.recv().await.unwrap() != [1234; WA_FRAME_SAMPLES] {}
+        })
+        .await
+        .unwrap();
+        let (spoken, ack) = oneshot::channel();
+        tx.send(Reply::new("Agent reply.".into(), spoken, []))
+            .await
+            .unwrap();
+        assert_eq!(out.recv().await.unwrap(), [4321; WA_FRAME_SAMPLES]);
+        assert_eq!(ack.await.unwrap(), SpeechDisposition::Played);
+        assert_eq!(out.recv().await.unwrap(), [0; WA_FRAME_SAMPLES]);
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn asks_for_a_repeat_on_possible_echo_but_relays_other_speech() {
+        const PUSH: &str = "Shall I push to main?";
+        const READ: &str = "Read the next page.";
+        for (first, transcript, needs_repeat) in [
+            (PUSH, PUSH, true),
+            (PUSH, "Don't push to main.", true),
+            (READ, "Don't read the next page.", true),
+            (READ, "No, find another chapter.", false),
+            (READ, "Unplayed phantom voices drift.", false),
+        ] {
+            let (mic, out) = async_channel::unbounded();
+            let (input, speaker) = async_channel::bounded(4);
+            let (tx, rx) = mpsc::channel(1);
+            let (agent, mut messages) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(
+                mic,
+                speaker,
+                rx,
+                move |_| async move { Ok(transcript.into()) },
+                move |text: Result<String>| {
+                    agent.send(text.unwrap()).unwrap();
+                    async { Ok(Some(MessageId::parse("m1").unwrap())) }
+                },
+                move |text: String| async move {
+                    let pcm = if text == first {
+                        vec![5000; 50 * WA_FRAME_SAMPLES]
+                    } else {
+                        vec![6000; 20 * WA_FRAME_SAMPLES]
+                    };
+                    Ok(pcm)
+                },
+                interactive(false),
+            ));
+            let (spoken, ack) = oneshot::channel();
+            tx.send(Reply::new(
+                format!("{first} Unplayed phantom voices drift."),
+                spoken,
+                [],
+            ))
+            .await
+            .unwrap();
+            while out.recv().await.unwrap() != [5000; WA_FRAME_SAMPLES] {}
+            // Deliberately dissimilar PCM simulates leakage that passed the waveform
+            // gate; only the transcribed words can identify this false cut.
+            for _ in 0..10 {
+                let frame = (0..PLAYOUT_SAMPLES)
+                    .map(|i| if i % 2 == 0 { 3000 } else { -3000 })
+                    .collect();
+                input.send(frame).await.unwrap();
+                sleep(PLAYOUT_FRAME).await;
+            }
+            assert_eq!(ack.await.unwrap(), SpeechDisposition::Interrupted);
+            while out.try_recv().is_ok() {}
+            assert_eq!(out.recv().await.unwrap(), [0; WA_FRAME_SAMPLES]);
+            if needs_repeat {
+                timeout(END_PAUSE + 3 * MIC_FRAME, async {
+                    for i in 0..ERROR_FRAMES {
+                        loop {
+                            let frame = out.recv().await.unwrap();
+                            if frame != [0; WA_FRAME_SAMPLES] {
+                                assert_eq!(frame, tone_frame(260., 4000., i, ERROR_FRAMES));
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("possible echo should cue the caller to repeat");
+                assert_eq!(out.recv().await.unwrap(), [0; WA_FRAME_SAMPLES]);
+                assert!(
+                    messages.try_recv().is_err(),
+                    "possible echo must not be relayed"
+                );
+                utterance(&input, 1400).await; // Whisper returns the same words after the tone.
+            }
+            assert_eq!(
+                timeout(END_PAUSE + Duration::from_millis(200), messages.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                format!("[Caller interrupted the spoken reply.] {transcript}")
+            );
+            worker.abort();
+        }
     }
 
     #[tokio::test(start_paused = true)]

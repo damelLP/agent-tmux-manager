@@ -461,6 +461,10 @@ pub async fn run(
                     route.clone(),
                     |route| live.route(&route.number).as_ref() == Some(route),
                     call::TurnServices {
+                        interaction: call::Interaction {
+                            barge_in: config.barge_in,
+                            call_filler: config.call_filler(),
+                        },
                         recognize: move |wav: Vec<u8>| {
                             let transcribe = transcribe.clone();
                             async move { voice::transcribe_call(transcribe.as_deref(), &wav).await }

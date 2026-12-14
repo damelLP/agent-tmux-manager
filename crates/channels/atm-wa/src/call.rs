@@ -30,6 +30,8 @@ use whatsapp_rust::{
 
 use crate::{atm::MessageId, config::Route, wa::mask_number};
 
+mod echo_ref;
+mod filler;
 pub mod speak;
 mod timing;
 mod turns;
@@ -306,7 +308,14 @@ async fn answer(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Interaction {
+    pub barge_in: bool,
+    pub call_filler: bool,
+}
+
 pub struct TurnServices<H, D, S> {
+    pub interaction: Interaction,
     pub recognize: H,
     pub deliver: D,
     pub render: S,
@@ -355,7 +364,10 @@ where
         let (active, rx) = replies.open(route.clone());
         // Supervise the media task so its panic still leads to cleanup and an ended notice.
         let mut media = JoinSet::new();
-        media.spawn(turns::run(mic, speaker, rx, services.recognize, services.deliver, services.render, timing::Reporter::default()));
+        media.spawn(turns::run(
+            mic, speaker, rx, services.recognize, services.deliver, services.render,
+            turns::Options { interaction: services.interaction, reporter: timing::Reporter::default() },
+        ));
         let mut check_route = interval(Duration::from_secs(1));
         let result = loop {
             tokio::select! {
@@ -502,7 +514,7 @@ mod tests {
         let (spoken, ()) = tokio::join!(router.try_speak(&route, "speak this", []), async {
             let reply = rx.recv().await.unwrap();
             assert_eq!(reply.text, "speak this");
-            reply.spoken.send(()).unwrap();
+            reply.spoken.send(turns::SpeechDisposition::Played).unwrap();
         });
         assert!(spoken);
         let (spoken, ()) = tokio::join!(router.try_speak(&route, "interrupted", []), async {
@@ -544,7 +556,7 @@ mod tests {
                 async {
                     let reply = rx.recv().await.unwrap();
                     assert_eq!(reply.text, "speech");
-                    reply.spoken.send(()).unwrap();
+                    reply.spoken.send(turns::SpeechDisposition::Played).unwrap();
                 },
             );
             delivery.unwrap();
@@ -621,7 +633,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(speaking.text, "hello\nfinish");
                     if played {
-                        speaking.spoken.send(()).unwrap();
+                        speaking.spoken.send(turns::SpeechDisposition::Played).unwrap();
                     } // Otherwise drop the acknowledgement, simulating speech failure.
                 }
             );

@@ -1,5 +1,6 @@
 //! Two real SDK media endpoints over a synthetic in-process relay. No WhatsApp account or sockets.
 
+mod interrupt;
 mod scripted;
 
 use super::{

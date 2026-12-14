@@ -30,6 +30,7 @@ pub(super) struct Reporter {
 
 pub(super) struct Turn {
     sample: Sample,
+    discarded: bool,
     #[cfg(test)]
     samples: Option<tokio::sync::mpsc::UnboundedSender<Sample>>,
 }
@@ -37,6 +38,7 @@ pub(super) struct Turn {
 impl Reporter {
     pub(super) fn turn(&self, speech_end: Instant, detected: Instant) -> Turn {
         Turn {
+            discarded: false,
             sample: Sample {
                 speech_end,
                 detected,
@@ -51,6 +53,10 @@ impl Reporter {
 }
 
 impl Turn {
+    pub(super) fn discard(mut self) {
+        self.discarded = true;
+    }
+
     pub(super) fn requested(&mut self, at: Instant) {
         self.sample.requested = Some(at);
     }
@@ -62,6 +68,9 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if self.discarded {
+            return; // Only independent caller turns should emit timing.
+        }
         let sample = self.sample;
         let marks = sample.reply;
         let ms = |instant: Option<Instant>| {
@@ -105,6 +114,10 @@ impl Reply {
             turns: Vec::new(),
             finished: false,
         }
+    }
+
+    pub(super) fn answers(&self, id: MessageId) -> bool {
+        self.answers.contains(&id)
     }
 
     fn attach(&mut self, mut turn: Turn) {
@@ -154,13 +167,25 @@ impl Replies {
         }
     }
 
-    pub(super) fn sent(&mut self, id: Option<MessageId>, turn: Turn, pending: Option<&mut Reply>) {
+    pub(super) fn sent(
+        &mut self,
+        id: Option<MessageId>,
+        turn: Turn,
+        pending: Option<&mut Reply>,
+    ) -> Option<Instant> {
+        let played = id.and_then(|id| {
+            self.early
+                .iter()
+                .filter(|reply| reply.answers(id))
+                .filter_map(|reply| reply.marks.played)
+                .min()
+        });
         if let Some(id) = id {
             if let Some(reply) = self
                 .early
                 .iter_mut()
                 .chain(pending)
-                .find(|reply| reply.answers.contains(&id))
+                .find(|reply| reply.answers(id))
             {
                 reply.attach(turn);
             } else {
@@ -168,6 +193,7 @@ impl Replies {
             }
         }
         self.early.clear();
+        played
     }
 }
 

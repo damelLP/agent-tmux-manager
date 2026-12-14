@@ -1985,6 +1985,81 @@ fn manager_can_remove_or_repoint_a_seat_with_a_deleted_workdir() {
 }
 
 #[test]
+fn manager_can_remove_a_seat_with_a_deleted_claude_worktree() {
+    let sb = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    let project = sb.user_home().join("code/project");
+    let old = project.join(".claude/worktrees/worker");
+    fs::create_dir_all(&old).unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "dir": sb.dir.path(), "manage": true, "sandbox": {"rw": [project]}}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+    agent_call(
+        &sb,
+        "mgr",
+        "seat.new",
+        json!({"name": "worker", "dir": old.join(".")}),
+    )
+    .unwrap();
+    fs::remove_dir(&old).unwrap();
+
+    let result = agent_call(&sb, "mgr", "seat.rm", json!({"name": "worker"}))
+        .unwrap_or_else(|err| panic!("{err:?}\n{}", fs::read_to_string(log.path()).unwrap()));
+    assert_eq!(result["removed"], true);
+}
+
+#[test]
+fn manager_can_remove_a_seat_with_a_duplicate_deleted_workdir_grant() {
+    let sb = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let _daemon = sb.atmd_with(&[], |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    let project = sb.user_home().join("code/project");
+    let old = project.join(".claude/worktrees/worker");
+    let other = project.join("other");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir(&other).unwrap();
+    sb.call(
+        "seat.new",
+        json!({"name": "mgr", "dir": "~/code/project", "manage": true,
+               "sandbox": {"rw": ["~/code/project", sb.dir.path()]}}),
+    )
+    .unwrap();
+    sb.call("start", json!({"seat": "mgr", "dir": sb.dir.path()}))
+        .unwrap();
+    let harness = if cfg!(feature = "pi") { "pi" } else { "claude" };
+    for (name, rw) in [("worker", vec![&old]), ("extra", vec![&old, &other])] {
+        sb.call(
+            "seat.new",
+            json!({"name": name, "lead": "mgr", "harness": harness, "dir": old,
+                   "sandbox": {"rw": rw}}),
+        )
+        .unwrap();
+    }
+    fs::remove_dir(&old).unwrap();
+    fs::remove_dir(&other).unwrap();
+
+    let result = agent_call(&sb, "mgr", "seat.rm", json!({"name": "worker"}))
+        .unwrap_or_else(|err| panic!("{err:?}\n{}", fs::read_to_string(log.path()).unwrap()));
+    assert_eq!(result["removed"], true);
+    assert_sandbox_refusal(
+        agent_call(&sb, "mgr", "seat.rm", json!({"name": "extra"})).unwrap_err(),
+    );
+    assert_eq!(
+        sb.call("seat.rm", json!({"name": "extra"})).unwrap()["removed"],
+        true
+    );
+}
+
+#[test]
 fn missing_workdir_repair_checks_the_projected_path_for_forbidden_folders() {
     let sb = Sandbox::scripted();
     let log = tempfile::NamedTempFile::new().unwrap();

@@ -461,6 +461,9 @@ read and write anything you can, including credentials and ATM's state. Read-onl
 and offline settings do not apply. Harnesses still use their usual ATM headless flags, including flags that
 bypass tool permission prompts. Start `atmd` from the environment you want the harnesses to inherit.
 
+If an unboxed agent runs `atm` through a tmux server you started, the daemon treats the command as yours.
+Its checks for agent callers do not apply: the command can pair browsers and manage seats as you.
+
 Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
 Seat souls and notes paths still work where supported. This setting applies to new runs: if you switch to
 `none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
@@ -482,6 +485,10 @@ With `sandbox.provider = "none"`, scheduled `--check` commands run unboxed too a
   outlives that too.
 - A background job that keeps the check's output open holds the check until its 60-second timeout, which wakes
   the seat. Redirect background jobs (`>/dev/null 2>&1`).
+
+Bubblewrap boxes share the host's network unless the agent is offline. Every agent that is not offline can
+reach services on the host's `127.0.0.1`: do not rely on loopback alone to restrict access. Require the
+service's own authentication if agents should not have access.
 
 With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be

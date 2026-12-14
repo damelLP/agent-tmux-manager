@@ -440,7 +440,7 @@ pub(super) fn seat_grants(
     harness: HarnessKind,
     dir: PathBuf,
     manage: bool,
-    config: &SandboxConfig,
+    config: SandboxConfig,
 ) -> Result<EffectiveGrants, SandboxError> {
     let c = d.config();
     let spec = SandboxSpec {
@@ -458,7 +458,7 @@ pub(super) fn seat_grants(
         wrapper: Vec::new(),
         harness_argv: Vec::new(),
         manage,
-        config: config.clone(),
+        config,
         known_logins: Vec::new(),
         login_masks: Vec::new(),
         agent: None,

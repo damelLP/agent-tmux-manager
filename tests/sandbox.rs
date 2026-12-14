@@ -400,6 +400,18 @@ fn seat_update_refuses_a_grant_that_holds_atm_config() {
 }
 
 #[test]
+fn seat_new_refuses_a_working_folder_that_holds_atm_config() {
+    let d = Desk::with_state(StateLocation::XdgConfig);
+    let config = d.paths.preferred_config();
+    let folder = config.parent().unwrap().parent().unwrap();
+    config_mount_refused(
+        d.atm_output(&["seat", "new", "reader", "--dir", folder.to_str().unwrap()]),
+        folder,
+    );
+    assert!(!d.paths.seat(&"reader".parse().unwrap()).exists());
+}
+
+#[test]
 fn start_refuses_a_working_folder_that_holds_atm_config() {
     let d = Desk::with_state(StateLocation::XdgConfig);
     let config = d.paths.preferred_config();

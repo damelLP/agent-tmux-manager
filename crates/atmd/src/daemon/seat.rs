@@ -17,8 +17,8 @@ use atm_protocol::{
 use atm_sandbox::{SandboxConfig, SandboxError};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 /// A seat always hides the owner's personal setup (sandbox design, amended 3 Dec 2026), so `[sandbox].personal` is
 /// refused when a seat's config is written, and again at start for a hand-edited `seat.toml`.
@@ -141,22 +141,26 @@ fn check_sandbox_grants(
     for path in target_cfg.sandbox.ro.iter().chain(&target_cfg.sandbox.rw) {
         check_seat_path("sandbox path", path, Some(name))?;
     }
+    let mut sandbox = target_cfg.sandbox.clone();
     if let Some(projected) = &missing {
         // Denied roots are properties of the full path, not just its existing parent.
         atm_sandbox::check_grant_location(projected, &c.host_home, &c.paths)
             .map_err(grant_error)?;
+        if let Some(old_dir) = &target_cfg.dir {
+            let old_dir = expand_tilde(old_dir, &c.host_home);
+            // A duplicate rw entry grants nothing beyond the old workdir, which
+            // is checked below. Leave every other grant for the resolver to check.
+            sandbox
+                .rw
+                .retain(|path| expand_tilde(path, &c.host_home) != old_dir);
+        }
     }
 
-    let mut grants = super::isolation::seat_grants(
-        d,
-        harness_kind(harness),
-        dir,
-        target_cfg.manage,
-        &target_cfg.sandbox,
-    )
-    .map_err(grant_error)?;
+    let mut grants =
+        super::isolation::seat_grants(d, harness_kind(harness), dir, target_cfg.manage, sandbox)
+            .map_err(grant_error)?;
     // Also check the intended old writable root. The resolver has checked its real
-    // ancestor as a conservative stand-in, alongside every explicit grant.
+    // ancestor as a conservative stand-in, alongside the remaining explicit grants.
     grants.writable.extend(missing);
     atm_sandbox::check_bounds(&caller.grants, &grants).map_err(grant_error)
 }
@@ -189,6 +193,15 @@ pub fn new(d: &Daemon, from: &Caller, mut params: SeatNewParams) -> Result<SeatV
         check_lead(&store, caller, lead)?;
     }
     if caller.is_none() {
+        let c = d.config();
+        if let Some(dir) = params.dir.as_deref().filter(|_| c.isolation.confines()) {
+            check_seat_path("dir", dir, None)?;
+            match atm_sandbox::check_grant_dir(dir, &c.host_home, &c.paths) {
+                // The owner can save a workdir before it exists; start still checks it.
+                Ok(_) | Err(SandboxError::MissingDir { .. }) => {}
+                Err(err) => return Err(sandbox_error(err)),
+            }
+        }
         check_folder_grants(d, &params.sandbox.ro, &params.sandbox.rw)?;
     }
     let prepared = prepare_candidate(d, &store, caller, name, config_for_new(&params), &[])?;
@@ -905,20 +918,17 @@ fn recheck_existing_seat(
 /// Returns the canonical existing ancestor and the projected old workdir below it.
 /// Only missing entries qualify; files, dangling links and permission errors don't.
 fn missing_workdir(dir: &Path, home: &Path) -> Option<(PathBuf, PathBuf)> {
-    // `Path::components` discards interior `.`; check the raw components before
-    // walking ancestors or expanding `~` so the missing suffix only names children.
-    if dir
-        .as_os_str()
-        .as_bytes()
-        .split(|&b| b == b'/')
-        .any(|part| matches!(part, b"." | b".."))
-    {
+    let expanded = expand_tilde(dir, home);
+    let components = expanded.components();
+    if !expanded.is_absolute() || components.clone().any(|part| part == Component::ParentDir) {
         return None;
     }
-    let dir = expand_tilde(dir, home);
+    // `seat new --dir .` can save a trailing `/.`. Probe the normalized path
+    // so `symlink_metadata` still checks a dangling final link without following it.
+    let dir: PathBuf = components.collect();
     let missing =
         |path: &Path| fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
-    if !dir.is_absolute() || !missing(&dir) {
+    if !missing(&dir) {
         return None;
     }
     let ancestor = dir.ancestors().skip(1).find(|path| !missing(path))?;
@@ -1100,7 +1110,13 @@ mod tests {
             missing_workdir(&alias.join("gone/child"), home.path()),
             Some((real.clone(), real.join("gone/child")))
         );
-        for raw in ["~/alias/gone/../child", "~/alias/gone/./child"] {
+        assert_eq!(
+            missing_workdir(Path::new("~/alias/./gone/child/."), home.path()),
+            Some((real.clone(), real.join("gone/child")))
+        );
+        let dangling = real.join("dangling");
+        std::os::unix::fs::symlink(real.join("gone"), dangling).unwrap();
+        for raw in ["~/alias/gone/../child", "~/alias/dangling/."] {
             assert_eq!(missing_workdir(Path::new(raw), home.path()), None, "{raw}");
         }
     }

@@ -726,7 +726,7 @@ fn an_owner_voice_channel_can_relay_but_cannot_manage_atm() {
     assert_eq!(ended("guest reach"), "1: atm: @ada may not reach other");
     let seat: atm_core::seat::SeatView =
         serde_json::from_str(ended("seat").strip_prefix("0: ").unwrap()).unwrap();
-    assert_eq!(seat.dir.as_deref(), Some(dir));
+    assert_eq!(seat.dir, None, "a channel never learns a seat's folder");
     assert_eq!(seat.voice.unwrap().as_str(), "sample-voice");
     assert!(seat.responsibilities.is_empty());
     assert_eq!(

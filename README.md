@@ -685,7 +685,7 @@ Set `scope = "speaks-for-owner"` in a `[[channel]]` table to let the bridge rela
 local agents without managing ATM. An optional `people` list also allows it to relay for those listed guests,
 subject to their reach. Either kind of relay may use `atm send --attach` or `atm send --attach-file`. It can read and follow your
 conversations and theirs, use `atm history file` for files named there, run `atm me`, and read a seat's
-folder and voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
+voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
 `via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
 restricts ATM requests, not what code running as your login can do. Omit `scope` to keep the existing behavior.
 

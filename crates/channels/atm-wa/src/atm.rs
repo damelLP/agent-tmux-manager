@@ -20,6 +20,8 @@ mod command;
 
 use command::Call;
 
+const ATTACHMENT_SEND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 pub async fn add_person(atm: &Path, name: &str, agent: &str) -> Result<()> {
     person_command(atm, "add", Call::PersonAdd { name, agent }).await
 }
@@ -42,8 +44,8 @@ async fn person_command(atm: &Path, action: &str, call: Call<'_>) -> Result<()> 
     Ok(())
 }
 
-/// Read the machine-readable seat view; never print its contents or stderr.
-async fn seat_view(atm: &Path, agent: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+/// Read only the voice from the seat view; never print its contents or stderr.
+pub async fn seat_voice(atm: &Path, agent: &str) -> Result<Option<String>> {
     const MAX_VIEW_BYTES: usize = 1024 * 1024;
     timeout(Duration::from_secs(3), async {
         let mut child = Call::SeatShow(agent)
@@ -64,29 +66,16 @@ async fn seat_view(atm: &Path, agent: &str) -> Result<serde_json::Map<String, se
         );
         let status = child.wait().await.context("wait for atm seat show")?;
         ensure!(status.success(), "atm seat show failed ({status})");
-        serde_json::from_slice(&output).map_err(|_| anyhow::anyhow!("invalid atm seat show JSON"))
+        let mut view: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&output)
+            .map_err(|_| anyhow::anyhow!("invalid atm seat show JSON"))?;
+        match view.remove("voice") {
+            None => Ok(None),
+            Some(serde_json::Value::String(voice)) if valid_seat_voice(&voice) => Ok(Some(voice)),
+            _ => bail!("invalid voice in atm seat show JSON"),
+        }
     })
     .await
     .context("atm seat show timed out")?
-}
-
-pub async fn seat_voice(atm: &Path, agent: &str) -> Result<Option<String>> {
-    match seat_view(atm, agent).await?.remove("voice") {
-        None => Ok(None),
-        Some(serde_json::Value::String(voice)) if valid_seat_voice(&voice) => Ok(Some(voice)),
-        _ => bail!("invalid voice in atm seat show JSON"),
-    }
-}
-
-pub async fn seat_dir(atm: &Path, agent: &str) -> Result<PathBuf> {
-    match seat_view(atm, agent).await?.remove("dir") {
-        None | Some(serde_json::Value::Null) => bail!("seat has no folder"),
-        Some(serde_json::Value::String(dir)) if dir.is_empty() => bail!("seat has no folder"),
-        Some(serde_json::Value::String(dir)) if !dir.chars().any(char::is_control) => {
-            Ok(dir.into())
-        }
-        _ => bail!("invalid seat folder"),
-    }
 }
 
 fn valid_seat_voice(voice: &str) -> bool {
@@ -140,6 +129,91 @@ pub async fn send<'a>(
     sent_id(&output.stdout).context("expected a leading message id in successful ATM send output")
 }
 
+#[derive(Clone, Copy)]
+pub enum SendAttachment<'a> {
+    File(&'a Path),
+    Picture(&'a Path),
+}
+
+pub async fn send_attachment(
+    atm: &Path,
+    agent: &str,
+    person: Option<&str>,
+    caption: &str,
+    sent_at: Option<u64>,
+    attachment: SendAttachment<'_>,
+) -> Result<MessageId> {
+    let file = match attachment {
+        SendAttachment::File(path) | SendAttachment::Picture(path) => path,
+    };
+    let call = Call::Send {
+        agent,
+        person,
+        sent_at,
+        attach: Some(attachment),
+    };
+    attachment_reply(file, run_send(atm, call, caption)).await
+}
+
+async fn attachment_reply(
+    file: &Path,
+    attempt: impl Future<Output = Result<(Output, io::Result<()>)>>,
+) -> Result<MessageId> {
+    // ATM answers after copying the file. Allow large copies, but don't
+    // stall the incoming queue forever or retry a potentially committed send.
+    let (output, write) = timeout(ATTACHMENT_SEND_TIMEOUT, attempt)
+        .await
+        .context("ATM attachment send timed out")?
+        .context("ATM attachment send failed")?;
+    if !output.status.success() {
+        if let Some(reason) = attachment_refusal(&output.stderr, file) {
+            bail!("ATM attachment send failed: {reason}");
+        }
+        bail!("ATM attachment send failed ({})", output.status);
+    }
+    write.context("write attachment caption to ATM")?;
+    sent_id(&output.stdout).context("expected a leading message id in successful ATM send output")
+}
+
+fn attachment_refusal(stderr: &[u8], file: &Path) -> Option<String> {
+    let line = String::from_utf8_lossy(stderr.split(|byte| *byte == b'\n').next()?);
+    let line = line.trim();
+    let line = line.strip_prefix("atm: ").unwrap_or(line);
+    let line = match file
+        .parent()
+        .and_then(Path::to_str)
+        .filter(|p| !p.is_empty())
+    {
+        Some(stage) => Cow::Owned(line.replace(stage, "<staging>")),
+        None => Cow::Borrowed(line),
+    };
+    let reason: String = line
+        .chars()
+        .take(300)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    (!reason.trim().is_empty()).then_some(reason)
+}
+
+pub async fn history_file(atm: &Path, id: MessageId, path: &str, out: &Path) -> Result<()> {
+    // Do not expand, canonicalize or open the requested path here. Only block
+    // option-shaped strings, which cannot be absolute or home-relative paths.
+    ensure!(
+        !path.starts_with('-'),
+        "expected an absolute path or ~/path"
+    );
+    let status = Call::HistoryFile { id, path, out }
+        .status(atm)
+        .await
+        .context("run atm history file")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(3) => bail!("not on that message's [file] line"),
+        Some(4) => bail!("outside the sender's folders"),
+        _ => bail!("atm history file failed ({status})"),
+    }
+}
+
 fn sent_id(stdout: &[u8]) -> Result<MessageId> {
     // ATM prints `mNNN sent to NAME`; only the leading id is meaningful here.
     let token = std::str::from_utf8(stdout)?
@@ -176,23 +250,13 @@ async fn send_once(
     sent_at: Option<u64>,
     text: &str,
 ) -> Result<Option<Output>> {
-    let mut child = Call::Send {
+    let call = Call::Send {
         agent,
         person,
         sent_at,
-    }
-    .spawn(atm)
-    .context("start atm send")?;
-    let write = child
-        .stdin
-        .take()
-        .context("missing atm send stdin pipe")?
-        .write_all(text.as_bytes())
-        .await;
-    let output = child
-        .wait_with_output()
-        .await
-        .context("wait for atm send")?;
+        attach: None,
+    };
+    let (output, write) = run_send(atm, call, text).await?;
     if sent_at.is_some()
         && output.status.code() == Some(2)
         && output.stderr.split(|byte| *byte == b'\n').next()
@@ -207,6 +271,22 @@ async fn send_once(
     );
     write.context("write text to atm send")?;
     Ok(Some(output))
+}
+
+async fn run_send(atm: &Path, call: Call<'_>, text: &str) -> Result<(Output, io::Result<()>)> {
+    let mut child = call.spawn(atm).context("start atm send")?;
+    let write = child
+        .stdin
+        .take()
+        .context("missing atm send stdin pipe")?
+        .write_all(text.as_bytes())
+        .await;
+    let output = child
+        .wait_with_output()
+        .await
+        .context("wait for atm send")?;
+    // When ATM refuses before reading stdin, prefer its refusal to a broken pipe.
+    Ok((output, write))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -689,6 +769,31 @@ exit 1
             fs::read_to_string(dir.path().join("calls")).unwrap(),
             "send --sent-at 123 -- helper\nsend -- helper\n"
         );
+    }
+
+    #[test]
+    fn attachment_refusal_is_one_bounded_line_without_the_staging_path() {
+        let file = Path::new("/state/transfer-abc/report.pdf");
+        assert_eq!(
+            attachment_refusal(
+                b"atm: /state/transfer-abc/report.pdf\ttoo large\r\nadditional detail",
+                file,
+            )
+            .as_deref(),
+            Some("<staging>/report.pdf too large"),
+        );
+        assert_eq!(attachment_refusal(b"\nadditional detail", file), None);
+        assert_eq!(attachment_refusal(&[b'x'; 500], file).unwrap().len(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_attachment_send_times_out_without_a_retry() {
+        let start = Instant::now();
+        let error = attachment_reply(Path::new("report.pdf"), std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "ATM attachment send timed out");
+        assert_eq!(start.elapsed(), Duration::from_secs(10 * 60));
     }
 
     #[tokio::test(start_paused = true)]

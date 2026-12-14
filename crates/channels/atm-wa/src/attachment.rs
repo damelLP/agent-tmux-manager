@@ -1,23 +1,14 @@
 use std::{
-    env,
-    fs::File,
-    io,
-    os::fd::{AsRawFd, OwnedFd},
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions, Permissions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use jiff::{civil::Date, tz::TimeZone};
-use rustix::{
-    fs::{self, Mode, OFlags},
-    io::Errno,
-};
-use tempfile::NamedTempFile;
-use whatsapp_rust::{
-    Timestamp, download::Downloadable, prelude::MessageExt, waproto::whatsapp::Message,
-};
+use anyhow::{Context, Result};
+use tempfile::TempDir;
+use whatsapp_rust::{download::Downloadable, prelude::MessageExt, waproto::whatsapp::Message};
 
-use crate::atm;
+use crate::atm::SendAttachment;
 
 mod opus_duration;
 pub mod outbound;
@@ -25,6 +16,7 @@ pub mod outbound;
 pub struct Attachment<'m> {
     media: &'m dyn Downloadable,
     original: Option<&'m str>,
+    document: bool,
     mime: Option<&'m str>,
     caption: Option<&'m str>,
 }
@@ -54,6 +46,7 @@ impl<'m> Attachment<'m> {
             Some(Self {
                 media: doc,
                 original: doc.file_name.as_deref(),
+                document: true,
                 mime: doc.mimetype.as_deref(),
                 caption: doc.caption.as_deref(),
             })
@@ -61,6 +54,7 @@ impl<'m> Attachment<'m> {
             Some(Self {
                 media: image,
                 original: None,
+                document: false,
                 mime: image.mimetype.as_deref(),
                 caption: image.caption.as_deref(),
             })
@@ -69,139 +63,70 @@ impl<'m> Attachment<'m> {
         }
     }
 
-    pub async fn relay(
-        &self,
-        atm: &Path,
-        agent: &str,
-        id: &str,
-        date: Date,
-        download: &impl AsyncFn(&dyn Downloadable, File) -> Result<()>,
-    ) -> String {
-        let mime = media_type(self.mime);
-        let name = attachment_name(self.original, id, mime);
-        let home = home_dir();
-        let result = async {
-            let dir = atm::seat_dir(atm, agent).await?;
-            let dir = expand_seat_dir(&dir, home.as_deref())?;
-            let (inbox, stage) = stage_inbox(&dir)?;
-            let writer = stage
-                .as_file()
-                .try_clone()
-                .context("open temporary inbox file")?;
-            download(self.media, writer)
-                .await
-                .context("WhatsApp download failed")?;
-            let candidate = format!("{date}-{name}");
-            let (file_name, size) =
-                tokio::task::spawn_blocking(move || publish(inbox, stage, &candidate))
-                    .await
-                    .context("could not finish saving file")??;
-            Ok::<_, anyhow::Error>((dir.join("inbox").join(file_name), size))
-        }
-        .await;
-        let mut notice = match result {
-            Ok((path, size)) => format!(
-                "[file] {name} ({size} bytes, {mime}) saved to {}",
-                display_path(&path, home.as_deref()).display()
-            ),
-            Err(error) => {
-                // SDK errors can contain URLs and path errors can contain local names.
-                eprintln!("atm-wa: could not save WhatsApp file {}", id.escape_debug());
-                format!("[file] {name} could not be saved: {error}")
-            }
-        };
-        if let Some(caption) = self.caption.filter(|caption| !caption.is_empty()) {
-            notice.push('\n');
-            notice.push_str(caption);
-        }
-        notice
+    pub fn name(&self, id: &str) -> String {
+        attachment_name(self.original, id, media_type(self.mime))
     }
-}
 
-pub fn local_date(sent: Timestamp, received: Timestamp, zone: &TimeZone) -> Date {
-    [sent, received]
-        .into_iter()
-        .find_map(|time| jiff::Timestamp::from_millisecond(time.as_millis()).ok())
-        .unwrap_or_else(jiff::Timestamp::now)
-        .to_zoned_datetime(zone.clone())
-        .date()
-}
-
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-}
-
-fn expand_seat_dir(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
-    if let Ok(rest) = path.strip_prefix("~") {
-        return Ok(home
-            .context("HOME is unavailable for the seat folder")?
-            .join(rest));
+    pub fn caption(&self) -> &str {
+        self.caption.unwrap_or_default()
     }
-    ensure!(
-        path.is_absolute(),
-        "seat folder must be absolute or start with ~/"
-    );
-    Ok(path.to_owned())
-}
 
-fn display_path(path: &Path, home: Option<&Path>) -> PathBuf {
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
-        Some(tail) => Path::new("~").join(tail),
-        None => path.to_owned(),
-    }
-}
-
-fn stage_inbox(seat: &Path) -> Result<(OwnedFd, NamedTempFile)> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let seat = fs::open(seat, flags, Mode::empty()).context("could not open seat folder")?;
-    match fs::mkdirat(&seat, "inbox", Mode::RUSR | Mode::WUSR | Mode::XUSR) {
-        Ok(()) | Err(Errno::EXIST) => (),
-        Err(error) => return Err(error).context("could not create inbox"),
-    }
-    let inbox = fs::openat(&seat, "inbox", flags | OFlags::NOFOLLOW, Mode::empty())
-        .context("inbox must be a real directory")?;
-    // Anchor staging and publication to this directory handle, even if the
-    // configured path changes or the inbox is renamed during the download.
-    let stage = NamedTempFile::new_in(fd_path(&inbox)).context("could not stage inbox file")?;
-    Ok((inbox, stage))
-}
-
-fn fd_path(fd: &impl AsRawFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-}
-
-fn publish(inbox: OwnedFd, mut stage: NamedTempFile, candidate: &str) -> Result<(String, u64)> {
-    stage
-        .as_file()
-        .sync_all()
-        .context("could not sync inbox file")?;
-    let size = stage
-        .as_file()
-        .metadata()
-        .context("could not read saved file size")?
-        .len();
-    let path = fd_path(&inbox);
-    let (stem, ext) = candidate.rsplit_once('.').unwrap_or((candidate, ""));
-    let ext = if ext.is_empty() {
-        String::new()
-    } else {
-        format!(".{ext}")
-    };
-    for version in 1..=u64::MAX {
-        let name = if version == 1 {
-            candidate.to_owned()
+    pub fn for_atm<'p>(&self, staged: &'p Path) -> SendAttachment<'p> {
+        if self.document {
+            SendAttachment::File(staged)
         } else {
-            format!("{stem}-{version}{ext}")
-        };
-        match stage.persist_noclobber(path.join(&name)) {
-            Ok(_) => return Ok((name, size)),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => stage = error.file,
-            Err(error) => return Err(error.error).context("could not publish inbox file"),
+            SendAttachment::Picture(staged)
         }
     }
-    bail!("no free inbox filename")
+
+    pub async fn download(
+        &self,
+        path: &Path,
+        download: &impl AsyncFn(&dyn Downloadable, File) -> Result<()>,
+    ) -> Result<()> {
+        let writer = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .context("could not stage WhatsApp file")?;
+        download(self.media, writer)
+            .await
+            .context("WhatsApp download failed")
+    }
+}
+
+const TRANSFER_PREFIX: &str = "transfer-";
+
+/// Only call with the session lock held and before starting any transfers.
+pub fn clear_stale_transfers(state_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(state_dir).context("list state_dir for abandoned transfers")? {
+        let entry = entry.context("read state_dir entry")?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(TRANSFER_PREFIX.as_bytes())
+            && entry
+                .file_type()
+                .context("inspect abandoned transfer")?
+                .is_dir()
+        {
+            fs::remove_dir_all(entry.path())
+                .context("remove abandoned WhatsApp file staging folder")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn stage_dir(state_dir: &Path) -> Result<TempDir> {
+    // ATM opens attachment paths without following any symlink components.
+    let state_dir = fs::canonicalize(state_dir).context("resolve state_dir for file staging")?;
+    tempfile::Builder::new()
+        .prefix(TRANSFER_PREFIX)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(state_dir)
+        .context("could not create private file staging folder")
 }
 
 fn attachment_name(original: Option<&str>, id: &str, mime: &str) -> String {
@@ -291,7 +216,6 @@ fn mime_extension(mime: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write, os::unix::fs::symlink};
 
     #[test]
     fn attachment_names_are_safe_basenames_and_keep_the_extension() {
@@ -326,73 +250,5 @@ mod tests {
             attachment_name(None, "../../id", "image/JPEG"),
             "wa-_._id.jpg"
         );
-    }
-
-    #[test]
-    fn expands_home_for_seat_and_shortens_only_paths_under_home() {
-        let home = Path::new("/home/example");
-        let seat = expand_seat_dir(Path::new("~/work"), Some(home)).unwrap();
-        assert_eq!(seat, home.join("work"));
-        assert_eq!(
-            display_path(&seat.join("inbox/document.pdf"), Some(home)),
-            Path::new("~/work/inbox/document.pdf")
-        );
-        let outside = Path::new("/home/example-other/work");
-        assert_eq!(display_path(outside, Some(home)), outside);
-        assert!(expand_seat_dir(Path::new("~/work"), None).is_err());
-        assert!(expand_seat_dir(Path::new("work"), Some(home)).is_err());
-    }
-
-    #[test]
-    fn name_date_uses_original_timestamp_in_local_zone() {
-        let at = |iso: &str| {
-            Timestamp::from_millis(iso.parse::<jiff::Timestamp>().unwrap().as_millisecond())
-                .unwrap()
-        };
-        assert_eq!(
-            local_date(
-                at("2026-01-02T23:59:00Z"),
-                at("2026-01-04T00:01:00Z"),
-                &TimeZone::fixed(jiff::tz::offset(2)),
-            )
-            .to_string(),
-            "2026-01-03"
-        );
-    }
-
-    #[test]
-    fn collisions_never_replace_files_or_follow_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let (inbox, stage) = stage_inbox(dir.path()).unwrap();
-        let base = dir.path().join("inbox");
-        fs::write(base.join("2026-01-02-note.pdf"), b"first").unwrap();
-        let unmade = dir.path().join("do-not-create");
-        symlink(&unmade, base.join("2026-01-02-note-2.pdf")).unwrap();
-        stage.as_file().write_all(b"third").unwrap();
-        let (name, size) = publish(inbox, stage, "2026-01-02-note.pdf").unwrap();
-        assert_eq!(name, "2026-01-02-note-3.pdf");
-        assert_eq!(size, 5);
-        assert_eq!(fs::read(base.join(name)).unwrap(), b"third");
-        assert_eq!(
-            fs::read(base.join("2026-01-02-note.pdf")).unwrap(),
-            b"first"
-        );
-        assert_eq!(
-            fs::read_link(base.join("2026-01-02-note-2.pdf")).unwrap(),
-            unmade
-        );
-        assert!(!unmade.exists());
-    }
-
-    #[test]
-    fn symlinked_inbox_is_not_a_save_destination() {
-        let seat = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        symlink(other.path(), seat.path().join("inbox")).unwrap();
-        assert_eq!(
-            stage_inbox(seat.path()).unwrap_err().to_string(),
-            "inbox must be a real directory"
-        );
-        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     }
 }

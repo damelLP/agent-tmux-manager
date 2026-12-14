@@ -393,6 +393,7 @@ pub async fn run(
         "no session.db; run atm-wa pair first"
     );
     let _lock = lock_state_dir(&config.state_dir)?;
+    attachment::clear_stale_transfers(&config.state_dir)?;
     let marker = config.state_dir.join(NEEDS_PAIRING_FILE);
     if marker.try_exists().context("check needs-pairing marker")? {
         return Err(NeedsPairing.into());
@@ -667,16 +668,46 @@ async fn forward_batch(
                 };
                 Cow::Owned((media.render_voice)(settings, audio).await)
             }
-            Inbound::File(file) => Cow::Owned(
-                file.relay(
-                    &config.atm,
-                    &route.agent,
-                    id,
-                    attachment::local_date(item.info.timestamp, received_at, timezone),
-                    &media.download_file,
-                )
-                .await,
-            ),
+            Inbound::File(file) => {
+                let name = file.name(id);
+                let caption = file.caption();
+                let attempt = async {
+                    let stage = attachment::stage_dir(&config.state_dir)?;
+                    let path = stage.path().join(&name);
+                    file.download(&path, &media.download_file).await?;
+                    let sent_at = u64::try_from(item.info.timestamp.as_millis()).ok();
+                    let person = route.guest.then_some(route.address.as_str());
+                    inbound
+                        .echo
+                        .thread(&route)
+                        .record_send(atm::send_attachment(
+                            &config.atm,
+                            &route.agent,
+                            person,
+                            caption,
+                            sent_at,
+                            file.for_atm(&path),
+                        ))
+                        .await
+                }
+                .await;
+                match attempt {
+                    Ok(()) => {
+                        inbound.recent.record(id)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        // The agent gets the failure reason; logs don't expose file or SDK details.
+                        eprintln!("atm-wa: could not save WhatsApp file {}", id.escape_debug());
+                        let mut notice = format!("[file] {name} could not be saved: {error}");
+                        if !caption.is_empty() {
+                            notice.push('\n');
+                            notice.push_str(caption);
+                        }
+                        Cow::Owned(notice)
+                    }
+                }
+            }
             Inbound::PollVote(vote) => {
                 let thread = inbound.polls.thread(&route);
                 match thread
@@ -945,13 +976,12 @@ async fn forward_thread(
                     }
                 }
                 check_linked_number(client, &config.bot_number)?;
-                let id = reply.id;
                 // Don't advance past a failure: restart will replay from the cursor.
                 if !cursor.deliver(reply, async |reply| {
                     echo.deliver(call_replies, route, reply, async |reply| {
                         reply.send(
-                            id,
-                            || atm::seat_dir(&config.atm, &route.agent),
+                            &config.atm,
+                            &config.state_dir,
                             || async {
                                 // Attribution, playback and uploads can all take time.
                                 while client.wait_for_session_ready(READY_TIMEOUT).await.is_err() {}
@@ -1207,7 +1237,7 @@ send --sent-at 13000 -- helper\nstill flowing\n"
     }
 
     #[tokio::test]
-    async fn files_follow_route_and_echo_notices_even_when_saving_fails() {
+    async fn files_use_atm_attachments_and_echo_failure_notices() {
         use whatsapp_rust::{
             types::{
                 events::{BatchOrigin, InboundMessage},
@@ -1230,7 +1260,7 @@ bot_number = "100"
 owner = "200"
 owner_address = "@owner"
 agent = "helper"
-state_dir = "state"
+state_dir = "state-link"
 atm = "./fake-atm"
 [people]
 300 = "friend"
@@ -1240,26 +1270,61 @@ friend = "reviewer"
         )
         .unwrap();
         let config = Config::load(&config_file).unwrap();
-        state::create_state_dir(&config.state_dir).unwrap();
-        let seat = dir.path().join("workspace");
-        fs::create_dir(&seat).unwrap();
-        fs::write(
-            dir.path().join("seat.json"),
-            serde_json::json!({"dir": seat}).to_string(),
-        )
-        .unwrap();
+        // ATM rejects symlink components in attachment paths, even though
+        // the bridge's configured state directory can be reached via a link.
+        let real_state = dir.path().join("state");
+        state::create_state_dir(&real_state).unwrap();
+        std::os::unix::fs::symlink(&real_state, &config.state_dir).unwrap();
         fs::write(
             &config.atm,
             r#"#!/bin/sh
 set -eu
-case "$*" in
-    'seat show reviewer --json') exec cat "${0%/*}/seat.json" ;;
-    'seat show helper --json') printf '{"dir":null}\n'; exit 0 ;;
-    'send --as @friend --sent-at 86401000 -- reviewer') id=m101 ;;
-    'send --as @friend --sent-at 86402000 -- reviewer') id=m102 ;;
-    'send --as @friend --sent-at 86403000 -- reviewer') id=m103 ;;
-    'send --sent-at 86404000 -- helper') id=m104 ;;
-    'send --as @friend --sent-at 86406000 -- reviewer') id=m106 ;;
+base=$(cd "${0%/*}" && pwd -P)
+[ "$1" = send ]
+shift
+who=owner
+if [ "$1" = --as ]; then
+    [ "$2" = @friend ]
+    who=friend
+    shift 2
+fi
+[ "$1" = --sent-at ]
+stamp=$2
+shift 2
+name=none
+flag=none
+if [ "$1" = --attach ] || [ "$1" = --attach-file ]; then
+    flag=$1
+    file=$2
+    name=${file##*/}
+    case "$file" in
+        "$base"/state/transfer-*/"$name") ;;
+        *) exit 7 ;;
+    esac
+    [ "$(stat -c %a "${file%/*}")" = 700 ]
+    [ "$(stat -c %a "$file")" = 600 ]
+    size=$(stat -c %s "$file")
+    if [ "$size" -gt 10485760 ]; then
+        printf '%s: %s bytes\n' "$name" "$size" >> "${0%/*}/files"
+    else
+        printf '%s: %s\n' "$name" "$(cat "$file")" >> "${0%/*}/files"
+    fi
+    shift 2
+fi
+[ "$#" = 2 ]
+[ "$1" = -- ]
+case "$who:$stamp:$flag:$name:$2" in
+    'friend:86401000:--attach-file:Report_01.pdf:reviewer') id=m101 ;;
+    'friend:86402000:--attach:wa-image.jpg:reviewer') id=m102 ;;
+    'friend:86403000:none:none:reviewer') id=m103 ;;
+    'owner:86404000:--attach-file:without-caption.pdf:helper') id=m104 ;;
+    'friend:86405000:--attach:wa-oversized-photo.jpg:reviewer')
+        [ "$size" -gt 10485760 ]
+        printf '%s\n' 'atm: Image #1 is 12 MB; the limit is 10 MB' 'internal detail' >&2
+        exit 1 ;;
+    'friend:86405000:none:none:reviewer') id=m105 ;;
+    'friend:86406000:--attach-file:original.jpg:reviewer') id=m106 ;;
+    'friend:86408000:none:none:reviewer') id=m108 ;;
     *) exit 7 ;;
 esac
 { printf '%s\n' "$id"; cat; printf '\n'; } >> "${0%/*}/sent"
@@ -1285,10 +1350,10 @@ printf '%s sent\n' "$id"
                 .message(Arc::new(message))
                 .build()
         };
-        let doc = |length, name, caption| {
+        let doc = |length, mime, name, caption| {
             let mut message = Message::default();
             message.document_message = DocumentMessage::default()
-                .with_mimetype("application/pdf")
+                .with_mimetype(mime)
                 .with_file_length(length)
                 .with_file_name(name)
                 .with_caption(caption)
@@ -1296,46 +1361,87 @@ printf '%s sent\n' "$id"
             message
         };
         let mut wrapper = FutureProofMessage::default();
-        wrapper.message = doc(1000, "../Report 01.pdf", "document caption").into();
+        wrapper.message = doc(
+            1000,
+            "application/pdf",
+            "../Report 01.pdf",
+            "document caption",
+        )
+        .into();
         let mut document = Message::default();
         document.document_with_caption_message = wrapper.into();
-        let mut image = Message::default();
-        image.image_message = ImageMessage::default()
-            .with_mimetype("image/jpeg")
-            .with_file_length(2000)
-            .with_caption("image caption")
-            .into();
+        let photo = |length, caption| {
+            let mut image = Message::default();
+            image.image_message = ImageMessage::default()
+                .with_mimetype("image/jpeg")
+                .with_file_length(length)
+                .with_caption(caption)
+                .into();
+            image
+        };
+        const TOO_LARGE_FOR_ATM_IMAGE: u64 = 12 * 1024 * 1024;
         let batch = MessageBatch::builder()
             .origin(BatchOrigin::OfflineDrain)
             .messages(Arc::new([
                 item("document", "300", StanzaMessageType::Media, 1, document),
-                item("image", "300", StanzaMessageType::Media, 2, image),
+                item(
+                    "image",
+                    "300",
+                    StanzaMessageType::Media,
+                    2,
+                    photo(2000, "image caption"),
+                ),
                 item(
                     "partial",
                     "300",
                     StanzaMessageType::Media,
                     3,
-                    doc(3000, "failed.pdf", "still tell the agent"),
+                    doc(
+                        3000,
+                        "application/pdf",
+                        "failed.pdf",
+                        "still tell the agent",
+                    ),
                 ),
                 item(
-                    "no-folder",
+                    "no-caption",
                     "200",
                     StanzaMessageType::Media,
                     4,
-                    doc(4000, "no-folder.pdf", ""),
+                    doc(4000, "application/pdf", "without-caption.pdf", ""),
+                ),
+                item(
+                    "oversized-photo",
+                    "300",
+                    StanzaMessageType::Media,
+                    5,
+                    photo(TOO_LARGE_FOR_ATM_IMAGE, "photo caption"),
+                ),
+                item(
+                    "large-document",
+                    "300",
+                    StanzaMessageType::Media,
+                    6,
+                    // A JPEG sent as a document must bypass ATM's picture limit.
+                    doc(
+                        TOO_LARGE_FOR_ATM_IMAGE,
+                        "image/jpeg",
+                        "original.jpg",
+                        "document JPEG caption",
+                    ),
                 ),
                 item(
                     "unknown",
                     "400",
                     StanzaMessageType::Media,
-                    5,
-                    doc(5000, "discarded.pdf", ""),
+                    7,
+                    doc(6000, "application/pdf", "discarded.pdf", ""),
                 ),
                 item(
                     "text",
                     "300",
                     StanzaMessageType::Text,
-                    6,
+                    8,
                     Message::default().with_conversation("still flowing"),
                 ),
             ]))
@@ -1365,7 +1471,12 @@ printf '%s sent\n' "$id"
                                 file.write_all(b"partial")?;
                                 bail!("private SDK diagnostic");
                             }
-                            _ => panic!("unmapped sender or absent folder must not download"),
+                            Some(4000) => file.write_all(b"no caption")?,
+                            Some(TOO_LARGE_FOR_ATM_IMAGE) => {
+                                file.write_all(b"\xff\xd8\xff")?;
+                                file.set_len(TOO_LARGE_FOR_ATM_IMAGE)?;
+                            }
+                            _ => panic!("unmapped sender must not download"),
                         }
                         Ok(())
                     },
@@ -1374,45 +1485,46 @@ printf '%s sent\n' "$id"
             )
             .await
             .unwrap();
-            for id in ["document", "image", "partial", "no-folder", "text"] {
+            for id in [
+                "document",
+                "image",
+                "partial",
+                "no-caption",
+                "oversized-photo",
+                "large-document",
+                "text",
+            ] {
                 assert!(inbound.recent.contains(id));
             }
             assert!(!inbound.recent.contains("unknown"));
         }
-        assert_eq!(downloads.get(), 3);
-        let inbox = seat.join("inbox");
-        let document_path = inbox.join("1970-01-02-Report_01.pdf");
-        let image_path = inbox.join("1970-01-02-wa-image.jpg");
-        assert_eq!(fs::read(&document_path).unwrap(), b"PDF");
-        assert_eq!(fs::read(&image_path).unwrap(), b"JPEG");
+        assert_eq!(downloads.get(), 6);
+        assert!(fs::read_dir(&config.state_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("transfer-")
+        }));
         assert_eq!(
-            fs::read_dir(&inbox).unwrap().count(),
-            2,
-            "no partial or duplicate files"
+            fs::read_to_string(dir.path().join("files")).unwrap(),
+            "Report_01.pdf: PDF\nwa-image.jpg: JPEG\nwithout-caption.pdf: no caption\nwa-oversized-photo.jpg: 12582912 bytes\noriginal.jpg: 12582912 bytes\n"
         );
-        let path_in_notice = |path: &Path| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .and_then(|home| path.strip_prefix(home).ok())
-                .map_or_else(|| path.to_owned(), |tail| Path::new("~").join(tail))
-        };
         assert_eq!(
             fs::read_to_string(dir.path().join("sent")).unwrap(),
-            format!(
-                "\
-m101\n[file] Report_01.pdf (3 bytes, application/pdf) saved to {}\ndocument caption\n\
-m102\n[file] wa-image.jpg (4 bytes, image/jpeg) saved to {}\nimage caption\n\
+            "\
+m101\ndocument caption\n\
+m102\nimage caption\n\
 m103\n[file] failed.pdf could not be saved: WhatsApp download failed\nstill tell the agent\n\
-m104\n[file] no-folder.pdf could not be saved: seat has no folder\n\
-m106\nstill flowing\n",
-                path_in_notice(&document_path).display(),
-                path_in_notice(&image_path).display()
-            )
+m104\n\n\
+m105\n[file] wa-oversized-photo.jpg could not be saved: ATM attachment send failed: Image #1 is 12 MB; the limit is 10 MB\nphoto caption\n\
+m106\ndocument JPEG caption\n\
+m108\nstill flowing\n"
         );
 
         let echo = EchoBook::new(config.state_dir.clone());
         for (number, ids) in [
-            ("300", &["m101", "m102", "m103"][..]),
+            ("300", &["m101", "m102", "m103", "m105", "m106"][..]),
             ("200", &["m104"][..]),
         ] {
             let route = live.route(number).unwrap();
@@ -2322,7 +2434,7 @@ esac
     }
 
     #[tokio::test]
-    async fn pair_and_run_refuse_a_locked_session() {
+    async fn only_the_session_lock_holder_cleans_abandoned_transfers() {
         let _guard = PROCESS_TEST_LOCK.lock().await;
         let parent = tempfile::tempdir().unwrap();
         let file = parent.path().join("config.toml");
@@ -2340,6 +2452,14 @@ atm = "atm"
         .unwrap();
         let config = Config::load(&file).unwrap();
         let (lock, db) = prepare_pair_db(&config.state_dir).unwrap();
+        let stale = attachment::stage_dir(&config.state_dir).unwrap().keep();
+        fs::write(stale.join("partial.bin"), "abandoned media").unwrap();
+        let other_dir = config.state_dir.join("keep");
+        fs::create_dir(&other_dir).unwrap();
+        let link = config.state_dir.join("transfer-link");
+        std::os::unix::fs::symlink(&other_dir, &link).unwrap();
+        let ordinary_file = config.state_dir.join("transfer-notes");
+        fs::write(&ordinary_file, "not a staging directory").unwrap();
         for result in [pair(&config).await, run(&config, &file, None).await] {
             assert!(
                 result
@@ -2349,9 +2469,17 @@ atm = "atm"
             );
         }
         assert!(db.exists());
+        assert!(stale.join("partial.bin").exists());
         drop(lock);
-        let lockfile = config.state_dir.join("session.lock");
-        assert!(lockfile.exists());
+
+        // The bridge reaps abandoned staging before needing any live session.
+        fs::remove_file(db).unwrap();
+        let error = run(&config, &file, None).await.unwrap_err();
+        assert!(error.to_string().contains("no session.db"));
+        assert!(!stale.exists());
+        assert!(other_dir.is_dir());
+        assert!(link.is_symlink());
+        assert!(ordinary_file.is_file());
         assert!(lock_state_dir(&config.state_dir).is_ok());
     }
 

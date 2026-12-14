@@ -2119,18 +2119,26 @@ impl App {
                 Some(Err(text)) => ("NORMAL".to_owned(), text.clone(), RED),
                 None => {
                     let keys = match &self.part {
-                        Part::Talk(t) => match (t.editing(c), t.picked()) {
-                            (Some(id), _) => {
-                                format!("editing {id} · i back to the box · Esc drops the edit")
+                        Part::Talk(t) => {
+                            let keys = match (t.editing(c), t.picked()) {
+                                (Some(id), _) => {
+                                    format!("editing {id} · i back to the box · Esc drops the edit")
+                                }
+                                (None, Some(_)) if t.can_edit(c) => {
+                                    "r reply · e edit · y copy · j k another · Esc lets go"
+                                        .to_owned()
+                                }
+                                (None, Some(_)) => {
+                                    "r reply · y copy · j k another · Esc lets go".to_owned()
+                                }
+                                (None, None) => "j k pick a message · ? keys".to_owned(),
+                            };
+                            if more_below > 0 {
+                                format!("more below · G newest · {keys}")
+                            } else {
+                                keys
                             }
-                            (None, Some(_)) if t.can_edit(c) => {
-                                "r reply · e edit · y copy · j k another · Esc lets go".to_owned()
-                            }
-                            (None, Some(_)) => {
-                                "r reply · y copy · j k another · Esc lets go".to_owned()
-                            }
-                            (None, None) => "j k pick a message · ? keys".to_owned(),
-                        },
+                        }
                         Part::Profile(_) => {
                             let hints = "j k · p hide · ? keys";
                             if more_below > 0 {
@@ -2294,6 +2302,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             Part::Agents(list) => app.agent_hits = Some(list.draw(&app.common, frame, body, now)),
             Part::Talk(t) => {
                 (app.links, app.cuts, app.message_rows) = t.draw(&app.common, frame, body);
+                if !body.is_empty() {
+                    more_below = t.scroll;
+                }
                 if let Some(gap) = below
                     .first_mut()
                     .and_then(|rows| rows.first_mut())
@@ -2444,7 +2455,7 @@ fn rows_of(area: Rect, top: u16, bottom_rows: &[u16]) -> (Rect, Rect, Vec<Rect>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::fixtures::{app, key, status, text, working};
+    use crate::chat::fixtures::{app, key, message, status, text, working};
     use ratatui::{backend::TestBackend, Terminal};
 
     const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -2463,6 +2474,111 @@ mod tests {
             .unwrap()
             .draw(|frame| draw(a, frame))
             .unwrap();
+    }
+
+    fn talk_footer_row(a: &mut App, cols: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(cols, 15)).unwrap();
+        term.draw(|frame| draw(a, frame)).unwrap();
+        let row: String = (0..cols)
+            .map(|x| term.backend().buffer()[(x, 14)].symbol())
+            .collect();
+        row.trim().into()
+    }
+
+    fn talk_with_history(body: &str) -> App {
+        let mut a = app(Kind::Talk);
+        a.update(Update::Message(
+            "chief".into(),
+            message("m1", "chief", "@me", body),
+        ));
+        a
+    }
+
+    #[test]
+    fn talk_more_below_tracks_the_drawn_scroll() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        let newest = "NORMAL  j k pick a message · ? keys";
+        let up = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+        a.key(up);
+        assert_eq!(
+            talk_footer_row(&mut a, 99),
+            "NORMAL  more below · G newest · j k pick a message · ? keys"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 40),
+            "NORMAL  more below · G newest · j k…"
+        );
+        a.key(down);
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+        a.key(up);
+        assert!(talk_footer_row(&mut a, 99).contains("more below"));
+        a.key(key(KeyCode::Char('G')));
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+
+        let mut short = talk_with_history("only one report");
+        talk_footer_row(&mut short, 99);
+        short.key(up);
+        assert_eq!(talk_footer_row(&mut short, 99), newest);
+    }
+
+    #[test]
+    fn talk_more_below_fits_with_picked_keys_but_yields_to_notices() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        talk_footer_row(&mut a, 99);
+        a.key(key(KeyCode::Char('k')));
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            talk_footer_row(&mut a, 99),
+            "NORMAL  more below · G newest · r reply · y copy · j k another · Esc lets go"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 75),
+            "NORMAL  more below · G newest · r reply · y copy · j k another · Esc l…"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 40),
+            "NORMAL  more below · G newest · r r…"
+        );
+        for said in [Ok("copied m1".into()), Err("could not copy m1".into())] {
+            let notice = match &said {
+                Ok(notice) | Err(notice) => notice,
+            };
+            let expected = format!("NORMAL  {notice}");
+            a.common.said = Some(said);
+            assert_eq!(talk_footer_row(&mut a, 40), expected);
+        }
+        a.common.said = None;
+        a.common.mode = Mode::Insert;
+        let insert = talk_footer_row(&mut a, 99);
+        assert!(insert.starts_with("INSERT  Enter replies to m1"));
+        assert!(!insert.contains("more below"));
+    }
+
+    #[test]
+    fn talk_more_below_keeps_the_pending_edit_hint() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        a.update(Update::Message(
+            "chief".into(),
+            message("m42", "@me", "chief", "a follow-up"),
+        ));
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .untaken
+            .push("m42".into());
+        talk_footer_row(&mut a, 84);
+        for keypress in [KeyCode::Char('k'), KeyCode::Char('e'), KeyCode::Esc] {
+            a.key(key(keypress));
+        }
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            talk_footer_row(&mut a, 84),
+            "NORMAL  more below · G newest · editing m42 · i back to the box · Esc drops the…"
+        );
     }
 
     #[test]

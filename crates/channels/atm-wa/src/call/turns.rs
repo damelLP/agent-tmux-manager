@@ -11,7 +11,8 @@ use tokio::{
 };
 use whatsapp_rust::voip::audio::WA_FRAME_SAMPLES;
 
-use super::{MIC_FRAME, PLAYOUT_FRAME, PLAYOUT_SAMPLES, speak, tone_frame, wav};
+use super::{MIC_FRAME, PLAYOUT_FRAME, PLAYOUT_SAMPLES, speak, timing, tone_frame, wav};
+use crate::atm::MessageId;
 
 // Tune on 16 kHz signed PCM, not on the Opus RTP clock.
 const END_PAUSE: Duration = Duration::from_millis(800);
@@ -36,11 +37,14 @@ struct Vad {
     quiet: usize,
     background: f64,
     envelope: f64,
+    speech_end: Option<Instant>,
 }
 
 struct Utterance {
     pcm: Vec<i16>,
     preview_valid: bool,
+    speech_end: Instant,
+    detected: Instant,
 }
 
 fn rms(pcm: &[i16]) -> f64 {
@@ -59,6 +63,7 @@ impl Vad {
         self.onset = 0;
         self.quiet = 0;
         self.envelope = 0.;
+        self.speech_end = None;
     }
 
     fn trimmed_len(&self) -> usize {
@@ -94,10 +99,15 @@ impl Vad {
             if self.onset >= ONSET_FRAMES {
                 self.pcm.extend(self.lead.drain(..).flatten());
                 self.envelope = level.min(4. * release_gate);
+                self.speech_end = Some(Instant::now());
             }
             return None;
         }
         self.pcm.extend(frame);
+        // Time the last frame above the raw gate, not the release envelope's hangover.
+        if level >= release_gate {
+            self.speech_end = Some(Instant::now());
+        }
         // Hysteresis keeps quieter words in the utterance. A fast attack and a capped
         // decay bridge short dips; limiting the envelope prevents loud samples from
         // extending the hangover indefinitely. Missing playout still counts as quiet.
@@ -111,6 +121,8 @@ impl Vad {
         };
         let paused = self.quiet >= PAUSE_FRAMES;
         if paused || self.pcm.len() >= MAX_UTTERANCE_FRAMES * PLAYOUT_SAMPLES {
+            let detected = Instant::now();
+            let speech_end = self.speech_end.unwrap_or(detected);
             let len = self.trimmed_len();
             let mut pcm = std::mem::take(&mut self.pcm);
             pcm.truncate(len);
@@ -124,7 +136,12 @@ impl Vad {
             // the preview no longer covers the full utterance, even at this boundary.
             let preview_valid = self.quiet >= PREVIEW_FRAMES;
             self.discard_utterance();
-            return Some(Utterance { pcm, preview_valid });
+            return Some(Utterance {
+                pcm,
+                preview_valid,
+                speech_end,
+                detected,
+            });
         }
         None
     }
@@ -134,12 +151,28 @@ pub(super) struct Reply {
     pub text: String,
     // Dropping this (e.g. hangup mid-reply) also requests text fallback.
     pub spoken: oneshot::Sender<()>,
+    timing: timing::Reply,
+}
+
+impl Reply {
+    pub(super) fn new(
+        text: String,
+        spoken: oneshot::Sender<()>,
+        answers: impl IntoIterator<Item = MessageId>,
+    ) -> Self {
+        Self {
+            text,
+            spoken,
+            timing: timing::Reply::new(answers),
+        }
+    }
 }
 
 struct PendingReply {
     chunks: VecDeque<String>,
     spoken: oneshot::Sender<()>,
     started: bool,
+    timing: Option<timing::Reply>,
 }
 
 struct Playback {
@@ -175,7 +208,8 @@ impl Output {
         self.error();
     }
 
-    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<()> {
+    // True only when a speech frame was accepted by the SDK's PCM source port.
+    fn tick(&mut self, mic: &Sender<Vec<i16>>) -> Result<bool> {
         // Keep the last frame active for its full 60 ms slot, including padding.
         if self
             .speech
@@ -195,6 +229,7 @@ impl Output {
             Ok(()) => {
                 if let Some(speech) = &mut self.speech {
                     speech.offset = speech.offset.saturating_add(WA_FRAME_SAMPLES);
+                    return Ok(true);
                 } else if self.error_frames != 0 {
                     self.error_frames -= 1;
                 }
@@ -202,13 +237,29 @@ impl Output {
             Err(TrySendError::Full(_)) => (), // Retry real audio on the next clock slot.
             Err(TrySendError::Closed(_)) => bail!("media: mic port closed"),
         }
-        Ok(())
+        Ok(false)
     }
 }
 
 enum SpeechRequest<F> {
-    Running(Pin<Box<F>>),
-    Ready(Result<String>),
+    Running(Pin<Box<F>>, Instant),
+    Ready {
+        result: Result<String>,
+        requested: Instant,
+        returned: Instant,
+    },
+}
+
+impl<F> SpeechRequest<F> {
+    fn start(job: F) -> Self {
+        Self::Running(Box::pin(job), Instant::now())
+    }
+
+    fn requested(&self) -> Instant {
+        match self {
+            Self::Running(_, requested) | Self::Ready { requested, .. } => *requested,
+        }
+    }
 }
 
 // An idle job has no completion to select. Keep that branch pending without touching the other clocks.
@@ -226,10 +277,11 @@ pub(super) async fn run<H, D, S>(
     recognize: impl Fn(Vec<u8>) -> H,
     deliver: impl Fn(Result<String>) -> D,
     render: impl Fn(String) -> S,
+    reporter: timing::Reporter,
 ) -> Result<()>
 where
     H: Future<Output = Result<String>>,
-    D: Future<Output = Result<bool>>,
+    D: Future<Output = Result<Option<MessageId>>>,
     S: Future<Output = Result<Vec<i16>>>,
 {
     let start = Instant::now();
@@ -241,27 +293,34 @@ where
     let mut vad = Vad::default();
     let mut audio = Output::default();
     let mut recognizing = None;
-    let mut confirmed = false;
-    let mut delivering = None;
-    let mut queued: Option<Vec<i16>> = None; // At most one more completed utterance.
+    let mut confirmed: Option<timing::Turn> = None;
+    let mut delivering: Option<(Pin<Box<D>>, timing::Turn)> = None;
+    let mut queued: Option<(Vec<i16>, timing::Turn)> = None; // At most one more completed utterance.
     let mut rendering = None;
     let mut pending: Option<PendingReply> = None;
+    let mut timings = timing::Replies::default();
     loop {
-        if confirmed
-            && let Some(SpeechRequest::Ready(result)) =
-                recognizing.take_if(|request| matches!(request, SpeechRequest::Ready(_)))
+        if confirmed.is_some()
+            && let Some(SpeechRequest::Ready {
+                result, returned, ..
+            }) = recognizing.take_if(|request| matches!(request, SpeechRequest::Ready { .. }))
+            && let Some(mut turn) = confirmed.take()
         {
-            delivering = Some(Box::pin(deliver(result)));
+            if result.is_ok() {
+                turn.transcript(returned);
+            }
+            delivering = Some((Box::pin(deliver(result)), turn));
         }
         if recognizing.is_none() && delivering.is_none() {
-            if let Some(pcm) = queued.take() {
-                confirmed = true;
-                recognizing = Some(SpeechRequest::Running(Box::pin(recognize(wav(&pcm)))));
+            if let Some((pcm, mut turn)) = queued.take() {
+                let request = SpeechRequest::start(recognize(wav(&pcm)));
+                turn.requested(request.requested());
+                confirmed = Some(turn);
+                recognizing = Some(request);
             } else if let Some(pcm) = vad.preview() {
                 // Whisper can work during the rest of the pause, but its result (even an
                 // error) must not leave this task until VAD confirms the end of the turn.
-                confirmed = false;
-                recognizing = Some(SpeechRequest::Running(Box::pin(recognize(wav(pcm)))));
+                recognizing = Some(SpeechRequest::start(recognize(wav(pcm))));
             }
         }
         if rendering.is_none() && audio.speech.is_none() {
@@ -273,11 +332,18 @@ where
             }
         }
         let recognition = match recognizing.as_mut() {
-            Some(SpeechRequest::Running(job)) => Some(job.as_mut()),
+            Some(SpeechRequest::Running(job, _)) => Some(job.as_mut()),
             _ => None,
         };
+        let delivery = delivering.as_mut().map(|(job, _)| job.as_mut());
         tokio::select! {
-            _ = output.tick() => audio.tick(&mic)?,
+            _ = output.tick() => {
+                if audio.tick(&mic)?
+                    && let Some(reply) = pending.as_mut().and_then(|reply| reply.timing.take())
+                {
+                    timings.finished(reply, true, delivering.is_some());
+                }
+            },
             _ = input.tick() => {
                 // Drain input even while speaking. No part of an interrupted utterance is
                 // forwarded after playback ends.
@@ -287,36 +353,50 @@ where
                     continue;
                 }
                 if let Some(utterance) = vad.push(frame.unwrap_or([0; PLAYOUT_SAMPLES])) {
-                    if recognizing.is_some() && !confirmed && utterance.preview_valid {
-                        confirmed = true; // Same PCM prefix; only trailing silence followed it.
+                    let mut turn = reporter.turn(utterance.speech_end, utterance.detected);
+                    if confirmed.is_none() && utterance.preview_valid && let Some(request) = &recognizing {
+                        turn.requested(request.requested());
+                        confirmed = Some(turn); // Same PCM prefix; only trailing silence followed it.
                     } else {
-                        if !confirmed { recognizing = None; }
+                        if confirmed.is_none() { recognizing = None; }
                         if queued.is_none() {
-                            queued = Some(utterance.pcm);
+                            queued = Some((utterance.pcm, turn));
                         } else {
                             eprintln!("atm-wa: call: transcription queue full; dropping utterance");
                             audio.error();
                         }
                     }
-                } else if !confirmed && vad.preview().is_none() {
+                } else if confirmed.is_none() && vad.preview().is_none() {
                     recognizing = None; // Speech resumed; drop the result or kill pending curl.
                 }
             }
             result = await_job(recognition) => {
-                recognizing = Some(SpeechRequest::Ready(result));
-            }
-            result = await_job(delivering.as_mut()) => {
-                if let Err(error) = result {
-                    eprintln!("atm-wa: call: hear: {error:#}");
-                    audio.error();
+                if let Some(SpeechRequest::Running(_, requested)) = recognizing.take() {
+                    recognizing = Some(SpeechRequest::Ready { result, requested, returned: Instant::now() });
                 }
-                delivering = None;
+            }
+            result = await_job(delivery) => {
+                let id = match result {
+                    Ok(id) => id,
+                    Err(error) => {
+                        eprintln!("atm-wa: call: hear: {error:#}");
+                        audio.error();
+                        None
+                    }
+                };
+                if let Some((_, turn)) = delivering.take() {
+                    timings.sent(id, turn, pending.as_mut().and_then(|reply| reply.timing.as_mut()));
+                }
             }
             reply = replies.recv(), if audio.error_frames == 0 && pending.is_none() => {
-                let Some(reply) = reply else { bail!("call reply queue closed") };
+                let Some(mut reply) = reply else { bail!("call reply queue closed") };
+                timings.received(&mut reply.timing);
                 match speak::chunks(&reply.text) {
-                    Ok(chunks) => pending = Some(PendingReply { chunks, spoken: reply.spoken, started: false }),
-                    Err(error) => audio.speech_failed(&error),
+                    Ok(chunks) => pending = Some(PendingReply { chunks, spoken: reply.spoken, started: false, timing: Some(reply.timing) }),
+                    Err(error) => {
+                        audio.speech_failed(&error);
+                        timings.finished(reply.timing, false, delivering.is_some());
+                    }
                 }
             }
             result = await_job(rendering.as_mut()) => {
@@ -328,16 +408,20 @@ where
                 match result {
                     Ok(pcm) => {
                         vad.discard_utterance();
-                        if !confirmed { recognizing = None; }
+                        if confirmed.is_none() { recognizing = None; }
                         let Some(reply) = pending.as_mut() else {
                             bail!("call speech rendered without a pending reply");
                         };
                         reply.started = true;
+                        if let Some(timing) = reply.timing.as_mut() { timing.ready(); }
                         audio.speech = Some(Playback { pcm, offset: 0 });
                     }
                     Err(error) => {
                         audio.speech_failed(&error);
-                        pending = None; // Follower sends the original (whole) reply as text.
+                        // Follower sends the original (whole) reply as text.
+                        if let Some(timing) = pending.take().and_then(|reply| reply.timing) {
+                            timings.finished(timing, false, delivering.is_some());
+                        }
                     }
                 }
             }
@@ -484,9 +568,10 @@ mod tests {
                 },
                 move |text: Result<String>| {
                     deliver.send(text.unwrap()).unwrap();
-                    async { Ok(true) }
+                    async { Ok(None) }
                 },
                 |_| async { bail!("unexpected reply") },
+                timing::Reporter::default(),
             ));
 
             utterance(&input, 1400).await;
@@ -553,9 +638,10 @@ mod tests {
             },
             move |text: Result<String>| {
                 deliver.send(text.unwrap()).unwrap();
-                async { Ok(true) }
+                async { Ok(None) }
             },
             |_| async { bail!("unexpected reply") },
+            timing::Reporter::default(),
         ));
 
         utterance(&input, 1400).await;
@@ -598,8 +684,9 @@ mod tests {
                 heard.send(wav).unwrap();
                 async { bail!("fake Whisper failed") }
             },
-            |text| async move { text.map(|_| true) },
+            |text| async move { text.map(|_| None) },
             |_| async { bail!("unexpected speech request") },
+            timing::Reporter::default(),
         ));
         for _ in 0..5 {
             assert_eq!(
@@ -638,22 +725,20 @@ mod tests {
             |_| async { Ok("words".into()) },
             move |_| {
                 heard.send(Instant::now()).unwrap();
-                async { Ok(true) }
+                async { Ok(None) }
             },
             |_| async {
                 sleep(Duration::from_millis(4400)).await;
                 bail!("fake speech failed")
             },
+            timing::Reporter::default(),
         ));
         utterance(&input, 1400).await;
         let started = heard_rx.recv().await.unwrap();
         let (spoken, mut ack) = oneshot::channel();
-        tx.send(Reply {
-            text: "reply".into(),
-            spoken,
-        })
-        .await
-        .unwrap();
+        tx.send(Reply::new("reply".into(), spoken, []))
+            .await
+            .unwrap();
         // Beyond both former two-second tick deadlines, while synthesis is still pending.
         let mut frames = 0;
         while started.elapsed() <= Duration::from_millis(4100) {
@@ -686,29 +771,22 @@ mod tests {
             speaker,
             rx,
             |_| async { Ok(String::new()) },
-            |text| async move { text.map(|_| false) },
+            |text| async move { text.map(|_| None) },
             move |chunk| {
                 renders.send(chunk).unwrap();
                 async { Ok(vec![4321; WA_FRAME_SAMPLES + 1]) }
             },
+            timing::Reporter::default(),
         ));
         let original = "貝".repeat(5002);
         let expected = speak::chunks(&original).unwrap();
         assert!(expected.len() > 1);
         let (spoken, mut first_ack) = oneshot::channel();
-        tx.send(Reply {
-            text: original,
-            spoken,
-        })
-        .await
-        .unwrap();
+        tx.send(Reply::new(original, spoken, [])).await.unwrap();
         let (spoken, second_ack) = oneshot::channel();
-        tx.send(Reply {
-            text: "next".into(),
-            spoken,
-        })
-        .await
-        .unwrap();
+        tx.send(Reply::new("next".into(), spoken, []))
+            .await
+            .unwrap();
         for chunk in expected {
             assert_eq!(requested.recv().await.unwrap(), chunk);
             let mut pcm = out.recv().await.unwrap();
@@ -744,16 +822,14 @@ mod tests {
                 heard.send(()).unwrap();
                 async { Ok("words".into()) }
             },
-            |text| async move { text.map(|_| true) },
+            |text| async move { text.map(|_| None) },
             |_| async { Ok(vec![3000; 10 * WA_FRAME_SAMPLES]) },
+            timing::Reporter::default(),
         ));
         let (spoken, played) = oneshot::channel();
-        tx.send(Reply {
-            text: "reply".into(),
-            spoken,
-        })
-        .await
-        .unwrap();
+        tx.send(Reply::new("reply".into(), spoken, []))
+            .await
+            .unwrap();
         while out.recv().await.unwrap()[0] != 3000 {}
         utterance(&input, 1400).await;
         played.await.unwrap();

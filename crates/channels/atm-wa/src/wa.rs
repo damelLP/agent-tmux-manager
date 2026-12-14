@@ -692,7 +692,7 @@ async fn forward_batch(
                 }
                 .await;
                 match attempt {
-                    Ok(()) => {
+                    Ok(_) => {
                         inbound.recent.record(id)?;
                         continue;
                     }
@@ -743,7 +743,7 @@ async fn forward_batch(
         )
         .await
         {
-            Ok(()) => inbound.recent.record(id)?,
+            Ok(_) => inbound.recent.record(id)?,
             Err(_) if is_file => eprintln!(
                 "atm-wa: could not send WhatsApp file notice {}",
                 id.escape_debug()
@@ -767,7 +767,7 @@ async fn send_inbound(
     sent: Timestamp,
     received: Timestamp,
     timezone: &TimeZone,
-) -> Result<()> {
+) -> Result<atm::MessageId> {
     // ATM only accepts unsigned epoch milliseconds. A timestamp before the
     // epoch has no wire representation; keep the legacy body in that case.
     let sent_at = u64::try_from(sent.as_millis()).ok();
@@ -779,7 +779,12 @@ async fn send_inbound(
         .await
 }
 
-async fn send_call_message(atm: &Path, echo: &EchoBook, route: &Route, text: &str) -> Result<()> {
+async fn send_call_message(
+    atm: &Path,
+    echo: &EchoBook,
+    route: &Route,
+    text: &str,
+) -> Result<atm::MessageId> {
     let now = whatsapp_rust::time::now_utc();
     send_inbound(atm, echo, route, text, now, now, &TimeZone::UTC).await
 }

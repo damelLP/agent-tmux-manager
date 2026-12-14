@@ -105,6 +105,20 @@ url = "https://speech.example"
 
 Use the HTTP or HTTPS base URL of the speech server, with the same URL rules as `[transcribe]`. Calls request Ogg/Opus from `/v1/audio/speech` and split long replies into smaller speech requests. On each call the bridge reads the routed agent’s seat voice via `atm seat show AGENT --json`. It prefers that voice, then `[speak].voice`, then `default`. Named voices must appear in the speech server’s `/health` list; the built-in `default` never needs a check. Changing a seat voice takes effect on the next call without restarting. The optional `voices` list does not change this selection. Missing or invalid `[speak]` leaves the bridge running and uses the text fallback. libopus is built from bundled source; no system libopus package is needed.
 
+### Measure call latency without a phone
+
+The call log emits one `turn_timing` line per detected utterance. Milliseconds are relative to the last incoming frame above the speech gate, before the VAD pause and hangover. A transcript may come back before the pause is confirmed. `first_frame_ms` measures handoff to the SDK, not when the caller hears it. Missing milestones show `-` (for example, a turn with no matching agent reply). The line contains no call text or identities.
+
+From a standalone export of `crates/channels/atm-wa`, run the ignored benchmark with the base URLs of test services:
+
+```sh
+ATM_WA_WHISPER_URL=https://whisper.example \
+ATM_WA_SPEECH_URL=https://speech.example \
+cargo test --locked -- --ignored scripted_call
+```
+
+It plays a prerecorded synthetic utterance through two in-process Opus endpoints and prints medians over 10 turns, including how much Whisper work overlapped the VAD pause. It uses the real transcription and speech APIs, but a fake agent, no phone, no WhatsApp account, and no ATM config. The fixture is English; use `ATM_WA_WHISPER_MODEL` to choose a model if the server requires one. `ATM_WA_SPEECH_VOICE` selects a voice from `/health` (default `default`). Set `ATM_WA_AGENT_DELAY_MS` to simulate agent time (default `0`), or `ATM_WA_PLAYOUT_WAV` to save the recorded peer playout. Peer timings model the synthetic wire path, not a real phone or network.
+
 ## Let the agent update the WhatsApp profile
 
 Optionally set `account_dir = "/absolute/path/to/profile-requests"` in `config.toml` and restart the bridge. For an unboxed bridge, create that directory inside the agent's own folder. For a [boxed bridge](../../../README.md#box-a-bridge), it must be inside the channel's `folder`, for example `<folder>/account`. It must be a real directory, not a symlink. Without this setting the bridge does not watch for profile updates.

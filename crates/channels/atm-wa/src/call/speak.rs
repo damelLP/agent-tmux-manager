@@ -214,7 +214,7 @@ async fn select_voice(config: Option<&SpeakConfig>, atm_path: &Path, agent: &str
     )
 }
 
-async fn listed_voices(config: &SpeakConfig) -> Result<Vec<String>> {
+pub(super) async fn listed_voices(config: &SpeakConfig) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Health {
         voices: Vec<String>,
@@ -298,7 +298,7 @@ pub(super) fn chunks(text: &str) -> Result<VecDeque<String>> {
     Ok(chunks)
 }
 
-async fn synthesize(config: &SpeakConfig, voice: &str, text: &str) -> Result<Vec<i16>> {
+pub(super) async fn synthesize(config: &SpeakConfig, voice: &str, text: &str) -> Result<Vec<i16>> {
     let body = serde_json::to_vec(&serde_json::json!({
         "input": text,
         "voice": voice,

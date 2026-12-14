@@ -67,11 +67,12 @@ pub(super) enum Keeper {
 }
 
 /// The channel name and its configured guests, from the settings it was started with, never from a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Scoped {
     pub name: ValidId,
     /// The listed people it may speak as.
     pub people: Vec<ValidId>,
+    pub(super) attachments: Option<crate::attachments::AttachmentRoot>,
 }
 
 impl Scoped {
@@ -112,9 +113,9 @@ impl Scoped {
 }
 
 impl Channels {
-    pub(super) fn new(paths: Paths, home: PathBuf) -> Self {
+    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf) -> Self {
         Self {
-            files: Files::new(paths, home),
+            files: Files::new(paths, home, bwrap),
             inner: Mutex::default(),
             wake: Condvar::new(),
         }
@@ -177,6 +178,7 @@ impl Channels {
                 let scoped = |people| Scoped {
                     name: name.clone(),
                     people,
+                    attachments: process.attachments.clone(),
                 };
                 let keeper = match (entry.spec.scope, &entry.spec.people) {
                     (Some(ChannelScope::SpeaksForOwner), people) => {

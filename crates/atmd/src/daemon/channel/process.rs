@@ -1,7 +1,8 @@
 //! Channel config, output and process identity. Only the daemon holding the state lock writes these files.
 
 use crate::{
-    fs_atomic,
+    attachments::AttachmentRoot,
+    fs_atomic, launcher,
     procid::{self, Held},
 };
 use atm_core::{id::ValidId, paths::Paths, procid::ProcId};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +43,9 @@ pub(super) struct Spec {
     /// only when its settings say so: no other bridge can install anything.
     #[serde(default)]
     pub(super) update: bool,
+    #[serde(default, rename = "box")]
+    boxed: bool,
+    folder: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +70,7 @@ struct Record {
 pub(super) struct Files {
     pub(super) paths: Paths,
     home: PathBuf,
+    bwrap: PathBuf,
     /// The owner's login, which no `people` line may name.
     owner: Option<String>,
 }
@@ -73,6 +79,7 @@ pub(super) struct Files {
 pub(super) struct Process {
     child: Child,
     held: Option<Held>,
+    pub(super) attachments: Option<AttachmentRoot>,
     /// Whether a failed pass over what a killed keeper left has been reported, so it is said once.
     reported: bool,
     /// When the next such pass may run, and how long the one after it then waits.
@@ -170,10 +177,11 @@ impl Process {
 }
 
 impl Files {
-    pub(super) fn new(paths: Paths, home: PathBuf) -> Self {
+    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf) -> Self {
         Self {
             paths,
             home,
+            bwrap,
             owner: crate::procid::own_login(),
         }
     }
@@ -185,8 +193,8 @@ impl Files {
     pub(super) fn read_config(&self, config: &Path) -> io::Result<Specs> {
         let legacy = self.legacy_config_path();
         let owner = self.owner.as_deref();
-        let mut specs = read_specs(config, false, owner, &self.paths.root)?;
-        for (name, spec) in read_specs(&legacy, true, owner, &self.paths.root)? {
+        let mut specs = read_specs(config, false, owner, &self.paths, &self.home)?;
+        for (name, spec) in read_specs(&legacy, true, owner, &self.paths, &self.home)? {
             if specs.insert(name.clone(), spec).is_some() {
                 return Err(io::Error::other(format!(
                     "duplicate channel '{name}' in {} and {}",
@@ -376,10 +384,38 @@ impl Files {
         let log = self.log_open(name, OpenOptions::new().append(true))?;
         // The helper stays as the bridge's session keeper so it can drain children even after atmd dies.
         let mut command = Command::new("/proc/self/exe");
+        command.arg(CHILD_ARG);
+        let mut attachments = None;
+        let mut fds = Vec::new();
+        if spec.boxed {
+            let folder = spec
+                .folder
+                .as_deref()
+                .ok_or_else(|| io::Error::other("box = true requires folder"))?;
+            // The keeper inherits this PATH and cwd; resolve the CLI it would find there.
+            let atm_bin = super::super::start::on_path("atm", Some(&self.home))
+                .ok_or_else(|| io::Error::other("atm executable not found on PATH"))?;
+            let prepared = atm_sandbox::prepare_channel(&atm_sandbox::ChannelSpec {
+                bwrap_program: &self.bwrap,
+                host_home: &self.home,
+                paths: &self.paths,
+                atm_bin: &atm_bin,
+                folder,
+                command: &spec.command,
+                args: &spec.args,
+            })
+            .map_err(io::Error::other)?;
+            attachments = Some(AttachmentRoot::new(folder.to_path_buf(), prepared.folder));
+            command.args(prepared.argv);
+            fds = prepared.fds;
+        } else {
+            command.arg(&spec.command).args(&spec.args);
+        }
+        if spec.boxed {
+            // The keeper passes the mount descriptors on to bwrap, which consumes them before exec.
+            launcher::inherit(&mut command, fds.iter().map(AsRawFd::as_raw_fd).collect());
+        }
         command
-            .arg(CHILD_ARG)
-            .arg(&spec.command)
-            .args(&spec.args)
             .current_dir(&self.home)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -400,10 +436,12 @@ impl Files {
         let mut process = Process {
             child: command.spawn()?,
             held: None,
+            attachments,
             reported: false,
             next_pass: None,
             pause: FIRST_PAUSE,
         };
+        drop(fds);
         drop(command);
         // If atmd dies between spawn and committing this record, recovery cannot find the keeper.
         // Keep the window small by recording it immediately after spawn.
@@ -437,8 +475,8 @@ pub(crate) struct UpdateChannel {
     pub build: Option<PathBuf>,
 }
 
-pub(crate) fn update_channels(paths: &Paths) -> io::Result<Vec<UpdateChannel>> {
-    Files::new(paths.clone(), PathBuf::new())
+pub(crate) fn update_channels(paths: &Paths, home: &Path) -> io::Result<Vec<UpdateChannel>> {
+    Files::new(paths.clone(), home.to_path_buf(), PathBuf::new())
         .read_config(&paths.config())
         .map(|specs| {
             specs
@@ -456,8 +494,10 @@ fn read_specs(
     path: &Path,
     strict_top_level: bool,
     owner: Option<&str>,
-    state: &Path,
+    paths: &Paths,
+    home: &Path,
 ) -> io::Result<Specs> {
+    let state = &paths.root;
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Specs::new()),
@@ -486,6 +526,22 @@ fn read_specs(
                 path,
                 format!("{name}: command and args cannot contain NUL"),
             ));
+        }
+        if spec.boxed {
+            let folder = spec
+                .folder
+                .as_deref()
+                .ok_or_else(|| at(path, format!("{name}: box = true requires folder")))?;
+            atm_sandbox::check_channel_folder_location(folder, home, paths)
+                .map_err(|e| at(path, format!("{name}: {e}")))?;
+            if spec.scope.is_none() && spec.people.is_none() {
+                return Err(at(
+                    path,
+                    format!(
+                        "{name}: box = true requires scope = 'speaks-for-owner' or a people line"
+                    ),
+                ));
+            }
         }
         if let Some(build) = &spec.build {
             let valid = build.strip_prefix("crates/channels").is_ok_and(|sub| {
@@ -593,7 +649,49 @@ mod tests {
         }
         let paths = Paths::at(dir.path());
         let config = paths.config();
-        Files::new(paths, dir.path().into()).read_config(&config)
+        Files::new(paths, dir.path().into(), PathBuf::new()).read_config(&config)
+    }
+
+    #[test]
+    fn boxed_channels_require_a_safe_folder_and_a_restricted_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let state = data.join("state");
+        let folder = home.join("relay");
+        let sensitive = home.join(".ssh");
+        for dir in [&state, &folder, &sensitive] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let paths = Paths::at(&state);
+        let config = paths.config();
+        let files = Files::new(paths, home.clone(), PathBuf::new());
+        let load = |lines: &str| {
+            fs::write(&config, format!("{RELAY}{lines}")).unwrap();
+            files.read_config(&config)
+        };
+        assert!(load("box = false\n").is_ok());
+        let error = load("box = true\npeople = []\n").unwrap_err();
+        assert!(error.to_string().ends_with("box = true requires folder"));
+        for bad in [
+            &home,
+            &sensitive,
+            &data,
+            &state,
+            &config,
+            &home.join("../relay"),
+            &PathBuf::from("relative"),
+        ] {
+            let lines = format!("box = true\npeople = []\nfolder = '{}'\n", bad.display());
+            assert!(load(&lines).is_err(), "accepted {bad:?}");
+        }
+        let lines = format!("box = true\nfolder = '{}'\n", folder.display());
+        let error = load(&lines).unwrap_err();
+        assert!(error
+            .to_string()
+            .ends_with("box = true requires scope = 'speaks-for-owner' or a people line"));
+        assert!(load(&format!("{lines}people = []\n")).is_ok());
+        assert!(load(&format!("{lines}scope = 'speaks-for-owner'\n")).is_ok());
     }
 
     #[test]
@@ -627,7 +725,7 @@ mod tests {
         let alias = dir.path().join("alias");
         fs::create_dir(&state).unwrap();
         std::os::unix::fs::symlink(&state, &alias).unwrap();
-        let files = Files::new(Paths::at(&state), dir.path().into());
+        let files = Files::new(Paths::at(&state), dir.path().into(), PathBuf::new());
         let path = state.join("config.toml");
         for parent in [state, alias] {
             let command = parent.join("not-yet-created/relay");
@@ -653,6 +751,7 @@ mod tests {
         Process {
             child,
             held,
+            attachments: None,
             reported: false,
             next_pass: None,
             pause: FIRST_PAUSE,
@@ -809,15 +908,16 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, format!("{RELAY}people = ['grace', 'ada']\n")).unwrap();
         for strict in [false, true] {
-            let error = read_specs(&path, strict, Some("ada"), dir.path())
+            let paths = Paths::at(dir.path());
+            let error = read_specs(&path, strict, Some("ada"), &paths, dir.path())
                 .unwrap_err()
                 .to_string();
             assert!(
                 error.ends_with("relay: people cannot name the owner (ada); only a channel with no people line acts as the owner"),
                 "{error}"
             );
-            assert!(read_specs(&path, strict, Some("someone-else"), dir.path()).is_ok());
-            assert!(read_specs(&path, strict, None, dir.path()).is_ok());
+            assert!(read_specs(&path, strict, Some("someone-else"), &paths, dir.path()).is_ok());
+            assert!(read_specs(&path, strict, None, &paths, dir.path()).is_ok());
         }
     }
 

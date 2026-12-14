@@ -16,6 +16,8 @@ use atmd::store::Store;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -988,6 +990,271 @@ fn owner_voice_can_attach_files_and_images_without_widening_guest_reach() {
 }
 
 #[test]
+fn boxed_voice_bridge_is_sealed_can_relay_its_files_and_drains_on_stop() {
+    let d = Desk::new();
+    let home = d.0.user_home();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    support::copy_executable(&atm_exe(), &bin.join("atm"));
+    let folder = home.join("phone");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("fixture.txt"), "channel payload\n").unwrap();
+    fs::write(folder.join("photo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let ssh = home.join(".ssh/private.png");
+    fs::create_dir(ssh.parent().unwrap()).unwrap();
+    fs::write(&ssh, b"\x89PNG\r\n\x1a\n").unwrap();
+    let seat = d.0.paths.root.join("seats/reader/notes/private.txt");
+    fs::create_dir_all(seat.parent().unwrap()).unwrap();
+    fs::write(&seat, "seat secret\n").unwrap();
+    // Also keep a seat's working files outside the fake home and state.
+    let work = d.0.dir.path();
+    let outside = work.join("outside.txt");
+    fs::write(&outside, "outside payload\n").unwrap();
+    let neighbour = bin.join("neighbour");
+    fs::write(&neighbour, "not part of either executable\n").unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("link.txt")).unwrap();
+
+    let preflight = r#"#!/usr/bin/python3
+import os, signal, subprocess, sys
+from pathlib import Path
+folder, ssh, seat, outside, neighbour = map(Path, sys.argv[5:])
+assert Path.cwd() == folder == Path.home()
+assert Path('fixture.txt').read_text() == 'channel payload\n'
+Path('wrote.txt').write_text('box write\n')
+Path('/tmp/channel-scratch').write_text('private scratch\n')
+for private in (ssh, seat, outside, neighbour):
+    assert not private.exists(), private
+assert sys.stdin.read() == ''
+assert not os.environ.get('FAKE_ATM')
+root = Path(os.environ['ATM_CORE_HOME'])
+assert {p.name for p in root.iterdir()} == {'config.toml', 'run'}
+assert {p.name for p in (root / 'run').iterdir()} == {'atmd.sock'}
+socket = root / 'run/atmd.sock'
+assert Path(os.environ['ATM_SOCKET']) == socket and socket.is_socket()
+assert not os.access(root, os.W_OK) and not os.access(socket.parent, os.W_OK)
+config = (root / 'config.toml').read_text()
+assert '[transcribe]' in config and '[speak]' in config
+assert not os.access(root / 'config.toml', os.W_OK)
+assert not os.access(sys.argv[0], os.W_OK)
+assert not os.access(Path(sys.argv[0]).with_name('atm'), os.W_OK)
+assert all(not Path('/proc/self/fd', fd).exists()
+           for fd in os.listdir('/proc/self/fd') if int(fd) > 2)
+for net_file in ('resolv.conf', 'hosts', 'nsswitch.conf'):
+    assert Path('/etc', net_file).is_file()
+assert subprocess.check_output(['curl', '--fail', '--silent', '--show-error',
+                                '--ipv4', '--noproxy', '*', '--max-time', '30', sys.argv[4]]) == b'channel-ok'
+# Park a separate session so the test can check what the keeper drains.
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(r)
+    os.setsid()
+    os.write(w, b'y')
+    os.close(w)
+    while True:
+        signal.pause()
+os.close(w)
+assert os.read(r, 1) == b'y'
+os.close(r)
+sys.argv = sys.argv[:4]
+"#;
+    let script = bin.join("bridge");
+    support::write_executable(
+        &script,
+        format!("{preflight}{TRY_SCRIPT}").as_bytes(),
+        0o700,
+    );
+    let commands = [
+        ("me", vec!["me"]),
+        (
+            "file",
+            vec!["send", "--attach-file", "wrote.txt", "reader", "boxed file"],
+        ),
+        (
+            "picture",
+            vec!["send", "--attach", "photo.png", "reader", "boxed picture"],
+        ),
+        (
+            "outside",
+            vec![
+                "send",
+                "--attach-file",
+                outside.to_str().unwrap(),
+                "reader",
+                "outside",
+            ],
+        ),
+        (
+            "outside picture",
+            vec![
+                "send",
+                "--attach",
+                ssh.to_str().unwrap(),
+                "reader",
+                "outside picture",
+            ],
+        ),
+        (
+            "link",
+            vec!["send", "--attach-file", "link.txt", "reader", "link"],
+        ),
+        (
+            "parent",
+            vec![
+                "send",
+                "--attach",
+                "../phone/fixture.txt",
+                "reader",
+                "parent",
+            ],
+        ),
+    ];
+    let config = d.0.paths.config();
+    let settings = "[transcribe]\n[speak]\n";
+    fs::write(&config, settings).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), &work.join("bin"), Path::new("/usr/bin")]).unwrap();
+    let mut daemon =
+        d.0.atmd_with(&[("ATM_CORE_BWRAP", "/usr/bin/bwrap")], |cmd| {
+            cmd.env("PATH", path);
+        });
+    d.0.call("start", json!({"id": "reader", "dir": work}))
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://localhost:{}/channel",
+        listener.local_addr().unwrap().port()
+    );
+    let encoded = json!(commands).to_string();
+    let args = [
+        "atm",
+        "boxed",
+        &encoded,
+        &url,
+        folder.to_str().unwrap(),
+        ssh.to_str().unwrap(),
+        seat.to_str().unwrap(),
+        outside.to_str().unwrap(),
+        neighbour.to_str().unwrap(),
+    ];
+    fs::write(&config, format!("{settings}[[channel]]\nname = 'relay'\nscope = 'speaks-for-owner'\nbox = true\nfolder = {}\ncommand = {}\nargs = {}\n", json!(folder), json!(script), json!(args))).unwrap();
+    d.atm(&["channel", "start", "relay"]);
+    let progress = || {
+        let log = d.log("relay");
+        assert!(
+            !log.contains("Traceback") && !log.contains("bwrap:"),
+            "{log}"
+        );
+        log
+    };
+    let mut stream = None;
+    until(
+        "boxed curl connects over loopback",
+        Duration::from_secs(30),
+        || {
+            progress();
+            match listener.accept() {
+                Ok((accepted, _)) => stream = Some(accepted),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) => panic!("accept fixture connection: {e}"),
+            }
+            stream.is_some()
+        },
+    );
+    let stream = stream.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut http = BufReader::new(stream);
+    let mut line = String::new();
+    http.read_line(&mut line).unwrap();
+    assert_eq!(line, "GET /channel HTTP/1.1\r\n");
+    loop {
+        line.clear();
+        assert_ne!(
+            http.read_line(&mut line).unwrap(),
+            0,
+            "incomplete HTTP request"
+        );
+        if line == "\r\n" {
+            break;
+        }
+    }
+    http.get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nchannel-ok")
+        .unwrap();
+    drop(http);
+    drop(listener);
+    until("boxed bridge is ready", Duration::from_secs(30), || {
+        progress().contains("ready boxed\n")
+    });
+    let tried = |label| d.tried("relay", "boxed", label);
+    assert!(tried("me").starts_with("0: channel relay, speaking for @"));
+    for label in ["file", "picture"] {
+        assert!(
+            tried(label).ends_with(" sent to reader"),
+            "{}",
+            tried(label)
+        );
+    }
+    for label in ["outside", "outside picture", "link", "parent"] {
+        assert_eq!(
+            tried(label),
+            "1: atm: a boxed channel can only attach regular files inside its folder without links"
+        );
+    }
+    let relayed: Vec<Message> = fs::read_to_string(d.0.paths.log())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Message>(line).unwrap())
+        .filter(|m| {
+            m.via_channel
+                .as_ref()
+                .is_some_and(|id| id.as_str() == "relay")
+        })
+        .collect();
+    let [file, photo] = relayed.as_slice() else {
+        panic!("expected two messages: {relayed:?}")
+    };
+    assert_eq!(file.files[0].name, "wrote.txt");
+    assert_eq!(
+        fs::read_to_string(
+            d.0.paths
+                .message_images()
+                .join(format!("files-{}/1/wrote.txt", file.id))
+        )
+        .unwrap(),
+        "box write\n"
+    );
+    assert_eq!(photo.images.len(), 1);
+    assert_eq!(
+        fs::read_to_string(folder.join("wrote.txt")).unwrap(),
+        "box write\n"
+    );
+
+    fn hold_tree(pid: u32, held: &mut Vec<Held>) {
+        held.push(Held::open_pid(pid).unwrap().unwrap());
+        let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+        for child in children.split_ascii_whitespace() {
+            hold_tree(child.parse().unwrap(), held);
+        }
+    }
+    let mut held = Vec::new();
+    hold_tree(d.pid("relay").pid, &mut held);
+    assert!(held.len() >= 4, "expected keeper, bwrap, bridge and child");
+    d.atm(&["channel", "stop", "relay"]);
+    assert!(!d.record("relay").exists());
+    for p in held {
+        assert!(
+            p.exited(Duration::ZERO).unwrap(),
+            "still running: {:?}",
+            p.id()
+        );
+    }
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
 fn owner_voice_follows_the_pinned_owner_and_guest_threads_separately() {
     let d = Desk::new();
     let owner = format!("@{}", atmd::procid::own_login().unwrap());
@@ -1646,6 +1913,54 @@ fn config_rejects_bad_names_commands_and_duplicates_without_breaking_daemon() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
         assert!(d.atm(&["channel", "list"]).is_empty());
     }
+}
+
+#[test]
+fn unavailable_box_folder_does_not_block_other_channels() {
+    let d = Desk::new();
+    d.script("healthy", "handle", "healthy");
+    let folder = d.0.user_home().join("phone");
+    let config = d.0.paths.root.join("channels.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}[[channel]]\nname = 'relay'\ncommand = '/bin/true'\npeople = []\nbox = true\nfolder = {}\n", json!(folder))).unwrap();
+    let atm = atm_exe();
+    let path = std::env::join_paths([atm.parent().unwrap(), Path::new("/usr/bin")]).unwrap();
+    let mut daemon = d.0.atmd_with(&[], |cmd| {
+        cmd.env("PATH", path);
+    });
+    // The good bridge starts at daemon startup, and its explicit start rereads the same config.
+    until(
+        "healthy bridge starts even with missing boxed storage",
+        Duration::from_secs(30),
+        || {
+            d.log("healthy").contains("ready healthy\n")
+                && d.log("relay").contains("missing folder")
+        },
+    );
+    let old = d.pid("healthy");
+    d.atm(&["channel", "stop", "healthy"]);
+    assert!(!alive(old));
+    d.atm(&["channel", "start", "healthy"]);
+    assert_ne!(old, d.pid("healthy"));
+    assert!(!d.record("relay").exists());
+
+    // A symlink or non-directory in place of the absent folder is also refused at launch.
+    d.atm(&["channel", "stop", "relay"]);
+    std::os::unix::fs::symlink(d.0.dir.path(), &folder).unwrap();
+    d.atm(&["channel", "start", "relay"]);
+    assert!(d
+        .log("relay")
+        .contains("channel folder must not contain symlinks"));
+    assert!(!d.record("relay").exists());
+    d.atm(&["channel", "stop", "relay"]);
+    fs::remove_file(&folder).unwrap();
+    fs::write(&folder, "not a directory").unwrap();
+    d.atm(&["channel", "start", "relay"]);
+    assert!(d
+        .log("relay")
+        .contains("unexpected type or permissions for a channel mount"));
+    assert!(!d.record("relay").exists());
+    shutdown(&mut daemon, Duration::from_secs(30));
 }
 
 #[test]

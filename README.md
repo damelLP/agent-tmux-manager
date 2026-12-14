@@ -786,7 +786,8 @@ channel name can appear only once across them. The daemon ignores other top-leve
 when reading channels.
 
 Use an absolute executable path and list arguments separately. The bridge runs in the foreground as the
-owner, from the owner's home directory. `atmd` removes inherited `ATM_*` variables, then sets `ATM_CORE_HOME`
+owner, from the owner's home directory unless boxed (see below). For unboxed bridges, `atmd` removes inherited
+`ATM_*` variables, then sets `ATM_CORE_HOME`
 only if the daemon itself uses an override. The bridge's `atm` commands go to that daemon and act as the owner.
 
 To hold a bridge to certain people instead, add a `people` line with listed people (`atm person add`):
@@ -800,7 +801,7 @@ people = ["ada"]
 
 Such a bridge can only send as those people (`atm send --as @ada`), read their conversations and run
 `atm me`; `atmd` refuses it everything else. The owner's own name cannot be on the line. This stops a bridge's
-mistakes and text that steers it, not hostile code: the bridge still runs as your login, outside any box.
+mistakes and text that steers it, not hostile code: by default the bridge still runs as your login, outside any box.
 [How to write a channel](crates/channels/README.md) has the details.
 
 Set `scope = "speaks-for-owner"` in a `[[channel]]` table to let the bridge relay plain messages from you to
@@ -809,7 +810,7 @@ subject to their reach. Either kind of relay may use `atm send --attach` or `atm
 conversations and theirs, use `atm history file` for files named there, run `atm me`, and read a seat's
 voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
 `via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
-restricts ATM requests, not what code running as your login can do. Omit `scope` to keep the existing behavior.
+restricts ATM requests, not what code running unboxed as your login can do.
 
 ```toml
 [[channel]]
@@ -820,6 +821,34 @@ people = ["ada"]
 ```
 
 Names on a `people` line are bare, without the `@` that `atm send --as` takes.
+
+### Box a bridge
+
+Opt in with `box = true` and `folder` in the bridge's `[[channel]]` table. A boxed bridge must have a
+`scope = "speaks-for-owner"` or a `people` line; a bridge with full owner authority cannot be boxed.
+
+```toml
+[[channel]]
+name = "whatsapp"
+command = "/absolute/path/to/bin/atm-wa"
+args = ["run", "--config", "config.toml"]
+scope = "speaks-for-owner"
+box = true
+folder = "/absolute/path/to/whatsapp"
+```
+
+Create `folder` before starting the bridge. Use its canonical absolute path, not a symlink, the owner's
+home, ATM state, or a sensitive directory such as `~/.ssh`. If its folder is unavailable, only that bridge
+cannot start. The folder is the bridge's working directory and `HOME`, and the only host
+folder it can write to. It sees system programs and libraries, its own executable, the `atm` executable
+on the daemon's `PATH`, and ATM's `config.toml` read-only. Keep executables outside `folder`. The daemon
+socket is available; the bridge keeps its channel identity and request scope. `send --attach` and
+`--attach-file` can only attach regular files inside `folder`, without symlinks. The network is shared
+with the host, including access to localhost services; the box does not filter it.
+
+For `atm-wa`, put its own config and `state_dir` inside `folder`, and use `atm = "atm"` in its config.
+If you use `account_dir`, set it to a directory inside `folder`, such as `<folder>/account`. Stop the
+supervised bridge before running `atm-wa pair` by hand, unboxed, with the same config.
 
 ### Building a connector
 

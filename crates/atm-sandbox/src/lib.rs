@@ -126,6 +126,39 @@ pub struct CheckSpec {
     pub command: String,
 }
 
+/// A channel has no harness or login mounts. Only its own folder is written on the host.
+pub struct ChannelSpec<'a> {
+    pub bwrap_program: &'a Path,
+    pub host_home: &'a Path,
+    pub paths: &'a Paths,
+    pub atm_bin: &'a Path,
+    pub folder: &'a Path,
+    pub command: &'a Path,
+    pub args: &'a [String],
+}
+
+pub struct PreparedChannel {
+    pub argv: Vec<String>,
+    /// Passed only to bwrap, as with [`PreparedSandbox::fds`].
+    pub fds: Vec<OwnedFd>,
+    /// The same directory mounted writable in the box, for daemon-side attachment opens.
+    pub folder: std::fs::File,
+}
+
+/// Checks the channel folder's configured location without requiring it to exist. Launch setup
+/// separately verifies it is a real directory at that exact path and pins it for the box.
+pub fn check_channel_folder_location(
+    folder: &Path,
+    home: &Path,
+    paths: &Paths,
+) -> Result<(), SandboxError> {
+    bwrap::check_channel_folder_location(folder, home, paths)
+}
+
+pub fn prepare_channel(spec: &ChannelSpec<'_>) -> Result<PreparedChannel, SandboxError> {
+    bwrap::prepare_channel(spec)
+}
+
 pub struct PreparedSandbox {
     /// `bwrap_program` first, ready for the launcher's `Spec.argv`.
     pub argv: Vec<String>,

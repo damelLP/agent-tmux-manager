@@ -6,8 +6,9 @@
 //! adopts whatever the bridge leaves behind, so a child that moves to its own session is still below it. A
 //! keeper this daemon does not know (another daemon's, or one from before a crash that is still being stopped)
 //! is a refusal, never the owner. This holds a bridge to its channel as long as its processes stay below the
-//! keeper. It is not a box: a bridge runs as the owner's login, and code that sets out to leave the keeper (by
-//! having another service start a process for it) is taken for the owner like any other of his processes.
+//! keeper. This identity is independent of the bridge's optional filesystem box. Without that box, code that
+//! sets out to leave the keeper (by having another service start a process for it) is taken for the owner like
+//! any other of his processes.
 //!
 //! A keeper can be killed outright (out of memory, or a `kill -9` that matches its arguments). What it leaves
 //! then has no keeper above it. `atmd` kills those processes before it reaps the keeper, and until a pass over
@@ -458,6 +459,7 @@ mod tests {
         Scoped {
             name: "relay".parse().unwrap(),
             people: vec!["ada".parse().unwrap()],
+            attachments: None,
         }
     }
 
@@ -482,13 +484,14 @@ mod tests {
     #[test]
     fn a_caller_at_or_below_a_scoped_keeper_is_that_channel() {
         let me = this_process();
+        let matched = |found| matches!(found, Ok(Above::Channel(channel)) if channel.name == scoped().name && channel.people == scoped().people);
         let found = walk([((me.pid, me.start), Keeper::Scoped(scoped()))]);
-        assert!(matches!(found, Ok(Above::Channel(channel)) if channel == scoped()));
+        assert!(matched(found));
         // Below it too: the keeper here is this test's parent.
         let parent = procid::stat(me.pid).unwrap().ppid;
         let start = procid::stat(parent).unwrap().start;
         let found = walk([((parent, start), Keeper::Scoped(scoped()))]);
-        assert!(matches!(found, Ok(Above::Channel(channel)) if channel == scoped()));
+        assert!(matched(found));
     }
 
     #[test]

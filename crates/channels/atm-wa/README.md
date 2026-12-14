@@ -107,7 +107,7 @@ Use the HTTP or HTTPS base URL of the speech server, with the same URL rules as 
 
 ## Let the agent update the WhatsApp profile
 
-Optionally set `account_dir = "/absolute/path/to/profile-requests"` in `config.toml` and restart the bridge. Create that directory inside the agent's own folder. It must be a real directory, not a symlink. Without this setting the bridge does not watch for profile updates.
+Optionally set `account_dir = "/absolute/path/to/profile-requests"` in `config.toml` and restart the bridge. For an unboxed bridge, create that directory inside the agent's own folder. For a [boxed bridge](../../../README.md#box-a-bridge), it must be inside the channel's `folder`, for example `<folder>/account`. It must be a real directory, not a symlink. Without this setting the bridge does not watch for profile updates.
 
 The agent can put `name.txt` (display name), `about.txt` (About), or `picture.jpg` (profile picture) in that directory. To avoid a partial read, write to another filename first, then rename it to the request filename. Use UTF-8 text of up to 500 characters, or a JPEG up to 5 MB and 4096 × 4096 pixels. Prepare a square JPEG (640 × 640 pixels recommended); the bridge re-encodes it as a baseline JPEG, stripping comments and metadata without cropping or resizing. A `picture.png` request is rejected with `use JPEG`. Other files are ignored.
 
@@ -144,7 +144,7 @@ command = "/absolute/path/to/atm-wa"
 args = ["run", "--config", "/absolute/path/to/config.toml"]
 ```
 
-Run `atm channel start whatsapp`. Use `atm channel stop whatsapp` before pairing manually.
+Run `atm channel start whatsapp`. To isolate the bridge's filesystem, see [Box a bridge](../../../README.md#box-a-bridge). Use `atm channel stop whatsapp` before pairing manually from your own terminal, outside the box.
 
 If WhatsApp logs the device out, the bridge exits non-zero and reports that it needs pairing. For the supervised `whatsapp` channel, copy the printed commands to stop the channel, pair with the absolute config path, and start the channel again. An explicit `pair` replaces the revoked session while keeping delivery history and dedupe state. The bridge continues reporting that pairing is needed until pairing succeeds.
 

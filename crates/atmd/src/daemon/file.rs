@@ -1,7 +1,7 @@
 //! Stream a file explicitly named in stored agent text, within the sender's current folder grants.
 
 use super::{internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
-use crate::{procid::Held, seats::SeatStore};
+use crate::{attachments::open_under, procid::Held, seats::SeatStore};
 use atm_core::{
     address::Address,
     id::{AgentId, SeatName},
@@ -13,13 +13,9 @@ use atm_core::{
 use atm_protocol::{code, HistoryFileLine, HistoryFileParams, WireError};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{
-    ffi::CString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -157,58 +153,6 @@ fn configured_roots(d: &Daemon, dir: Option<PathBuf>, grants: SandboxConfig) -> 
         .chain(grants.rw)
         .map(|root| expand_tilde(&root, home))
         .collect()
-}
-
-fn open_under(root: &Path, path: &Path) -> io::Result<(File, u64)> {
-    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-    if !root.is_absolute() {
-        return Err(io::Error::other("folder must be absolute"));
-    }
-    let folder = open_path(
-        libc::AT_FDCWD,
-        root,
-        libc::O_DIRECTORY,
-        libc::RESOLVE_NO_SYMLINKS,
-    )?;
-    let pinned = open_path(
-        folder.as_raw_fd(),
-        relative,
-        0,
-        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS,
-    )?;
-    let meta = pinned.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    // Open the checked inode, not the user-supplied path, which may now name a different file.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-    Ok((file, meta.len()))
-}
-
-fn open_path(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: open_how is the kernel's zero-initialized struct of u64 fields.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
-    how.resolve = resolve;
-    // SAFETY: path is NUL-terminated and how is initialized with the size of the Linux ABI struct.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir,
-            path.as_ptr(),
-            &how,
-            std::mem::size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful openat2 returns a new descriptor that nothing else owns.
-    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
 fn stream(file: File, bytes: u64, out: &mut Reply) -> io::Result<()> {

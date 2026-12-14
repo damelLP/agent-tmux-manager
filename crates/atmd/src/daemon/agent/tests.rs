@@ -1275,6 +1275,7 @@ fn an_fyi_stays_editable_when_its_starter_cannot_be_framed() {
             number: 1,
             path: src.to_string_lossy().into_owned(),
         }],
+        Default::default(),
     )
     .unwrap();
     let starter = w
@@ -1323,6 +1324,7 @@ fn a_vanished_fyi_picture_does_not_sink_the_waking_message() {
             number: 1,
             path: src.to_string_lossy().into_owned(),
         }],
+        Default::default(),
     )
     .unwrap();
     let fyi = w

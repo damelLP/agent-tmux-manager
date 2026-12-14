@@ -334,7 +334,7 @@ pub(super) fn send_voice(
     } else {
         Address::Person(owner.to_string())
     };
-    deliver(d, from, params, None, Some(&channel.name), out)
+    deliver(d, from, params, None, Some(channel), out)
 }
 
 fn plain_channel_send(params: &SendParams) -> bool {
@@ -386,18 +386,23 @@ fn deliver(
     from: Address,
     params: SendParams,
     caller: Option<&Caller>,
-    via_channel: Option<&ValidId>,
+    channel: Option<&Scoped>,
     out: &mut Reply,
 ) -> io::Result<()> {
     let (to, earlier) = match recipient(d, &from, &params, caller) {
         Ok(found) => found,
         Err(error) => return out.error(error),
     };
-    let images = match images::read(&params.body, &params.images) {
+    let source = attachments::AttachmentSource(channel.and_then(|c| c.attachments.as_ref()));
+    let images = match images::read(&params.body, &params.images, source) {
         Ok(images) => images,
         Err(why) => return out.error(invalid_params(why)),
     };
-    let files = match attachments::Staged::copy(&d.config().paths.message_images(), &params.files) {
+    let files = match attachments::Staged::copy(
+        &d.config().paths.message_images(),
+        &params.files,
+        source,
+    ) {
         Ok(files) => files,
         Err(error) => return out.error(invalid_params(error)),
     };
@@ -419,7 +424,14 @@ fn deliver(
         final_text: false,
         sent_at: params.sent_at,
     };
-    let posted = post(d, draft, waiting, &images, files.as_ref(), via_channel);
+    let posted = post(
+        d,
+        draft,
+        waiting,
+        &images,
+        files.as_ref(),
+        channel.map(|c| &c.name),
+    );
     let Posted {
         message,
         waiter,

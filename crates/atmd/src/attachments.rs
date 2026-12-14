@@ -7,13 +7,121 @@ use atm_core::{
     paths::Paths,
 };
 use std::{
+    ffi::CString,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::TempDir;
+
+/// Bound to the directory actually mounted in this run, not just a path the host could replace.
+#[derive(Clone, Debug)]
+pub(crate) struct AttachmentRoot {
+    path: PathBuf,
+    dir: Arc<File>,
+}
+
+impl AttachmentRoot {
+    pub(crate) fn new(path: PathBuf, dir: File) -> Self {
+        Self {
+            path,
+            dir: Arc::new(dir),
+        }
+    }
+
+    fn open(&self, path: &Path) -> io::Result<File> {
+        if path.components().any(|part| part == Component::ParentDir)
+            || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        {
+            return Err(io::Error::other("expected a canonical attachment path"));
+        }
+        let relative = path.strip_prefix(&self.path).map_err(io::Error::other)?;
+        open_beneath(&self.dir, relative).map(|(file, _)| file)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AttachmentSource<'a>(pub Option<&'a AttachmentRoot>);
+
+impl AttachmentSource<'_> {
+    pub(crate) fn open(
+        self,
+        path: &Path,
+        unboxed_error: impl FnOnce(io::Error) -> String,
+    ) -> io::Result<File> {
+        match self.0 {
+            Some(root) => root.open(path).map_err(|_| {
+                io::Error::other(
+                    "a boxed channel can only attach regular files inside its folder without links",
+                )
+            }),
+            None => open_attachment(path).map_err(|e| io::Error::other(unboxed_error(e))),
+        }
+    }
+}
+
+/// Open a message file for history, using the sending agent's authorized folder as the root.
+pub(crate) fn open_under(root: &Path, path: &Path) -> io::Result<(File, u64)> {
+    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+    if !root.is_absolute() {
+        return Err(io::Error::other("folder must be absolute"));
+    }
+    let folder = open_path(
+        libc::AT_FDCWD,
+        root,
+        libc::O_DIRECTORY,
+        libc::RESOLVE_NO_SYMLINKS,
+    )?;
+    open_beneath(&folder, relative)
+}
+
+fn open_beneath(folder: &File, relative: &Path) -> io::Result<(File, u64)> {
+    let pinned = open_path(
+        folder.as_raw_fd(),
+        relative,
+        0,
+        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS,
+    )?;
+    let meta = pinned.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    // Open the checked inode, not the user-supplied path, which may now name a different file.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    Ok((file, meta.len()))
+}
+
+fn open_path(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open_how is the kernel's zero-initialized struct of u64 fields.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
+    how.resolve = resolve;
+    // SAFETY: path is NUL-terminated and how is initialized with the size of the Linux ABI struct.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir,
+            path.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat2 returns a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+}
 
 pub(crate) struct Staged {
     dir: TempDir,
@@ -34,7 +142,11 @@ fn basename(name: &str) -> bool {
 }
 
 impl Staged {
-    pub(crate) fn copy(archive: &Path, paths: &[String]) -> io::Result<Option<Self>> {
+    pub(crate) fn copy(
+        archive: &Path,
+        paths: &[String],
+        source: AttachmentSource<'_>,
+    ) -> io::Result<Option<Self>> {
         if paths.is_empty() {
             return Ok(None);
         }
@@ -45,16 +157,16 @@ impl Staged {
         fs::create_dir(&content)?;
         let mut files = Vec::with_capacity(paths.len());
         for (position, path) in paths.iter().enumerate() {
-            let source = Path::new(path);
-            let name = source
+            let path = Path::new(path);
+            let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .filter(|name| basename(name))
                 .ok_or_else(|| {
                     io::Error::other("expected a filename without control characters")
                 })?;
-            let file = open_attachment(source).map_err(|err| {
-                io::Error::other(format!("cannot open attachment {}: {err}", position + 1))
+            let file = source.open(path, |err| {
+                format!("cannot open attachment {}: {err}", position + 1)
             })?;
             let bytes = file.metadata()?.len();
             let dest = content.join(slot(position));
@@ -75,7 +187,7 @@ impl Staged {
             File::open(&dest)?.sync_all()?;
             files.push(Attachment {
                 name: name.to_owned(),
-                media_type: media_type(source).into(),
+                media_type: media_type(path).into(),
                 bytes,
             });
         }
@@ -197,4 +309,33 @@ pub(crate) fn unboxed_body(paths: &Paths, message: &Message) -> io::Result<Strin
         "{text}{}",
         lines(&archive, message.id, &message.files)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boxed_attachment_uses_the_mounted_root_even_after_host_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        let original = tmp.path().join("original");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("report.txt");
+        fs::write(&path, "mounted payload").unwrap();
+        let dir = open_path(
+            libc::AT_FDCWD,
+            &folder,
+            libc::O_DIRECTORY,
+            libc::RESOLVE_NO_SYMLINKS,
+        )
+        .unwrap();
+        let root = AttachmentRoot::new(folder.clone(), dir);
+        fs::rename(&folder, original).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(&path, "not in the box").unwrap();
+        let mut text = String::new();
+        root.open(&path).unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "mounted payload");
+    }
 }

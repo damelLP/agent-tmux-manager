@@ -162,10 +162,11 @@ impl Updater {
         outcome.version = Some(manifest_version(&src)?);
 
         self.step(outcome, "channel settings");
-        let config = crate::daemon::update_channels(&self.paths).map_err(|error| {
-            self.log.say(&format!("channel settings: {error}"));
-            "cannot read channel settings (see the update log)".to_owned()
-        })?;
+        let config =
+            crate::daemon::update_channels(&self.paths, &self.host_home).map_err(|error| {
+                self.log.say(&format!("channel settings: {error}"));
+                "cannot read channel settings (see the update log)".to_owned()
+            })?;
         outcome.channels = Some(ChannelOutcome {
             rebuilt: Vec::new(),
             not_rebuilt: config.iter().map(|channel| channel.name.clone()).collect(),

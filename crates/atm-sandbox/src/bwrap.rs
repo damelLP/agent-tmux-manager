@@ -33,6 +33,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
+mod channel;
+pub(crate) use channel::{check_channel_folder_location, prepare_channel};
+
 /// Where the scratch folder appears inside the box.
 const BOX_SCRATCH: &str = "/var/tmp";
 const SCRATCH_DIRS: [&str; 3] = ["tmp", "cargo-home/registry", "cargo-home/git"];
@@ -1676,34 +1679,37 @@ impl Args {
         if let Kind::SizedTmpfs(bytes) = mount.kind {
             self.0.extend(["--size".to_owned(), bytes.to_string()]);
         }
-        self.0.push(mount.kind.flag().to_owned());
-        match mount.kind {
-            Kind::Bind | Kind::RoBind | Kind::Symlink => self.0.push(arg(&mount.src)?),
-            Kind::BindFd | Kind::RoBindFd => {
-                // One descriptor per mount: `bwrap` closes each once it has used it.
-                let (fd, id) = pin_with_id(&mount.src)?;
-                if let Some(&prev) = pinned.get(&mount.src) {
-                    if prev != id {
-                        return Err(SandboxError::ForbiddenPath {
-                            path: mount.src.clone(),
-                            why: "changed while mounts were being prepared".into(),
-                        });
-                    }
-                } else {
-                    pinned.insert(mount.src.clone(), id);
+        if matches!(mount.kind, Kind::BindFd | Kind::RoBindFd) {
+            // One descriptor per mount: `bwrap` closes each once it has used it.
+            let (fd, id) = pin_with_id(&mount.src)?;
+            if let Some(&prev) = pinned.get(&mount.src) {
+                if prev != id {
+                    return Err(SandboxError::ForbiddenPath {
+                        path: mount.src.clone(),
+                        why: "changed while mounts were being prepared".into(),
+                    });
                 }
-                self.0.push(fd.as_raw_fd().to_string());
-                fds.push(fd);
+            } else {
+                pinned.insert(mount.src.clone(), id);
             }
-            Kind::RoBindData(_) => {}
-            Kind::Tmpfs
-            | Kind::SizedTmpfs(_)
-            | Kind::Dir
-            | Kind::RemountRo
-            | Kind::Dev
-            | Kind::Proc => {}
+            self.bind_fd(mount.kind, &mount.dst, &fd)?;
+            fds.push(fd);
+            return Ok(());
+        }
+        self.0.push(mount.kind.flag().to_owned());
+        if matches!(mount.kind, Kind::Bind | Kind::RoBind | Kind::Symlink) {
+            self.0.push(arg(&mount.src)?);
         }
         self.0.push(arg(&mount.dst)?);
+        Ok(())
+    }
+
+    fn bind_fd(&mut self, kind: Kind, dst: &Path, fd: &OwnedFd) -> Result<(), SandboxError> {
+        self.0.extend([
+            kind.flag().to_owned(),
+            fd.as_raw_fd().to_string(),
+            arg(dst)?,
+        ]);
         Ok(())
     }
 

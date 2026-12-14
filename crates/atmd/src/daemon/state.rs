@@ -55,7 +55,11 @@ impl Daemon {
         let mut channel_paths = paths.clone();
         channel_paths.root = std::fs::canonicalize(&paths.root)?;
         Ok(Self {
-            channels: Arc::new(Channels::new(channel_paths, config.host_home.clone())),
+            channels: Arc::new(Channels::new(
+                channel_paths,
+                config.host_home.clone(),
+                config.bwrap_exe.clone(),
+            )),
             peers: Peers::open(paths, limits, &store),
             registry: Registry::new(paths.clone()),
             logins: super::rollover::Logins::open(paths.root.join("login-limits.json"))?,
@@ -85,7 +89,11 @@ impl Daemon {
                 .unwrap(),
             store,
             schedules: Arc::new(schedules),
-            channels: Arc::new(Channels::new(paths.clone(), home.to_path_buf())),
+            channels: Arc::new(Channels::new(
+                paths.clone(),
+                home.to_path_buf(),
+                PathBuf::new(),
+            )),
             peers: Peers::off(),
             busy: Mutex::default(),
             seat_tree: Mutex::default(),

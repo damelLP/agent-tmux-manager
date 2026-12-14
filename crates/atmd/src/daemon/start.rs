@@ -1283,7 +1283,7 @@ fn launch(exe: &Path, folder: &Path, spec: &Spec) -> Result<Report, WireError> {
 
 /// The first executable file called `program` on atmd's PATH. A box resolves only absolute
 /// entries; a direct launch resolves relative entries in the seat's working directory.
-fn on_path(program: &str, direct_dir: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn on_path(program: &str, direct_dir: Option<&Path>) -> Option<PathBuf> {
     let executable = |file: &PathBuf| {
         let Ok(meta) = fs::metadata(file) else {
             return false;

@@ -8,6 +8,7 @@ mod keeper;
 mod process;
 pub use keeper::child as channel_child;
 pub use process::CHILD_ARG;
+pub(crate) use process::{update_channels, UpdateChannel};
 
 use super::{internal, not_found, read, refused, route, seat, with_params, Caller, Daemon, Reply};
 use atm_core::{address::Address, id::ValidId, message::Message, paths::Paths};

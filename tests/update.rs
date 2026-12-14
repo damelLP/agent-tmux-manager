@@ -13,7 +13,7 @@ mod support;
 use atm_cli::client::CallError;
 use atm_core::address::Address;
 use atm_core::message::Message;
-use atmd::update::{Layout, Outcome, State};
+use atmd::update::{ChannelOutcome, Layout, Outcome, SeatPreflight, State};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -176,7 +176,9 @@ fn outcome(sb: &Sandbox, state: State, notify: &[&str]) -> Outcome {
         step: "health".to_owned(),
         version: Some("1.2.3".to_owned()),
         reason: Some("it did not come up".to_owned()),
+        seat_warnings: Vec::new(),
         swapped: false,
+        channels: None,
         log: sb.paths.root.join("update/logs/x.log"),
         notify: notify.iter().map(|name| name.parse().unwrap()).collect(),
         told: false,
@@ -246,6 +248,307 @@ fn canonical(path: &Path) -> String {
     fs::canonicalize(path).unwrap().display().to_string()
 }
 
+fn seat_check(sb: &Sandbox, path: &std::ffi::OsStr) -> Command {
+    let state = &sb.paths.root;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_atmd"));
+    command
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", sb.user_home())
+        .env("ATM_CORE_HOME", state)
+        .env("ATM_CORE_BWRAP", "/bin/true")
+        .env("TMPDIR", state.join("update"))
+        .arg(atmd::update::CHECK_SEATS_ARG)
+        .arg(state)
+        .arg(env!("CARGO_BIN_EXE_atm"));
+    command
+}
+
+fn seat_report(sb: &Sandbox, path: &std::ffi::OsStr) -> SeatPreflight {
+    let output = seat_check(sb, path)
+        .env(atmd::update::CHECK_SEATS_REPORT, "2")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn checked_seats(sb: &Sandbox, path: &std::ffi::OsStr) -> Vec<String> {
+    let report = seat_report(sb, path);
+    assert!(report.blocking.is_empty(), "{report:?}");
+    report.warnings
+}
+
+#[test]
+fn registry_records_decide_which_saved_seat_refusals_block() {
+    let sb = Sandbox::new();
+    let daemon = sb.atmd(&[]);
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    sb.call("seat.new", json!({"name": "worker", "dir": work}))
+        .unwrap();
+    sb.call("start", json!({"seat": "worker", "dir": work}))
+        .unwrap();
+    let name = "worker".parse().unwrap();
+    let record = sb.paths.record(&support::agent_id("worker"));
+    let saved = fs::read(&record).unwrap();
+    fs::write(sb.paths.seat_config(&name), "dir = '~/gone'\n").unwrap();
+    let path = sb.dir.path().join("bin");
+    let why = "worker: the seat's working folder is not available";
+    // The running updater from an older commit doesn't request the structured report.
+    let legacy = || {
+        let output = seat_check(&sb, path.as_os_str()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let running = seat_report(&sb, path.as_os_str());
+    assert_eq!(running.blocking, [why]);
+    assert!(running.warnings.is_empty());
+    assert_eq!(legacy().0, [why]);
+    until("the seat never became idle", || {
+        let status = sb.atm(&["status", "--json"]);
+        std::str::from_utf8(&status.stdout)
+            .unwrap()
+            .contains("\"state\":\"idle\"")
+    });
+    sb.call("stop", json!({"id": "worker"})).unwrap();
+    let stopped = seat_report(&sb, path.as_os_str());
+    assert!(stopped.blocking.is_empty());
+    assert_eq!(stopped.warnings, [why]);
+    let (legacy_blocking, legacy_log) = legacy();
+    assert!(legacy_blocking.is_empty());
+    assert!(legacy_log.contains(&format!("stopped seat warning: {why}")));
+    // Recovery also begins with a registry record, even while no launcher is alive.
+    drop(daemon);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(record, saved).unwrap();
+    let recovering = seat_report(&sb, path.as_os_str());
+    assert_eq!(recovering.blocking, [why]);
+    assert!(recovering.warnings.is_empty());
+}
+
+#[test]
+fn a_schedule_does_not_make_a_stopped_seat_refusal_blocking() {
+    let sb = Sandbox::new();
+    let _daemon = sb.atmd(&[]);
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    sb.call("seat.new", json!({"name": "wake", "dir": work}))
+        .unwrap();
+    let added = sb.atm(&["schedule", "add", "wake", "--in", "1h", "tick"]);
+    assert!(added.status.success(), "{added:?}");
+    fs::remove_dir(&work).unwrap();
+    let report = seat_report(&sb, sb.dir.path().join("bin").as_os_str());
+    assert!(report.blocking.is_empty());
+    assert_eq!(
+        report.warnings,
+        ["wake: the seat's working folder is not available"]
+    );
+}
+
+#[test]
+fn check_only_reads_saved_seats_and_leaves_the_live_state_alone() {
+    use std::os::unix::{fs::MetadataExt, net::UnixListener};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Entry {
+        path: PathBuf,
+        inode: u64,
+        mode: u32,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+        data: Vec<u8>,
+    }
+
+    fn snapshot(path: &Path, into: &mut Vec<Entry>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let data = if meta.is_file() {
+            fs::read(path).unwrap()
+        } else if meta.is_symlink() {
+            fs::read_link(path)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec()
+        } else {
+            Vec::new()
+        };
+        into.push(Entry {
+            path: path.to_owned(),
+            inode: meta.ino(),
+            mode: meta.mode(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            data,
+        });
+        if meta.is_dir() {
+            let mut children: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            for child in children {
+                snapshot(&child, into);
+            }
+        }
+    }
+
+    let sb = Sandbox::new();
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    let state = &sb.paths.root;
+    fs::create_dir_all(sb.paths.run()).unwrap();
+    fs::create_dir(state.join("update")).unwrap();
+    let socket = UnixListener::bind(sb.paths.socket()).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let runtime = sb.paths.seat_runtime(&support::agent_id("ready"));
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join("marker"), "existing launch settings").unwrap();
+    let state_snapshot = || {
+        let mut entries = Vec::new();
+        snapshot(state, &mut entries);
+        entries
+    };
+    let save = |name: &str, settings: &str| {
+        let name = name.parse().unwrap();
+        fs::create_dir_all(sb.paths.seat(&name)).unwrap();
+        fs::write(sb.paths.seat_config(&name), settings).unwrap();
+    };
+    save("ready", "dir = '~/work'\n");
+    save("gone", "dir = '~/missing'\n");
+    save("grant", "dir = '~/work'\n[sandbox]\nrw = ['~/missing']\n");
+    let check = || {
+        let before = state_snapshot();
+        let path =
+            std::env::join_paths([sb.dir.path().join("bin"), PathBuf::from("/usr/bin")]).unwrap();
+        let refusals = checked_seats(&sb, &path);
+        assert_eq!(state_snapshot(), before);
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        refusals
+    };
+    let refusals = check();
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert!(
+        refusals[0].starts_with("gone: the seat's working folder is not available"),
+        "{refusals:?}"
+    );
+    assert!(refusals[1].starts_with("grant: "), "{refusals:?}");
+    save("gone", "dir = '~/work'\n");
+    save("grant", "dir = '~/work'\n");
+    assert!(check().is_empty());
+    // Moving generation out of state must not make a bad runtime destination pass the check.
+    fs::rename(&runtime, runtime.with_file_name("old")).unwrap();
+    std::os::unix::fs::symlink(&work, &runtime).unwrap();
+    assert_eq!(
+        check(),
+        ["ready: the seat runtime must be in a real directory inside atm state"]
+    );
+}
+
+#[test]
+fn an_unboxed_seat_needs_a_harness_on_path_but_preflight_does_not_execute_it() {
+    use std::ffi::OsStr;
+
+    let sb = Sandbox::new();
+    let work = sb.user_home().join("work");
+    fs::create_dir_all(work.join("bin")).unwrap();
+    fs::write(work.join("marker"), "not run").unwrap();
+    let harness = work.join("bin/claude");
+    let script = b"#!/bin/sh\necho run > marker\n";
+    support::write_executable(&harness, script, 0o755);
+    let name = "worker".parse().unwrap();
+    fs::create_dir_all(sb.paths.seat(&name)).unwrap();
+    fs::write(sb.paths.seat_config(&name), "dir = '~/work'\n").unwrap();
+    fs::write(sb.paths.config(), "[sandbox]\nprovider = 'none'\n").unwrap();
+    let _daemon = sb.atmd(&[("PATH", "missing-bin")]);
+    let err = sb
+        .call("start", json!({"seat": "worker", "dir": work}))
+        .unwrap_err();
+    let reason = "claude is not on atmd's PATH";
+    assert!(
+        matches!(err, CallError::Daemon(ref e) if e.code == "refused" && e.message == reason),
+        "{err:?}"
+    );
+    assert_eq!(
+        checked_seats(&sb, OsStr::new("missing-bin")),
+        [format!("worker: {reason}")]
+    );
+    assert!(checked_seats(&sb, OsStr::new("bin")).is_empty());
+    // SAFETY: geteuid has no arguments. Root can execute this file using any execute bit.
+    if unsafe { libc::geteuid() } != 0 {
+        support::write_executable(&harness, script, 0o655);
+        assert_eq!(
+            checked_seats(&sb, OsStr::new("bin")),
+            [format!("worker: {reason}")]
+        );
+    }
+    assert_eq!(fs::read_to_string(work.join("marker")).unwrap(), "not run");
+}
+
+#[test]
+fn temporary_login_limits_do_not_refuse_an_update() {
+    let sb = Sandbox::new();
+    let work = sb.user_home().join("work");
+    fs::create_dir(&work).unwrap();
+    let logins = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let [first, second] = ["first", "second"].map(|name| logins.path().join(name));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let marks = [
+        sb.user_home().join(".claude"),
+        first.clone(),
+        second.clone(),
+    ]
+    .iter()
+    .map(|path| (canonical(path), json!({"observed": 1, "until": u64::MAX})))
+    .collect::<serde_json::Map<_, _>>();
+    let save = |name: &str, settings: &str| {
+        let name = name.parse().unwrap();
+        fs::create_dir_all(sb.paths.seat(&name)).unwrap();
+        fs::write(sb.paths.seat_config(&name), settings).unwrap();
+    };
+    save("single", "dir = '~/work'\n");
+    save(
+        "several",
+        &format!(
+            "dir = '~/work'\n[sandbox]\nlogins = {}\n",
+            json!([first, second])
+        ),
+    );
+    fs::write(
+        sb.paths.root.join("login-limits.json"),
+        serde_json::to_vec(&marks).unwrap(),
+    )
+    .unwrap();
+
+    let _daemon = sb.atmd(&[]);
+    for (seat, why) in [
+        ("single", "login out of usage"),
+        ("several", "all allowed logins out of usage"),
+    ] {
+        let err = sb
+            .call("start", json!({"seat": seat, "dir": work}))
+            .unwrap_err();
+        assert!(
+            matches!(err, CallError::Daemon(ref e) if e.code == "refused" && e.message.starts_with(why)),
+            "{err:?}"
+        );
+    }
+    let path = sb.dir.path().join("bin");
+    assert!(checked_seats(&sb, path.as_os_str()).is_empty());
+    // Ignoring the temporary marks does not ignore broken login paths.
+    fs::remove_dir(&second).unwrap();
+    let refusals = checked_seats(&sb, path.as_os_str());
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals[0].starts_with("several: "), "{refusals:?}");
+}
+
 #[test]
 fn the_owner_starts_an_updater_for_exactly_the_commit_named() {
     let rig = Rig::new();
@@ -306,7 +609,7 @@ fn the_owner_starts_an_updater_for_exactly_the_commit_named() {
         String::from_utf8_lossy(&printed.stdout),
         format!(
             "updating to {ID}\nlog: {state}/update/logs/{ID}.log\nThe result arrives as a message. \
-             Channel bridges such as atm-wa are not updated.\n"
+             Only channels with a build setting are rebuilt.\n"
         )
     );
 }
@@ -827,10 +1130,20 @@ fn the_daemon_says_once_how_an_update_ended() {
     rig.sb
         .call("start", json!({"id": "lead", "dir": dir}))
         .unwrap();
-    let layout = left_by_an_updater(
-        &rig.sb,
-        &outcome(&rig.sb, State::RolledBack, &["lead", "absent"]),
+    let mut ended = outcome(&rig.sb, State::RolledBack, &["lead", "absent"]);
+    ended.channels = Some(ChannelOutcome {
+        rebuilt: vec!["managed".to_owned().try_into().unwrap()],
+        not_rebuilt: vec!["manual".to_owned().try_into().unwrap()],
+    });
+    let warning = "finished: the seat's working folder is not available";
+    ended.seat_warnings.push(warning.to_owned());
+    let layout = left_by_an_updater(&rig.sb, &ended);
+    let status = rig.sb.call("update.status", json!({})).unwrap();
+    let summary = "Channels rebuilt: managed; not rebuilt: manual";
+    let owner_line = format!(
+        "atm 1.2.3 (0123456789ab) rolled back; stopped seat warnings: {warning}; {summary}"
     );
+    assert_eq!(status["last"]["line"], owner_line);
     assert_eq!(
         rig.sb.call("update.report", json!({})).unwrap(),
         Value::Null
@@ -842,8 +1155,7 @@ fn the_daemon_says_once_how_an_update_ended() {
         .map(|m| (m.from.clone(), m.to.clone(), m.notice, m.body.as_str()))
         .collect();
     let details = format!(
-        "atm update to {ID}: rolled back\nit did not come up\nlog: {}\n\
-         Channel bridges such as atm-wa were not updated.",
+        "atm update to {ID}: rolled back\nit did not come up\nStopped seat warnings:\n{warning}\nlog: {}\n{summary}",
         rig.sb.paths.root.join("update/logs/x.log").display()
     );
     // One plain line to the owner, in the name of the first agent named; the reason and the log to those named.
@@ -851,12 +1163,7 @@ fn the_daemon_says_once_how_an_update_ended() {
     assert_eq!(
         said,
         [
-            (
-                agent("lead"),
-                owner(),
-                true,
-                "atm 1.2.3 (0123456789ab) rolled back"
-            ),
+            (agent("lead"), owner(), true, owner_line.as_str()),
             (owner(), agent("lead"), true, details.as_str()),
             (owner(), agent("absent"), true, details.as_str()),
             (

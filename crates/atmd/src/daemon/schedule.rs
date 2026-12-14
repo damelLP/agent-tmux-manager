@@ -23,8 +23,8 @@ use atm_core::render::{self, FiringNow};
 use atm_core::schedule::{moment, parse_at, parse_span, span_words, Cron, When};
 use atm_protocol::{
     code, Occurrence, Paused, Resumed, ScheduleAddParams, ScheduleList, ScheduleListParams,
-    ScheduleRmParams, ScheduleTargetParams, ScheduleView, StartParams, Status, StopSchedules, Try,
-    WhenText, WireError,
+    ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status, StopSchedules, Try, WhenText,
+    WireError,
 };
 use jiff::tz::TimeZone;
 use std::collections::{HashMap, HashSet};
@@ -1021,32 +1021,16 @@ impl Scheduler {
 /// nothing granted that a person starting it would not grant. Already running, or being started or stopped by
 /// someone else: not a failure; the next look hands the firing on.
 fn start_seat(d: &Arc<Daemon>, seat: &str) -> Result<(), String> {
+    let name = seat
+        .parse()
+        .map_err(|_| format!("invalid seat name {seat}"))?;
     let config = SeatStore::new(d.config().paths.clone())
-        .load_config(
-            &seat
-                .parse()
-                .map_err(|_| format!("invalid seat name {seat}"))?,
-        )
+        .load_config(&name)
         .map_err(|error| format!("{seat}'s seat.toml cannot be read: {error}"))?;
     if config.dir.is_none() {
         return Err(format!("{seat}'s seat.toml names no working folder"));
     }
-    let params = StartParams {
-        id: None,
-        harness: None,
-        model: None,
-        effort: None,
-        // The seat's own `dir` replaces it.
-        dir: d.config().host_home.clone(),
-        wrapper: Vec::new(),
-        args: Vec::new(),
-        manage: false,
-        sandbox: Default::default(),
-        seat: Some(seat.to_owned()),
-        dir_explicit: false,
-        auth_explicit: false,
-        manage_explicit: None,
-    };
+    let params = start::saved_start(&name, d.config().host_home.clone());
     // Asked again once the seat is claimed: a stop, a pause or a remove that came after the look that asked for
     // this start has ended the firing, and the seat stays stopped.
     let still = || {

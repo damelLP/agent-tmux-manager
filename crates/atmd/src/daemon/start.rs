@@ -3,13 +3,16 @@
 use super::{
     available_harness, harness_kind, internal,
     isolation::{self, Job, Ready},
-    route, seat, stop, watch, Caller, Claim, Daemon,
+    rollover::Logins,
+    route, seat, stop, watch, Caller, Claim, Daemon, DaemonConfig,
 };
 use crate::harness::{self, SoulDelivery};
 use crate::launcher::{self, Report, Spec};
 use crate::procid::Held;
+use crate::registry::Registry;
 use crate::seat_runtime::{self, PreparedSeatRuntime};
 use crate::seats::SeatStore;
+use crate::update::SeatPreflight;
 use atm_core::harness::Harness;
 use atm_core::id::AgentId;
 use atm_core::id::SeatName;
@@ -19,6 +22,8 @@ use atm_core::registry::{Record, Starter};
 use atm_core::seat::{ResolvedMcp, ResolvedSkill, SeatConfig, SkillSource};
 use atm_protocol::{code, StartParams, StartResult, WireError};
 use atm_sandbox::{HarnessKind, SandboxConfig, SandboxError, SeatMounts};
+use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
@@ -171,7 +176,7 @@ pub(super) fn restart_claimed(
         manage_explicit: None,
     };
     let store = SeatStore::new(d.config().paths.clone());
-    let seat = with_seat_config(d, &store, name, None, &mut p, cfg)?;
+    let seat = with_seat_config(d.config(), &store, name, None, &mut p, cfg, false)?;
     launch_claimed(
         d,
         source.id.clone(),
@@ -249,34 +254,214 @@ fn launch_claimed(
     startup: Startup<'_>,
 ) -> Result<StartResult, WireError> {
     let replacement = startup.replacement();
+    let paths = &d.config().paths;
+    let runtime = paths.seat_runtime(&id);
+    let setup = std::cell::Cell::new(false);
+    let (argv, mounts) = plan_start(
+        d.config(),
+        &d.logins,
+        manager.map(|manager| (d.as_ref(), manager)),
+        &mut p,
+        seat.as_ref(),
+        replacement,
+        &runtime,
+        false,
+        || setup.set(true),
+    )
+    .inspect_err(|_| {
+        // Validation before per-run setup must not discard a previous run's files.
+        if setup.get() {
+            let _ = discard(d, &id, replacement.map(|(old, _)| old));
+        }
+    })?;
+    let job = Job::Agent(isolation::Agent {
+        id: &id,
+        seat: seat.as_ref().map(|seat| &seat.name),
+        dir: &p.dir,
+        wrapper: &p.wrapper,
+        argv,
+        manage: p.manage,
+        mounts,
+        manager,
+        replacement,
+    });
+    let prepared = d.config().isolation.prepare(d, job).inspect_err(|_| {
+        let _ = discard(d, &id, replacement.map(|(old, _)| old));
+    })?;
+    launch_prepared(d, id, manager, p, seat, startup, prepared)
+}
+
+/// Checks owner starts from saved defaults, not overrides from a live run or a client's cwd.
+pub(super) fn check_seats(c: &DaemonConfig) -> io::Result<SeatPreflight> {
+    let store = SeatStore::new(c.paths.clone());
+    let names = store.list_names().map_err(io::Error::other)?;
+    let mut report = SeatPreflight::default();
+    if names.is_empty() {
+        return Ok(report);
+    }
+    let registry = Registry::new(c.paths.clone());
+    // A record is also how the daemon remembers a seat it may need to recover at startup.
+    let active: BTreeSet<SeatName> = registry
+        .all()
+        .into_iter()
+        .map(|record| {
+            let record = record.map_err(|(_, error)| error)?;
+            Ok::<_, io::Error>(record.seat.unwrap_or_else(|| SeatName::from(&record.id)))
+        })
+        .collect::<io::Result<_>>()?;
+    let logins = Logins::open(c.paths.root.join("login-limits.json"))?;
+    let known = c
+        .isolation
+        .confines()
+        .then(|| isolation::login_inventory(c, &logins, &registry, &store));
+    let scratch = tempfile::tempdir_in(crate::update::check_tmp(&c.paths.root)?)?;
+    for name in names {
+        if let Err(error) = check_saved(c, &store, &logins, known.as_ref(), scratch.path(), &name) {
+            let refusals = if active.contains(&name) {
+                &mut report.blocking
+            } else {
+                &mut report.warnings
+            };
+            refusals.push(format!("{name}: {}", error.message));
+        }
+    }
+    Ok(report)
+}
+
+fn check_saved(
+    c: &DaemonConfig,
+    store: &SeatStore,
+    logins: &Logins,
+    known: Option<&Result<Vec<PathBuf>, String>>,
+    scratch: &Path,
+    name: &SeatName,
+) -> Result<(), WireError> {
+    let cfg = store
+        .load_config(name)
+        .map_err(|err| seat::agent_store_error(name, err))?;
+    if cfg.dir.is_none() {
+        return Err(super::refused("seat.toml names no working folder"));
+    }
+    let mut p = saved_start(name, PathBuf::new());
+    let seat = with_seat_config(c, store, name, None, &mut p, cfg, true)?;
+    let runtime = scratch.join(name.as_str()).join("seat-runtime");
+    let (argv, mounts) = plan_start(
+        c,
+        logins,
+        None,
+        &mut p,
+        Some(&seat),
+        None,
+        &runtime,
+        true,
+        || {},
+    )?;
+    let id = AgentId::from(name);
+    if runtime.exists() {
+        check_runtime_location(&c.paths, &id)?;
+    }
+    if let Some(known) = known {
+        let job = isolation::Agent {
+            id: &id,
+            seat: Some(name),
+            dir: &p.dir,
+            wrapper: &p.wrapper,
+            argv,
+            manage: p.manage,
+            mounts,
+            manager: None,
+            replacement: None,
+        };
+        let known = known.as_ref().map_err(super::refused)?.clone();
+        let (spec, _) = isolation::agent_spec(c, job, known)?;
+        atm_sandbox::preflight_seat(&spec, &runtime)
+            .map_err(|err| seat::request_sandbox_error(Some(name), err))?;
+    }
+    Ok(())
+}
+
+/// Check the real runtime location without creating it or touching an earlier run's files.
+fn check_runtime_location(paths: &Paths, id: &AgentId) -> Result<(), WireError> {
+    let runtime = paths.seat_runtime(id);
+    let refused =
+        || super::refused("the seat runtime must be in a real directory inside atm state");
+    if runtime.to_str().is_none() {
+        return Err(refused());
+    }
+    for path in runtime.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && path.canonicalize().is_ok_and(|real| real == path) => {
+                return Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            _ => return Err(refused()),
+        }
+    }
+    Err(refused())
+}
+
+pub(super) fn saved_start(name: &SeatName, fallback_dir: PathBuf) -> StartParams {
+    StartParams {
+        id: None,
+        harness: None,
+        model: None,
+        effort: None,
+        dir: fallback_dir,
+        wrapper: Vec::new(),
+        args: Vec::new(),
+        manage: false,
+        sandbox: Default::default(),
+        seat: Some(name.to_string()),
+        dir_explicit: false,
+        auth_explicit: false,
+        manage_explicit: None,
+    }
+}
+
+/// Owner starts and update preflight build the same launch plan. Check-only mode writes generated
+/// settings only to its private runtime folder; it never creates live seat files.
+#[allow(clippy::too_many_arguments)]
+fn plan_start(
+    c: &DaemonConfig,
+    logins: &Logins,
+    caller: Option<(&Daemon, &Record)>,
+    p: &mut StartParams,
+    seat: Option<&Seat>,
+    replacement: Option<(&Record, &Path)>,
+    runtime_dir: &Path,
+    check_only: bool,
+    begin_setup: impl FnOnce(),
+) -> Result<(Vec<String>, Option<isolation::Mounts>), WireError> {
+    let manager = caller.map(|(_, manager)| manager);
     validate_model_effort(p.model.as_deref(), p.effort.as_deref())?;
     let harness = available_harness(p.harness.as_deref().unwrap_or("claude"))?;
     let seat_name = seat.as_ref().map(|seat| &seat.name);
     if !p.dir.is_absolute() || !p.dir.is_dir() {
         let detail = format!("no such folder: {}", p.dir.display());
-        return Err(match manager.and(seat_name) {
-            Some(name) => {
-                seat::logged_refusal(name, detail, "the seat's working folder is not available")
-            }
-            None => super::invalid_params(detail),
-        });
+        return Err(
+            match seat_name.filter(|_| check_only || manager.is_some()) {
+                Some(name) => {
+                    seat::logged_refusal(name, detail, "the seat's working folder is not available")
+                }
+                None => super::invalid_params(detail),
+            },
+        );
     }
-    if !d.config().isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
+    if !c.isolation.confines() && manager.is_some_and(|record| !record.unboxed) {
         return Err(super::refused(
             "a boxed agent cannot start an unboxed agent",
         ));
     }
     // Before anything is written: a refused seat start leaves no trace.
-    if d.config().isolation.confines() && seat.is_some() {
+    if c.isolation.confines() && seat.is_some() {
         seat::refuse_personal(&p.sandbox)?;
     }
-    p.harness = Some(harness.id().into());
     // Shared by ordinary starts, scheduled starts and rollover replacements. Validate before
     // modifying the previous run's files or starting a process.
     let soul = if let Some(name) = seat_name {
-        SeatStore::new(d.config().paths.clone())
+        SeatStore::new(c.paths.clone())
             .load_soul(name)
-            .map_err(|err| seat::request_store_error(name, manager, err))?
+            .map_err(|err| store_error(name, manager, check_only, err))?
     } else {
         None
     };
@@ -285,35 +470,30 @@ fn launch_claimed(
         .and_then(|text| harness::soul_delivery(harness, text));
     // A direct launch has no mount capability. Don't resolve logins, build overlays, or add the flags
     // that depend on them, regardless of which adapter supplies the command.
-    let box_config = d
-        .config()
+    let box_config = c
         .isolation
         .confines()
-        .then(|| select_box_logins(d, manager, &mut p, seat.as_ref(), harness, replacement))
+        .then(|| select_box_logins(c, logins, caller, p, seat, harness, replacement, check_only))
         .transpose()?;
-    let paths = &d.config().paths;
-    let runtime_dir = paths.seat_runtime(&id);
-    let discard = || discard(d, &id, replacement.map(|(old, _)| old));
-    let clear_on_error = |_: &WireError| {
-        let _ = discard();
-    };
-    let settings = prepare_seat_settings(
-        d,
-        &p,
-        seat.as_ref(),
-        harness,
-        &runtime_dir,
-        box_config.as_ref(),
-    )
-    .inspect_err(clear_on_error)?;
+    p.harness = Some(harness.id().into());
+    begin_setup();
+    let settings = prepare_seat_settings(c, p, seat, harness, runtime_dir, box_config.as_ref())
+        .map_err(|error| {
+            check_error(
+                seat_name,
+                check_only,
+                error,
+                "the harness settings could not be prepared",
+            )
+        })?;
     if let Some(SoulDelivery::Brief(text)) = &soul_delivery {
         let saved = if matches!(settings, SeatSettings::Mounted(_)) {
-            seat_runtime::save_fallback_soul(&runtime_dir, text)
+            seat_runtime::save_fallback_soul(runtime_dir, text)
                 .map_err(|e| format!("cannot save fallback soul: {e}"))
         } else {
-            seat_runtime::prepare_soul_only(&runtime_dir, text)
+            seat_runtime::prepare_soul_only(runtime_dir, text)
         };
-        saved.map_err(super::refused).inspect_err(clear_on_error)?;
+        saved.map_err(super::refused)?;
     }
     let (seat_args, allow) = match &settings {
         SeatSettings::Mounted(runtime) => (&runtime.extra_args[..], &runtime.settings_allow[..]),
@@ -322,18 +502,24 @@ fn launch_claimed(
     };
     let mut args = harness::launch_args(
         harness,
-        &d.config().atm_exe,
-        &paths.run(),
+        &c.atm_exe,
+        &c.paths.run(),
         seat_args,
         allow,
         &p.args,
     )
-    .map_err(super::invalid_params)
-    .inspect_err(clear_on_error)?;
+    .map_err(super::invalid_params)?;
     if let Some(SoulDelivery::Args(soul)) = soul_delivery {
         args.splice(..0, soul);
     }
     let argv = harness::argv(harness, p.model.as_deref(), p.effort.as_deref(), &args);
+    let name = argv
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| internal("no harness executable"))?;
+    let require_program = |dir| {
+        on_path(name, dir).ok_or_else(|| super::refused(format!("{name} is not on atmd's PATH")))
+    };
     let mounts = box_config
         .map(
             |BoxConfig {
@@ -341,12 +527,10 @@ fn launch_claimed(
                  config,
                  logins,
              }| {
-                let name = argv.first().map(String::as_str).unwrap_or_default();
-                let executable = on_path(name)
-                    .ok_or_else(|| super::refused(format!("{name} is not on atmd's PATH")))?;
-                let seat = match (&seat, &settings) {
+                let executable = require_program(None)?;
+                let seat = match (seat, &settings) {
                     (Some(seat), SeatSettings::Mounted(runtime)) => {
-                        Some(seat_mounts(d, seat, runtime)?)
+                        Some(seat_mounts(c, seat, runtime, check_only)?)
                     }
                     // The masks alone: nothing from the state folder.
                     (_, SeatSettings::Bare(_)) => Some(SeatMounts {
@@ -364,28 +548,42 @@ fn launch_claimed(
                 })
             },
         )
-        .transpose()
-        .inspect_err(clear_on_error)?;
+        .transpose()?;
     if let Some(name) = seat_name.filter(|_| mounts.is_none()) {
-        ensure_seat_files(d, name).inspect_err(clear_on_error)?;
+        if p.wrapper.is_empty() {
+            // A saved seat launches the harness directly here. An explicit wrapper may find
+            // it on a PATH of its own, so let the launcher deal with that case.
+            require_program(Some(&p.dir))?;
+        }
+        seat_files(&c.paths, name, check_only)?;
     }
-    let job = Job::Agent(isolation::Agent {
-        id: &id,
-        seat: seat_name,
-        dir: &p.dir,
-        wrapper: &p.wrapper,
-        argv,
-        manage: p.manage,
-        mounts,
-        manager,
-        replacement,
-    });
-    let prepared = d
-        .config()
-        .isolation
-        .prepare(d, job)
-        .inspect_err(clear_on_error)?;
-    launch_prepared(d, id, manager, p, seat, startup, prepared)
+    Ok((argv, mounts))
+}
+
+fn store_error(
+    name: &SeatName,
+    manager: Option<&Record>,
+    check_only: bool,
+    error: crate::seats::SeatError,
+) -> WireError {
+    if check_only {
+        seat::agent_store_error(name, error)
+    } else {
+        seat::request_store_error(name, manager, error)
+    }
+}
+
+fn check_error(
+    name: Option<&SeatName>,
+    check_only: bool,
+    error: WireError,
+    reason: &str,
+) -> WireError {
+    if let Some(name) = name.filter(|_| check_only) {
+        seat::logged_refusal(name, error.message, reason)
+    } else {
+        error
+    }
 }
 
 struct BoxConfig {
@@ -394,15 +592,19 @@ struct BoxConfig {
     logins: Option<Vec<PathBuf>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_box_logins(
-    d: &Daemon,
-    manager: Option<&Record>,
+    c: &DaemonConfig,
+    logins: &Logins,
+    caller: Option<(&Daemon, &Record)>,
     p: &mut StartParams,
     seat: Option<&Seat>,
     harness: Harness,
     replacement: Option<(&Record, &Path)>,
+    check_only: bool,
 ) -> Result<BoxConfig, WireError> {
-    if let (Some(manager), Some(seat)) = (manager, seat) {
+    let manager = caller.map(|(_, manager)| manager);
+    if let (Some((d, manager)), Some(seat)) = (caller, seat) {
         let asked = SeatConfig {
             harness: Some(harness.id().into()),
             dir: Some(p.dir.clone()),
@@ -413,10 +615,12 @@ fn select_box_logins(
         };
         seat::check_seat_escalation(d, manager, &seat.name, &asked, &seat.mcps)?;
     }
-    let agent_seat = manager.and(seat.map(|seat| &seat.name));
+    let agent_seat = seat
+        .filter(|_| manager.is_some() || check_only)
+        .map(|seat| &seat.name);
     let login_error = |err| seat::request_sandbox_error(agent_seat, err);
-    let home = &d.config().host_home;
-    let paths = &d.config().paths;
+    let home = &c.host_home;
+    let paths = &c.paths;
     let kind = harness_kind(harness);
     let list = match replacement {
         Some((old, _)) => old.grants.logins.clone(),
@@ -446,9 +650,14 @@ fn select_box_logins(
         mount.auth_dir =
             (old.grants.custom_auth_dir.is_some() || list.is_some()).then(|| target.to_owned());
     } else if let Some(dirs) = &list {
-        let now = super::agent::now_ms();
-        mount.auth_dir = Some(
-            d.logins
+        let selected = if check_only {
+            // The whole list was validated above. Check a start as if its first login
+            // were available: temporary usage limits are not installation refusals.
+            dirs.first()
+                .ok_or_else(|| super::refused("no login is configured"))?
+        } else {
+            let now = super::agent::now_ms();
+            logins
                 .choose(dirs, p.model.as_deref(), now)
                 .map_err(|until| {
                     super::refused(format!(
@@ -456,8 +665,8 @@ fn select_box_logins(
                         until.unwrap_or(now)
                     ))
                 })?
-                .clone(),
-        );
+        };
+        mount.auth_dir = Some(selected.clone());
     } else if !(manager.is_none() && p.auth_explicit && mount.auth_dir.is_some()) {
         let actual = match &mount.auth_dir {
             Some(path) => {
@@ -467,11 +676,12 @@ fn select_box_logins(
             // runtime/box validation report it in its usual order.
             None => atm_sandbox::default_auth_dir(kind, home).ok(),
         };
-        if let Some(until) = actual.and_then(|path| {
-            d.logins
-                .until(&path, p.model.as_deref(), super::agent::now_ms())
-        }) {
-            return Err(super::refused(format!("login out of usage until {until}")));
+        if !check_only {
+            if let Some(until) = actual
+                .and_then(|path| logins.until(&path, p.model.as_deref(), super::agent::now_ms()))
+            {
+                return Err(super::refused(format!("login out of usage until {until}")));
+            }
         }
     }
 
@@ -489,7 +699,7 @@ enum SeatSettings {
 }
 
 fn prepare_seat_settings(
-    d: &Daemon,
+    c: &DaemonConfig,
     p: &StartParams,
     seat: Option<&Seat>,
     harness: Harness,
@@ -499,7 +709,7 @@ fn prepare_seat_settings(
     let Some(box_config) = box_config else {
         return Ok(SeatSettings::Owner);
     };
-    let home = &d.config().host_home;
+    let home = &c.host_home;
     let auth_dir = box_config.config.auth_dir.as_deref();
     if let Some(seat) = seat {
         let runtime = seat_runtime::prepare_runtime(
@@ -827,16 +1037,25 @@ fn with_seat(
         }
         cfg
     };
-    with_seat_config(d, &store, name, manager, p, cfg)
+    with_seat_config(
+        d.config(),
+        &store,
+        name,
+        manager.map(|manager| (d, manager)),
+        p,
+        cfg,
+        false,
+    )
 }
 
 fn with_seat_config(
-    d: &Daemon,
+    c: &DaemonConfig,
     store: &SeatStore,
     name: &SeatName,
-    manager: Option<&Record>,
+    caller: Option<(&Daemon, &Record)>,
     p: &mut StartParams,
     cfg: SeatConfig,
+    check_only: bool,
 ) -> Result<Seat, WireError> {
     available_harness(
         p.harness
@@ -844,14 +1063,15 @@ fn with_seat_config(
             .or(cfg.harness.as_deref())
             .unwrap_or("claude"),
     )?;
-    let (skills, mcps) = if !d.config().isolation.confines() {
+    let (skills, mcps) = if !c.isolation.confines() {
         (Vec::new(), Vec::new())
     } else {
-        let store_error = |err| seat::request_store_error(name, manager, err);
+        let store_error =
+            |err| store_error(name, caller.map(|(_, manager)| manager), check_only, err);
         let skills = store.resolve_skills(name, &cfg).map_err(store_error)?;
         let mcps = store.resolve_mcps(name, &cfg).map_err(store_error)?;
         seat::refuse_personal(&cfg.sandbox)?;
-        if let Some(manager) = manager {
+        if let Some((d, manager)) = caller {
             seat::check_seat_escalation(d, manager, name, &cfg, &mcps)?;
         }
         (skills, mcps)
@@ -874,7 +1094,7 @@ fn with_seat_config(
         p.harness = cfg.harness;
     }
     if let Some(dir) = cfg.dir.filter(|_| !p.dir_explicit) {
-        p.dir = atm_core::paths::expand_tilde(&dir, &d.config().host_home);
+        p.dir = atm_core::paths::expand_tilde(&dir, &c.host_home);
     }
     p.manage = p.manage_explicit.unwrap_or(cfg.manage || p.manage);
     // `auth_dir` names one harness's login folder: on another harness the seat's is dropped (design, goal 5).
@@ -946,13 +1166,14 @@ fn merge_sandbox(seat: SandboxConfig, start: SandboxConfig) -> SandboxConfig {
 /// What the seat's box mounts: its config, responsibilities, shared skills and runtime read-only;
 /// its `notes/`, local `skills/`, and `soul.md` writable; and the runtime's overlays.
 fn seat_mounts(
-    d: &Daemon,
+    c: &DaemonConfig,
     seat: &Seat,
     runtime: &PreparedSeatRuntime,
+    check_only: bool,
 ) -> Result<SeatMounts, WireError> {
     let name = &seat.name;
-    let mut ro_paths = vec![d.config().paths.seat_config(name)];
-    let responsibilities = d.config().paths.seat_responsibilities(name);
+    let mut ro_paths = vec![c.paths.seat_config(name)];
+    let responsibilities = c.paths.seat_responsibilities(name);
     if fs::symlink_metadata(&responsibilities).is_ok() {
         ro_paths.push(responsibilities);
     }
@@ -965,33 +1186,51 @@ fn seat_mounts(
     ro_paths.extend(runtime.ro_mounts.iter().cloned());
     Ok(SeatMounts {
         ro_paths,
-        rw_paths: ensure_seat_files(d, name)?,
+        rw_paths: seat_files(&c.paths, name, check_only)?,
         mask_harness_personal: true,
         overlays: runtime.overlays.clone(),
         pi_memory_home: runtime
             .pi_memory
-            .then(|| d.config().paths.seat_notes(name).join("pi-memory")),
+            .then(|| c.paths.seat_notes(name).join("pi-memory")),
     })
 }
 
-fn ensure_seat_files(d: &Daemon, name: &SeatName) -> Result<Vec<PathBuf>, WireError> {
-    let mut paths = vec![
-        d.config().paths.seat_notes(name),
-        d.config().paths.seat_skills(name),
-    ];
-    for dir in &paths {
-        match DirBuilder::new().mode(0o700).create(dir) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                return Err(internal(error))
+fn seat_files(paths: &Paths, name: &SeatName, check_only: bool) -> Result<Vec<PathBuf>, WireError> {
+    let mut files = Vec::new();
+    for dir in [paths.seat_notes(name), paths.seat_skills(name)] {
+        if !check_only {
+            match DirBuilder::new().mode(0o700).create(&dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(internal(error))
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => files.push(dir),
+            Ok(_) => {
+                return Err(super::refused(
+                    "seat notes and skills must be real directories",
+                ))
+            }
+            Err(error) if check_only && error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(internal(error)),
         }
     }
-    let soul = SeatStore::new(d.config().paths.clone())
-        .ensure_soul(name)
-        .map_err(seat::seat_error)?;
-    paths.push(soul);
-    Ok(paths)
+    let store = SeatStore::new(paths.clone());
+    let soul = if check_only {
+        // load_soul checked the inode already; only existing files need a path check.
+        let soul = paths.seat_soul(name);
+        match fs::symlink_metadata(&soul) {
+            Ok(_) => Some(soul),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(internal(error)),
+        }
+    } else {
+        Some(store.ensure_soul(name).map_err(seat::seat_error)?)
+    };
+    files.extend(soul);
+    Ok(files)
 }
 
 /// Runs the launcher on `spec` and reads its report. `folder`, the agent's, is already there. The launcher alone
@@ -1042,14 +1281,36 @@ fn launch(exe: &Path, folder: &Path, spec: &Spec) -> Result<Report, WireError> {
     )))
 }
 
-/// The first executable file called `program` in a folder of atmd's `PATH`.
-fn on_path(program: &str) -> Option<PathBuf> {
+/// The first executable file called `program` on atmd's PATH. A box resolves only absolute
+/// entries; a direct launch resolves relative entries in the seat's working directory.
+fn on_path(program: &str, direct_dir: Option<&Path>) -> Option<PathBuf> {
     let executable = |file: &PathBuf| {
-        fs::metadata(file)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        let Ok(meta) = fs::metadata(file) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        if direct_dir.is_none() {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+        // A different user's execute bit is not enough for an unboxed start. Ask the
+        // kernel about this effective user, including ACLs, without running the program.
+        let Ok(file) = CString::new(file.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        // SAFETY: file is a live, NUL-terminated path; faccessat reads it only during this call.
+        unsafe { libc::faccessat(libc::AT_FDCWD, file.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
     };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|folder| folder.is_absolute())
+    let path = std::env::var_os("PATH").or_else(|| direct_dir.map(|_| "/bin:/usr/bin".into()))?;
+    std::env::split_paths(&path)
+        .filter_map(|folder| {
+            if folder.is_absolute() {
+                Some(folder)
+            } else {
+                direct_dir.map(|dir| dir.join(folder))
+            }
+        })
         .map(|folder| folder.join(program))
         .find(executable)
 }

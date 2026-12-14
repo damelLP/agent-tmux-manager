@@ -274,6 +274,12 @@ pub fn resolve(spec: &SandboxSpec) -> Result<Resolved<'_>, SandboxError> {
     })
 }
 
+/// Checks a saved start without creating mounts or placeholders. The daemon-generated settings
+/// may live in private scratch outside state; nothing returned here can be used to launch a box.
+pub fn preflight_seat(spec: &SandboxSpec, preview_runtime: &Path) -> Result<(), SandboxError> {
+    bwrap::preflight(spec, preview_runtime)
+}
+
 /// Projects grants for a seat manager without exposing paths from login validation failures.
 /// The original login error is available to the daemon for logging only.
 pub fn preview_seat_grants(spec: &SandboxSpec) -> Result<EffectiveGrants, SandboxError> {

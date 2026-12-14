@@ -8,7 +8,11 @@ use std::time::Duration;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if let Some(arg) = args.next() {
+    let arg = args.next();
+    if let Some(arg) = arg
+        .as_deref()
+        .filter(|arg| *arg != atmd::update::CHECK_SEATS_ARG)
+    {
         if arg == daemon::CHILD_ARG {
             return match daemon::channel_child(args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -76,6 +80,42 @@ fn main() -> ExitCode {
         peer_ask_again,
         peer_ship_again: duration("ATM_CORE_PEER_SHIP_AGAIN_MS", daemon::peer::SHIP_AGAIN),
     };
+    if arg.is_some() {
+        let (Some(state), Some(atm), None) = (args.next(), args.next(), args.next()) else {
+            eprintln!("atmd: usage: atmd --check-seats STATE INSTALLED_ATM");
+            return ExitCode::FAILURE;
+        };
+        let checked = daemon::check_seats(
+            paths,
+            state.into(),
+            bwrap_exe,
+            host_home,
+            atm.into(),
+            limits,
+        )
+        .and_then(|report| {
+            let stdout = std::io::stdout().lock();
+            if std::env::var_os(atmd::update::CHECK_SEATS_REPORT)
+                .is_some_and(|version| version == "2")
+            {
+                serde_json::to_writer(stdout, &report)?;
+            } else {
+                // Older installed updaters know only an array. They still collect stderr in the log.
+                for warning in report.warnings {
+                    eprintln!("stopped seat warning: {warning}");
+                }
+                serde_json::to_writer(stdout, &report.blocking)?;
+            }
+            Ok(())
+        });
+        return match checked {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("atmd: cannot check seats: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match daemon::run(paths, bwrap_exe, host_home, limits) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

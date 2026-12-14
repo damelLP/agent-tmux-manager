@@ -31,7 +31,8 @@ use super::who::Via;
 use super::{internal, invalid_params, refused, route, Caller, Daemon};
 use crate::update::mirror::{self, Mirror};
 use crate::update::{
-    ended_by, short, Commit, Job, Layout, Outcome, State, QUEUED, SERVICE, UNIT, UNIT_MAX_SECS,
+    ended_by, short, ChannelOutcome, Commit, Job, Layout, Outcome, State, CHECK_ENV, QUEUED,
+    SERVICE, UNIT, UNIT_MAX_SECS,
 };
 use atm_core::address::Address;
 use atm_core::message::Draft;
@@ -630,6 +631,18 @@ fn start(job: &Job) -> Result<(), WireError> {
     if let Some(path) = std::env::var_os("PATH").and_then(|path| path.into_string().ok()) {
         command.arg(format!("--setenv=PATH={path}"));
     }
+    // Resolve the service's own settings during preflight, not settings supplied by the user manager.
+    // Set absent variables to empty so user-manager defaults cannot silently change that context.
+    for key in CHECK_ENV {
+        let value = std::env::var_os(key).unwrap_or_default();
+        let mut arg = std::ffi::OsString::from(format!("--setenv={key}="));
+        if key == "ATM_CORE_HOME" && !value.is_empty() {
+            arg.push(&job.state);
+        } else {
+            arg.push(value);
+        }
+        command.arg(arg);
+    }
     let run: Vec<_> = std::iter::once(exe.into_os_string())
         .chain(job.to_args())
         .collect();
@@ -828,7 +841,7 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         state => state.words(),
     };
     let id = short(&outcome.commit);
-    let line = match &outcome.version {
+    let mut line = match &outcome.version {
         Some(version) => format!("atm {version} ({id}) {state}"),
         None => format!("atm ({id}) {state}"),
     };
@@ -841,6 +854,16 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
     if let Some(reason) = &outcome.reason {
         details.push_str(&format!("\n{reason}"));
     }
+    if !outcome.seat_warnings.is_empty() {
+        line.push_str(&format!(
+            "; stopped seat warnings: {}",
+            outcome.seat_warnings.join("; ")
+        ));
+        details.push_str(&format!(
+            "\nStopped seat warnings:\n{}",
+            outcome.seat_warnings.join("\n")
+        ));
+    }
     if outcome.swapped && outcome.state != State::Live {
         details.push_str(&format!(
             "\nThe installed binaries may be the new ones. The ones that were live are kept under {}",
@@ -848,7 +871,12 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         ));
     }
     details.push_str(&format!("\nlog: {}", outcome.log.display()));
-    details.push_str("\nChannel bridges such as atm-wa were not updated.");
+    if let Some(summary) = outcome.channels.as_ref().and_then(ChannelOutcome::summary) {
+        line.push_str(&format!("; {summary}"));
+        details.push_str(&format!("\n{summary}"));
+    } else if outcome.channels.is_none() {
+        details.push_str("\nChannel bridges such as atm-wa were not updated.");
+    }
     (line, details)
 }
 
@@ -868,7 +896,9 @@ mod tests {
             step: "health".to_owned(),
             version: Some("1.2.3".to_owned()),
             reason: None,
+            seat_warnings: Vec::new(),
             swapped: false,
+            channels: None,
             log: "/state/update/logs/x.log".into(),
             notify: Vec::new(),
             told: false,

@@ -11,6 +11,7 @@ pub mod peer;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
+pub(crate) use channel::{update_channels, UpdateChannel};
 pub mod read;
 mod restart;
 mod rollover;
@@ -278,6 +279,35 @@ pub fn run(
     stopped?;
     removed?;
     Ok(())
+}
+
+/// The staged daemon's check-only entry point. It reads live settings, but does not open the daemon,
+/// take its lock or touch its socket. Generated launch settings go in private scratch outside state.
+#[doc(hidden)]
+pub fn check_seats(
+    mut paths: Paths,
+    state: PathBuf,
+    bwrap_exe: PathBuf,
+    host_home: PathBuf,
+    atm_exe: PathBuf,
+    limits: Limits,
+) -> io::Result<crate::update::SeatPreflight> {
+    if !state.is_absolute() || !atm_exe.is_absolute() {
+        return Err(io::Error::other(
+            "state and installed atm must be absolute paths",
+        ));
+    }
+    paths.root = fs::canonicalize(state)?;
+    let isolation = isolation::read(&paths)?;
+    start::check_seats(&DaemonConfig {
+        paths,
+        bwrap_exe,
+        host_home,
+        atm_exe,
+        isolation,
+        limits,
+        launcher_exe: PathBuf::new(),
+    })
 }
 
 fn raise_nofile_limit() -> io::Result<()> {

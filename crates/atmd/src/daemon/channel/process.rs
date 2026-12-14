@@ -12,7 +12,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ type Specs = BTreeMap<ValidId, Spec>;
 pub(super) struct Spec {
     name: ValidId,
     pub(super) command: PathBuf,
+    /// The standalone crate to rebuild on update, relative to the fetched checkout.
+    build: Option<PathBuf>,
     #[serde(default)]
     pub(super) args: Vec<String>,
     /// The listed guests this channel may speak as. Without it or a scope, the channel acts as the owner.
@@ -183,8 +185,8 @@ impl Files {
     pub(super) fn read_config(&self, config: &Path) -> io::Result<Specs> {
         let legacy = self.legacy_config_path();
         let owner = self.owner.as_deref();
-        let mut specs = read_specs(config, false, owner)?;
-        for (name, spec) in read_specs(&legacy, true, owner)? {
+        let mut specs = read_specs(config, false, owner, &self.paths.root)?;
+        for (name, spec) in read_specs(&legacy, true, owner, &self.paths.root)? {
             if specs.insert(name.clone(), spec).is_some() {
                 return Err(io::Error::other(format!(
                     "duplicate channel '{name}' in {} and {}",
@@ -428,7 +430,34 @@ impl Files {
     }
 }
 
-fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::Result<Specs> {
+#[derive(Debug)]
+pub(crate) struct UpdateChannel {
+    pub name: ValidId,
+    pub command: PathBuf,
+    pub build: Option<PathBuf>,
+}
+
+pub(crate) fn update_channels(paths: &Paths) -> io::Result<Vec<UpdateChannel>> {
+    Files::new(paths.clone(), PathBuf::new())
+        .read_config(&paths.config())
+        .map(|specs| {
+            specs
+                .into_iter()
+                .map(|(name, spec)| UpdateChannel {
+                    name,
+                    command: spec.command,
+                    build: spec.build,
+                })
+                .collect()
+        })
+}
+
+fn read_specs(
+    path: &Path,
+    strict_top_level: bool,
+    owner: Option<&str>,
+    state: &Path,
+) -> io::Result<Specs> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Specs::new()),
@@ -457,6 +486,43 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                 path,
                 format!("{name}: command and args cannot contain NUL"),
             ));
+        }
+        if let Some(build) = &spec.build {
+            let valid = build.strip_prefix("crates/channels").is_ok_and(|sub| {
+                sub.components().next().is_some()
+                    && build
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+            });
+            if !valid || build.as_os_str().as_bytes().contains(&0) {
+                return Err(at(path, format!("{name}: build must name a relative crate below crates/channels/ with no '..'")));
+            }
+            let canonical_state = state.canonicalize().unwrap_or_else(|_| state.to_path_buf());
+            if spec.command.file_name().is_none()
+                || spec
+                    .command
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+            {
+                return Err(at(
+                    path,
+                    format!("{name}: build command must name a file with no '..'"),
+                ));
+            }
+            // Starting an unmanaged channel never writes its command. A managed command is an
+            // install destination: reject state itself, including through a symlinked ancestor.
+            if spec.command.starts_with(state)
+                || spec.command.starts_with(&canonical_state)
+                || spec.command.ancestors().any(|p| {
+                    p.canonicalize()
+                        .is_ok_and(|p| p.starts_with(&canonical_state))
+                })
+            {
+                return Err(at(
+                    path,
+                    format!("{name}: build command cannot be inside the atm state folder"),
+                ));
+            }
         }
         // The people line can name guests only. Speaking for the owner is a separate grant.
         if let Some(owner) = owner.filter(|owner| {
@@ -528,6 +594,50 @@ mod tests {
         let paths = Paths::at(dir.path());
         let config = paths.config();
         Files::new(paths, dir.path().into()).read_config(&config)
+    }
+
+    #[test]
+    fn build_requires_a_relative_channel_crate() {
+        for build in [
+            "",
+            "/crates/channels/relay",
+            "crates/channels",
+            "crates/channels/../relay",
+            "crates/relay",
+        ] {
+            let config = format!("{RELAY}build = '{build}'\n");
+            let error = load(Some(&config), None).unwrap_err().to_string();
+            assert!(
+                error.contains("relay: build must name a relative crate below crates/channels/"),
+                "{error}"
+            );
+        }
+        let config = format!("{RELAY}build = 'crates/channels/relay'\n");
+        let specs = load(Some(&config), None).unwrap();
+        assert_eq!(
+            specs.values().next().unwrap().build.as_deref(),
+            Some(Path::new("crates/channels/relay"))
+        );
+    }
+
+    #[test]
+    fn build_commands_cannot_be_in_state_even_through_parent_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let alias = dir.path().join("alias");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let files = Files::new(Paths::at(&state), dir.path().into());
+        let path = state.join("config.toml");
+        for parent in [state, alias] {
+            let command = parent.join("not-yet-created/relay");
+            fs::write(&path, format!("[[channel]]\nname = 'relay'\ncommand = '{}'\nbuild = 'crates/channels/relay'\n", command.display())).unwrap();
+            let error = files.read_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("relay: build command cannot be inside the atm state folder"),
+                "{error}"
+            );
+        }
     }
 
     /// A stand-in keeper that has exited and is not reaped.
@@ -699,15 +809,15 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, format!("{RELAY}people = ['grace', 'ada']\n")).unwrap();
         for strict in [false, true] {
-            let error = read_specs(&path, strict, Some("ada"))
+            let error = read_specs(&path, strict, Some("ada"), dir.path())
                 .unwrap_err()
                 .to_string();
             assert!(
                 error.ends_with("relay: people cannot name the owner (ada); only a channel with no people line acts as the owner"),
                 "{error}"
             );
-            assert!(read_specs(&path, strict, Some("someone-else")).is_ok());
-            assert!(read_specs(&path, strict, None).is_ok());
+            assert!(read_specs(&path, strict, Some("someone-else"), dir.path()).is_ok());
+            assert!(read_specs(&path, strict, None, dir.path()).is_ok());
         }
     }
 

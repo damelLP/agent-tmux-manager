@@ -363,11 +363,18 @@ The id must be all forty hex digits, and the commit must be `main` or an earlier
 commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in
 its state folder and works only on that copy:
 
-1. `cargo fetch --locked`, the only step that uses the network;
+1. `cargo fetch --locked` for ATM and each bridge opted into rebuilding;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
-3. `cargo install` into a staging folder, rebuilding with the default features;
-4. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
-5. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
+3. `cargo install` into a staging folder, rebuilding ATM with the default features and any opted-in bridges
+   offline;
+4. the newly built `atmd` checks every saved seat using its settings, skills and MCP grants, sandbox paths,
+   and working folder. It checks a start from saved defaults, so the seat needs a `dir` in `seat.toml`.
+   The check neither starts nor stops seats, connects to no daemon socket, and leaves the state folder untouched.
+   Temporary login usage limits do not block the check. A refusal blocks only for a seat with an agent registry
+   record, including one awaiting recovery. Refusals of stopped seats without a record are warnings, even if
+   a schedule may start the seat later. Each refusal names the seat and the reason;
+5. the installed ATM and bridge binaries are kept under `update/kept/` before the new ones take their place;
+6. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
 
 If a check or the build fails, nothing is replaced. If the restarted daemon does not come up as that commit, the
 kept binaries are put back and `atmd` is restarted again. You get one line, `atm 0.9.0 (0123456789ab) live`,
@@ -383,7 +390,9 @@ If the updater itself is killed after the new binaries took their place (the mac
 it at its limit of three hours), the new binaries stay where they are, live or not. The next `atmd` that starts
 tells you `update interrupted`, and those you named are told that the binaries that were live before are under
 `update/kept/`, in its newest folder; copy them back over the installed ones and restart `atmd` to return to
-them. The five newest of these folders are kept.
+them. If you also rebuild bridges, `channels/destinations.json` in that folder maps each bridge command to
+its previous binary (`null` means the command did not exist; remove the newly installed file). The five
+newest of these folders are kept.
 
 The checks and the build are not boxed. The commit's build scripts and tests run as you: they can read whatever
 you can read, your whole home included, and can open the network themselves. Update only to a commit you would
@@ -392,8 +401,8 @@ build and test by hand.
 The updater only sets their environment. It passes on nothing else of its own, so no key or token reaches them
 that way:
 
-- `cargo` itself is offline in every step but one: `cargo fetch --locked` downloads the crates the lock file
-  names from the public registry, as a build by hand does.
+- `cargo` itself is offline except during `cargo fetch --locked`, which downloads dependencies named in the
+  lockfiles, as a build by hand does.
 - `HOME` is a folder of the updater's own, emptied before each update. tmux's socket folder and the runtime
   folder are its own too, so a test that starts tmux without naming a socket does not reach your tmux server.
 - Cargo's and rustup's folders are your real ones (`CARGO_HOME` and `RUSTUP_HOME` if systemd's user environment
@@ -404,13 +413,32 @@ of `atmd`'s own, and read there. The fetch still runs git's serving side on the 
 own in place of the checkout's, and every `git` started for an update may use 4 GiB of memory and write files
 of 2 GiB at most: a checkout made to be heavy fails to be fetched instead of filling the machine.
 
-`git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. Channel bridges such as `atm-wa`
-are separate installs and are not updated. A state folder under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`)
-cannot update: the build happens inside it, and the test suite's boxes refuse folders there.
+`git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. A state folder under `/tmp` or
+`/var/tmp` (a custom `ATM_CORE_HOME`) cannot update: the build happens inside it, and the test suite's boxes
+refuse folders there.
 
 `atm version` prints what `atm` and the running `atmd` were built from. A build that `atm update` made names its
 commit, `atm 0.9.0 (<commit>)`; to get the same from a build of your own, set `ATM_BUILD_COMMIT` to the full
 commit id when you run `cargo install`.
+
+### Rebuilding a channel bridge
+
+Add `build` to the bridge's `[[channel]]` table to include it in future updates. For example:
+
+```toml
+[[channel]]
+name = "whatsapp"
+command = "/absolute/path/to/private/bin/atm-wa"
+build = "crates/channels/atm-wa"
+```
+
+The directory must be below `crates/channels/` in the same fetched commit, with no `..` or links out of the
+checkout. It needs its own `Cargo.lock` and must install exactly one executable. The updater fetches that lockfile's
+dependencies and builds the bridge offline. It replaces the absolute `command` path before restarting `atmd`
+and rolls it back along with ATM if the update fails. Keep the command outside ATM state and where no seat can
+write it or its parent folders; a managed command cannot be a symlink or pass through one. Channels without
+`build` are left alone. The outcome lists which channels were rebuilt and which were not. `build` does not give
+a channel permission to request an update.
 
 ### The update button in `atm web`
 

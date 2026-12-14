@@ -132,7 +132,7 @@ enum Command {
     /// Have atmd check, build and install one commit of main, restart itself, and go back if that fails
     #[command(
         after_help = "Only the owner can update. Set the checkout in config.toml: [update] repo = \"...\".\n\
-            The result arrives as a message. Channel bridges such as atm-wa are not updated."
+            The result arrives as a message. Only channels with a build setting are rebuilt."
     )]
     Update {
         /// The full id of the commit to install: forty hex digits, on main
@@ -1145,7 +1145,7 @@ fn run(
                 out,
                 format!(
                     "updating to {}\nlog: {}\nThe result arrives as a message. \
-                     Channel bridges such as atm-wa are not updated.",
+                     Only channels with a build setting are rebuilt.",
                     r.commit, r.log
                 ),
             )?;

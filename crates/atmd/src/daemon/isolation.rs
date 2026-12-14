@@ -1,8 +1,8 @@
 //! The one isolation setting. Everything atmd runs for an agent is made ready here, so no launch
 //! path can build a command without asking it.
 
-use super::{internal, refused, seat, Daemon};
-use crate::seats::SeatStore;
+use super::{internal, refused, rollover::Logins, seat, Daemon, DaemonConfig};
+use crate::{registry::Registry, seats::SeatStore};
 use atm_core::{
     id::{AgentId, SeatName},
     paths::{expand_tilde, Paths},
@@ -233,7 +233,7 @@ fn warn_bwrap_flags(bwrap: &Path) {
     }
 }
 
-fn read(paths: &Paths) -> io::Result<Isolation> {
+pub(super) fn read(paths: &Paths) -> io::Result<Isolation> {
     let path = paths.config();
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -288,7 +288,16 @@ fn direct_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErr
 
 /// Shared inventory for check masks and the agent package policy, besides each harness's defaults.
 pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>, String> {
-    let mut paths: BTreeSet<_> = d.logins.known_paths().into_iter().collect();
+    login_inventory(d.config(), &d.logins, d.registry(), seats)
+}
+
+pub(super) fn login_inventory(
+    c: &DaemonConfig,
+    logins: &Logins,
+    registry: &Registry,
+    seats: &SeatStore,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths: BTreeSet<_> = logins.known_paths().into_iter().collect();
     for var in [
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
@@ -299,7 +308,7 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
             paths.insert(PathBuf::from(value));
         }
     }
-    for record in d.registry().all().into_iter().flatten() {
+    for record in registry.all().into_iter().flatten() {
         paths.extend(record.grants.active_login);
         paths.extend(record.grants.custom_auth_dir);
         paths.extend(record.grants.hidden_logins);
@@ -308,7 +317,7 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
         paths.extend(record.sandbox.logins.into_iter().flatten());
     }
     let absolute = |path: PathBuf| {
-        let path = expand_tilde(&path, &d.config().host_home);
+        let path = expand_tilde(&path, &c.host_home);
         path.is_absolute()
             .then_some(path)
             .ok_or("a known login root must be absolute or start with ~/")
@@ -333,6 +342,47 @@ pub(super) fn known_logins(d: &Daemon, seats: &SeatStore) -> Result<Vec<PathBuf>
 
 fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireError> {
     let c = d.config();
+    let (manager, replacement, name) = (agent.manager, agent.replacement, agent.seat);
+    let known_logins = {
+        let _tree = d.lock_seat_tree();
+        known_logins(d, &SeatStore::new(c.paths.clone())).map_err(refused)?
+    };
+    let (spec, logins) = agent_spec(c, agent, known_logins)?;
+    // Check effective grants before creating the box's placeholders.
+    let mut prepared = atm_sandbox::resolve(&spec)
+        .and_then(|resolved| {
+            if (replacement.is_some() || logins.is_some())
+                && resolved.grants().custom_auth_dir != spec.config.auth_dir
+            {
+                return Err(SandboxError::BadLogins("selected login changed"));
+            }
+            let mut child = resolved.grants().clone();
+            child.logins = logins.clone();
+            if let Some(manager) = manager {
+                atm_sandbox::check_subgrant(&manager.grants, &child)?;
+            }
+            if let Some((old, _)) = replacement {
+                // Rollover inherits the wrapper but may not widen any other mount grants.
+                child.has_wrapper = false;
+                atm_sandbox::check_bounds(&old.grants, &child)?;
+            }
+            resolved.prepare()
+        })
+        .map_err(|err| seat::request_sandbox_error(manager.and(name), err))?;
+    if replacement
+        .is_some_and(|(_, target)| prepared.grants.active_login.as_deref() != Some(target))
+    {
+        return Err(refused("login folder changed since start"));
+    }
+    prepared.grants.logins = logins;
+    Ok(prepared)
+}
+
+pub(super) fn agent_spec(
+    c: &DaemonConfig,
+    agent: Agent<'_>,
+    known_logins: Vec<PathBuf>,
+) -> Result<(SandboxSpec, Option<Vec<PathBuf>>), WireError> {
     let Agent {
         manager,
         replacement,
@@ -342,10 +392,6 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
     let mounts = agent
         .mounts
         .ok_or_else(|| internal("boxed launch has no mount plan"))?;
-    let known_logins = {
-        let _tree = d.lock_seat_tree();
-        known_logins(d, &SeatStore::new(c.paths.clone())).map_err(refused)?
-    };
     let parent = manager.or(replacement.map(|(old, _)| old));
     let login_masks = mounts
         .logins
@@ -380,34 +426,7 @@ fn boxed_agent(d: &Daemon, agent: Agent<'_>) -> Result<PreparedSandbox, WireErro
         agent: Some((agent.id.clone(), agent.seat.cloned())),
         seat: mounts.seat,
     };
-    // Check effective grants before creating the box's placeholders.
-    let mut prepared = atm_sandbox::resolve(&spec)
-        .and_then(|resolved| {
-            if (replacement.is_some() || mounts.logins.is_some())
-                && resolved.grants().custom_auth_dir != spec.config.auth_dir
-            {
-                return Err(SandboxError::BadLogins("selected login changed"));
-            }
-            let mut child = resolved.grants().clone();
-            child.logins = mounts.logins.clone();
-            if let Some(manager) = manager {
-                atm_sandbox::check_subgrant(&manager.grants, &child)?;
-            }
-            if let Some((old, _)) = replacement {
-                // Rollover inherits the wrapper but may not widen any other mount grants.
-                child.has_wrapper = false;
-                atm_sandbox::check_bounds(&old.grants, &child)?;
-            }
-            resolved.prepare()
-        })
-        .map_err(|err| seat::request_sandbox_error(manager.and(agent.seat), err))?;
-    if replacement
-        .is_some_and(|(_, target)| prepared.grants.active_login.as_deref() != Some(target))
-    {
-        return Err(refused("login folder changed since start"));
-    }
-    prepared.grants.logins = mounts.logins;
-    Ok(prepared)
+    Ok((spec, mounts.logins))
 }
 
 fn boxed_check(d: &Daemon, check: Check) -> Result<PreparedSandbox, WireError> {

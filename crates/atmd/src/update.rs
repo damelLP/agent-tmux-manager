@@ -6,14 +6,15 @@
 //! stop. The updater is this same installed `atmd`, run with [`RUN_ARG`]: the binaries on disk are replaced by
 //! rename, so it keeps running the code it started with, and the rollback is always the old, known code.
 //!
-//! Everything an update writes is under [`Layout`], in the state folder, which no box can write.
+//! The snapshot, staging and backups are under [`Layout`], where no box can write. Installation only replaces
+//! the binaries beside the updater and the opted-in bridge commands from the owner's settings.
 
+mod bridges;
 pub(crate) mod mirror;
 mod run;
 
 use crate::fs_atomic;
-use atm_core::address::Address;
-use atm_core::paths::Paths;
+use atm_core::{address::Address, id::ValidId, paths::Paths};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -29,6 +30,36 @@ use std::time::{Duration, Instant};
 
 /// The first argument of the updater: `atmd --update-run COMMIT STATE REPO [NOTIFY]...`.
 pub const RUN_ARG: &str = "--update-run";
+/// The staged atmd's one-shot owner-start validation, without a listener or launcher.
+#[doc(hidden)]
+pub const CHECK_SEATS_ARG: &str = "--check-seats";
+/// The updater and staged binary may come from different commits. An updater asks for v2 explicitly;
+/// without that request, check-only stdout stays a JSON array of blocking refusals.
+#[doc(hidden)]
+pub const CHECK_SEATS_REPORT: &str = "ATM_SEAT_PREFLIGHT_REPORT";
+
+/// Both the preflight's temporary settings and its report must live outside the live state tree.
+pub(crate) fn check_tmp(state: &Path) -> io::Result<PathBuf> {
+    let tmp = Path::new("/tmp").canonicalize()?;
+    if tmp.starts_with(state.canonicalize()?) {
+        return Err(io::Error::other(
+            "cannot check seats: the temporary folder is inside atm state",
+        ));
+    }
+    Ok(tmp)
+}
+
+/// Service settings needed by the check-only command. None reach cargo, tests, or the version probe.
+pub(crate) const CHECK_ENV: [&str; 8] = [
+    "HOME",
+    "ATM_CORE_HOME",
+    "XDG_CONFIG_HOME",
+    "ATM_CORE_BWRAP",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
+    "FREEHAND_HOME",
+];
 
 /// The systemd user unit the updater runs in. One name for every update, so systemd itself refuses a second
 /// updater while one is running.
@@ -146,10 +177,19 @@ impl Layout {
 
     /// Where the binaries that were live before `commit` are kept. One folder per run, so no later run
     /// overwrites what an earlier one kept.
-    fn kept(&self, commit: &Commit) -> PathBuf {
+    fn kept(&self, commit: &Commit) -> run::Step<PathBuf> {
         let now = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
-        self.all_kept()
-            .join(format!("{now}-before-{}", short(commit.as_str())))
+        let dir = self.all_kept();
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| e.to_string())?;
+        tempfile::Builder::new()
+            .prefix(&format!("{now}-before-{}-", short(commit.as_str())))
+            .tempdir_in(dir)
+            .map(tempfile::TempDir::keep)
+            .map_err(|e| format!("cannot create kept folder: {e}"))
     }
 
     /// What the updater writes of its steps for `commit`. A second try of the same commit is added to it.
@@ -306,6 +346,41 @@ impl State {
     }
 }
 
+/// Bridge builds completed (whether or not the whole update went live), and channels left alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOutcome {
+    pub rebuilt: Vec<ValidId>,
+    pub not_rebuilt: Vec<ValidId>,
+}
+
+impl ChannelOutcome {
+    pub(crate) fn summary(&self) -> Option<String> {
+        let names = |list: &[ValidId]| {
+            list.iter()
+                .map(ValidId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = Vec::new();
+        if !self.rebuilt.is_empty() {
+            parts.push(format!("rebuilt: {}", names(&self.rebuilt)));
+        }
+        if !self.not_rebuilt.is_empty() {
+            parts.push(format!("not rebuilt: {}", names(&self.not_rebuilt)));
+        }
+        (!parts.is_empty()).then(|| format!("Channels {}", parts.join("; ")))
+    }
+}
+
+/// The staged daemon's check-only report. The updater can distinguish a refusal that blocks the
+/// swap from one that only needs the owner's attention.
+#[doc(hidden)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatPreflight {
+    pub blocking: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Where the last update is or how it ended: `<state>/update/outcome.json`, written by the updater at every step
 /// and read by the daemon, which tells the owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,8 +398,13 @@ pub struct Outcome {
     /// Why the commit is not live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Saved seats that were refused but are not expected to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_warnings: Vec<String>,
     /// The live binaries were being or have been replaced, and the old ones are not known to be back.
     pub swapped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<ChannelOutcome>,
     pub log: PathBuf,
     pub notify: Vec<Address>,
     /// The daemon has told the owner and those named.
@@ -368,7 +448,9 @@ impl Outcome {
             step: "start".to_owned(),
             version: None,
             reason: None,
+            seat_warnings: Vec::new(),
             swapped: false,
+            channels: None,
             log,
             notify: job.notify.clone(),
             told: false,
@@ -508,11 +590,13 @@ fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (S
         );
         let path = std::env::var_os("PATH").ok_or("the updater has no PATH")?;
         let tools = run::Tools::find(&path)?;
-        Ok::<_, String>((install, homes, path, tools))
+        Ok::<_, String>((install, home, homes, path, tools))
     };
     match found() {
-        Ok((install, (cargo_home, rustup_home), path, tools)) => Ok(run::Updater {
+        Ok((install, host_home, (cargo_home, rustup_home), path, tools)) => Ok(run::Updater {
             job: job.clone(),
+            paths: service_paths(&job.state),
+            host_home,
             layout: layout.clone(),
             install,
             tools,
@@ -530,6 +614,17 @@ fn updater(job: &Job, layout: &Layout, log: run::Log) -> Result<run::Updater, (S
         }),
         Err(reason) => Err((reason, log)),
     }
+}
+
+/// The updater gets the service's config lookup context, while `state` is passed explicitly.
+fn service_paths(state: &Path) -> Paths {
+    let mut paths = Paths::resolve(
+        std::env::var_os("ATM_CORE_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+    );
+    paths.root = state.to_path_buf();
+    paths
 }
 
 #[cfg(test)]

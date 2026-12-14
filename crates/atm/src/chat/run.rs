@@ -9,7 +9,7 @@ use super::feed::{self, Feed, Stream, Update};
 use super::links::Marks;
 use super::panes::{self, programs};
 use super::text::now_ms;
-use super::tmux::{classify, marked, open_for, Launch, Pane, Tmux};
+use super::tmux::{classify, marked, open_for, Launch, Pane, TalkRequest, Tmux};
 use super::{choices, name_popup, picker, picture, scratch, seat_create, seat_edit, voice};
 use atm_core::paths::Paths;
 use atm_protocol::{Interrupted, MeResult, SeenResult, Sent, StatusLine, StepBody, StepBodyParams};
@@ -201,6 +201,8 @@ fn run_part(
         profile.home.clone_from(&launch.home);
     }
     let mut runner = Runner {
+        input_fresh: false,
+        draining_input: false,
         paths,
         socket: socket.to_path_buf(),
         launch,
@@ -235,6 +237,20 @@ fn run_part(
     outcome
 }
 
+/// The first key or paste after a regular poll must check for a new request before dispatch.
+fn needs_input_poll(input_fresh: bool, event: &Event) -> bool {
+    !input_fresh
+        && match event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Paste(_) => true,
+            _ => false,
+        }
+}
+
+fn discard_queued_input(draining_input: bool, event: &Event) -> bool {
+    draining_input && matches!(event, Event::Key(_) | Event::Paste(_))
+}
+
 fn terminal_event(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::FocusGained => app.common.terminal_focused = true,
@@ -253,6 +269,11 @@ struct Runner<'a> {
     launch: Launch,
     app: App,
     tmux: Option<Tmux>,
+    /// Whether input already triggered a poll in this 300 ms interval.
+    /// A key here, a switch away and back, and another key within the interval can still miss a request.
+    input_fresh: bool,
+    /// Drain keys and paste left on this pane after a handover until the terminal polls quiet.
+    draining_input: bool,
     feeds: Vec<(Stream, Feed)>,
     /// The agent the part showed at the last pass.
     shows: Option<String>,
@@ -294,6 +315,16 @@ impl Runner<'_> {
                 }
                 effects.extend(self.app.update(update));
             }
+            if let Some((name, text)) = self.app.take_ready_quick() {
+                if let Err(why) = self.focus_new_seat(name.as_str()) {
+                    self.app.common.say(format!(
+                        "started {name}; cannot open its message box: {why}"
+                    ));
+                } else {
+                    self.follow();
+                    self.app.brief_quick(&name, &text);
+                }
+            }
             effects.extend(self.app.tick(now_ms()));
             let cursor_bar = self.app.cursor_bar();
             if cursor_bar != self.cursor_bar {
@@ -325,10 +356,20 @@ impl Runner<'_> {
                     .map_or(FRAME, |left| FRAME.min(Duration::from_millis(left)))
             };
             if event::poll(wait).map_err(|e| format!("cannot read keys: {e}"))? {
-                effects.extend(terminal_event(
-                    &mut self.app,
-                    event::read().map_err(|e| format!("cannot read keys: {e}"))?,
-                ));
+                let event = event::read().map_err(|e| format!("cannot read keys: {e}"))?;
+                if !discard_queued_input(self.draining_input, &event) {
+                    if needs_input_poll(self.input_fresh, &event) {
+                        polled = Some(Instant::now());
+                        if self.poll() {
+                            return Ok(());
+                        }
+                        self.follow();
+                        self.input_fresh = true;
+                    }
+                    effects.extend(terminal_event(&mut self.app, event));
+                }
+            } else {
+                self.draining_input = false;
             }
             let mut stops = Vec::new();
             for effect in effects {
@@ -365,9 +406,10 @@ impl Runner<'_> {
         }
     }
 
-    /// Reads the window's focus, whether it is shown, and whether the agents part asked for insert mode. True when
-    /// a layout action asked this part to end.
+    /// Reads the window's focus, whether it is shown, and any request for the talk part. True when a layout
+    /// action asked this part to end.
     fn poll(&mut self) -> bool {
+        self.input_fresh = false;
         let Some(poll) = self.tmux.as_ref().and_then(Tmux::poll) else {
             return false;
         };
@@ -390,15 +432,13 @@ impl Runner<'_> {
             self.follow();
             self.app.told(why);
         }
-        if poll.insert {
+        if let Some(request) = poll.talk {
             if let Some(t) = &self.tmux {
-                let _ = t.clear_insert();
+                let _ = t.clear_talk_request();
             }
-            if self.app.kind() == Kind::Talk
-                && self.app.common.agent().is_some()
-                && !self.app.dictating()
-            {
-                self.app.write();
+            self.follow();
+            for effect in self.app.talk_request(request) {
+                self.carry_out(effect);
             }
         }
         false
@@ -709,25 +749,43 @@ impl Runner<'_> {
             }
             Effect::OpenPane(name) => self.arrange(|t, launch| open_pane(t, launch, &name)),
             Effect::GoTalk { insert } => {
-                if let Err(e) = self
+                match self
                     .tmux
                     .as_ref()
                     .ok_or("layout actions need tmux".to_owned())
-                    .and_then(|t| go_talk(t, insert, None))
+                    .and_then(|t| go_talk(t, insert.then_some(TalkRequest::Insert), None))
                 {
-                    self.app.common.said = Some(Err(e));
+                    Ok(()) => self.draining_input = true,
+                    Err(e) => self.app.common.said = Some(Err(e)),
+                }
+            }
+            Effect::GoQuickTalk => {
+                match self
+                    .tmux
+                    .as_ref()
+                    .ok_or("layout actions need tmux".to_owned())
+                    .and_then(|t| go_talk(t, Some(TalkRequest::Quick), Some(&self.launch)))
+                {
+                    Ok(()) => self.draining_input = true,
+                    Err(e) => self.app.common.said = Some(Err(e)),
                 }
             }
         }
     }
 
-    fn brief_new_seat(&mut self, id: &str) -> Result<(), String> {
+    fn focus_new_seat(&mut self, id: &str) -> Result<(), String> {
         if let Some(t) = &self.tmux {
             t.set_focus(id)?;
-            self.app.common.focus = Some(id.to_owned());
-            go_talk(t, true, Some(&self.launch))
+        }
+        self.app.common.focus = Some(id.to_owned());
+        Ok(())
+    }
+
+    fn brief_new_seat(&mut self, id: &str) -> Result<(), String> {
+        self.focus_new_seat(id)?;
+        if let Some(t) = &self.tmux {
+            go_talk(t, Some(TalkRequest::Insert), Some(&self.launch))
         } else {
-            self.app.common.focus = Some(id.to_owned());
             self.follow();
             self.app.write();
             Ok(())
@@ -838,18 +896,22 @@ fn second_talk(t: &Tmux, launch: &Launch, id: &str) -> Result<String, String> {
         .map(|_| format!("talk pinned to {id} opened"))
 }
 
-/// Moves the cursor to the talk pane that follows, in insert mode if asked. Creating a seat can open a Talk
+/// Moves the cursor to the talk pane that follows, with a request if asked. Creating a seat can open a Talk
 /// pane if the window has none; ordinary layout actions leave that choice to the user.
-fn go_talk(t: &Tmux, insert: bool, open: Option<&Launch>) -> Result<(), String> {
+fn go_talk(t: &Tmux, request: Option<TalkRequest>, open: Option<&Launch>) -> Result<(), String> {
     let talk = match (classify(&t.panes()?, &t.pane).talk, open) {
         (Some(talk), _) => talk,
         (None, Some(launch)) => t.split_below(&t.pane, 50, &launch.command(&["chat", "talk"]))?,
         _ => return Err("no talk pane following in this window; = puts the layout back".into()),
     };
-    if insert {
-        t.set_insert(&talk)?;
+    match request {
+        Some(TalkRequest::Quick) => t.select_quick_talk(&talk),
+        Some(TalkRequest::Insert) => {
+            t.set_insert(&talk)?;
+            t.select(&talk)
+        }
+        None => t.select(&talk),
     }
-    t.select(&talk)
 }
 
 /// Agents and Profile on the left, then Talk and Trace, and below Trace the panes of his own in `named` (see
@@ -1016,7 +1078,7 @@ mod tests {
     use crate::chat::app::Mode;
     use crate::chat::fixtures::{app, key};
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
     use ratatui::layout::Position;
     use ratatui::Terminal;
 
@@ -1142,6 +1204,81 @@ mod tests {
         assert_eq!(profile_rows(24, 23), Some(5));
         assert_eq!(profile_rows(7, 10), Some(3));
         assert_eq!(profile_rows(6, 10), None);
+    }
+
+    #[test]
+    fn first_key_or_paste_after_a_regular_poll_needs_a_refresh() {
+        let input = [
+            Event::Key(key(KeyCode::Char('?'))),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            )),
+            Event::Paste("?\n".into()),
+        ];
+        for event in input {
+            assert_eq!(
+                [
+                    needs_input_poll(false, &event),
+                    needs_input_poll(true, &event)
+                ],
+                [true, false],
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_input_does_not_refresh_tmux() {
+        for event in [
+            Event::FocusGained,
+            Event::FocusLost,
+            Event::Resize(80, 24),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('?'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+        ] {
+            assert!(!needs_input_poll(false, &event), "{event:?}");
+            assert!(!needs_input_poll(true, &event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn pending_handover_discards_only_keys_and_paste() {
+        for event in [
+            Event::Key(key(KeyCode::Char('w'))),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('w'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            Event::Paste("what is the load?".into()),
+        ] {
+            assert!(discard_queued_input(true, &event), "{event:?}");
+            assert!(!discard_queued_input(false, &event), "{event:?}");
+        }
+        for event in [
+            Event::FocusGained,
+            Event::FocusLost,
+            Event::Resize(80, 24),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ] {
+            assert!(!discard_queued_input(true, &event), "{event:?}");
+        }
     }
 
     #[test]

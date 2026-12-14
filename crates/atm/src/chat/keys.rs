@@ -21,6 +21,25 @@ impl App {
     fn key_effects(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Mode::CreatingSeat(kept) | Mode::FinishingSeat(_, kept) = &mut self.common.mode {
+            if let (Some(text), false) = (kept, ctrl || alt) {
+                match key.code {
+                    KeyCode::Char(ch) => text.push(ch),
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    _ => (),
+                }
+            }
+            self.unselect();
+            return if matches!(self.common.mode, Mode::FinishingSeat(..))
+                && key.code == KeyCode::Esc
+            {
+                self.leave()
+            } else {
+                Vec::new()
+            };
+        }
         let space = key.code == KeyCode::Char(' ') && !ctrl && !alt;
         let recent_space = space && self.kind() == Kind::Talk && self.observe_space(now);
         // What the last action said lasts until the next key, which may say something of its own.
@@ -121,9 +140,9 @@ impl App {
                 KeyCode::Char('e') if !ctrl && !alt => self.create_seat(true),
                 _ => self.leave(),
             },
-            Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
-            // The picker's popup has the keys; one typed before it opened is not for the chat.
-            Mode::CreatingSeat | Mode::FinishingSeat(_) | Mode::Choosing => Vec::new(),
+            // Creation is handled above. The picker's popup has the keys; one typed before it opened
+            // is not for the chat.
+            Mode::CreatingSeat(_) | Mode::FinishingSeat(..) | Mode::Choosing => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),

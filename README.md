@@ -197,6 +197,7 @@ In Normal mode, press `o` to create an agent in the selected agent's section, or
 Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
 In Normal mode, press `C` (or run `atm chat new` in a shell) to start a boxed quick chat with its message box open.
+What you type while the quick chat starts is kept in its message box, ready for you to send.
 The agent is named `quick-N` and gets its own `~/atm-quick/quick-N` folder. It can read system files such as
 `/etc` and `/var/log` and write only in that folder; it cannot see your home folder, running processes or services.
 Quitting `atm chat new` leaves the agent running. Stop it with `dd` in the agents list or `atm stop quick-N`

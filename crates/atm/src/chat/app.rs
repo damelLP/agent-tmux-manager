@@ -16,6 +16,7 @@ use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
 use super::talk::{self, MessageRows, Talk};
 use super::text::{clean, fit, now_ms, width, wrap};
+use super::tmux::TalkRequest;
 use super::trace::{self, Trace};
 use super::usage::Usage;
 use atm_core::id::{MessageId, SeatName};
@@ -87,9 +88,10 @@ pub enum Mode {
     },
     LoadSeat(u64),
     ConfirmSeat(Box<Proposal>),
-    CreatingSeat,
+    /// Quick chat keeps the keys; named creation has no text.
+    CreatingSeat(Option<String>),
     /// The start was accepted; wait for the new name in the live status before selecting it.
-    FinishingSeat(SeatName),
+    FinishingSeat(SeatName, Option<String>),
     /// A picker (a seat's model or effort, or its skills and MCP servers) is being read or is open in its
     /// popup; its result ends this.
     Choosing,
@@ -121,7 +123,7 @@ impl Mode {
             | Self::ConfirmSeat(..)
             | Self::Output
             | Self::NamingSeat(..)
-            | Self::CreatingSeat
+            | Self::CreatingSeat(_)
             | Self::Choosing => true,
             Self::Normal
             | Self::Insert
@@ -129,7 +131,7 @@ impl Mode {
             | Self::RenameSection { .. }
             | Self::NameSeat { .. }
             | Self::LoadSeat(_)
-            | Self::FinishingSeat(_)
+            | Self::FinishingSeat(..)
             | Self::Command(_)
             | Self::ConfirmStop(_)
             | Self::Dictate { .. } => false,
@@ -176,6 +178,7 @@ pub enum Effect {
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
     CreateQuickSeat,
+    GoQuickTalk,
     BriefNewSeat(SeatName),
     ReadUsage,
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
@@ -586,9 +589,12 @@ impl App {
                 }
             }
             Update::SeatCreated(result) => {
-                self.common.mode = Mode::Normal;
+                let kept = match std::mem::replace(&mut self.common.mode, Mode::Normal) {
+                    Mode::CreatingSeat(kept) => kept,
+                    _ => None,
+                };
                 match result {
-                    Ok(Some(name)) => self.common.mode = Mode::FinishingSeat(name),
+                    Ok(Some(name)) => self.common.mode = Mode::FinishingSeat(name, kept),
                     Ok(None) => self.common.said = Some(Ok("creation cancelled".into())),
                     Err(why) => self.common.say(why),
                 }
@@ -709,7 +715,7 @@ impl App {
         if self.held_space_left(now) == Some(0) {
             effects.extend(self.keep_dictation());
         }
-        if let Mode::FinishingSeat(name) = &self.common.mode {
+        if let Mode::FinishingSeat(name, None) = &self.common.mode {
             if self.common.agents.iter().any(|a| a.id == name.as_str()) {
                 effects.push(Effect::BriefNewSeat(name.clone()));
                 self.common.mode = Mode::Normal;
@@ -875,8 +881,68 @@ impl App {
         if !self.can_create_seat() {
             return Vec::new();
         }
-        self.common.mode = Mode::CreatingSeat;
+        if self.kind() != Kind::Talk || self.common.pinned.is_some() {
+            return vec![Effect::GoQuickTalk];
+        }
+        self.common.mode = Mode::CreatingSeat(Some(String::new()));
         vec![Effect::CreateQuickSeat]
+    }
+
+    pub fn talk_request(&mut self, request: TalkRequest) -> Vec<Effect> {
+        let Part::Talk(talk) = &mut self.part else {
+            return Vec::new();
+        };
+        match self.common.mode {
+            Mode::CreatingSeat(_) | Mode::FinishingSeat(..) | Mode::Dictate { .. } => {
+                return Vec::new();
+            }
+            _ if request == TalkRequest::Insert => {
+                return if self.common.agent().is_some() {
+                    self.write()
+                } else {
+                    Vec::new()
+                };
+            }
+            _ if self.common.pinned.is_some() => return Vec::new(),
+            Mode::Choosing | Mode::NamingSeat(..) => return Vec::new(),
+            Mode::Output if self.ran.as_ref().is_some_and(|r| r.ended.is_none()) => {
+                return Vec::new();
+            }
+            Mode::Insert => talk.leave_box(&mut self.common),
+            Mode::Normal => (),
+            _ => {
+                self.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+        }
+        self.clear_mouse_key_state();
+        self.show_update = false;
+        self.quick_chat()
+    }
+
+    /// The runner settles a ready quick chat before handling any more input.
+    pub fn take_ready_quick(&mut self) -> Option<(SeatName, String)> {
+        let Mode::FinishingSeat(name, Some(_)) = &self.common.mode else {
+            return None;
+        };
+        if !self.common.agents.iter().any(|a| a.id == name.as_str()) {
+            return None;
+        }
+        match std::mem::replace(&mut self.common.mode, Mode::Normal) {
+            Mode::FinishingSeat(name, Some(text)) => Some((name, text)),
+            _ => None,
+        }
+    }
+
+    /// After following the new focus, only this seat can receive the draft.
+    pub fn brief_quick(&mut self, name: &SeatName, text: &str) {
+        if self.common.agent() != Some(name.as_str()) {
+            self.common.said = Some(Ok(format!("started {name}")));
+            return;
+        }
+        self.write();
+        if !text.is_empty() {
+            self.paste(text);
+        }
     }
 
     /// Ask what to name an agent in this section, or a new section head.
@@ -975,7 +1041,7 @@ impl App {
             self.common.say("the seat editor needs tmux");
             return Vec::new();
         }
-        self.common.mode = Mode::CreatingSeat;
+        self.common.mode = Mode::CreatingSeat(None);
         vec![Effect::CreateSeat(proposal, edit)]
     }
 
@@ -1808,6 +1874,12 @@ impl App {
     /// Insert text pasted in one go: into a prompt, or the draft being written. The terminal's own paste key
     /// brings no text when the clipboard holds a picture: in the box, that asks for the picture.
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
+        if let Mode::CreatingSeat(Some(kept)) | Mode::FinishingSeat(_, Some(kept)) =
+            &mut self.common.mode
+        {
+            kept.push_str(text);
+            return Vec::new();
+        }
         if let Mode::Command(line) = &mut self.common.mode {
             line.push_str(&text.replace(['\n', '\r'], " "));
             return Vec::new();
@@ -1962,6 +2034,21 @@ impl App {
             }
         }
         let (tag, rest, style) = match &c.mode {
+            Mode::CreatingSeat(Some(text)) | Mode::FinishingSeat(_, Some(text))
+                if !text.is_empty() =>
+            {
+                let label = fit("CREATE  ", width_.saturating_sub(1));
+                let text = prompt(
+                    "",
+                    &text.replace('\r', " "),
+                    width_.saturating_sub(width(&label)),
+                );
+                let cursor = (width(&label) + text.width()) as u16;
+                return (
+                    Line::from(vec![Span::styled(label, BOLD), text]),
+                    Some(cursor),
+                );
+            }
             Mode::Command(text) => {
                 let prompt = prompt(":", text, width_);
                 let cursor = prompt.width() as u16;
@@ -2026,7 +2113,7 @@ impl App {
                 };
                 ("CREATE".into(), hints.into(), DIM)
             }
-            Mode::CreatingSeat => (
+            Mode::CreatingSeat(_) => (
                 "CREATE".to_owned(),
                 "creating and starting…".to_owned(),
                 DIM,
@@ -2038,7 +2125,7 @@ impl App {
                 };
                 ("CHOOSE".to_owned(), hints.to_owned(), DIM)
             }
-            Mode::FinishingSeat(_) => (
+            Mode::FinishingSeat(..) => (
                 "CREATE".to_owned(),
                 "waiting for agent · Esc closes".to_owned(),
                 DIM,
@@ -2488,7 +2575,7 @@ fn rows_of(area: Rect, top: u16, bottom_rows: &[u16]) -> (Rect, Rect, Vec<Rect>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::fixtures::{app, key, message, status, text, working};
+    use crate::chat::fixtures::{alt, app, key, message, status, text, working};
     use ratatui::{backend::TestBackend, Terminal};
 
     const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -3681,7 +3768,9 @@ mod tests {
         for (c, edit) in [(KeyCode::Enter, false), (KeyCode::Char('e'), true)] {
             a.common.mode = Mode::ConfirmSeat(proposal.clone());
             assert_eq!(a.key(key(c)), [Effect::CreateSeat(proposal.clone(), edit)]);
-            assert_eq!(a.common.mode, Mode::CreatingSeat);
+            assert!(a.key(key(KeyCode::Char('C'))).is_empty());
+            assert!(a.paste("ignored in named creation").is_empty());
+            assert_eq!(a.common.mode, Mode::CreatingSeat(None));
             assert!(a.key(key(KeyCode::Enter)).is_empty(), "submit only once");
             a.update(Update::SeatCreated(Ok(None)));
             assert_eq!(a.common.mode, Mode::Normal);
@@ -3690,7 +3779,7 @@ mod tests {
                 "editor cancellation leaves focus alone"
             );
         }
-        a.common.mode = Mode::CreatingSeat;
+        a.common.mode = Mode::CreatingSeat(None);
         a.update(Update::SeatCreated(Ok(Some(proposal.name.clone()))));
         assert!(
             a.tick(0).is_empty(),
@@ -3702,25 +3791,274 @@ mod tests {
     }
 
     #[test]
-    fn quick_chat_needs_no_selection_and_ignores_a_second_c_during_creation() {
-        for kind in [Kind::Agents, Kind::Talk, Kind::Trace, Kind::Profile] {
-            let mut a = App::new(kind, None, true);
-            let c = key(KeyCode::Char('C'));
-            assert_eq!(a.key(c), [Effect::CreateQuickSeat]);
-            assert_eq!(a.common.mode, Mode::CreatingSeat);
-            assert!(a.key(c).is_empty());
-            assert_eq!(a.common.mode, Mode::CreatingSeat);
-            let name: SeatName = "quick-1".parse().unwrap();
-            a.update(Update::SeatCreated(Ok(Some(name.clone()))));
-            assert!(a.key(c).is_empty());
-            assert_eq!(a.common.mode, Mode::FinishingSeat(name));
-            a.key(key(KeyCode::Esc));
+    fn only_following_talk_starts_a_quick_chat() {
+        for (kind, pin) in [
+            (Kind::Agents, None),
+            (Kind::Trace, None),
+            (Kind::Profile, None),
+            (Kind::Talk, Some("chief".into())),
+        ] {
+            let mut a = App::new(kind, pin, true);
+            assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::GoQuickTalk]);
             assert_eq!(a.common.mode, Mode::Normal);
+        }
+        for in_tmux in [false, true] {
+            let mut a = App::new(Kind::Talk, None, in_tmux);
+            assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+            assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
+        }
+    }
+
+    #[test]
+    fn quick_chat_keeps_only_plain_text_backspace_and_paste() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        for finishing in [false, true] {
+            let mut a = app(Kind::Talk);
+            a.common.mode = if finishing {
+                Mode::FinishingSeat(name.clone(), Some(String::new()))
+            } else {
+                Mode::CreatingSeat(Some(String::new()))
+            };
+            assert!(a.key(key(KeyCode::Backspace)).is_empty()); // Empty is a no-op.
+            assert!(a
+                .key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT))
+                .is_empty());
+            assert!(a.key(key(KeyCode::Char('界'))).is_empty());
+            assert!(a.key(key(KeyCode::Backspace)).is_empty());
+            assert!(a.paste("a\nb").is_empty());
+            for ignored in [
+                key(KeyCode::Enter),
+                key(KeyCode::Left),
+                key(KeyCode::Tab),
+                key(KeyCode::F(1)),
+                alt(KeyCode::Char('w')),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            ] {
+                assert!(a.key(ignored).is_empty(), "{ignored:?}");
+            }
+            let kept = Some("Ca\nb".into());
+            let want = if finishing {
+                Mode::FinishingSeat(name.clone(), kept)
+            } else {
+                Mode::CreatingSeat(kept)
+            };
+            assert_eq!(a.common.mode, want);
+        }
+    }
+
+    #[test]
+    fn quick_chat_esc_only_leaves_after_creation_is_accepted() {
+        let mut a = app(Kind::Talk);
+        let name: SeatName = "quick-1".parse().unwrap();
+        a.common.mode = Mode::CreatingSeat(Some("kept".into()));
+        assert!(a.key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(a.common.mode, Mode::CreatingSeat(Some("kept".into())));
+        a.update(Update::SeatCreated(Ok(Some(name.clone()))));
+        assert_eq!(
+            a.common.mode,
+            Mode::FinishingSeat(name, Some("kept".into()))
+        );
+        assert!(a.key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        a.common.agents.push(status("quick-1", Work::Idle));
+        assert_eq!(a.take_ready_quick(), None);
+        assert!(a.tick(0).is_empty());
+    }
+
+    #[test]
+    fn quick_chat_footer_keeps_the_tail_and_reserves_its_cursor() {
+        let mut a = app(Kind::Talk);
+        let name: SeatName = "quick-1".parse().unwrap();
+        for (mode, hint) in [
+            (
+                Mode::CreatingSeat(Some(String::new())),
+                "creating and starting…",
+            ),
+            (
+                Mode::FinishingSeat(name.clone(), Some(String::new())),
+                "waiting for agent · Esc closes",
+            ),
+        ] {
+            a.common.mode = mode;
+            assert_eq!(text(&a.footer(40).0), format!("CREATE  {hint}"));
+        }
+        for mode in [
+            Mode::CreatingSeat(Some("wide界 before\nafter".into())),
+            Mode::FinishingSeat(name, Some("wide界 before\nafter".into())),
+        ] {
+            a.common.mode = mode;
+            let (line, cursor) = a.footer(16);
+            assert_eq!(text(&line), "CREATE  e after");
+            assert_eq!(cursor, Some(15));
+        }
+    }
+
+    #[test]
+    fn quick_chat_waits_for_its_own_status_then_opens_its_draft() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        for draft in ["first\nsecond", ""] {
+            let mut a = app(Kind::Talk);
+            a.common.mode = Mode::FinishingSeat(name.clone(), Some(draft.into()));
+            assert_eq!(a.take_ready_quick(), None);
             a.common.agents.push(status("quick-1", Work::Idle));
-            assert!(
-                a.tick(0).is_empty(),
-                "Esc leaves the agent running without focusing it"
+            let (ready, kept) = a.take_ready_quick().unwrap();
+            assert_eq!((&ready, kept.as_str()), (&name, draft));
+            assert_eq!(a.take_ready_quick(), None);
+            a.common.focus = Some(ready.to_string());
+            a.brief_quick(&ready, &kept);
+            assert_eq!(a.common.mode, Mode::Insert);
+            assert_eq!(a.common.agent(), Some("quick-1"));
+            if !draft.is_empty() {
+                assert!(
+                    matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "quick-1" && params.body == draft)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quick_chat_never_types_into_a_different_agents_draft() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        let mut a = app(Kind::Talk);
+        a.write();
+        a.paste("chief's draft");
+        a.leave();
+        a.common.pinned = Some("chief".into());
+        a.common.focus = Some(name.to_string());
+        a.brief_quick(&name, "only for the new agent");
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(a.common.said, Some(Ok("started quick-1".into())));
+        a.write();
+        assert!(
+            matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "chief" && params.body == "chief's draft")
+        );
+    }
+
+    #[test]
+    fn quick_request_closes_modes_that_can_leave_and_preserves_the_draft() {
+        let proposal = Box::new(Proposal {
+            name: "another".parse().unwrap(),
+            config: Default::default(),
+            responsibilities: String::new(),
+            section_title: None,
+            start_dir: ".".into(),
+        });
+        let mut a = app(Kind::Talk);
+        a.write();
+        a.paste("old draft");
+        for mode in [
+            Mode::Normal,
+            Mode::Insert,
+            Mode::Help,
+            Mode::Usage,
+            Mode::Jump("chi".into()),
+            Mode::Command("status".into()),
+            Mode::RenameSection {
+                head: "chief".into(),
+                text: "title".into(),
+            },
+            Mode::NameSeat {
+                source: Box::new(Source {
+                    selected: status("chief", Work::Idle),
+                    section: None,
+                    new_section: false,
+                }),
+                text: "another".into(),
+                invalid: false,
+            },
+            Mode::LoadSeat(1),
+            Mode::ConfirmSeat(proposal),
+            Mode::ConfirmStop(vec!["chief".into()]),
+            Mode::Pick(vec!["diff".into()], 0),
+            Mode::Output,
+        ] {
+            a.common.mode = mode.clone();
+            a.ran = (mode == Mode::Output).then(|| Ran {
+                run: 1,
+                line: "status".into(),
+                output: Vec::new(),
+                ended: Some(Ok(())),
+                started: None,
+                scroll: 0,
+            });
+            assert_eq!(
+                a.talk_request(TalkRequest::Quick),
+                [Effect::CreateQuickSeat],
+                "{mode:?}"
             );
+            assert_eq!(
+                a.common.mode,
+                Mode::CreatingSeat(Some(String::new())),
+                "{mode:?}"
+            );
+            assert!(a.ran.is_none(), "finished output closes as with Esc");
+        }
+        a.write();
+        assert!(
+            matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "chief" && params.body == "old draft")
+        );
+    }
+
+    #[test]
+    fn quick_request_does_not_stop_or_restart_busy_modes() {
+        let mut a = app(Kind::Talk);
+        let source = Box::new(Source {
+            selected: status("chief", Work::Idle),
+            section: None,
+            new_section: false,
+        });
+        for mode in [
+            Mode::Output,
+            Mode::Choosing,
+            Mode::NamingSeat(1, source),
+            Mode::Dictate {
+                id: 7,
+                recording: None,
+            },
+            Mode::Dictate {
+                id: 8,
+                recording: Some(Recording {
+                    since: 0,
+                    held: false,
+                }),
+            },
+            Mode::CreatingSeat(None),
+            Mode::CreatingSeat(Some("mine".into())),
+            Mode::FinishingSeat("quick-1".parse().unwrap(), Some("mine".into())),
+        ] {
+            a.common.mode = mode.clone();
+            a.ran = (mode == Mode::Output).then(|| Ran {
+                run: 1,
+                line: "status".into(),
+                output: Vec::new(),
+                ended: None,
+                started: None,
+                scroll: 0,
+            });
+            assert!(a.talk_request(TalkRequest::Quick).is_empty(), "{mode:?}");
+            assert_eq!(a.common.mode, mode);
+        }
+    }
+
+    #[test]
+    fn an_insert_request_cannot_take_over_a_creating_part_after_a_click() {
+        let mut a = app(Kind::Talk);
+        assert!(a.talk_request(TalkRequest::Insert).is_empty());
+        assert_eq!(
+            a.common.mode,
+            Mode::Insert,
+            "ordinary requests still open the box"
+        );
+        for mode in [
+            Mode::CreatingSeat(Some("mine".into())),
+            Mode::FinishingSeat("quick-1".parse().unwrap(), Some("mine".into())),
+        ] {
+            a.common.mode = mode.clone();
+            a.common.focus = Some("reviewer".into());
+            assert!(a.talk_request(TalkRequest::Insert).is_empty());
+            assert_eq!(a.common.mode, mode);
+            assert_eq!(a.common.agent(), Some("reviewer"));
         }
     }
 
@@ -3743,9 +4081,12 @@ mod tests {
         }
         let mut a = App::new(Kind::Talk, None, false);
         assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+        a.paste("drop on refusal");
         a.update(Update::SeatCreated(Err("seat refused".into())));
         assert_eq!(a.common.mode, Mode::Normal);
         assert_eq!(text(&a.footer(31).0), "NORMAL  seat refused");
+        assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+        assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
     }
 
     #[test]

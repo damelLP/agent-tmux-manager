@@ -584,19 +584,24 @@ impl Talk {
             return;
         }
         if c.mode == Mode::Insert {
-            if let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) {
-                self.editor.keys(draft, "<C-\\><C-n>");
-                self.report_editor(c);
-            }
-            c.mode = Mode::Normal;
-            self.emoji_pick = Pick::default();
-            self.follow_reply = false;
+            self.leave_box(c);
         }
         // An edit stays tied to its message, just as it does on Esc then k.
         if self.editing.is_none() {
             self.picked = Some(id);
             self.reveal_pick = true;
         }
+    }
+
+    /// Close the composer from any Vim mode, leaving this agent's draft as it is.
+    pub(super) fn leave_box(&mut self, c: &mut Common) {
+        if let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) {
+            self.editor.keys(draft, "<C-\\><C-n>");
+            self.report_editor(c);
+        }
+        c.mode = Mode::Normal;
+        self.emoji_pick = Pick::default();
+        self.follow_reply = false;
     }
 
     pub fn deselect(&mut self) {
@@ -3394,7 +3399,7 @@ mod tests {
             Mode::ConfirmSeat(proposal),
             Mode::Usage,
             Mode::NamingSeat(1, source.clone()),
-            Mode::CreatingSeat,
+            Mode::CreatingSeat(None),
             Mode::Choosing,
         ] {
             let mut a = app(Kind::Talk);
@@ -4569,6 +4574,31 @@ mod tests {
         assert!(space(&mut a, 0).is_empty());
         assert_eq!(a.common.mode, Mode::Insert);
         assert_eq!(draft(&a, "chief"), " ");
+    }
+
+    #[test]
+    fn a_quick_request_leaves_every_vim_mode_with_the_old_draft_kept() {
+        use crate::chat::tmux::TalkRequest;
+
+        let Some(mut a) = vim_app() else { return };
+        for (keys, mode) in [("", "i"), ("v", "v"), ("R", "R"), ("f", "n")] {
+            a.write();
+            if keys.is_empty() {
+                a.paste("old draft");
+            } else {
+                a.key(key(KeyCode::Esc));
+                type_text(&mut a, keys);
+            }
+            assert!(a.vim_mode().unwrap().starts_with(mode), "{keys}");
+            assert_eq!(
+                a.talk_request(TalkRequest::Quick),
+                [Effect::CreateQuickSeat]
+            );
+            assert!(a.vim_idle(), "Vim left {keys:?} and is idle");
+            assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
+            assert_eq!(draft(&a, "chief"), "old draft");
+            a.update(Update::SeatCreated(Err("refused".into())));
+        }
     }
 
     #[test]

@@ -1870,15 +1870,30 @@ impl App {
             }
             (kind, None) => (kind.name().to_owned(), BOLD, String::new(), Some(how)),
         };
-        // `─ name rest ───── right ─`: in a narrow pane the right goes first, then the rest is cut short.
+        // `─ name rest ───── right ─`: normally the right goes first; talk gives up its summary first.
+        const MIN_RULE: usize = 3;
         let tail = right
             .map(|r| format!(" {r} ─"))
-            .filter(|t| width_ >= 2 + width(&name) + 4 + width(t));
+            .filter(|t| width_ >= 3 + width(&name) + MIN_RULE + width(t));
         let tail_w = tail.as_deref().map_or(0, width);
         let room = width_.saturating_sub(3 + tail_w);
         let name = fit(&name, room);
-        let rest = fit(&rest, room - width(&name));
-        let fill = room - width(&name) - width(&rest);
+        let rest_room = room - width(&name);
+        let rest = match self.kind() {
+            Kind::Talk => {
+                const SEP: &str = " · ";
+                let summary_room = rest_room.saturating_sub(width(SEP) + MIN_RULE);
+                let summary = c.status().map_or("", |s| s.summary.trim());
+                // Do not start a summary without room for the follow marker and more than an ellipsis.
+                if tail.is_some() && summary_room >= 2 && !summary.is_empty() {
+                    format!("{SEP}{}", fit(summary, summary_room))
+                } else {
+                    String::new()
+                }
+            }
+            _ => fit(&rest, rest_room),
+        };
+        let fill = rest_room - width(&rest);
         let mut spans = vec![
             Span::styled("─ ", DIM),
             Span::styled(name, name_style),
@@ -2554,6 +2569,66 @@ mod tests {
         let insert = talk_footer_row(&mut a, 99);
         assert!(insert.starts_with("INSERT  Enter replies to m1"));
         assert!(!insert.contains("more below"));
+    }
+
+    fn set_summary(a: &mut App, summary: &str) {
+        let id = a.common.agent().unwrap().to_owned();
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == id)
+            .unwrap()
+            .summary = summary.into();
+    }
+
+    #[test]
+    fn talk_title_shows_a_dim_summary_only_when_nonblank() {
+        let mut a = app(Kind::Talk);
+        let without = a.title(60);
+        set_summary(&mut a, "Runs the project and the other leads");
+        let title = a.title(60);
+        assert_eq!(
+            text(&title),
+            "─ chief · Runs the project and the other leads ─── follows ─"
+        );
+        assert!(title
+            .spans
+            .iter()
+            .any(|s| s.content.starts_with(" · Runs") && s.style == DIM));
+        for blank in ["", "  \t\n  "] {
+            set_summary(&mut a, blank);
+            assert_eq!(a.title(60), without);
+        }
+    }
+
+    #[test]
+    fn talk_title_cuts_the_summary_before_the_follow_marker_or_name() {
+        let mut a = app(Kind::Talk);
+        set_summary(&mut a, "Runs the project and the other leads");
+        for (cols, expected) in [
+            (34, "─ chief · Runs the … ─── follows ─"),
+            (33, "─ chief · Runs the… ─── follows ─"),
+            (21, "─ chief ─── follows ─"),
+            (20, "─ chief ────────────"),
+            (7, "─ chi… "),
+        ] {
+            assert_eq!(text(&a.title(cols)), expected, "{cols} columns");
+        }
+        a.common.pinned = Some("chief".into());
+        assert_eq!(text(&a.title(20)), "─ chief ─── pinned ─");
+    }
+
+    #[test]
+    fn talk_title_sanitizes_and_clips_long_wide_summaries() {
+        let mut a = app(Kind::Talk);
+        a.common.pinned = Some("chief".into());
+        set_summary(
+            &mut a,
+            &format!("東京\ncheck\tpaths\x1b {}", "界".repeat(1_000)),
+        );
+        let title = text(&a.title(49));
+        assert_eq!(title, "─ chief · 東京 check paths� 界界界… ──── pinned ─");
+        assert_eq!(width(&title), 49);
     }
 
     #[test]

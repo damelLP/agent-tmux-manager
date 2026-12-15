@@ -76,6 +76,7 @@ pub enum Mode {
     Normal,
     Insert,
     Jump(String),
+    Search(String),
     RenameSection {
         head: String,
         text: String,
@@ -128,6 +129,7 @@ impl Mode {
             Self::Normal
             | Self::Insert
             | Self::Jump(_)
+            | Self::Search(_)
             | Self::RenameSection { .. }
             | Self::NameSeat { .. }
             | Self::LoadSeat(_)
@@ -509,6 +511,9 @@ impl App {
     /// last action said, which was about that one.
     pub fn switched(&mut self) {
         self.common.said = self.common.at_start.take().map(Err);
+        if matches!(self.common.mode, Mode::Search(_)) {
+            self.common.mode = Mode::Normal;
+        }
         self.clear_dictation_notice();
         self.unselect();
         match &mut self.part {
@@ -548,7 +553,12 @@ impl App {
                     }
                 }
             }
-            Update::Lost(why) => self.common.lost = Some(why),
+            Update::Lost(why) => {
+                self.common.lost = Some(why);
+                if let Part::Talk(t) = &mut self.part {
+                    t.connection_lost();
+                }
+            }
             Update::Said(said) => self.common.said = Some(said),
             Update::Usage(answer) => self.usage = Usage::Answered(answer),
             Update::SeatEdited(name, result) => {
@@ -659,7 +669,7 @@ impl App {
             Update::NotSeen(id, up_to, why) => {
                 self.common.said = Some(Err(why.clone()));
                 if let Part::Talk(t) = &mut self.part {
-                    t.update(&self.common, Update::NotSeen(id, up_to, why));
+                    t.update(&mut self.common, Update::NotSeen(id, up_to, why));
                 }
             }
             Update::Output(run, line, err) => {
@@ -690,7 +700,7 @@ impl App {
             // The rest is a part's own.
             update => match &mut self.part {
                 Part::Agents(_) => {}
-                Part::Talk(t) => t.update(&self.common, update),
+                Part::Talk(t) => t.update(&mut self.common, update),
                 Part::Trace(t) => t.update(&self.common, update),
                 Part::Profile(p) => p.update(update),
             },
@@ -804,6 +814,46 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    pub fn searching(&self) -> bool {
+        matches!(&self.part, Part::Talk(t) if t.search().is_some())
+    }
+
+    pub(super) fn stop_looking(&mut self) {
+        if let Part::Talk(t) = &mut self.part {
+            t.stop_looking();
+        }
+    }
+
+    /// Searches the open conversation in Talk. With none, asks for the text on the last row; with empty text,
+    /// closes the prompt without disturbing an active search or pick.
+    pub fn search_conversation(&mut self, text: Option<String>) -> Vec<Effect> {
+        let Part::Talk(t) = &mut self.part else {
+            return Vec::new();
+        };
+        let Some(text) = text else {
+            if t.editing(&self.common).is_some() {
+                self.common.say("finish or Esc the edit first");
+                return Vec::new();
+            }
+            self.common.mode = Mode::Search(String::new());
+            return Vec::new();
+        };
+        self.common.mode = Mode::Normal;
+        if !text.is_empty() {
+            t.search_for(&mut self.common, text);
+        }
+        Vec::new()
+    }
+
+    /// Steps to the next older (`newer == false`) or newer (`newer == true`) match of the active search.
+    pub fn search_next(&mut self, newer: bool) -> Vec<Effect> {
+        let times = self.count.unwrap_or(1);
+        if let Part::Talk(t) = &mut self.part {
+            t.search_step(&mut self.common, newer, times);
+        }
+        Vec::new()
     }
 
     /// Ends the selected agent's turn.
@@ -1752,7 +1802,7 @@ impl App {
     /// A key typed into a jump or name prompt.
     pub fn type_prompt(&mut self, key: KeyEvent) {
         let (text, section) = match &mut self.common.mode {
-            Mode::Jump(text) => (text, false),
+            Mode::Jump(text) | Mode::Search(text) => (text, false),
             Mode::RenameSection { text, .. } => (text, true),
             Mode::NameSeat { text, invalid, .. } => {
                 *invalid = false;
@@ -1880,7 +1930,7 @@ impl App {
             kept.push_str(text);
             return Vec::new();
         }
-        if let Mode::Command(line) = &mut self.common.mode {
+        if let Mode::Command(line) | Mode::Search(line) = &mut self.common.mode {
             line.push_str(&text.replace(['\n', '\r'], " "));
             return Vec::new();
         }
@@ -2055,13 +2105,29 @@ impl App {
                 return (Line::from(prompt), Some(cursor));
             }
             Mode::Jump(text) => {
-                let prompt = prompt("/", text, width_);
-                let cursor = prompt.width();
+                let label = fit("agent: ", width_.saturating_sub(1));
+                let label_width = width(&label);
+                let typed = prompt("", text, width_.saturating_sub(label_width));
+                let cursor = label_width + typed.width();
                 let hit = c.jump_match(text).unwrap_or_else(|| "no match".into());
                 let hint = fit(&format!("   → {hit}"), width_.saturating_sub(cursor));
                 return (
-                    Line::from(vec![prompt, Span::styled(hint, DIM)]),
+                    Line::from(vec![
+                        Span::styled(label, DIM),
+                        typed,
+                        Span::styled(hint, DIM),
+                    ]),
                     Some(cursor as u16),
+                );
+            }
+            Mode::Search(text) => {
+                let label = fit("search: ", width_.saturating_sub(1));
+                let label_width = width(&label);
+                let text = prompt("", text, width_.saturating_sub(label_width));
+                let cursor = (label_width + text.width()) as u16;
+                return (
+                    Line::from(vec![Span::styled(label, DIM), text]),
+                    Some(cursor),
                 );
             }
             Mode::RenameSection { head, text } => {
@@ -2239,23 +2305,39 @@ impl App {
                 None => {
                     let keys = match &self.part {
                         Part::Talk(t) => {
-                            let keys = match (t.editing(c), t.picked()) {
-                                (Some(id), _) => {
-                                    format!("editing {id} · i back to the box · Esc drops the edit")
+                            if t.searching_earlier() {
+                                "searching older…".to_owned()
+                            } else if let Some(query) = t.search() {
+                                let room = width_.saturating_sub(width("NORMAL") + 2);
+                                let full = format!("/{query} · n older · N newer · Esc ends");
+                                if width(&clean(&full).replace('\n', " ")) <= room {
+                                    full
+                                } else {
+                                    let suffix = " · n N · Esc";
+                                    let text = fit(query, room.saturating_sub(1 + width(suffix)));
+                                    format!("/{text}{suffix}")
                                 }
-                                (None, Some(_)) if t.can_edit(c) => {
-                                    "r reply · e edit · y copy · j k another · Esc lets go"
-                                        .to_owned()
-                                }
-                                (None, Some(_)) => {
-                                    "r reply · y copy · j k another · Esc lets go".to_owned()
-                                }
-                                (None, None) => "j k pick a message · ? keys".to_owned(),
-                            };
-                            if more_below > 0 {
-                                format!("more below · G newest · {keys}")
                             } else {
-                                keys
+                                let keys = match (t.editing(c), t.picked()) {
+                                    (Some(id), _) => {
+                                        format!(
+                                            "editing {id} · i back to the box · Esc drops the edit"
+                                        )
+                                    }
+                                    (None, Some(_)) if t.can_edit(c) => {
+                                        "r reply · e edit · y copy · j k another · Esc lets go"
+                                            .to_owned()
+                                    }
+                                    (None, Some(_)) => {
+                                        "r reply · y copy · j k another · Esc lets go".to_owned()
+                                    }
+                                    (None, None) => "j k pick a message · ? keys".to_owned(),
+                                };
+                                if more_below > 0 {
+                                    format!("more below · G newest · {keys}")
+                                } else {
+                                    keys
+                                }
                             }
                         }
                         Part::Profile(_) => {
@@ -2292,12 +2374,26 @@ impl App {
 
     /// The keys: the part's own moving keys first, then the shared ones, then the talk part's writing keys.
     pub fn help_body(&self, width_: usize) -> Vec<Line<'static>> {
-        let shared: &[(&str, &str)] = &[
+        let next = match self.part {
+            Part::Talk(_) => {
+                "older / newer match; with no search, next / previous agent that needs you"
+            }
+            _ => "next / previous agent that needs you",
+        };
+        let find: &[(&str, &str)] = match self.part {
+            Part::Talk(_) => &[
+                ("/", "search this conversation"),
+                ("f", "jump to an agent by name"),
+            ],
+            _ => &[("f /", "jump to an agent by name")],
+        };
+        let before: &[(&str, &str)] = &[
             ("J K", "previous / next agent"),
-            ("n N", "next / previous agent that needs you"),
+            ("n N", next),
             ("#", "next section of the agents list"),
             ("3j", "a number before a moving key repeats it"),
-            ("/", "jump to an agent by name"),
+        ];
+        let after: &[(&str, &str)] = &[
             (":", "an atm command, as :send % \"text\"; % is this agent"),
             ("s", "interrupt the agent's turn"),
             ("i", "write to the agent"),
@@ -2319,7 +2415,9 @@ impl App {
         };
         first
             .iter()
-            .chain(shared)
+            .chain(before)
+            .chain(find)
+            .chain(after)
             .chain(last)
             .flat_map(|&(k, what)| {
                 let rows = wrap(what, width_.saturating_sub(11).max(8));
@@ -3282,7 +3380,7 @@ mod tests {
                 [Effect::Quit],
                 "{kind:?}"
             );
-            a.key(key(KeyCode::Char('/')));
+            a.key(key(KeyCode::Char('f')));
             for c in "rev".chars() {
                 a.key(key(KeyCode::Char(c)));
             }
@@ -3291,6 +3389,17 @@ mod tests {
                 [Effect::Focus("reviewer".into())],
                 "{kind:?}"
             );
+            if kind != Kind::Talk {
+                a.key(key(KeyCode::Char('/')));
+                for c in "rev".chars() {
+                    a.key(key(KeyCode::Char(c)));
+                }
+                assert_eq!(
+                    a.key(key(KeyCode::Enter)),
+                    [Effect::Focus("reviewer".into())],
+                    "{kind:?}"
+                );
+            }
         }
     }
 
@@ -3362,11 +3471,17 @@ mod tests {
             assert_eq!(a.key(key(KeyCode::Char('n'))), expected);
             assert_eq!(a.common.said, notice);
         }
-        a.key(key(KeyCode::Char('/')));
+        a.key(key(KeyCode::Char('f')));
         for c in ['n', 'N'] {
             assert!(a.key(key(KeyCode::Char(c))).is_empty());
         }
         assert_eq!(a.common.mode, Mode::Jump("nN".into()));
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char('/')));
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert_eq!(a.common.mode, Mode::Search("nN".into()));
     }
 
     #[test]
@@ -4181,6 +4296,15 @@ mod tests {
             [Effect::Focus("reviewer".into())]
         );
         assert_eq!(a.common.mode, Mode::Normal);
+        assert!(a.search_conversation(None).is_empty());
+        assert_eq!(a.common.mode, Mode::Search(String::new()));
+        assert!(a.search_conversation(Some("hello".into())).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert!(a.searching());
+        assert!(a.search_next(false).is_empty());
+        assert!(a.search_next(true).is_empty());
+        assert!(a.dismiss().is_empty());
+        assert!(!a.searching());
         assert_eq!(a.interrupt(), [Effect::Interrupt("chief".into())]);
         assert!(a.write().is_empty());
         assert_eq!(a.common.mode, Mode::Insert);

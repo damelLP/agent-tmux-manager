@@ -15,9 +15,8 @@ use atm_protocol::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -97,20 +96,34 @@ pub enum Stream {
     Trace(String),
 }
 
-/// A followed stream; dropping it stops its thread.
+/// A followed stream; dropping it stops its thread and prevents any further send.
 pub struct Feed {
-    stop: Arc<AtomicBool>,
+    /// Shared with the feed thread: `Drop` sets this to `true` under the lock, and every `tx.send` checks it
+    /// under the same lock. Because `run.rs` drops the old `Feed` (`feeds.retain`) before starting its
+    /// replacement, no row of an old stream can ever follow its replacement's `Reset`.
+    stop: Arc<Mutex<bool>>,
 }
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let mut stopped = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        *stopped = true;
     }
+}
+
+fn stopped(stop: &Mutex<bool>) -> bool {
+    *stop.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `update` while the feed is live; returns `false` once dropped or the receiver is gone.
+fn send(tx: &Sender<Update>, stop: &Mutex<bool>, update: Update) -> bool {
+    let stopped = stop.lock().unwrap_or_else(PoisonError::into_inner);
+    !*stopped && tx.send(update).is_ok()
 }
 
 impl Feed {
     pub fn start(socket: PathBuf, stream: Stream, tx: Sender<Update>) -> Feed {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Mutex::new(false));
         let flag = Arc::clone(&stop);
         let _ = thread::Builder::new()
             .name("feed".into())
@@ -119,19 +132,19 @@ impl Feed {
     }
 }
 
-fn follow(socket: &Path, stream: &Stream, tx: &Sender<Update>, stop: &AtomicBool) {
-    while !stop.load(Ordering::Relaxed) {
+fn follow(socket: &Path, stream: &Stream, tx: &Sender<Update>, stop: &Mutex<bool>) {
+    while !stopped(stop) {
         let outcome = once(socket, stream, tx, stop);
-        if stop.load(Ordering::Relaxed) {
+        if stopped(stop) {
             return;
         }
         if let (Stream::Status, Err(why)) = (stream, outcome) {
-            if tx.send(Update::Lost(why)).is_err() {
+            if !send(tx, stop, Update::Lost(why)) {
                 return;
             }
         }
         let mut waited = Duration::ZERO;
-        while waited < RETRY && !stop.load(Ordering::Relaxed) {
+        while waited < RETRY && !stopped(stop) {
             thread::sleep(CHECK);
             waited += CHECK;
         }
@@ -143,7 +156,7 @@ fn once(
     socket: &Path,
     stream: &Stream,
     tx: &Sender<Update>,
-    stop: &AtomicBool,
+    stop: &Mutex<bool>,
 ) -> Result<(), String> {
     let (method, params) = match stream {
         Stream::Status => ("status", json(&StatusParams { follow: true })),
@@ -169,11 +182,11 @@ fn once(
     };
     let mut lines = client::open(socket, method, params, CALL_WAIT).map_err(|e| e.to_string())?;
     // A feed dropped while it connected must not clear what its replacement has sent.
-    if stop.load(Ordering::Relaxed) || tx.send(Update::Reset(stream.clone())).is_err() {
+    if !send(tx, stop, Update::Reset(stream.clone())) {
         return Ok(());
     }
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stopped(stop) {
             return Ok(());
         }
         let value = match lines.next(Some(CHECK)) {
@@ -190,7 +203,7 @@ fn once(
             },
             Stream::Trace(id) => parse::<TraceLine>(value).map(|l| Update::Trace(id.clone(), l)),
         }?;
-        if tx.send(update).is_err() {
+        if !send(tx, stop, update) {
             return Ok(());
         }
     }
@@ -374,5 +387,36 @@ mod tests {
             daemon(code::NOT_FOUND, "seat 'pi-1' not found"),
         )));
         assert_eq!(text(&a.footer(30).0), "NORMAL  no seat for pi-1");
+    }
+
+    #[test]
+    fn dropped_feed_sends_nothing_more() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(Mutex::new(false));
+        let feed = Feed {
+            stop: Arc::clone(&stop),
+        };
+
+        assert!(send(
+            &tx,
+            &stop,
+            Update::Reset(Stream::History("chief".into(), 200)),
+        ));
+        assert!(send(&tx, &stop, Update::Lost("reconnecting".into())));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Reset(Stream::History(id, 200))) if id == "chief"
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Update::Lost(_))));
+
+        drop(feed);
+        assert!(stopped(&stop));
+        assert!(!send(
+            &tx,
+            &stop,
+            Update::Reset(Stream::History("chief".into(), 200)),
+        ));
+        assert!(!send(&tx, &stop, Update::Lost("stale".into())));
+        assert!(rx.try_recv().is_err());
     }
 }

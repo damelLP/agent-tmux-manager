@@ -19,6 +19,7 @@ impl App {
     }
 
     fn key_effects(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
+        self.stop_looking();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if let Mode::CreatingSeat(kept) | Mode::FinishingSeat(_, kept) = &mut self.common.mode {
@@ -114,6 +115,15 @@ impl App {
                     Vec::new()
                 }
             },
+            Mode::Search(text) => match key.code {
+                KeyCode::Esc => self.leave(),
+                KeyCode::Enter if !ctrl && !alt => self.search_conversation(Some(text)),
+                _ if !ctrl && !alt => {
+                    self.type_prompt(key);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
             Mode::RenameSection { .. } => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Enter if !ctrl && !alt => self.confirm_section_name(),
@@ -193,7 +203,9 @@ impl App {
                 KeyCode::PageUp if self.vim_mode().is_some() => self.half_up(),
                 KeyCode::PageDown if self.vim_mode().is_some() => self.half_down(),
                 KeyCode::Char(':') if !ctrl && !alt && self.vim_idle() => self.command_line(None),
-                KeyCode::Char('/') if !ctrl && !alt && self.vim_idle() => self.agent_jump(None),
+                KeyCode::Char('/') if !ctrl && !alt && self.vim_idle() => {
+                    self.search_conversation(None)
+                }
                 KeyCode::Char('?') if !ctrl && !alt && self.vim_idle() => self.help(),
                 KeyCode::Char(' ') if space && self.vim_idle() => self.dictate(now, recent_space),
                 // The clipboard's picture, where the key would otherwise type nothing. On Vim's keys it stays
@@ -214,10 +226,14 @@ impl App {
                 // The reverse of j and k, as vim's n and N.
                 KeyCode::Char('J') => self.agent_prev(),
                 KeyCode::Char('K') => self.agent_next(),
+                KeyCode::Char('n') if !alt && self.searching() => self.search_next(false),
+                KeyCode::Char('N') if !alt && self.searching() => self.search_next(true),
                 KeyCode::Char('n') if !alt => self.agent_needing_you(false),
                 KeyCode::Char('N') if !alt => self.agent_needing_you(true),
                 KeyCode::Char('#') => self.section_next(),
+                KeyCode::Char('/') if self.kind() == Kind::Talk => self.search_conversation(None),
                 KeyCode::Char('/') => self.agent_jump(None),
+                KeyCode::Char('f') if !alt => self.agent_jump(None),
                 KeyCode::Char(':') => self.command_line(None),
                 KeyCode::Char(prefix @ ('c' | 'd')) if !alt => {
                     self.prefix = Some(prefix);

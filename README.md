@@ -204,6 +204,9 @@ Quitting `atm chat new` leaves the agent running. Stop it with `dd` in the agent
 from a shell.
 `w` opens the list of [panes of your own](#panes-of-your-own).
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
+In the talk pane, press `/` to search the text as shown in the open conversation (case ignored), `n` and `N` to
+step to older and newer matches (loading earlier messages as needed), and Esc to end the search. Press `f` in any
+pane (or `/` outside talk) to jump to an agent by name.
 In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).
 To write a name itself, put a backtick straight before its colon (`` `:tada:` ``).
 A draft that is only `/model` or `/effort` is not sent: Enter opens a tmux popup listing what the agent's seat

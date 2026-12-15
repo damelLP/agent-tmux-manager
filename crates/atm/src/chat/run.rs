@@ -1310,7 +1310,8 @@ mod tests {
     #[test]
     fn both_footer_prompts_show_a_terminal_cursor_only_while_focused() {
         for (kind, mode, col) in [
-            (Kind::Agents, Mode::Jump("ch".into()), 5),
+            (Kind::Agents, Mode::Jump("ch".into()), 11),
+            (Kind::Talk, Mode::Search("ch".into()), 12),
             (Kind::Trace, Mode::Command("status".into()), 9),
         ] {
             let mut app = app(kind);

@@ -2369,7 +2369,7 @@ fn answered(
         None => say(
             out,
             format!(
-                "no answer yet to {}; the reply will arrive as a message",
+                "no answer yet to {}; any later reply will arrive as a message",
                 sent.id
             ),
         )?,

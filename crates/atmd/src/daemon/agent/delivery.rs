@@ -2,7 +2,7 @@
 use super::{load, Handle};
 use crate::{incident::Incident, pulse::Pulse, store::Store, track::Facts};
 use atm_core::{
-    address::Address,
+    address::{Address, AddressKind},
     id::MessageId,
     limits::MAX_LINE,
     message::{Draft, Message},
@@ -178,6 +178,7 @@ impl Facts for Inbox<'_> {
 
 /// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. One
 /// answer also settles any attached additions. It goes to `id`'s sender, or for a firing to the schedule's `for`.
+/// A successful no-reply marker to an agent is silent unless a blocking or waiting send still needs an answer.
 pub(in crate::daemon) fn respond(
     ctx: &Ctx,
     me: &Address,
@@ -192,11 +193,30 @@ pub(in crate::daemon) fn respond(
         // Finish the accepted turn even if its sender was removed mid-turn. The answer belongs in history;
         // the bridge, not atmd, decides whether it can still forward it.
         ctx.delivery.post(|| {
+            let to = m.answer_to();
+            let (body, notice) =
+                if !notice && to.kind() == AddressKind::Agent && body.trim() == render::NO_REPLY {
+                    // The tracker groups only blockers from the starter's sender. Already answered additions
+                    // don't need a notice, and the store will omit them from the grouped answer.
+                    let owes_blocker =
+                        m.blocker || also_answers.iter().any(|id| !ctx.store.answered_by(id, me));
+                    let waiting = || {
+                        ctx.daemon
+                            .upgrade()
+                            .is_some_and(|d| d.router().has_waiter(ctx.store.original(m.id)))
+                    };
+                    if !owes_blocker && !waiting() {
+                        return Ok(None);
+                    }
+                    (render::no_answer(&me.to_string(), None), true)
+                } else {
+                    (body, notice)
+                };
             ctx.store.append_answer(
                 Draft {
                     firing: None,
                     from: me.clone(),
-                    to: m.answer_to().clone(),
+                    to: to.clone(),
                     body,
                     reply_to: Some(m.id),
                     blocker: false,

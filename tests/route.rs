@@ -567,6 +567,88 @@ fn an_agents_blocker_is_answered_on_the_same_command() {
 }
 
 #[test]
+fn a_trimmed_no_reply_marker_does_not_store_a_reply_or_wake_its_sender() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let script =
+        r#"run $ATM send b "hold quiet-reply $(printf '\073') say   (no reply)  " ; say sent"#;
+    assert_eq!(desk.ask("a", script).1.body, "sent");
+    let asked = desk.sent_by("a");
+    desk.wait_at_gate("quiet-reply");
+    fs::write(desk.sb.dir.path().join("quiet-reply.release"), "").unwrap();
+
+    // A later turn in b proves it has finished routing the first one's answer. Then flush a's inbox too.
+    assert_eq!(desk.ask("b", "say b barrier").1.body, "b barrier");
+    assert_eq!(desk.ask("a", "say a barrier").1.body, "a barrier");
+    assert!(desk.replies_to(&asked.id).is_empty());
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 7, "{stored:?}");
+    let prompts = desk.sb.logged("text");
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(prompts[1].contains("End with just (no reply) if you have nothing new for them."));
+}
+
+#[test]
+fn a_marker_with_other_text_is_delivered_normally_to_an_agent() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    desk.ask("a", r#"run $ATM send b 'say Noted. (no reply)' ; say sent"#);
+    let asked = desk.sent_by("a");
+    until("b's answer in the store", || {
+        !desk.replies_to(&asked.id).is_empty()
+    });
+    let reply = desk.replies_to(&asked.id).remove(0);
+    assert!(reply.final_text && !reply.notice);
+    assert_eq!(reply.body, "Noted. (no reply)");
+    let shown = reply_line(&reply, "b");
+    until("b's answer delivered to a", || desk.got().contains(&shown));
+}
+
+#[test]
+fn a_marker_is_literal_final_text_to_a_person() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, reply) = desk.ask("a", "say (no reply)");
+    assert_eq!(reply.reply_to, Some(sent.id));
+    assert_eq!(reply.to, me());
+    assert_eq!(reply.body, "(no reply)");
+    assert!(reply.final_text && !reply.notice);
+    assert!(!desk.sb.logged("text")[0].contains("End with just (no reply)"));
+}
+
+#[test]
+fn a_marker_unblocks_waiting_agent_sends_with_a_no_answer_notice() {
+    for flag in ["--blocker", "--wait"] {
+        let desk = Desk::new(&[]);
+        desk.start("a");
+        desk.start("b");
+        let script = format!("run $ATM send b {flag} 'say (no reply)' ; say done");
+        assert_eq!(desk.ask("a", &script).1.body, "done");
+        let asked = desk.sent_by("a");
+        assert_eq!(asked.blocker, flag == "--blocker");
+        let replies = desk.replies_to(&asked.id);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let reply = &replies[0];
+        assert!(reply.notice && !reply.final_text);
+        assert_eq!(reply.body, "b's turn ended without an answer");
+        let log = desk.log();
+        assert!(
+            log.contains(&format!("-> 1: {} sent to b\n{}\n", asked.id, reply.body)),
+            "{log}"
+        );
+        assert_eq!(desk.ask("a", "say next").1.body, "next");
+        let prompts = desk.sb.logged("text");
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        if asked.blocker {
+            assert!(prompts[1].contains("who is waiting for your answer"));
+            assert!(!prompts[1].contains("End with just (no reply)"));
+        }
+    }
+}
+
+#[test]
 fn reply_reaches_the_waiting_command_and_only_it() {
     let desk = Desk::new(&[]);
     desk.start("a");
@@ -606,7 +688,7 @@ fn wait_limit_then_the_reply_arrives_as_a_message() {
     let asked = desk.sent_by("a");
     let log = desk.log();
     let told = format!(
-        "-> 0: {id} sent to b\nno answer yet to {id}; the reply will arrive as a message\n",
+        "-> 0: {id} sent to b\nno answer yet to {id}; any later reply will arrive as a message\n",
         id = asked.id
     );
     assert!(log.contains(&told), "{log}");
@@ -999,6 +1081,52 @@ fn an_empty_final_notice_does_not_settle_an_addition() {
 }
 
 #[test]
+fn a_marker_settles_only_its_own_senders_grouped_additions() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let script = r#"run $ATM send a "hold grouped-marker $(printf '\073') say (no reply)" ; run $ATM send a --blocker 'tool Bash addition' ; say sender done"#;
+    let (_, mut sender) = desk.open("b", script, false);
+    desk.wait_at_gate("grouped-marker");
+    desk.wait_queued(1);
+    let (different_sender, mut other) = desk.open("a", "tool Bash separate request", true);
+    desk.wait_queued(2);
+    fs::write(desk.sb.dir.path().join("grouped-marker.release"), "").unwrap();
+    assert_eq!(answer(&mut sender).body, "sender done");
+    let other_reply = answer(&mut other);
+    assert_eq!(other_reply.reply_to, Some(different_sender.id));
+    assert_eq!(other_reply.to, me());
+    assert!(other_reply.notice && other_reply.also_answers.is_empty());
+
+    let stored = desk.stored();
+    let asks: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("b") && m.to == agent("a"))
+        .collect();
+    assert_eq!(asks.len(), 2, "{stored:?}");
+    assert!(!asks[0].blocker && asks[1].blocker);
+    let replies = desk.replies_to(&asks[0].id);
+    assert_eq!(replies.len(), 1, "{stored:?}");
+    let reply = &replies[0];
+    assert_eq!(reply.to, agent("b"));
+    assert_eq!(reply.also_answers, [asks[1].id]);
+    assert!(reply.notice && !reply.final_text);
+    assert_eq!(reply.body, "a's turn ended without an answer");
+    assert!(desk.replies_to(&asks[1].id).is_empty());
+    let log = desk.log();
+    assert!(
+        log.contains(&format!("-> 1: {} sent to a\n{}\n", asks[1].id, reply.body)),
+        "{log}"
+    );
+    let got = desk.got();
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(
+        got[2].contains(&format!("adding to {}", asks[0].id)),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn a_person_gets_the_final_text_after_a_mid_turn_reply() {
     let desk = Desk::new(&[]);
     desk.start("a");
@@ -1104,7 +1232,8 @@ fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
         ["one", "two"]
     );
     let shown = format!(
-        "[{} from b, {}, in reply to your {}]",
+        "[{} from b, {}, in reply to your {}. What you say at the end of this turn is sent to b. \
+         End with just (no reply) if you have nothing new for them.]",
         answers[1].id,
         sent_time(answers[1].at),
         asked.id

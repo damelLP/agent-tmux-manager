@@ -50,6 +50,14 @@ impl Router {
             .map(|handle| handle.endpoint().clone())
     }
 
+    /// Whether a `--wait` sender is still listening, even if the message was not a blocker. Call under the gate.
+    pub(super) fn has_waiter(&self, original: MessageId) -> bool {
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&original)
+    }
+
     /// Look up and append an occurrence under the same routing gate as a worker's recovery cut. A new
     /// one is appended only if `admit` allows it under that gate; one already stored was admitted.
     pub(super) fn store_firing(

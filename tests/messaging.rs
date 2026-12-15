@@ -838,7 +838,7 @@ fn done_9_mutual_blockers_both_return() {
                 })
                 .unwrap();
             let output = format!(
-                "{id} sent to {to}\nno answer yet to {id}; the reply will arrive as a message",
+                "{id} sent to {to}\nno answer yet to {id}; any later reply will arrive as a message",
                 id = ask.id
             );
             d.ran(
@@ -1069,7 +1069,8 @@ fn replies_4_an_agent_follows_up_another_agent() {
         assert!(back.final_text);
         assert_eq!(d.verdicts("b"), ["four", "five"]);
         assert!(d.sb.logged("got").contains(&format!(
-            "[m4 from a, {}, in reply to your m3]",
+            "[m4 from a, {}, in reply to your m3. What you say at the end of this turn is sent to a. \
+             End with just (no reply) if you have nothing new for them.]",
             d.sent_time("m4")
         )));
     });
@@ -1125,7 +1126,7 @@ fn replies_6_a_late_answer_to_a_blocker_gets_one_turn_back() {
         );
         d.ran(
             &ask,
-            "m2 sent to b\nno answer yet to m2; the reply will arrive as a message",
+            "m2 sent to b\nno answer yet to m2; any later reply will arrive as a message",
         );
         // m4 b's typed answer starts a turn for a; its final text m5 goes to b; b's turn sends nothing back.
         until("b's turn started by a's final text", WAIT, || {

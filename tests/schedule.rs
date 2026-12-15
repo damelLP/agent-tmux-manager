@@ -1043,6 +1043,72 @@ fn done_1_a_one_off_fires_on_time_and_its_answer_goes_to_its_person() {
 }
 
 #[test]
+fn a_no_reply_marker_completes_firings_without_sending_it_to_agents() {
+    let d = Desk::new();
+    let me = person();
+    d.seat("assistant");
+    d.seat("reader");
+    d.start("assistant");
+    d.start("reader");
+    d.atm(&[
+        "schedule",
+        "add",
+        "assistant",
+        "--for",
+        "reader",
+        "--in",
+        "1s",
+        "say (no reply)",
+    ]);
+    d.atm(&[
+        "schedule",
+        "add",
+        "assistant",
+        "--in",
+        "1s",
+        "say (no reply)",
+    ]);
+    d.atm(&[
+        "send",
+        "assistant",
+        "--wait",
+        r#"run "$ATM" schedule add --for assistant --in 1s "say (no reply)" ; say scheduled"#,
+    ]);
+    let person_reply = || d.firings("s2").first().and_then(|f| d.answers(&f.id).pop());
+    until("the marker firings complete once", || {
+        (1..=3).all(|n| d.firings(&format!("s{n}")).len() == 1)
+            && d.diary()["schedules"].as_array().is_some_and(Vec::is_empty)
+            && person_reply().is_some()
+    });
+    // The scheduler closes a firing before the worker routes its answer. A later turn is a delivery barrier.
+    d.atm(&["send", "assistant", "--wait", "say barrier"]);
+    for (id, to, reply_offered) in [
+        ("s1", "reader", true),
+        ("s2", me.as_str(), false),
+        ("s3", "assistant", false),
+    ] {
+        let firing = d.firings(id).remove(0);
+        let mark = firing.firing.as_ref().unwrap();
+        assert_eq!((mark.for_.to_string().as_str(), mark.attempt), (to, 1));
+        let prompts = d.prompts(&format!("[{}, schedule {id}", firing.id));
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert_eq!(
+            prompts[0].contains("End with just (no reply)"),
+            reply_offered,
+            "{prompts:?}"
+        );
+        if to != me {
+            assert!(d.answers(&firing.id).is_empty(), "{id} stored an answer");
+        }
+    }
+    let person_reply = person_reply().unwrap();
+    assert_eq!(person_reply.to.to_string(), me);
+    assert_eq!(person_reply.body, "(no reply)");
+    assert!(person_reply.final_text && !person_reply.notice);
+    assert!(d.stored().iter().all(|m| m.to.to_string() != "reader"));
+}
+
+#[test]
 fn a_self_schedule_wakes_once_and_keeps_its_answer_out_of_the_persons_turn() {
     let mut d = Desk::new();
     let me = person();

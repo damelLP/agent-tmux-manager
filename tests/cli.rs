@@ -555,7 +555,7 @@ fn waiting_send_without_an_answer_says_so() {
     let out = atm(&e, &["send", "--wait", "reviewer", "hi"]);
     assert_eq!(
         text(&out.stdout),
-        "m17 sent to reviewer\nno answer yet to m17; the reply will arrive as a message\n"
+        "m17 sent to reviewer\nno answer yet to m17; any later reply will arrive as a message\n"
     );
     assert!(out.status.success());
     server.join().unwrap();

@@ -34,7 +34,7 @@ atm-wa person remove NAME --config config.toml
 
 Use the ATM name without `@` and the full international WhatsApp number. Names start with an ASCII letter or digit and are up to 64 characters, using only ASCII letters, digits, `.`, `_`, and `-`. The commands first update ATM and only then change the `[people]` mapping in your config. If no `--config` is supplied, they use `config.toml` in the current directory. They leave unrelated TOML formatting and comments alone. Adding the same name with a different number replaces its mapping; a number cannot belong to two people.
 
-The bridge picks up changes without a restart. If a reload fails, it logs a warning and keeps the last valid mappings. Each person has a separate thread with their assistant. The agent can message them first, once their number is mapped. Removing a person stops routing to or from their number without deleting their ATM thread. Unknown numbers receive nothing.
+The bridge picks up changes without a restart. If a reload fails, it logs a warning and keeps the last valid mappings. Each person has a separate thread with their assistant. The agent can message them first, once their number is mapped. Removing a person stops routing to or from their number without deleting their ATM thread. Unknown numbers receive nothing. When the bridge ignores a direct message from an unmapped sender that it would otherwise relay, it posts a notice in the owner's WhatsApp chat, at most once per sender per local calendar day. The notice never includes the original message: it shows only the last three digits of the number, or says “unknown sender” if no phone number is available.
 
 ## Give someone their own assistant
 

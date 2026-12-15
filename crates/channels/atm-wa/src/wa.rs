@@ -12,13 +12,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use jiff::tz::TimeZone;
+use jiff::{civil::Date, tz::TimeZone};
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
     task::{AbortHandle, JoinError, JoinHandle, JoinSet},
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, timeout},
 };
 use whatsapp_rust::{
     ConflictKind, Jid, PollVoteCiphertext, ProtocolTerminalReason, RunCompletionReason, Server,
@@ -26,21 +26,25 @@ use whatsapp_rust::{
     bot::Bot,
     client::Client,
     download::{DownloadLimits, Downloadable},
+    prelude::MessageBuilderExt,
     store::SqliteStore,
     types::events::{Event, EventHandler, EventInterest, EventKind, MessageBatch, Subscription},
-    waproto::whatsapp::message::AudioMessage,
+    waproto::whatsapp::{Message, message::AudioMessage},
 };
 
 use crate::{
     account, atm, attachment, call,
     config::{Config, LiveConfig, Route},
     echo::EchoBook,
-    ingress::{self, Inbound, RecentMessages},
+    ingress::{self, Inbound, RecentMessages, Sender},
     poll, state,
     voice::{self, TranscribeConfig},
 };
 
+mod unknown;
+
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const UNKNOWN_NOTICE_TIMEOUT: Duration = Duration::from_secs(8);
 const NEEDS_PAIRING_FILE: &str = "needs-pairing";
 const SESSION_FILES: [&str; 4] = [
     "session.db",
@@ -508,6 +512,7 @@ pub async fn run(
             }
         }));
     }
+    let (unknown_tx, unknown_rx) = mpsc::unbounded_channel();
     eprintln!("atm-wa: starting");
     let mut driver = tokio::spawn(bot.run());
     let result = tokio::select! {
@@ -519,8 +524,9 @@ pub async fn run(
         },
         outcome = &mut driver => driver_ended(outcome),
         never = call::monitor(&mut calls), if config.calls => match never {},
-        result = forward_inbound(&live, &client, inbound, events, transcribe) => result,
+        result = forward_inbound(&live, &client, inbound, events, transcribe, unknown_tx) => result,
         result = forward_outbound(&live, &client, &call_replies, &echo, &polls) => result,
+        never = forward_unknown_notices(config, &client, unknown_rx) => match never {},
         () = account::watch(config.account_dir.as_deref(), &client, || check_linked_number(&client, &config.bot_number)) => {
             Err(anyhow::anyhow!("WhatsApp account watcher stopped"))
         }
@@ -569,6 +575,7 @@ async fn forward_inbound(
     mut inbound: InboundState,
     mut events: mpsc::UnboundedReceiver<ReceivedEvent>,
     transcribe: Option<&TranscribeConfig>,
+    unknown: mpsc::UnboundedSender<Sender<String>>,
 ) -> Result<()> {
     let config = live.startup();
     let timezone = TimeZone::system();
@@ -613,6 +620,11 @@ async fn forward_inbound(
                             poll.decrypt(client, ciphertext, voter).await
                         },
                     },
+                    |sender| {
+                        if !unknown.is_closed() {
+                            let _ = unknown.send(sender.to_owned());
+                        }
+                    },
                 )
                 .await?;
             }
@@ -641,10 +653,11 @@ async fn forward_batch(
         impl AsyncFn(&dyn Downloadable, File) -> Result<()>,
         impl AsyncFn(&poll::StoredPoll, PollVoteCiphertext<'_>, &Jid) -> Result<Vec<Vec<u8>>>,
     >,
+    mut unknown: impl FnMut(Sender<&str>),
 ) -> Result<()> {
     let config = live.startup();
     for item in batch {
-        let (number, body) =
+        let (sender, body) =
             match ingress::classify(&item.info, &item.message, media.transcribe.is_some()) {
                 Ok(candidate) => candidate,
                 Err(reason) => {
@@ -657,8 +670,16 @@ async fn forward_batch(
             eprintln!("atm-wa: ignored WhatsApp message: duplicate message id");
             continue;
         }
-        let Some(route) = live.route(number) else {
+        let mapped = match sender {
+            Sender::Number { number, .. } => live.route(number).map(|route| (number, route)),
+            Sender::Lid(_) => None,
+        };
+        let Some((number, route)) = mapped else {
             eprintln!("atm-wa: ignored WhatsApp message: sender not mapped");
+            // A vote for a poll cannot be attributed without a mapped thread.
+            if !matches!(body, Inbound::PollVote(_)) {
+                unknown(sender);
+            }
             continue;
         };
         // Process media before moving on to the next message to preserve arrival order.
@@ -760,6 +781,71 @@ async fn forward_batch(
             }
         }
     }
+    Ok(())
+}
+
+// Runs alongside ingress so an offline or slow WhatsApp send cannot hold up
+// text, media or poll processing for mapped senders.
+async fn forward_unknown_notices(
+    config: &Config,
+    client: &Client,
+    mut queue: mpsc::UnboundedReceiver<Sender<String>>,
+) -> ! {
+    match unknown::Notices::open(&config.state_dir) {
+        Ok(notices) => {
+            let timezone = TimeZone::system();
+            while let Some(sender) = queue.recv().await {
+                // Like replies, keep the queued item across readiness timeouts.
+                // Don't spend its daily reservation before a send can be attempted.
+                while client.wait_for_session_ready(READY_TIMEOUT).await.is_err() {}
+                if let Err(error) = check_linked_number(client, &config.bot_number) {
+                    eprintln!("atm-wa: skipped unknown WhatsApp notice: {error}");
+                    continue;
+                }
+                let today = jiff::Timestamp::now()
+                    .to_zoned_datetime(timezone.clone())
+                    .date();
+                if let Err(error) = notify_unknown(
+                    &notices,
+                    sender,
+                    today,
+                    &config.owner,
+                    async |to, message| {
+                        timeout(UNKNOWN_NOTICE_TIMEOUT, send_whatsapp(client, to, message))
+                            .await
+                            .context("unknown WhatsApp notice timed out")?
+                    },
+                )
+                .await
+                {
+                    eprintln!("atm-wa: could not send unknown WhatsApp notice: {error:#}");
+                }
+            }
+        }
+        Err(error) => eprintln!("atm-wa: unknown WhatsApp notices disabled: {error:#}"),
+    }
+    drop(queue);
+    std::future::pending().await
+}
+
+async fn notify_unknown(
+    notices: &unknown::Notices,
+    sender: Sender<impl AsRef<str>>,
+    today: Date,
+    owner: &str,
+    send: impl AsyncFnOnce(Jid, Message) -> Result<()>,
+) -> Result<()> {
+    if let Some(text) = notices.reserve(sender, today)? {
+        send(Jid::pn(owner), Message::text(text)).await?;
+    }
+    Ok(())
+}
+
+async fn send_whatsapp(client: &Client, to: Jid, message: Message) -> Result<()> {
+    client
+        .send_message(to, message)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not send message to WhatsApp"))?;
     Ok(())
 }
 
@@ -1003,11 +1089,7 @@ async fn forward_thread(
                             |file| file.upload(client),
                             |message| {
                                 let to = destination.clone();
-                                async move {
-                                    client.send_message(to, message).await
-                                        .map_err(|_| anyhow::anyhow!("could not send ATM reply to WhatsApp"))?;
-                                    Ok(())
-                                }
+                                async move { send_whatsapp(client, to, message).await }
                             },
                             |definition| polls.send(client, &destination, definition),
                         ).await
@@ -1046,6 +1128,220 @@ mod tests {
         _: &Jid,
     ) -> Result<Vec<Vec<u8>>> {
         panic!("unexpected poll vote")
+    }
+
+    #[tokio::test]
+    async fn unknown_sender_notices_are_private_and_once_per_local_day_across_restarts() {
+        use whatsapp_rust::types::{
+            events::{BatchOrigin, InboundMessage},
+            message::{MessageInfo, MessageSource},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(
+            &file,
+            r#"
+bot_number = "100"
+owner = "200"
+owner_address = "@owner"
+agent = "helper"
+state_dir = "state"
+atm = "./unused-atm"
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&file).unwrap();
+        state::create_state_dir(&config.state_dir).unwrap();
+        let live = LiveConfig::new(&config, &file);
+        let echo = Arc::new(EchoBook::new(config.state_dir.clone()));
+        let timestamp = Timestamp::from_secs(10).unwrap();
+        let item = |id: &str, source, is_status_stanza| {
+            InboundMessage::builder()
+                .info(Arc::new(MessageInfo {
+                    source,
+                    id: id.into(),
+                    timestamp,
+                    is_status_stanza,
+                    ..Default::default()
+                }))
+                .message(Arc::new(Message::text("private message text")))
+                .build()
+        };
+        let direct = |jid: Jid| MessageSource {
+            chat: jid.to_non_ad(),
+            sender: jid,
+            ..Default::default()
+        };
+        let pn = Jid::pn("15550123123");
+        let mut broadcast = direct(Jid::pn("15550123001"));
+        broadcast.broadcast_list_owner = Some(Jid::pn("15550123001"));
+        let mut alt = direct(Jid::lid("11123456789123"));
+        alt.sender_alt = Some(pn.clone());
+        let batch = MessageBatch::builder()
+            .origin(BatchOrigin::OfflineDrain)
+            .messages(Arc::new([
+                item("first", direct(pn.clone()), false),
+                item("same-number", direct(pn.with_device(2)), false),
+                item("same-number-via-lid", alt, false),
+                item(
+                    "same-number-bare-lid",
+                    direct(Jid::lid("11123456789123")),
+                    false,
+                ),
+                item("same-suffix", direct(Jid::pn("15550124123")), false),
+                item("lid-only", direct(Jid::lid("11123456789234")), false),
+                item("group", direct(Jid::group("12345")), false),
+                item("status", direct(Jid::pn("15550123002")), true),
+                item("newsletter", direct(Jid::newsletter("12345")), false),
+                item("broadcast-list", broadcast, false),
+                item(
+                    "broadcast-jid",
+                    direct("12345@broadcast".parse().unwrap()),
+                    false,
+                ),
+            ]))
+            .build();
+        let local = TimeZone::get("Asia/Kathmandu").unwrap();
+        let before: jiff::Timestamp = "2026-02-10T18:14:59Z".parse().unwrap();
+        let after: jiff::Timestamp = "2026-02-10T18:15:00Z".parse().unwrap();
+        let numbered = "A WhatsApp message from an unknown number ending 123 was ignored.";
+        let lid_only = "A WhatsApp message from an unknown sender was ignored.";
+        for (now, expected) in [
+            (before, &[numbered, numbered, lid_only][..]),
+            (before, &[][..]), // A restart doesn't forget today's notices.
+            (after, &[numbered, numbered, lid_only][..]),
+        ] {
+            let notices = unknown::Notices::open(&config.state_dir).unwrap();
+            let mut inbound = InboundState::load(&config.state_dir, echo.clone()).unwrap();
+            let mut pending = Vec::new();
+            forward_batch(
+                &live,
+                &mut inbound,
+                &batch,
+                timestamp,
+                &local,
+                InboundMedia {
+                    transcribe: None,
+                    render_voice: no_voice,
+                    download_file: no_file,
+                    decrypt_vote: no_vote,
+                },
+                |sender| pending.push(sender.to_owned()),
+            )
+            .await
+            .unwrap();
+            let mut sent = Vec::new();
+            for sender in pending {
+                notify_unknown(
+                    &notices,
+                    sender,
+                    now.to_zoned_datetime(local.clone()).date(),
+                    &config.owner,
+                    async |to, message| {
+                        assert_eq!(to, Jid::pn("200"));
+                        sent.push(message);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                sent,
+                expected
+                    .iter()
+                    .map(|text| Message::text(*text))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let records = fs::read_dir(config.state_dir.join("unknown-notices")).unwrap();
+        let mut dates = 0;
+        for record in records {
+            let record = record.unwrap();
+            let name = record.file_name().into_string().unwrap();
+            if name == "key" {
+                continue;
+            }
+            let contents = fs::read_to_string(record.path()).unwrap();
+            if let Some(alias) = name.strip_suffix(".alias") {
+                assert_eq!(hex::decode(alias).unwrap().len(), 32);
+                assert_eq!(hex::decode(contents).unwrap().len(), 32);
+            } else {
+                assert_eq!(hex::decode(name).unwrap().len(), 32);
+                assert_eq!(contents, "2026-02-11");
+                dates += 1;
+            }
+        }
+        assert_eq!(dates, 3);
+    }
+
+    #[tokio::test]
+    async fn offline_readiness_wait_does_not_spend_the_notice_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse_at(
+            &dir.path().join("config.toml"),
+            r#"
+bot_number = "100"
+owner = "200"
+owner_address = "@owner"
+agent = "helper"
+state_dir = "state"
+atm = "./unused-atm"
+"#,
+        )
+        .unwrap();
+        state::create_state_dir(&config.state_dir).unwrap();
+        let bot = open_bot(&config.state_dir.join("session.db"))
+            .await
+            .unwrap();
+        let client = bot.client(); // Never run the driver or connect.
+        let sender = Sender::Number {
+            number: "15550123123",
+            lid: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(sender.to_owned()).unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            never = forward_unknown_notices(&config, &client, rx) => match never {},
+            () = tokio::time::sleep(READY_TIMEOUT * 2) => (),
+        }
+        let notices = unknown::Notices::open(&config.state_dir).unwrap();
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(TimeZone::system())
+            .date();
+        let mut sent = false;
+        notify_unknown(&notices, sender, today, &config.owner, async |_, _| {
+            sent = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(sent, "a readiness timeout cannot consume the first send");
+    }
+
+    #[tokio::test]
+    async fn unknown_notice_is_not_retried_after_an_uncertain_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = Date::new(2026, 2, 10).unwrap();
+        let sender = Sender::Number {
+            number: "15550123123",
+            lid: None,
+        };
+        let notices = unknown::Notices::open(dir.path()).unwrap();
+        let result = notify_unknown(&notices, sender, today, "200", async |_, _| {
+            bail!("uncertain send outcome")
+        })
+        .await;
+        assert!(result.is_err());
+
+        let restarted = unknown::Notices::open(dir.path()).unwrap();
+        notify_unknown(&restarted, sender, today, "200", async |_, _| {
+            panic!("must not retry an uncertain send")
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1132,6 +1428,7 @@ esac
         let batch = MessageBatch::builder()
             .origin(BatchOrigin::OfflineDrain)
             .messages(Arc::new([
+                item("unknown", "400", StanzaMessageType::Media, 14, ptt(5)),
                 item("voice", "300", StanzaMessageType::Media, 10, ptt(67)),
                 item(
                     "text",
@@ -1148,7 +1445,6 @@ esac
                     13,
                     Message::default().with_conversation("still flowing"),
                 ),
-                item("unknown", "400", StanzaMessageType::Media, 14, ptt(5)),
             ]))
             .build();
         let downloads = std::cell::Cell::new(0);
@@ -1164,6 +1460,8 @@ esac
             }
         };
         let echo = Arc::new(EchoBook::new(config.state_dir.clone()));
+        // Leave the notice queue undrained: mapped voice and text still finish.
+        let (notices, mut pending) = mpsc::unbounded_channel();
         for _ in 0..2 {
             let mut inbound = InboundState::load(&config.state_dir, echo.clone()).unwrap();
             forward_batch(
@@ -1185,9 +1483,13 @@ esac
                     download_file: no_file,
                     decrypt_vote: no_vote,
                 },
+                |sender| notices.send(sender.to_owned()).unwrap(),
             )
             .await
             .unwrap();
+            assert!(
+                matches!(pending.try_recv().unwrap(), Sender::Number { number, .. } if number == "400")
+            );
             assert!(inbound.recent.contains("voice"));
             assert!(inbound.recent.contains("failed-voice"));
             assert!(!inbound.recent.contains("unknown"));
@@ -1218,6 +1520,7 @@ send --sent-at 13000 -- helper\nstill flowing\n"
                 download_file: no_file,
                 decrypt_vote: no_vote,
             },
+            |_| panic!("disabled voice must not enqueue a notice"),
         )
         .await
         .unwrap();
@@ -1491,6 +1794,7 @@ printf '%s sent\n' "$id"
                     },
                     decrypt_vote: no_vote,
                 },
+                |_| {},
             )
             .await
             .unwrap();
@@ -1773,6 +2077,7 @@ printf '%s sent\n' "$id"
                         poll.decrypt_test(ciphertext, voter)
                     },
                 },
+                |_| panic!("an unmapped poll vote must not enqueue a notice"),
             )
             .await
             .unwrap();
@@ -1922,6 +2227,7 @@ calls = true
                         download_file: no_file,
                         decrypt_vote: no_vote,
                     },
+                    |_| panic!("unexpected unmapped sender"),
                 ),
             )
             .await

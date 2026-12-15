@@ -33,11 +33,29 @@ pub enum Inbound<'m> {
     PollVote(&'m PollUpdateMessage),
 }
 
+#[derive(Clone, Copy)]
+pub enum Sender<T> {
+    Number { number: T, lid: Option<T> },
+    Lid(T),
+}
+
+impl Sender<&str> {
+    pub fn to_owned(self) -> Sender<String> {
+        match self {
+            Self::Number { number, lid } => Sender::Number {
+                number: number.to_owned(),
+                lid: lid.map(str::to_owned),
+            },
+            Self::Lid(lid) => Sender::Lid(lid.to_owned()),
+        }
+    }
+}
+
 pub fn classify<'i, 'm>(
     info: &'i MessageInfo,
     message: &'m Message,
     voice_enabled: bool,
-) -> Result<(&'i str, Inbound<'m>), &'static str> {
+) -> Result<(Sender<&'i str>, Inbound<'m>), &'static str> {
     let source = &info.source;
     if source.is_from_me {
         return Err("own send");
@@ -45,7 +63,7 @@ pub fn classify<'i, 'm>(
     if source.is_group || info.is_status_stanza || source.broadcast_list_owner.is_some() {
         return Err("not a direct chat");
     }
-    let sender = sender_number(source).ok_or("not a direct phone-number sender")?;
+    let sender = direct_sender(source).ok_or("not a direct phone-number or LID sender")?;
     if info.edit != EditAttribute::Empty {
         return Err("edit");
     }
@@ -174,22 +192,31 @@ impl RecentMessages {
     }
 }
 
-fn sender_number(source: &MessageSource) -> Option<&str> {
+fn direct_sender(source: &MessageSource) -> Option<Sender<&str>> {
     fn bare(jid: &Jid) -> bool {
         jid.agent == 0 && jid.device == 0 && jid.integrator == 0
+    }
+
+    fn digits(jid: &Jid) -> Option<&str> {
+        let user = jid.user.as_str();
+        (!user.is_empty() && user.bytes().all(|b| b.is_ascii_digit())).then_some(user)
     }
 
     let sender = &source.sender;
     if sender.to_non_ad() != source.chat {
         return None;
     }
-    let pn = match (sender.server, &source.sender_alt) {
-        (Server::Pn, None) => sender,
-        (Server::Pn, Some(lid)) if lid.server == Server::Lid && bare(lid) => sender,
-        (Server::Lid, Some(pn)) if pn.server == Server::Pn && bare(pn) => pn,
+    let (pn, lid) = match (sender.server, &source.sender_alt) {
+        (Server::Pn, None) => (sender, None),
+        (Server::Pn, Some(lid)) if lid.server == Server::Lid && bare(lid) => (sender, digits(lid)),
+        (Server::Lid, Some(pn)) if pn.server == Server::Pn && bare(pn) => (pn, digits(sender)),
+        (Server::Lid, None) => return Some(Sender::Lid(digits(sender)?)),
         _ => return None,
     };
-    Some(pn.user.as_str())
+    Some(Sender::Number {
+        number: digits(pn)?,
+        lid,
+    })
 }
 
 #[cfg(test)]
@@ -217,7 +244,8 @@ mod tests {
     }
 
     fn filter<'m>(info: &MessageInfo, message: &'m Message) -> Result<&'m str, &'static str> {
-        let (number, Inbound::Text(text)) = classify(info, message, false)? else {
+        let (Sender::Number { number, .. }, Inbound::Text(text)) = classify(info, message, false)?
+        else {
             return Err("not text");
         };
         (number == "200")
@@ -447,7 +475,7 @@ mod tests {
         audio.seconds = Some(62);
         message.audio_message = audio.clone().into();
         assert!(
-            matches!(classify(&pn, &message, true), Ok(("200", Inbound::Voice(audio))) if audio.seconds == Some(62))
+            matches!(classify(&pn, &message, true), Ok((Sender::Number { number: "200", .. }, Inbound::Voice(audio))) if audio.seconds == Some(62))
         );
         assert!(classify(&pn, &message, false).is_err());
         let mut group = pn.clone();
@@ -483,7 +511,7 @@ mod tests {
         image.image_message = ImageMessage::default().with_caption("caption").into();
         assert!(matches!(
             classify(&pn, &image, false),
-            Ok(("200", Inbound::File(_)))
+            Ok((Sender::Number { number: "200", .. }, Inbound::File(_)))
         ));
         let mut group = pn.clone();
         group.source.is_group = true;

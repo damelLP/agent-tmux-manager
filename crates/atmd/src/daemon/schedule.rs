@@ -661,18 +661,20 @@ impl Scheduler {
             (None, Caller::Person(_)) => from.clone(),
             (None, Caller::Agent(..)) => {
                 return Err(invalid_params(
-                    "say who the schedule is for, with --for: the person or agent who asked, as named on the \
+                    "say who the schedule is for, with --for: your own seat or whoever asked, as named on the \
                      line that began their message (@NAME for a person)",
                 ))
             }
         };
-        // A known person's name needs its @. Any other bare name may be an agent.
+        let for_own_seat = matches!(&for_, Address::Agent(name) if name == &seat);
+        let self_schedule = for_own_seat && matches!(caller, Caller::Agent(..));
+        // A known person's name needs its @ unless the caller explicitly names its own seat.
         if let Address::Agent(name) = &for_ {
             let known = crate::procid::own_login().as_ref() == Some(name)
                 || matches!(caller, Caller::Person(me) if me.as_str() == name)
                 || d.people().is_listed(name)
                 || d.seen().knows(name);
-            if known {
+            if known && !self_schedule {
                 return Err(refused(format!(
                     "did you mean @{name}? A bare name is an agent"
                 )));
@@ -690,10 +692,13 @@ impl Scheduler {
                 return Err(refused("a schedule is for a person or an agent here"))
             }
         };
-        if for_ == Address::Agent(seat.clone()) {
+        if for_own_seat && !self_schedule {
             return Err(refused(format!(
-                "a schedule cannot send to its own seat {seat}: name who it is for"
+                "only {seat} can set a schedule for its own seat: name who it is for"
             )));
+        }
+        if self_schedule && p.say {
+            return Err(refused("--say cannot send to your own seat"));
         }
         // Under the seat's claim from here until the schedule is in the diary, as `seat rm` counts schedules under
         // it: a seat cannot be removed between the check that it exists and the schedule's adding.

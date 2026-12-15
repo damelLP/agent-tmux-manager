@@ -34,7 +34,8 @@ pub struct Message {
     #[serde(default)]
     pub final_text: bool,
     /// Written by atmd when a schedule came due: `from` is who set the schedule and `to` the seat it wakes. Its
-    /// turn's answer and every notice about it go to the schedule's `for`, never to `from`.
+    /// turn's answer and notices about it are addressed to the schedule's `for`, not the setter. If `for`
+    /// is the seat itself, those messages stay in history and aren't delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firing: Option<Firing>,
     /// The pictures sent with it, each under the number of its `[Image #N]` label in the body. Only a person's
@@ -132,7 +133,7 @@ pub fn image_type(first: &[u8]) -> Option<&'static str> {
 pub struct Firing {
     /// `s3`: the schedule's id.
     pub schedule: crate::id::ScheduleId,
-    /// Who the schedule is for: its turn's answer and notices go here.
+    /// Who the schedule is for: its turn's answer and notices are addressed here (history only for itself).
     #[serde(rename = "for")]
     pub for_: Address,
     /// The occasion, in milliseconds since the Unix epoch.
@@ -206,6 +207,14 @@ impl Message {
     /// so nothing bounces between two agents by accident.
     pub fn wants_answer(&self) -> bool {
         !self.fyi && !self.notice && !self.final_text && !self.withdrawn
+    }
+
+    /// A self-schedule's final text and notices are stored in the seat's history without a recipient.
+    /// They use the seat's address for history, but must never be offered to the seat.
+    pub fn history_only(&self) -> bool {
+        (self.final_text || self.notice)
+            && matches!(self.to, Address::Agent(_))
+            && self.from == self.to
     }
 
     /// Delivered as a blocker: its sender typed --blocker, or it answers a message whose sender did. `blocker`

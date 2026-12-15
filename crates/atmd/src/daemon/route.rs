@@ -195,6 +195,9 @@ pub(super) fn detach(d: &Arc<Daemon>, id: &atm_core::id::AgentId, stopped: bool)
 /// Routes a message appended under the gate to a waiting sender or to its intended recipient.
 /// False means an agent recipient has no active delivery thread.
 fn route(d: &Daemon, message: &Message) -> bool {
+    if message.history_only() {
+        return true;
+    }
     if let Some(asked) = message
         .reply_to
         .as_ref()

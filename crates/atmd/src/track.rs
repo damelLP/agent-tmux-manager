@@ -341,13 +341,14 @@ impl Tracker {
     }
 
     /// A message for this agent. One at or below the mark has been offered before and is ignored. A firing is
-    /// never taken this way: only the scheduler hands one on, with [`Tracker::offer_firing`].
+    /// never taken this way: only the scheduler hands one on, with [`Tracker::offer_firing`]. Self-schedule
+    /// results are never taken, including when replaying the log on restart.
     pub fn offer(&mut self, message: &Message) {
         if message.number() <= self.mark {
             return;
         }
         self.mark = message.number();
-        if message.firing.is_some() {
+        if message.firing.is_some() || message.history_only() {
             return;
         }
         if let Some(old) = message.edits {
@@ -972,8 +973,9 @@ impl Tracker {
                 .and_then(|id| facts.message(&id))
                 .map_or(message.at, |old| old.at);
             let forced = now >= since.saturating_add(timeout_ms);
-            // A person's command or a message from another install starts its own turn.
+            // A firing, a person's command or a message from another install starts its own turn.
             if urgent(&message, facts)
+                && message.firing.is_none()
                 && message.received_peer().is_none()
                 && !facts.is_command(&message)
                 && !entry.again

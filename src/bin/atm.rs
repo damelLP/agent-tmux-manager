@@ -293,9 +293,10 @@ struct ScheduleAddArgs {
     /// Who gets the answer or message: @login for a person, or an agent's id [default: you, if you are a person]
     ///
     /// For a listed person, the seat must be their assistant and be in their reach list.
+    /// A seat can name itself to wake without sending its answer to anyone.
     #[arg(long = "for", value_name = "WHO")]
     for_: Option<String>,
-    /// Send TEXT to WHO from the seat, without waking the seat
+    /// Send TEXT to WHO from the seat, without waking the seat; not for the seat itself
     #[arg(long)]
     say: bool,
     /// Run CMD in the seat's box first; exit 0 with no stdout skips this occasion, otherwise include the output

@@ -1043,6 +1043,137 @@ fn done_1_a_one_off_fires_on_time_and_its_answer_goes_to_its_person() {
 }
 
 #[test]
+fn a_self_schedule_wakes_once_and_keeps_its_answer_out_of_the_persons_turn() {
+    let mut d = Desk::new();
+    let me = person();
+    d.seat("assistant");
+    d.start("assistant");
+    let add = r#"run "$ATM" schedule add --for assistant --in 1s "say private result" && "$ATM" schedule list ; hold person-turn ; say person result"#;
+    d.atm(&["send", "assistant", add]);
+    d.entered("person-turn");
+    assert!(d
+        .ran(r#""$ATM" schedule add --for assistant"#)
+        .contains("s1  assistant  for assistant"));
+    let list = d.atm(&["schedule", "list", "assistant"]);
+    assert!(
+        list.starts_with("s1  assistant  for assistant  once "),
+        "{list}"
+    );
+    until("self-firing waiting on the person turn", || {
+        status(&d, 0) == "waiting"
+    });
+    assert!(d.told("assistant", &me).is_empty());
+    assert!(d.prompts("schedule s1 set by assistant").is_empty());
+
+    d.atm(&[
+        "send",
+        "assistant",
+        "--blocker",
+        "--no-wait",
+        "say addition",
+    ]);
+    until("same-person addition queued", || {
+        d.sb.logged("in").iter().any(|line| line == "user busy")
+    });
+    d.release("person-turn");
+    let firing = d.firings("s1").remove(0);
+    until("the self-firing's stored answer", || {
+        !d.answers(&firing.id).is_empty()
+    });
+
+    let stored = d.stored();
+    let person_message = stored.iter().find(|m| m.body == add).unwrap();
+    let addition = stored.iter().find(|m| m.body == "say addition").unwrap();
+    let person_answers = d.answers(&person_message.id);
+    assert_eq!(person_answers.len(), 1, "{stored:?}");
+    assert_eq!(person_answers[0].to.to_string(), me);
+    assert_eq!(person_answers[0].body, "addition\nperson result");
+    assert_eq!(person_answers[0].also_answers, [addition.id]);
+    let self_answers = d.answers(&firing.id);
+    assert_eq!(self_answers.len(), 1, "{stored:?}");
+    let answer = &self_answers[0];
+    assert_eq!(answer.from.to_string(), "assistant");
+    assert!(answer.history_only() && answer.final_text && !answer.notice);
+    assert_eq!(answer.body, "private result");
+    assert!(answer.also_answers.is_empty());
+    assert_eq!(stored.iter().filter(|m| m.to.to_string() == me).count(), 1);
+
+    let prompts = d.prompts("schedule s1 set by assistant");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0]
+        .contains("What you say at the end of this turn is sent to nobody; to tell someone"));
+    until("the seat is idle", || {
+        d.atm(&["status", "--json"]).contains("\"state\":\"idle\"")
+    });
+    // No higher-numbered message to the seat yet. Its history-only result is still ahead of the replay mark.
+    d.restart();
+    let after = d.atm(&["send", "assistant", "--wait", "say after restart"]);
+    assert!(after.contains("after restart"), "{after}");
+    assert_eq!(d.firings("s1").len(), 1);
+    assert_eq!(d.prompts("schedule s1 set by assistant").len(), 1);
+    assert!(d
+        .prompts(&format!("[{} from assistant", answer.id))
+        .is_empty());
+    assert_eq!(d.atm(&["schedule", "list", "assistant"]), "");
+}
+
+#[test]
+fn self_schedules_keep_check_and_repeat_rules_but_cannot_say() {
+    let mut d = Desk::with(REAL_CHECKS);
+    d.seat("checker");
+    d.start("checker");
+    d.atm(&[
+        "send",
+        "checker",
+        "--wait",
+        "run atm schedule add --for checker --in 1h --say nope 2> say.err ; say tried",
+    ]);
+    let error = fs::read_to_string(d.sb.dir.path().join("say.err")).unwrap();
+    assert!(
+        error.contains("--say cannot send to your own seat"),
+        "{error}"
+    );
+    assert_eq!(d.atm(&["schedule", "list", "checker"]), "");
+
+    let add = "run atm schedule add --for checker --cron '0 7 * * *' --check true 'say quiet' && \
+               atm schedule add --for checker --every 1h --check 'echo found' 'say checked' ; say set";
+    d.atm(&["send", "checker", "--wait", add]);
+    let list = d.atm(&["schedule", "list", "checker"]);
+    assert!(
+        list.contains("s1  checker  for checker") && list.contains("s2  checker  for checker"),
+        "{list}"
+    );
+    d.daemon = None;
+    let due = now_ms();
+    d.rewrite(|diary| {
+        for id in ["s1", "s2"] {
+            schedule(diary, id)["next"] = json!(due);
+        }
+    });
+    d.restart();
+    until("quiet check skipped and loud check answered", || {
+        status(&d, 0) == "quiet"
+            && d.firings("s2")
+                .first()
+                .is_some_and(|f| !d.answers(&f.id).is_empty())
+    });
+    assert!(d.firings("s1").is_empty());
+    let firing = d.firings("s2").remove(0);
+    assert_eq!(
+        firing.firing.unwrap().check.unwrap().result.stdout,
+        "found\n"
+    );
+    let answer = d.answers(&firing.id).remove(0);
+    assert_eq!(answer.body, "checked");
+    assert!(answer.history_only());
+    assert!(d.told("checker", &person()).is_empty());
+    for id in ["s1", "s2"] {
+        let next = schedule(&mut d.diary(), id)["next"].as_u64().unwrap();
+        assert!(next > due);
+    }
+}
+
+#[test]
 fn say_delivers_from_an_idle_then_stopped_seat_without_waking_it() {
     let d = Desk::new();
     let me = person();

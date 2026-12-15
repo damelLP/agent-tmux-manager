@@ -14,14 +14,15 @@ use atm_core::paths::Paths;
 use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
-    code, AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HistoryFileLine,
-    HistoryFileParams, HistoryLine, HistoryParams, InterruptParams, Interrupted, ListParams,
-    ListResult, MeResult, PeerHold, PeerListResult, PeerState, PeerSwitchParams, PeerSwitchResult,
-    PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams, PersonTzParams,
-    QuietParams, QuietResult, RestartParams, RestartResult, SeatChoice, SeatChoicesParams,
-    SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult, SeatShowParams, SeatUpdateParams,
-    SeenParams, SeenResult, SendParams, Sent, StartResult, StatusLine, StatusParams, StepBody,
-    StepBodyParams, StopParams, StopResult, TraceLine, TraceParams, Work,
+    code, AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HealthReport,
+    HistoryFileLine, HistoryFileParams, HistoryLine, HistoryParams, InterruptParams, Interrupted,
+    ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState, PeerSwitchParams,
+    PeerSwitchResult, PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams,
+    PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult, SeatChoice,
+    SeatChoicesParams, SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult,
+    SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StartResult,
+    StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult, TraceLine,
+    TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
@@ -110,6 +111,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print seven days of messaging incidents (owner or manage seats only)
+    Health,
     /// Print an agent's latest turn: what started it, its steps, and how it ended
     Trace(TraceArgs),
     /// End an agent's current turn; it keeps running, with its context. After yours, it hears from you next
@@ -980,6 +983,27 @@ fn run(
             } else {
                 print_usage(out, &rows)?;
             }
+        }
+        Command::Health => {
+            let report: HealthReport = call(paths, "health", &(), FIRST_LINE_WAIT)?;
+            say(out, format!("Messaging health ({})", report.zone))?;
+            say(
+                out,
+                "Date        Double answers  Held deliveries  Unnoticed stops",
+            )?;
+            for day in report.days {
+                say(
+                    out,
+                    format!(
+                        "{:<10}  {:>14}  {:>15}  {:>15}",
+                        day.date, day.double_answers, day.held_deliveries, day.unnoticed_stops
+                    ),
+                )?;
+            }
+            say(
+                out,
+                "Silent hangs with no pending delivery are not counted.",
+            )?;
         }
         Command::Trace(t) => {
             if let Some(step) = t.step {

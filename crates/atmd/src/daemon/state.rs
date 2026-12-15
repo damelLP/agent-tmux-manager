@@ -3,7 +3,7 @@ use super::{
     channel::Channels, peer::Peers, people::People, route::Router, schedule::Scheduler, Limits,
     Pulse,
 };
-use crate::{registry::Registry, seen::Seen, store::Store};
+use crate::{incident::Stops, registry::Registry, seen::Seen, store::Store};
 use atm_core::{id::AgentId, paths::Paths, procid::ProcId, registry::Record};
 use std::{
     collections::HashSet,
@@ -27,6 +27,7 @@ pub struct Daemon {
     registry: Registry,
     store: Arc<Store>,
     seen: Seen,
+    pub(super) unnoticed_stops: Stops,
     people: People,
     schedules: Arc<Scheduler>,
     channels: Arc<Channels>,
@@ -64,6 +65,7 @@ impl Daemon {
             registry: Registry::new(paths.clone()),
             logins: super::rollover::Logins::open(paths.root.join("login-limits.json"))?,
             people: People::open(paths.root.join("people.json"), crate::procid::own_login())?,
+            unnoticed_stops: Stops::new(&paths.root),
             config,
             store,
             seen,
@@ -85,6 +87,7 @@ impl Daemon {
             registry: Registry::new(paths.clone()),
             logins: super::rollover::Logins::open(paths.root.join("login-limits.json")).unwrap(),
             seen: Seen::open(paths.root.join("seen.json"), store.last_number()).unwrap(),
+            unnoticed_stops: Stops::new(&paths.root),
             people: People::open(paths.root.join("people.json"), crate::procid::own_login())
                 .unwrap(),
             store,

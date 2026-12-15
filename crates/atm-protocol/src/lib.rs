@@ -144,6 +144,22 @@ pub struct VersionResult {
     pub commit: Option<String>,
 }
 
+/// Local messaging health. Only aggregates leave the daemon, never incident details.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    pub zone: String,
+    pub days: Vec<HealthDay>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HealthDay {
+    /// Civil date (YYYY-MM-DD) in the report's zone.
+    pub date: String,
+    pub double_answers: usize,
+    pub held_deliveries: usize,
+    pub unnoticed_stops: usize,
+}
+
 /// Parameters of `update.install`: the owner has `atmd` install one commit of main.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]

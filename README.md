@@ -774,6 +774,18 @@ per row, with reset times in Unix seconds. People and agents with `manage` may r
 each login's answer for a minute and asks the harness itself for usage, without opening credential files or
 starting a model turn.
 
+## Messaging health
+
+`atm health` shows today's counts and the previous six dates, using the owner's configured time zone (UTC by
+default). Only the owner and running seats with `manage` can read the report. It shows totals, not identities or
+message contents:
+
+- **Double answers:** person-authored messages that got a second answer, counted on the day of that answer.
+- **Held deliveries:** spells in which a seat had a wake waiting and did not take any input for 15 minutes. The
+  seat's lead (or the owner if it has no lead) gets one notice per spell.
+- **Unnoticed stops:** unexpected seat exits known to atmd for which it stored no notice to the lead (or to the
+  owner for a seat without a lead). This does not count deliberate stops and restarts or infer crashes from silence.
+
 ## Chat channels
 
 To have `atmd` keep a bridge running, edit `~/.config/atm-core/config.toml` (or

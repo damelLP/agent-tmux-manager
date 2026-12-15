@@ -5,6 +5,7 @@ pub use auth::Caller;
 pub mod agent;
 mod channel;
 mod file;
+mod health;
 mod isolation;
 #[doc(hidden)]
 pub mod peer;
@@ -452,6 +453,7 @@ fn dispatch(
                 .manager("subscription usage")
                 .and_then(|_| usage::report(daemon)),
         ),
+        "health" => to_value(health::report(daemon, &caller)),
         "peer.list" => to_value(peer::list(daemon, &caller)),
         "peer.off" | "peer.on" => {
             to_value(peer::switch(daemon, &caller, params, method == "peer.off"))

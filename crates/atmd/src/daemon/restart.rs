@@ -1,14 +1,20 @@
 //! Fresh seat restarts, at a turn boundary or after daemon startup. Unlike rollover they read seat.toml again.
 
 use super::{
-    agent, available_harness, internal, invalid_params, not_found, refused, route, seat, start,
-    stop, Caller, Daemon,
+    agent, available_harness, health, internal, invalid_params, not_found, refused, route, seat,
+    start, stop, Caller, Daemon,
 };
 use crate::{
     harness,
     seats::{SeatError, SeatStore},
 };
-use atm_core::{address::Address, id::AgentId, limits::TICK, registry::Record, seat::SeatConfig};
+use atm_core::{
+    address::Address,
+    id::{AgentId, SeatName},
+    limits::TICK,
+    registry::Record,
+    seat::SeatConfig,
+};
 use atm_protocol::{code, RestartParams, RestartResult, WireError};
 use std::collections::HashSet;
 use std::sync::{mpsc, Arc};
@@ -73,11 +79,13 @@ pub(super) fn restart(
         worker.finish_restart();
         match result {
             Ok(()) => eprintln!("atmd: restarted {}", record.id),
-            Err(error) => notice(
-                &daemon,
-                requester,
-                format!("Could not restart {}: {}", record.id, error.message),
-            ),
+            Err(error) => {
+                notice(
+                    &daemon,
+                    requester,
+                    format!("Could not restart {}: {}", record.id, error.message),
+                );
+            }
         }
     }) {
         run.finish_restart();
@@ -124,6 +132,8 @@ fn replace(d: &Arc<Daemon>, old: &Record, for_agent: bool) -> Result<(), WireErr
 /// Deferred until boot recovery has given the lead a chance to start.
 pub(super) struct BootFailure {
     id: AgentId,
+    seat: SeatName,
+    observed: u64,
     lead: Option<AgentId>,
     body: String,
 }
@@ -131,14 +141,18 @@ pub(super) struct BootFailure {
 pub(super) fn report_boot_failures(d: &Arc<Daemon>, failures: Vec<BootFailure>) {
     let failed: HashSet<_> = failures.iter().map(|failure| failure.id.clone()).collect();
     for failure in failures {
-        if let Some(lead) = failure.lead.filter(|lead| !failed.contains(lead)) {
-            notice(d, Address::Agent(lead.to_string()), failure.body);
+        let noticed = failure
+            .lead
+            .filter(|lead| !failed.contains(lead))
+            .is_some_and(|lead| notice(d, Address::Agent(lead.to_string()), failure.body));
+        if !noticed {
+            health::record_stop(d, Some(&failure.seat), failure.observed);
         }
     }
 }
 
 /// The watcher has cleaned up the dead run and still holds the name. No turn boundary to wait for.
-pub(super) fn after_reload(d: &Arc<Daemon>, record: &Record) -> Option<BootFailure> {
+pub(super) fn after_reload(d: &Arc<Daemon>, record: &Record, observed: u64) -> Option<BootFailure> {
     let name = record.seat.as_ref()?;
     let store = SeatStore::new(d.config().paths.clone());
     let (result, lead) = match store.load_config(name) {
@@ -185,6 +199,8 @@ pub(super) fn after_reload(d: &Arc<Daemon>, record: &Record) -> Option<BootFailu
             eprintln!("atmd: {prefix}: {reason}");
             Some(BootFailure {
                 id: record.id.clone(),
+                seat: name.clone(),
+                observed,
                 lead,
                 body: format!("{prefix}: {}", start::BACKGROUND_START_REFUSAL),
             })
@@ -221,17 +237,21 @@ fn check_harness(name: &str) -> Result<(), WireError> {
     Ok(())
 }
 
-fn notice(d: &Arc<Daemon>, to: Address, body: String) {
+fn notice(d: &Arc<Daemon>, to: Address, body: String) -> bool {
     let message = agent::FiringNotice {
         to,
         reply_to: None,
         body,
     };
-    if let Err(error) = agent::tell_owed(
+    match agent::tell_owed(
         &route::ctx(d),
         &Address::Agent(super::DAEMON_SENDER.into()),
         message,
     ) {
-        eprintln!("atmd: restart notice: {error}");
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("atmd: restart notice: {error}");
+            false
+        }
     }
 }

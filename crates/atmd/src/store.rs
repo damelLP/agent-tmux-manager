@@ -2,7 +2,7 @@
 
 use crate::attachments::{self, Staged};
 use crate::images::{self, Imported};
-use crate::incident::Incident;
+use crate::incident::{Incident, Kind};
 use crate::pulse::Pulse;
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{MessageId, StoreId, ValidId};
@@ -338,15 +338,61 @@ impl Store {
     }
 
     /// A waiting `send` stays registered under the original ID, even when its text was edited.
-    pub(crate) fn original(&self, mut id: MessageId) -> MessageId {
+    pub(crate) fn original(&self, id: MessageId) -> MessageId {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(old) = index(id)
-            .and_then(|i| state.messages.get(i))
-            .and_then(|m| m.edits)
+        original(&state.messages, id)
+    }
+
+    /// One timestamp per person-authored original with a second answer, in append order.
+    /// A thread link alone isn't an answer: the addresses must be the original pair, reversed.
+    pub(crate) fn second_answer_times(&self) -> Vec<u64> {
+        use std::collections::hash_map::Entry;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let messages = &state.messages;
+        let mut first = HashMap::new();
+        let mut second = Vec::new();
+        for answer in messages
+            .iter()
+            .filter(|m| !m.withdrawn && m.to.kind() == AddressKind::Person)
         {
-            id = old;
+            for linked in answer.answer_ids() {
+                let id = original(messages, *linked);
+                let Some(asked) = message_for(messages, id) else {
+                    continue;
+                };
+                if *linked >= answer.id
+                    || asked.from != answer.to
+                    || asked.to != answer.from
+                    || asked.firing.is_some()
+                    || asked.notice
+                    || asked.final_text
+                {
+                    continue;
+                }
+                match first.entry(id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(Some(answer.id));
+                    }
+                    // Multiple links to the same original in this record still make only one answer.
+                    Entry::Occupied(mut entry) if entry.get().is_some_and(|id| id != answer.id) => {
+                        entry.insert(None);
+                        second.push(answer.at);
+                    }
+                    _ => {}
+                }
+            }
         }
-        id
+        second
+    }
+
+    pub(crate) fn held_delivery_times(&self) -> Vec<u64> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .incidents
+            .iter()
+            .filter(|event| event.kind == Kind::HeldDelivery)
+            .map(|event| event.at)
+            .collect()
     }
 
     /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
@@ -692,6 +738,17 @@ fn index(id: MessageId) -> Option<usize> {
     usize::try_from(id.number() - 1).ok()
 }
 
+fn message_for(messages: &[Message], id: MessageId) -> Option<&Message> {
+    messages.get(index(id)?)
+}
+
+fn original(messages: &[Message], mut id: MessageId) -> MessageId {
+    while let Some(old) = message_for(messages, id).and_then(|m| m.edits) {
+        id = old;
+    }
+    id
+}
+
 fn answered_by(
     messages: &[Message],
     who: &Address,
@@ -823,6 +880,52 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn double_answers_count_once_per_person_original_including_grouped_and_edited_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let original = store.append(draft()).unwrap();
+        let revised = store
+            .append_edit(original.id, "edited".into(), None)
+            .unwrap();
+        let anchor = store.append(draft()).unwrap();
+        let answering = |about| Draft {
+            from: original.to.clone(),
+            to: original.from.clone(),
+            reply_to: Some(about),
+            ..draft()
+        };
+
+        // Two links to a single original in a grouped answer are not two answers.
+        store
+            .append_answer(answering(anchor.id), vec![original.id, revised.id])
+            .unwrap();
+        assert!(store.second_answer_times().is_empty());
+        store
+            .append(Draft {
+                from: Address::Agent("bystander".into()),
+                ..answering(revised.id)
+            })
+            .unwrap();
+        store
+            .append(Draft {
+                to: Address::Person("different".into()),
+                ..answering(original.id)
+            })
+            .unwrap();
+        assert!(store.second_answer_times().is_empty());
+
+        let second = store.append(answering(revised.id)).unwrap();
+        assert_eq!(store.second_answer_times(), [second.at]);
+        store.append(answering(original.id)).unwrap();
+        assert_eq!(store.second_answer_times(), [second.at]);
+        drop(store);
+        assert_eq!(
+            Store::open(tmp.path()).unwrap().second_answer_times(),
+            [second.at]
+        );
     }
 
     #[test]

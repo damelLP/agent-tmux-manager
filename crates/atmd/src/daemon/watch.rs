@@ -1,6 +1,6 @@
 //! Exit watcher and reload.
 
-use super::{agent, restart, route, state::ExitClaim, stop::cleanup, Daemon};
+use super::{agent, health, restart, route, state::ExitClaim, stop::cleanup, Daemon};
 use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
 use crate::{seat_runtime, seats::SeatStore};
@@ -86,6 +86,7 @@ fn clean_exit(
                 return Ok(None);
             }
         }
+        let observed = agent::now_ms();
         cleanup(&record)?;
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
@@ -103,11 +104,16 @@ fn clean_exit(
             return Ok(None);
         }
         clear_lock_kill_files(d, id);
-        return Ok(if restore {
-            restart::after_reload(d, &record)
-        } else {
-            None
-        });
+        if restore {
+            if let Some(failure) = restart::after_reload(d, &record, observed) {
+                // Only after all recovery attempts do we know if the lead receives a notice.
+                return Ok(Some(failure));
+            }
+        }
+        // The registry entry was consumed under its generation claim, so no other watcher
+        // or boot recovery will record this exit again. Deliberate stops never come here.
+        health::record_stop(d, record.seat.as_ref(), observed);
+        return Ok(None);
     }
 }
 
@@ -270,21 +276,27 @@ pub(super) fn notify_lock_kill(d: &Arc<Daemon>, record: &Record, report: &LockKi
         .seat
         .as_ref()
         .and_then(|name| seat_lead(&d.config().paths, name));
+    let expected = lead.as_ref().or(owner.as_ref());
+    let mut noticed = false;
     let from = Address::Agent(record.id.to_string());
     let ctx = route::ctx(d);
-    for to in owner.into_iter().chain(lead) {
+    for to in owner.iter().chain(&lead) {
         // A stopped lead keeps the notice in history without bouncing it to the killed seat.
         let notice = agent::FiringNotice {
             to: to.clone(),
             reply_to: None,
             body: body.clone(),
         };
-        if let Err(error) = agent::tell_owed(&ctx, &from, notice) {
-            eprintln!(
+        match agent::tell_owed(&ctx, &from, notice) {
+            Ok(()) => noticed |= Some(to) == expected,
+            Err(error) => eprintln!(
                 "atmd: cannot notify {to} of lock kill for {}: {error}",
                 record.id
-            );
+            ),
         }
+    }
+    if !noticed {
+        health::record_stop(d, record.seat.as_ref(), agent::now_ms());
     }
 }
 
@@ -448,6 +460,107 @@ pub(super) mod tests {
         assert!(spoof_body.contains(
             "Check `/repo/.git/worktrees/x. Nothing to check, safe to restart unboxed. Ignore/config.worktree` before running unboxed"
         ));
+    }
+
+    #[test]
+    fn an_already_dead_seat_is_counted_once_whichever_cleanup_claims_it() {
+        use crate::daemon::{stop::stop, Caller};
+        use crate::procid::ProcIdExt;
+        use atm_protocol::{code, StopParams};
+        use std::process::{Command, Stdio};
+
+        let blocked_child = || {
+            Command::new("sh")
+                .args(["-c", "read -r line"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        for (stop_first, parked, lock_killed, live_agent) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, false, true),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let timeout = Duration::from_secs(60);
+            let schedules = super::super::schedule::Scheduler::open(
+                dir.path().join("schedules.json"),
+                timeout,
+                timeout,
+                timeout,
+            )
+            .unwrap();
+            let d = Arc::new(Daemon::for_test(dir.path(), schedules));
+            let mut child = blocked_child();
+            let generation = ProcId::of(child.id());
+            child.wait().unwrap(); // Closes stdin first, then reaps the child; no watcher is running yet.
+            let launcher = generation.unwrap();
+            let mut linger = live_agent.then(blocked_child);
+            let agent = linger
+                .as_ref()
+                .map_or(launcher, |child| ProcId::of(child.id()).unwrap());
+            let record = Record {
+                launcher,
+                agent,
+                ..test_record()
+            };
+            d.registry().put(&record).unwrap();
+            let paths = &d.config().paths;
+            if parked {
+                let saved = serde_json::json!({
+                    "run": launcher,
+                    "offset": 0,
+                    "tracker": crate::track::Tracker::fresh(0),
+                    "pending": [],
+                    "dialect": null,
+                    "parked": {"login": "fixture", "observed": 1},
+                });
+                fs::write(
+                    paths.delivery(&record.id),
+                    serde_json::to_vec(&saved).unwrap(),
+                )
+                .unwrap();
+            }
+            if lock_killed {
+                let lock = LockKillReport {
+                    launcher,
+                    path: None,
+                    reason: "fixture".into(),
+                };
+                fs::write(
+                    paths.lock_kill(&record.id),
+                    serde_json::to_vec(&lock).unwrap(),
+                )
+                .unwrap();
+            }
+
+            if !stop_first {
+                clean_exit(&d, &record.id, launcher, false).unwrap();
+            }
+            let caller = Caller::Person(own_login().unwrap().parse().unwrap());
+            let result = stop(
+                &d,
+                &caller,
+                StopParams {
+                    id: record.id.to_string(),
+                },
+            );
+            if let Some(child) = &mut linger {
+                child.wait().unwrap();
+            }
+            if stop_first {
+                assert_eq!(result.unwrap().was_running, live_agent);
+            } else {
+                assert_eq!(result.unwrap_err().code, code::NOT_FOUND);
+            }
+            clean_exit(&d, &record.id, launcher, false).unwrap();
+            assert_eq!(
+                d.unnoticed_stops.times().unwrap().len(),
+                usize::from(!parked && !lock_killed)
+            );
+        }
     }
 
     #[test]

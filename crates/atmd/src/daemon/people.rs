@@ -170,6 +170,10 @@ impl People {
         Ok(entry.tz.clone())
     }
 
+    pub(super) fn owner_time_zone(&self) -> Option<TimeZone> {
+        self.time_zone(self.owner.as_deref()?)
+    }
+
     pub(super) fn time_zone(&self, name: &str) -> Option<TimeZone> {
         let tz = self
             .entries

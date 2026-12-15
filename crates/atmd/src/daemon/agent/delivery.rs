@@ -1,6 +1,6 @@
 //! Message storage, delivery and scheduler callbacks shared by workers and routing.
 use super::{load, Handle};
-use crate::{pulse::Pulse, store::Store, track::Facts};
+use crate::{incident::Incident, pulse::Pulse, store::Store, track::Facts};
 use atm_core::{
     address::Address,
     id::MessageId,
@@ -402,22 +402,35 @@ pub(in crate::daemon) fn tell_owed(
     me: &Address,
     notice: FiringNotice,
 ) -> io::Result<()> {
+    ctx.delivery
+        .post(|| ctx.store.append(notice_draft(me, notice)).map(Some))
+}
+
+pub(super) fn tell_incident(
+    ctx: &Ctx,
+    me: &Address,
+    notice: FiringNotice,
+    incident: Incident,
+) -> io::Result<()> {
     ctx.delivery.post(|| {
         ctx.store
-            .append(Draft {
-                from: me.clone(),
-                to: notice.to,
-                body: notice.body,
-                reply_to: notice.reply_to,
-                blocker: false,
-                fyi: false,
-                notice: true,
-                final_text: false,
-                firing: None,
-                sent_at: None,
-            })
-            .map(Some)
+            .append_incident_notice(notice_draft(me, notice), incident)
     })
+}
+
+fn notice_draft(me: &Address, notice: FiringNotice) -> Draft {
+    Draft {
+        from: me.clone(),
+        to: notice.to,
+        body: notice.body,
+        reply_to: notice.reply_to,
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        firing: None,
+        sent_at: None,
+    }
 }
 
 /// Stores a notice about a firing from `me`, and hands it on: as the answer to the firing when it points at one.

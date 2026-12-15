@@ -66,6 +66,15 @@ impl Fifo {
         }
     }
 
+    fn seat(mut self, lead: Option<&str>) -> Self {
+        let seat: SeatName = self.record.id.as_str().parse().unwrap();
+        fs::create_dir_all(self.paths.seat(&seat)).unwrap();
+        let config = lead.map_or_else(String::new, |lead| format!("lead = '{lead}'\n"));
+        fs::write(self.paths.seat_config(&seat), config).unwrap();
+        self.record.seat = Some(seat);
+        self
+    }
+
     fn worker(&self, fresh: bool) -> Worker {
         self.worker_with(Box::new(atm_claude_adapter::Claude::default()), fresh)
     }
@@ -166,14 +175,221 @@ fn offer_message(w: &mut Worker, body: &str, blocker: bool, fyi: bool) -> Messag
             final_text: false,
         })
         .unwrap();
-    w.state.tracker.offer(&message);
+    let (id, at) = (message.id, message.at);
+    w.apply(Note::Offer(message)).unwrap();
     let facts = Inbox {
         ctx: &w.ctx,
         me: &w.me,
     };
-    let actions = w.state.tracker.due(message.at, 5_000, &facts);
+    let actions = w.state.tracker.due(at, 5_000, &facts);
     w.actions(actions).unwrap();
-    message.id
+    id
+}
+
+fn held_notices(w: &Worker) -> Vec<Message> {
+    w.ctx
+        .store
+        .after(0)
+        .into_iter()
+        .filter(|m| m.notice)
+        .collect()
+}
+
+fn take(w: &mut Worker, id: MessageId) {
+    let marker = w.state.tracker.marker_for(id).unwrap().to_owned();
+    w.track_event(Event::Taken { marker }).unwrap();
+}
+
+#[test]
+fn a_held_delivery_notifies_only_its_lead_and_only_once() {
+    let fifo = Fifo::new().seat(Some("chief"));
+    let mut w = fifo.worker(true);
+    offer(&mut w, "do not copy this message into the notice", false);
+    w.observe_delivery(10).unwrap();
+    w.observe_delivery(10 + held::HELD_MS - 1).unwrap();
+    assert!(held_notices(&w).is_empty());
+    w.observe_delivery(10 + held::HELD_MS).unwrap();
+    w.observe_delivery(10 + 2 * held::HELD_MS).unwrap();
+    let notices = held_notices(&w);
+    let [notice] = notices.as_slice() else {
+        panic!("expected one notice: {notices:?}")
+    };
+    assert_eq!(notice.to, Address::Agent("chief".into()));
+    assert_eq!(notice.body, "Delivery to seat x has been held for at least 15 minutes: input is waiting to be written to the harness pipe.");
+    assert_eq!(notice.reply_to, None);
+}
+
+#[test]
+fn a_seat_without_a_lead_notifies_the_owner_and_reports_a_busy_harness() {
+    let fifo = Fifo::new().seat(None);
+    let mut w = fifo.worker(true);
+    w.state.tracker.begin_own();
+    // The current turn can't take a slip in this test. The new wake still waits in the tracker.
+    let m = w
+        .ctx
+        .store
+        .append(Draft {
+            from: Address::Person("sender".into()),
+            to: w.me.clone(),
+            body: "next".into(),
+            firing: None,
+            sent_at: None,
+            reply_to: None,
+            blocker: false,
+            fyi: false,
+            notice: false,
+            final_text: false,
+        })
+        .unwrap();
+    w.state.tracker.offer(&m);
+    w.observe_delivery(1).unwrap();
+    w.observe_delivery(1 + held::HELD_MS).unwrap();
+    let notices = held_notices(&w);
+    let [notice] = notices.as_slice() else {
+        panic!("expected one notice: {notices:?}")
+    };
+    assert_eq!(
+        notice.to,
+        Address::Person(crate::procid::own_login().unwrap())
+    );
+    assert!(notice.body.ends_with("the harness is busy."));
+}
+
+#[test]
+fn a_quick_delivery_and_passive_fyi_do_not_notify() {
+    let fifo = Fifo::new().seat(Some("chief"));
+    let mut w = fifo.worker(true);
+    let id = offer(&mut w, "quick", false);
+    w.write_pending().unwrap();
+    w.observe_delivery(1).unwrap();
+    take(&mut w, id);
+    offer_message(&mut w, "passive FYI", false, true);
+    w.observe_delivery(2).unwrap();
+    w.observe_delivery(1 + 2 * held::HELD_MS).unwrap();
+    assert!(held_notices(&w).is_empty());
+}
+
+#[test]
+fn acceptance_ends_a_spell_even_when_another_wake_is_waiting() {
+    let fifo = Fifo::new().seat(Some("chief"));
+    let mut w = fifo.worker(true);
+    let first = offer(&mut w, "first", false);
+    let second = offer(&mut w, "second", false);
+    w.write_pending().unwrap();
+    w.observe_delivery(1).unwrap();
+    w.observe_delivery(1 + held::HELD_MS).unwrap();
+    take(&mut w, first);
+    assert!(w.state.tracker.untaken_wakes().any(|id| id == second));
+    w.observe_delivery(2 + held::HELD_MS).unwrap();
+    w.observe_delivery(1 + 2 * held::HELD_MS).unwrap();
+    assert_eq!(held_notices(&w).len(), 1);
+    w.observe_delivery(2 + 2 * held::HELD_MS).unwrap();
+    assert_eq!(held_notices(&w).len(), 2);
+}
+
+#[test]
+fn a_cancelled_last_firing_does_not_age_or_silence_the_next_wake() {
+    for notified in [false, true] {
+        let fifo = Fifo::new().seat(Some("chief"));
+        let firings = Arc::new(Switch::default());
+        let mut w = fifo.worker_firings(
+            Box::new(atm_claude_adapter::Claude::default()),
+            true,
+            firings.clone(),
+        );
+        w.state.tracker.begin_own();
+        let alarm = store_test_firing(&w);
+        w.apply(Note::Firing(alarm)).unwrap();
+        w.observe_delivery(1).unwrap();
+        let due = 1 + held::HELD_MS;
+        if notified {
+            w.observe_delivery(due).unwrap();
+        }
+        firings
+            .unwanted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Both changes happen before the worker's next observation: it never samples an empty queue.
+        offer(&mut w, "new inbox work", false);
+        let next = due + 1;
+        w.observe_delivery(next).unwrap();
+        assert_eq!(held_notices(&w).len(), usize::from(notified));
+        w.observe_delivery(next + held::HELD_MS).unwrap();
+        assert_eq!(held_notices(&w).len(), usize::from(notified) + 1);
+    }
+}
+
+#[test]
+fn continuous_backlog_and_an_edit_keep_the_original_spell() {
+    let fifo = Fifo::new().seat(Some("chief"));
+    let firings = Arc::new(Switch::default());
+    let mut w = fifo.worker_firings(
+        Box::new(atm_claude_adapter::Claude::default()),
+        true,
+        firings.clone(),
+    );
+    w.state.tracker.begin_own();
+    let alarm = store_test_firing(&w);
+    w.apply(Note::Firing(alarm)).unwrap();
+    w.observe_delivery(1).unwrap();
+
+    // The new wake overlapped the firing. Cancelling that firing and editing the wake
+    // in its slot must not restart the timer, even before the next observation.
+    let id = offer(&mut w, "old text", false);
+    firings
+        .unwanted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let replacement = w
+        .ctx
+        .store
+        .append_edit(id, "new text".into(), None)
+        .unwrap();
+    let replacement_id = replacement.id;
+    w.apply(Note::Offer(replacement)).unwrap();
+    w.dispatch(1 + held::HELD_MS).unwrap();
+    assert_eq!(
+        w.state.tracker.untaken_wakes().collect::<Vec<_>>(),
+        [replacement_id]
+    );
+    w.observe_delivery(1 + held::HELD_MS).unwrap();
+    assert_eq!(held_notices(&w).len(), 1);
+}
+
+#[test]
+fn recovery_before_and_after_the_notice_append_preserves_one_spell() {
+    let fifo = Fifo::new().seat(Some("chief"));
+    let mut w = fifo.worker(true);
+    offer(&mut w, "still waiting", false);
+    w.observe_delivery(1).unwrap();
+    drop(w);
+
+    let mut w = fifo.worker(false);
+    let before = fs::read(&w.path).unwrap();
+    w.observe_delivery(1 + held::HELD_MS).unwrap();
+    assert_eq!(held_notices(&w).len(), 1);
+    // Simulate atmd exiting after the append was durable but before saving `noticed`.
+    fs::write(&w.path, before).unwrap();
+    let seat = w.seat.as_ref().unwrap();
+    fs::write(fifo.paths.seat_config(seat), "lead = 'other'\n").unwrap();
+    drop(w);
+
+    let mut w = fifo.worker(false);
+    w.observe_delivery(2 + held::HELD_MS).unwrap();
+    let notices = held_notices(&w);
+    let [notice] = notices.as_slice() else {
+        panic!("expected one notice: {notices:?}")
+    };
+    assert_eq!(notice.to, Address::Agent("chief".into()));
+    assert!(serde_json::to_value(notice)
+        .unwrap()
+        .get("incident")
+        .is_none());
+    let saved = fs::read_to_string(fifo.paths.log()).unwrap();
+    let line: serde_json::Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        line["incident"],
+        serde_json::json!({"kind": "held_delivery", "seat": "x", "at": 1 + held::HELD_MS})
+    );
 }
 
 #[test]
@@ -1803,10 +2019,8 @@ impl Firings for Switch {
     }
 }
 
-/// A firing handed to `w` and formatted into its pending lines, not yet written.
-fn pend_firing(w: &mut Worker) -> MessageId {
-    let message = w
-        .ctx
+fn store_test_firing(w: &Worker) -> Message {
+    w.ctx
         .store
         .append(Draft {
             sent_at: None,
@@ -1826,7 +2040,12 @@ fn pend_firing(w: &mut Worker) -> MessageId {
             notice: false,
             final_text: false,
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// A firing handed to `w` and formatted into its pending lines, not yet written.
+fn pend_firing(w: &mut Worker) -> MessageId {
+    let message = store_test_firing(w);
     w.state.tracker.offer_firing(&message);
     let facts = Inbox {
         ctx: &w.ctx,

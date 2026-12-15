@@ -2,12 +2,14 @@
 
 use crate::attachments::{self, Staged};
 use crate::images::{self, Imported};
+use crate::incident::Incident;
 use crate::pulse::Pulse;
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{MessageId, StoreId, ValidId};
 use atm_core::limits::{MAX_BODY, MAX_LINE};
 use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -33,6 +35,7 @@ struct State {
     /// Replacement IDs, in log order. Recovery can replay edits without cloning the whole log.
     edits: Vec<MessageId>,
     origins: Origins,
+    incidents: HashSet<Incident>,
     /// Fingerprint of the first complete log line; an empty store has no identity.
     identity: Option<StoreId>,
 }
@@ -44,6 +47,17 @@ struct AppendDetails<'a> {
     also_answers: Vec<MessageId>,
     origin: Option<Origin>,
     via_channel: Option<ValidId>,
+    incident: Option<Incident>,
+}
+
+/// A notice and its incident are committed by the same append. The extra field is local
+/// to disk: ordinary history replies and peer deliveries still serialize only `Message`.
+#[derive(Serialize, Deserialize)]
+struct LogLine<M> {
+    #[serde(flatten)]
+    message: M,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incident: Option<Incident>,
 }
 
 #[derive(Default)]
@@ -148,7 +162,13 @@ impl Store {
             .mode(0o600)
             .open(&path)?;
         log.set_permissions(Permissions::from_mode(0o600))?;
-        let (messages, good_len, origins, identity) = load(&log, &path)?;
+        let Loaded {
+            messages,
+            good_len,
+            origins,
+            incidents,
+            identity,
+        } = load(&log, &path)?;
         let edits = messages
             .iter()
             .filter(|m| m.edits.is_some())
@@ -165,6 +185,7 @@ impl Store {
                 messages,
                 edits,
                 origins,
+                incidents,
                 identity,
             }),
             images,
@@ -381,6 +402,29 @@ impl Store {
         Ok(Some(message))
     }
 
+    pub(crate) fn append_incident_notice(
+        &self,
+        draft: Draft,
+        incident: Incident,
+    ) -> io::Result<Option<Message>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.incidents.contains(&incident) {
+            return Ok(None);
+        }
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                incident: Some(incident),
+                ..AppendDetails::default()
+            },
+        )?;
+        drop(state);
+        self.changed.bump();
+        Ok(Some(message))
+    }
+
     fn append_locked(
         &self,
         state: &mut State,
@@ -435,7 +479,11 @@ impl Store {
             origin: details.origin,
             via_channel: details.via_channel,
         };
-        let mut line = serde_json::to_vec(&message)?;
+        let entry = LogLine {
+            message: &message,
+            incident: details.incident,
+        };
+        let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
         // Keep the encoded metadata within one history reply, with room for its envelope.
         if details.files.is_some() && line.len() > MAX_LINE - 4096 {
@@ -485,6 +533,9 @@ impl Store {
         if let Some(identity) = identity {
             state.identity = Some(identity);
         }
+        if let Some(incident) = entry.incident {
+            state.incidents.insert(incident);
+        }
         state.messages.push(message.clone());
         Ok(message)
     }
@@ -521,6 +572,14 @@ impl Store {
             .messages
             .get(index)
             .is_some_and(|m| !m.fyi && !m.withdrawn)
+    }
+
+    /// A non-FYI wake still in delivery. Internal notices aren't themselves incidents:
+    /// a notice held at its recipient must not make a chain of further notices.
+    pub(crate) fn held_candidate(&self, id: MessageId) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = state.messages.get(index(id)?)?;
+        (!m.fyi && !m.withdrawn && !m.notice).then_some(m.firing.is_some())
     }
 
     /// A message from `who` answers or follows up `id`.
@@ -662,11 +721,20 @@ fn fingerprint(line: &[u8]) -> io::Result<StoreId> {
     StoreId::try_from(text).map_err(io::Error::other)
 }
 
-fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Option<StoreId>)> {
+struct Loaded {
+    messages: Vec<Message>,
+    good_len: u64,
+    origins: Origins,
+    incidents: HashSet<Incident>,
+    identity: Option<StoreId>,
+}
+
+fn load(log: &File, path: &Path) -> io::Result<Loaded> {
     let len = log.metadata()?.len();
     let mut reader = BufReader::new(log);
     let mut messages: Vec<Message> = Vec::new();
     let mut origins = Origins::default();
+    let mut incidents = HashSet::new();
     let mut identity = None;
     let mut good_len = 0;
     let mut line = Vec::new();
@@ -684,8 +752,9 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Opti
                 format!("{}: line {number}: {why}", path.display()),
             )
         };
-        let message = match serde_json::from_slice::<Message>(&line) {
-            Ok(message) => message,
+        let LogLine { message, incident } = match serde_json::from_slice::<LogLine<Message>>(&line)
+        {
+            Ok(entry) => entry,
             // A torn final JSON value may be trimmed. A complete value with a bad id is corruption.
             Err(error) if end == len && (error.is_syntax() || error.is_eof()) => break,
             Err(error) => return Err(bad_line(&error.to_string())),
@@ -713,10 +782,19 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Opti
             identity = Some(fingerprint(&line)?);
         }
         origins.record(&message);
+        if let Some(incident) = incident {
+            incidents.insert(incident);
+        }
         messages.push(message);
         good_len = end;
     }
-    Ok((messages, good_len, origins, identity))
+    Ok(Loaded {
+        messages,
+        good_len,
+        origins,
+        incidents,
+        identity,
+    })
 }
 
 #[cfg(test)]

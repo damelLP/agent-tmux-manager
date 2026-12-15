@@ -2,6 +2,7 @@
 
 mod delivery;
 mod handle;
+mod held;
 use delivery::Inbox;
 pub use delivery::{gone, Ctx, Delivery, FiringEnd, FiringNotice, Firings, NoFirings};
 pub(super) use delivery::{respond, tell, tell_owed};
@@ -14,7 +15,7 @@ use crate::track::{Action, Control, Tracker};
 mod turn_trace;
 use atm_core::address::Address;
 use atm_core::harness::{Commands, Dialect, Event, Setting, TurnUsage, UsageScope, WritePolicy};
-use atm_core::id::SeatName;
+use atm_core::id::{MessageId, SeatName};
 use atm_core::limits::TICK;
 use atm_core::message::Message;
 use atm_core::procid::ProcId;
@@ -97,6 +98,8 @@ struct Saved {
     /// harness to answer, and neither is made a second time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opening: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<held::Spell>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +146,8 @@ struct Worker {
     asked: Vec<Asked>,
     /// Explicit restart is an in-memory request, not a subscription rollover.
     restart: Option<Restart>,
+    delivery_refusal: Option<MessageId>,
+    held_retry_at: u64,
 }
 
 enum Restart {
@@ -227,6 +232,7 @@ impl Worker {
                     parked: None,
                     rollover_note: None,
                     opening: None,
+                    held: None,
                 }
             }
         };
@@ -234,10 +240,12 @@ impl Worker {
         if let Some(Saved {
             parked: Some(park),
             tracker,
+            held,
             ..
         }) = prior.filter(|_| carried)
         {
             state.tracker = tracker;
+            state.held = held;
             let login = login.as_deref().unwrap_or(Path::new("default")).display();
             state.rollover_note=Some(format!("New session after the subscription limit at {}: {} → {login}. Your handover note may be behind; check work already done before repeating it.",park.observed,park.login.display()));
         }
@@ -267,6 +275,8 @@ impl Worker {
             harness: record.harness.clone(),
             asked: Vec::new(),
             restart: None,
+            delivery_refusal: None,
+            held_retry_at: 0,
         };
         if resumed {
             worker.last_saved = serde_json::to_vec(&worker.state)?;
@@ -336,6 +346,9 @@ impl Worker {
                     self.dispatch(millis(now))?;
                 }
                 self.write_pending()?;
+            }
+            if !self.restart_ready() {
+                self.observe_delivery(now_ms())?;
             }
             first = match rx.recv_timeout(TICK) {
                 Ok(note) => Some(note),
@@ -497,11 +510,14 @@ impl Worker {
                 _ => None,
             })
             .collect();
-        for m in replay.iter().filter(|m| m.to == self.me) {
+        for m in &replay {
+            if m.to != self.me {
+                continue;
+            }
             if skipped.contains(&m.number()) {
                 self.state.tracker.skip(m.number());
             } else {
-                self.state.tracker.offer(m);
+                self.offer(m);
             }
         }
         for note in buffered {
@@ -512,13 +528,27 @@ impl Worker {
         Ok(halt)
     }
 
+    fn offer(&mut self, message: &Message) {
+        // A replacement stays in the same waiting slot, not a gap in delivery.
+        if message.edits.is_none() {
+            self.before_new_delivery();
+        }
+        self.state.tracker.offer(message);
+    }
+
     /// Callers act on `Halt` themselves; one reaching here is a bug in the loop.
     fn apply(&mut self, note: Note) -> io::Result<()> {
         match note {
-            Note::Offer(m) => self.state.tracker.offer(&m),
-            Note::Firing(m) => self.state.tracker.offer_firing(&m),
+            Note::Offer(m) => self.offer(&m),
+            Note::Firing(m) => {
+                self.before_new_delivery();
+                self.state.tracker.offer_firing(&m);
+            }
             Note::Skip(n) => self.state.tracker.skip(n),
-            Note::Restore(m) => self.state.tracker.restore(&m),
+            Note::Restore(m) => {
+                self.before_new_delivery();
+                self.state.tracker.restore(&m);
+            }
             Note::Edit { edit, reply } => {
                 self.read_output(false)?;
                 let _ = reply.send(self.edit(edit));
@@ -908,6 +938,15 @@ impl Worker {
         if let Event::Interrupt { marker, error } = &event {
             self.interrupt_answered(marker, error.as_deref());
             return Ok(());
+        }
+        match &event {
+            Event::Taken { marker } if self.state.tracker.is_written(marker) => {
+                self.delivery_progress();
+            }
+            Event::Refused { marker, .. } => {
+                self.delivery_refusal = self.state.tracker.written_message(marker);
+            }
+            _ => {}
         }
         let facts = Inbox {
             ctx: &self.ctx,

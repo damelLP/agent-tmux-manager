@@ -5,7 +5,8 @@ use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
 use crate::{seat_runtime, seats::SeatStore};
 use atm_core::address::Address;
-use atm_core::id::AgentId;
+use atm_core::id::{AgentId, SeatName};
+use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use atm_core::render::{check_command, one_line};
@@ -247,6 +248,12 @@ fn format_lock_kill_notice(record: &Record, report: &LockKillReport) -> String {
     }
 }
 
+pub(super) fn seat_lead(paths: &Paths, seat: &SeatName) -> Option<Address> {
+    SeatStore::new(paths.clone())
+        .load_lead(seat)
+        .map(|lead| Address::Agent(lead.to_string()))
+}
+
 /// Logs the lock-detach kill and tells the owner and, for a seat, its configured lead.
 /// The notice names the replaced path so it can be inspected before running unboxed.
 pub(super) fn notify_lock_kill(d: &Arc<Daemon>, record: &Record, report: &LockKillReport) {
@@ -262,8 +269,7 @@ pub(super) fn notify_lock_kill(d: &Arc<Daemon>, record: &Record, report: &LockKi
     let lead = record
         .seat
         .as_ref()
-        .and_then(|name| SeatStore::new(d.config().paths.clone()).load_lead(name))
-        .map(|lead| Address::Agent(lead.to_string()));
+        .and_then(|name| seat_lead(&d.config().paths, name));
     let from = Address::Agent(record.id.to_string());
     let ctx = route::ctx(d);
     for to in owner.into_iter().chain(lead) {

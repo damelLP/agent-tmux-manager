@@ -554,6 +554,20 @@ impl Tracker {
         written.chain(waiting).collect()
     }
 
+    /// Primary messages not yet taken, excluding re-delivery and piggybacked FYIs.
+    pub(crate) fn untaken_wakes(&self) -> impl Iterator<Item = MessageId> + '_ {
+        self.written
+            .iter()
+            .filter(|entry| entry.how != How::Again)
+            .map(|entry| entry.id)
+            .chain(
+                self.waiting
+                    .iter()
+                    .filter(|entry| !entry.again)
+                    .map(|entry| entry.id),
+            )
+    }
+
     /// No turn is open and no line is on its way in to start one.
     pub fn idle(&self) -> bool {
         !self.open() && self.written.is_empty()

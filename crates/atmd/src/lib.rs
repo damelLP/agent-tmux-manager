@@ -6,6 +6,7 @@ mod fs_atomic;
 pub mod harness;
 mod images;
 pub use images::attachment_is_picture;
+mod incident;
 pub mod launcher;
 pub mod procid;
 pub mod pulse;

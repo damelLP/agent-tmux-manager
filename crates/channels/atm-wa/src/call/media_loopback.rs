@@ -647,7 +647,10 @@ async fn caller_utterance_to_agent_reply_and_spoken_audio_through_the_sdk() {
                 let speech = speech.clone();
                 async move { speech.synthesize(&text).await }
             },
-            timing::Reporter { samples: Some(samples) },
+            timing::Reporter {
+                samples: Some(samples),
+                ..timing::Reporter::default()
+            },
         ));
         let caller = async {
             let start = Instant::now();

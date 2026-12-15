@@ -22,10 +22,19 @@ pub(super) struct ReplyMarks {
     pub played: Option<Instant>,
 }
 
+// Benchmark-only reference for locating chunk boundaries in decoded peer audio.
+#[cfg(test)]
+pub(super) struct Piece {
+    pub handed_off: Instant,
+    pub pcm: std::sync::Arc<[i16]>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Reporter {
     #[cfg(test)]
     pub samples: Option<tokio::sync::mpsc::UnboundedSender<Sample>>,
+    #[cfg(test)]
+    pub pieces: Option<tokio::sync::mpsc::UnboundedSender<Piece>>,
 }
 
 pub(super) struct Turn {
@@ -206,7 +215,10 @@ mod tests {
     async fn matches_early_playout_by_id_not_reply_order_and_keeps_partial_timings() {
         let id = |id| MessageId::parse(id).unwrap();
         let (tx, mut samples) = mpsc::unbounded_channel();
-        let reporter = Reporter { samples: Some(tx) };
+        let reporter = Reporter {
+            samples: Some(tx),
+            ..Reporter::default()
+        };
         let now = Instant::now();
         let mut waiting = Replies::default();
         waiting.sent(Some(id("m1")), reporter.turn(now, now), None);

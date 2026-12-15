@@ -590,6 +590,16 @@ where
                 if audio.tick(&mic, echo.as_mut())?
                     && let Some(reply) = pending.as_mut()
                 {
+                    #[cfg(test)]
+                    if let Some(tx) = &reporter.pieces
+                        && let Some(clip) = &audio.speech
+                        && clip.offset == WA_FRAME_SAMPLES
+                    {
+                        let _ = tx.send(timing::Piece {
+                            handed_off: Instant::now(),
+                            pcm: clip.pcm.clone(),
+                        });
+                    }
                     reply.started = true;
                     if let Some(timing) = reply.timing.take() {
                         if unanswered.is_some_and(|id| timing.answers(id)) {

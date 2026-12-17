@@ -83,6 +83,17 @@ fn snapshot(argv: &[String], root: &Path, accounts: &Path) -> String {
     let mut words = Vec::new();
     let mut i = 0;
     while i < argv.len() {
+        // The host-dependent resolver bind is covered with a sealed fixture in bwrap.rs.
+        if i >= 2
+            && argv[i - 2..i] == ["--tmpfs", "/run"]
+            && argv[i] == "--ro-bind-fd"
+            && argv
+                .get(i + 2)
+                .is_some_and(|dst| Path::new(dst).starts_with("/run"))
+        {
+            i += 3;
+            continue;
+        }
         if argv[i] == "--setenv"
             && matches!(argv[i + 1].as_str(), "LANG" | "TERM" | "USER" | "SHELL")
         {

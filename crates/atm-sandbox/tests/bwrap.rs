@@ -14,9 +14,9 @@ use atm_sandbox::{
     SandboxError, SandboxSpec, SeatMounts,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -313,6 +313,224 @@ fn home_relative_wrapper_is_mounted_and_executed_by_its_expanded_path() {
         .argv
         .windows(3)
         .any(|a| a == ["--", path, "~/literal-arg"]));
+}
+
+#[test]
+fn real_boxes_restore_only_the_resolver_file() {
+    const CASE: &str = "ATM_TEST_RESOLVER_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        check_resolver_fixture(&case);
+        return;
+    }
+
+    let probe = Command::new("/usr/bin/bwrap")
+        .args([
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    if !probe.status.success()
+        && (stderr.contains("No permissions to create a new namespace")
+            || stderr.contains("Creating new namespace failed: Operation not permitted"))
+    {
+        writeln!(
+            std::io::stderr().lock(),
+            "skipped resolver fixture: nested bubblewrap namespaces are unavailable: {stderr}"
+        )
+        .unwrap();
+        return;
+    }
+    assert_ok(&probe);
+
+    let exe = std::env::current_exe().unwrap();
+    for (case, entry, next) in [
+        ("absolute", "/run/resolver/config", None),
+        ("relative", "../run/resolver/config", None),
+        ("chained", "hop", Some(("etc/hop", "/run/resolver/hop"))),
+        ("backtrack", "/run/dir-alias/../resolver/config", None),
+        (
+            "directory",
+            "run-alias/dir-alias/config",
+            Some(("etc/run-alias", "/run")),
+        ),
+        (
+            "outside",
+            "/run/resolver/outside",
+            Some(("run/resolver/outside", "/etc/upstream")),
+        ),
+        (
+            "state",
+            "/run/resolver/state",
+            Some(("run/resolver/state", "/etc/atm-state/private")),
+        ),
+        ("dangling", "/run/resolver/missing", None),
+        ("socket", "/run/resolver/private.sock", None),
+        ("regular", "", None),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let etc = root.join("etc");
+        let run = root.join("run");
+        let paths = Paths::at(etc.join("atm-state"));
+        let seat = "checker".parse().unwrap();
+        for dir in [
+            paths.run(),
+            paths.seat_notes(&seat),
+            paths.seat_skills(&seat),
+            run.join("resolver"),
+            root.join("home/work"),
+            root.join("home/.claude"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let config = b"nameserver 192.0.2.53\n";
+        fs::write(run.join("resolver/config"), config).unwrap();
+        fs::write(etc.join("upstream"), config).unwrap();
+        fs::write(paths.root.join("private"), b"private state\n").unwrap();
+        fs::write(run.join("resolver/private"), b"sibling\n").unwrap();
+        fs::write(run.join("unrelated"), b"unrelated\n").unwrap();
+        symlink("resolver", run.join("dir-alias")).unwrap();
+        symlink("config", run.join("resolver/hop")).unwrap();
+        let _socket = UnixListener::bind(run.join("resolver/private.sock")).unwrap();
+        if let Some((path, target)) = next {
+            symlink(target, root.join(path)).unwrap();
+        }
+        if case == "regular" {
+            fs::write(etc.join("resolv.conf"), config).unwrap();
+        } else {
+            symlink(entry, etc.join("resolv.conf")).unwrap();
+        }
+
+        // The nested test sees only these fixtures at /etc and /run. In particular it
+        // cannot depend on the host's DNS configuration or touch its resolver files.
+        let out = Command::new("/usr/bin/bwrap")
+            .args([
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--bind",
+            ])
+            .arg(root)
+            .arg(root)
+            .arg("--bind")
+            .arg(&etc)
+            .arg("/etc")
+            .arg("--ro-bind")
+            .arg(&run)
+            .arg("/run")
+            .arg("--chdir")
+            .arg(root)
+            .arg("--")
+            .arg(&exe)
+            .args([
+                "--exact",
+                "real_boxes_restore_only_the_resolver_file",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "resolver case {case}:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn check_resolver_fixture(case: &str) {
+    let root = std::env::current_dir().unwrap();
+    let identity = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    assert_eq!(identity(Path::new("/etc")), identity(&root.join("etc")));
+    assert_eq!(identity(Path::new("/run")), identity(&root.join("run")));
+    let home = root.join("home");
+    let paths = Paths::at("/etc/atm-state");
+    let sees_resolver = !matches!(case, "backtrack" | "dangling" | "socket" | "state");
+    let resolver_check = if sees_resolver {
+        r#"test "$(cat /etc/resolv.conf)" = 'nameserver 192.0.2.53';
+        if (printf bad > /etc/resolv.conf) 2>/dev/null; then exit 21; fi;"#
+    } else {
+        "test ! -e /etc/resolv.conf;"
+    };
+    let run_entries = match case {
+        "absolute" | "relative" | "chained" | "outside" => "resolver",
+        "directory" => "dir-alias",
+        _ => "",
+    };
+    let command = format!(
+        r#"set -eu
+        {resolver_check}
+        test "$(ls -A /run)" = '{run_entries}'
+        if test -d /run/resolver; then
+            test "$(ls -A /run/resolver)" = "$(basename "$(readlink -f /etc/resolv.conf)")"
+        fi
+        if test -d /run/dir-alias; then test "$(ls -A /run/dir-alias)" = config; fi
+        test ! -e /etc/atm-state/private
+        printf 'ok\n'"#
+    );
+    let check = CheckSpec {
+        bwrap_program: "/usr/bin/bwrap".into(),
+        host_home: home.clone(),
+        paths: paths.clone(),
+        atm_bin: "/usr/bin/true".into(),
+        dir: home.join("work"),
+        seat: "checker".parse().unwrap(),
+        known_logins: Vec::new(),
+        config: SandboxConfig::default(),
+        command,
+    };
+    let agent = SandboxSpec {
+        bwrap_program: check.bwrap_program.clone(),
+        host_home: home,
+        paths: paths.clone(),
+        state_run: paths.run(),
+        scratch_dir: root.join("scratch"),
+        image_inbox: None,
+        atm_bin: check.atm_bin.clone(),
+        harness: HarnessKind::Claude,
+        harness_bin: SH.into(),
+        dir: check.dir.clone(),
+        wrapper: Vec::new(),
+        harness_argv: vec![SH.into(), "-c".into(), check.command.clone()],
+        manage: false,
+        config: SandboxConfig::default(),
+        known_logins: Vec::new(),
+        login_masks: Vec::new(),
+        agent: None,
+        seat: None,
+    };
+    for prepared in [prepare(&agent).unwrap(), prepare_check(&check).unwrap()] {
+        let out = run_boxed(&prepared);
+        assert_ok(&out);
+        assert_eq!(out.stdout, b"ok\n");
+    }
 }
 
 fn run_boxed(prepared: &PreparedSandbox) -> Output {

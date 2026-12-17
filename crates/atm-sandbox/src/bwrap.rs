@@ -17,8 +17,8 @@ use crate::harness::{
     boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness, SHARED_PI_LOGIN,
 };
 use crate::paths::{
-    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, interpreter_dir,
-    link_chain, overlaps, package_dir, venv_root, LinkChain, TOOL_TREES,
+    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, inspect_link_chain,
+    interpreter_dir, link_chain, overlaps, package_dir, venv_root, LinkChain, TOOL_TREES,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -36,6 +36,7 @@ use std::path::{Component, Path, PathBuf};
 mod channel;
 pub(crate) use channel::{check_channel_folder_location, prepare_channel};
 
+const SYSTEM_RUN: &str = "/run";
 /// Where the scratch folder appears inside the box.
 const BOX_SCRATCH: &str = "/var/tmp";
 const SCRATCH_DIRS: [&str; 3] = ["tmp", "cargo-home/registry", "cargo-home/git"];
@@ -828,7 +829,7 @@ pub(crate) fn prepare(
         Mount::same(Kind::Dev, "/dev"),
         Mount::same(Kind::Proc, "/proc"),
         Mount::same(Kind::Tmpfs, "/tmp"),
-        Mount::same(Kind::Tmpfs, "/run"),
+        Mount::same(Kind::Tmpfs, SYSTEM_RUN),
         Mount::same(Kind::Tmpfs, home),
     ];
     let hidden_roots = agent_state
@@ -1035,6 +1036,11 @@ pub(crate) fn prepare(
         .collect();
     let mut fds = Vec::new();
     let mut pinned = HashMap::new();
+    let resolver_masks = std::iter::once(home)
+        .chain(agent_state.as_deref())
+        .chain(check.iter().map(|check| check.state.as_path()))
+        .chain(masks.iter().map(PathBuf::as_path))
+        .chain(["/tmp", BOX_SCRATCH, "/dev", "/proc", "/sys"].map(Path::new));
     for mount in &mounts {
         spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
             if mount.dst == Path::new(BOX_SCRATCH) {
@@ -1043,6 +1049,13 @@ pub(crate) fn prepare(
                 "a required mount could not be prepared for the check"
             }
         })?;
+        if mount.kind == Kind::Tmpfs && mount.dst == Path::new(SYSTEM_RUN) {
+            let _ = a.restore_resolver(
+                resolver_masks.clone(),
+                mounts.iter().chain(&tail_mounts),
+                &mut fds,
+            );
+        }
     }
     for mount in &tail_mounts {
         spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
@@ -1180,6 +1193,34 @@ fn add_trace_env(a: &mut Args, spec: &SandboxSpec, harness_env: &[(String, Strin
         // The last --setenv wins, without modifying the delegable grants.
         a.env(KEY, attributes);
     }
+}
+
+/// Keep the root bind's visible link hops. At the first path the /run tmpfs hides, put
+/// the final file itself, even when /run normally supplies another file or directory link.
+fn resolver_mount<'a>(masks: impl Iterator<Item = &'a Path> + Clone) -> Option<(PathBuf, PathBuf)> {
+    let run = Path::new(SYSTEM_RUN);
+    let mut entry = None;
+    let mut missing_hop = false;
+    let chain = inspect_link_chain(Path::new("/etc/resolv.conf"), |at, suffix| {
+        if entry.is_none() {
+            if at == run {
+                entry = Some(suffix.clone());
+            } else if masks.clone().any(|root| at.starts_with(root)) {
+                missing_hop = true;
+            }
+        }
+    })
+    .ok()?;
+    let suffix = entry?;
+    // A parent step after entry may depend on directories that the tmpfs hides.
+    if missing_hop || suffix.is_empty() || suffix.iter().any(|part| part == "..") {
+        return None;
+    }
+    let dst = run.join(suffix.iter().collect::<PathBuf>());
+    let masked = masks
+        .into_iter()
+        .any(|root| overlaps(root, &chain.target) || overlaps(root, &dst));
+    (!masked).then_some((chain.target, dst))
 }
 
 /// Opens `path`, a checked canonical mount source, as an `O_PATH` descriptor, refusing it unless the object opened is
@@ -1774,6 +1815,34 @@ impl Args {
         }
         self.0.push(arg(&mount.dst)?);
         Ok(())
+    }
+
+    /// Best effort: an absent, unusable or concurrently replaced resolver must not fail a start.
+    /// Only this file is bound, never its siblings. A host rename leaves running boxes on the
+    /// pinned inode, so there is no resolver watch or change to lock monitoring.
+    fn restore_resolver<'a>(
+        &mut self,
+        masks: impl Iterator<Item = &'a Path> + Clone,
+        mounts: impl Iterator<Item = &'a Mount>,
+        fds: &mut Vec<OwnedFd>,
+    ) -> Option<()> {
+        let (src, dst) = resolver_mount(masks)?;
+        let run = Path::new(SYSTEM_RUN);
+        // A tool, grant or seat mount under /run takes precedence over the optional file.
+        if mounts.into_iter().any(|mount| {
+            mount.dst != run && mount.dst.starts_with(run) && overlaps(&mount.dst, &dst)
+        }) {
+            return None;
+        }
+        let (fd, _) = pin_with_id(&src).ok()?;
+        let file = fs::File::from(fd);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let fd = OwnedFd::from(file);
+        self.bind_fd(Kind::RoBindFd, &dst, &fd).ok()?;
+        fds.push(fd);
+        Some(())
     }
 
     fn bind_fd(&mut self, kind: Kind, dst: &Path, fd: &OwnedFd) -> Result<(), SandboxError> {

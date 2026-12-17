@@ -3,6 +3,7 @@
 use crate::SandboxError;
 use atm_core::paths::{expand_tilde, Paths};
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -396,6 +397,15 @@ impl LinkChain {
 /// `~/.local/bin/pi -> .../node_modules/.../cli.js` ran with its own path and could not find its modules; `--symlink`
 /// creates the missing folders above the link.
 pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
+    inspect_link_chain(path, |_, _| ())
+}
+
+/// Like `link_chain`, but also visits each path before following a potential link, with
+/// the still-unresolved suffix. The suffix matters when a directory link will disappear.
+pub(crate) fn inspect_link_chain(
+    path: &Path,
+    mut visit: impl FnMut(&Path, &VecDeque<OsString>),
+) -> Result<LinkChain, SandboxError> {
     let mut hops = Vec::new();
     let mut folder_hops = Vec::new();
     let mut next: VecDeque<_> = path
@@ -416,6 +426,7 @@ pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
             }
             _ => {
                 target.push(&part);
+                visit(&target, &next);
                 let meta = fs::symlink_metadata(&target).map_err(|e| missing_bin(path, e))?;
                 if meta.file_type().is_symlink() {
                     if hops.len() + folder_hops.len() >= MAX_SYMLINK_HOPS {

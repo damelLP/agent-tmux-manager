@@ -568,9 +568,13 @@ where
                 if audio.filler_origin.is_some() && (vad.onset != 0 || !vad.pcm.is_empty()) {
                     audio.clear_filler(); // The caller spoke again before the clip began.
                 }
+                // This loop is the mic's only producer. Only stage successful
+                // PCM when it can go straight to the mic; otherwise retries
+                // would bypass the caller-idle check. Errors need no mic slot.
                 if audio.speech.is_none()
                     && let Some(reply) = pending.as_mut()
                     && (!interaction.barge_in || reply.started || (vad.pcm.is_empty() && vad.onset == 0 && barge_frames == 0))
+                    && (!mic.is_full() || matches!(reply.prepared, Some(Err(_))))
                     && let Some(prepared) = reply.prepared.take()
                 {
                     match prepared {
@@ -1288,6 +1292,156 @@ mod tests {
             );
             worker.abort();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_mic_does_not_delay_text_fallback_on_synthesis_failure() {
+        let (mic, out) = async_channel::bounded(1);
+        mic.try_send(vec![0; WA_FRAME_SAMPLES]).unwrap();
+        let (_input, speaker) = async_channel::bounded(1);
+        let (tx, rx) = mpsc::channel(1);
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { bail!("unexpected recognition") },
+            |_| async { bail!("unexpected transcript delivery") },
+            |_| async { bail!("fake synthesis failure") },
+            interactive(false),
+        ));
+        let result = timeout(Duration::from_secs(10), async {
+            let (spoken, ack) = oneshot::channel();
+            tx.send(Reply::new("Use text instead.".into(), spoken, []))
+                .await
+                .unwrap();
+            assert!(
+                ack.await.is_err(),
+                "failed speech must permit text fallback"
+            );
+            assert!(
+                out.is_full(),
+                "fallback must not depend on draining the mic"
+            );
+            assert_eq!(out.recv().await.unwrap(), [0; WA_FRAME_SAMPLES]);
+            for index in 0..ERROR_FRAMES {
+                assert_eq!(
+                    out.recv().await.unwrap(),
+                    tone_frame(260., 4000., index, ERROR_FRAMES)
+                );
+            }
+        })
+        .await;
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        result.expect("text fallback stalled behind the full mic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backpressure_after_a_cut_does_not_start_replies_over_the_caller() {
+        const REPLIES: [&str; 4] = [
+            "Initial answer.",
+            "Next reply.",
+            "Third reply.",
+            "Last reply.",
+        ];
+        let (mic, out) = async_channel::bounded(1);
+        let (input, speaker) = async_channel::bounded(1);
+        let (tx, rx) = mpsc::channel(1);
+        let (transcript, mut transcripts) = mpsc::unbounded_channel();
+        let (rendered, mut renders) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(
+            mic,
+            speaker,
+            rx,
+            |_| async { Ok("Please check another detail.".into()) },
+            move |text: Result<String>| {
+                transcript.send(text.unwrap()).unwrap();
+                async { Ok(Some(MessageId::parse("m2").unwrap())) }
+            },
+            move |text: String| {
+                let index = REPLIES.iter().position(|request| *request == text).unwrap();
+                rendered.send(index).unwrap();
+                // Long enough for the old loop to cut it again if started over speech.
+                let frames = if index <= 1 { 20 } else { 2 };
+                async move { Ok(vec![1000 * (index as i16 + 1); frames * WA_FRAME_SAMPLES]) }
+            },
+            interactive(false),
+        ));
+        let result = timeout(Duration::from_secs(30), async {
+            let send = |text: &str| {
+                let (spoken, ack) = oneshot::channel();
+                tx.try_send(Reply::new(text.to_owned(), spoken, []))
+                    .unwrap();
+                ack
+            };
+            let first = send(REPLIES[0]);
+            assert_eq!(renders.recv().await, Some(0));
+            while out.recv().await.unwrap() != [1000; WA_FRAME_SAMPLES] {}
+            // Distinct from the outgoing waveform, and paced by the input channel.
+            let voice = [3000, -3000].repeat(PLAYOUT_SAMPLES / 2);
+            for _ in 0..10 {
+                input.send(voice.clone()).await.unwrap();
+            }
+            assert_eq!(first.await.unwrap(), SpeechDisposition::Interrupted);
+            let mut second = send(REPLIES[1]);
+            assert_eq!(renders.recv().await, Some(1));
+            // Keep the mic full across the caller's pause. The bounded speaker
+            // paces these silence frames through VAD, including several output slots
+            // after VAD releases the pending reply.
+            for _ in 0..PAUSE_FRAMES + 12 {
+                input.send(vec![0; PLAYOUT_SAMPLES]).await.unwrap();
+            }
+            assert!(out.is_full());
+            assert_eq!(
+                transcripts.recv().await.as_deref(),
+                Some("[Caller interrupted the spoken reply.] Please check another detail.")
+            );
+            for _ in 0..10 {
+                input.send(voice.clone()).await.unwrap();
+            }
+            // The SDK can accept audio again, but the caller is already speaking.
+            let keep_talking = async {
+                for _ in 0..20 {
+                    input.send(voice.clone()).await.unwrap();
+                }
+            };
+            tokio::pin!(keep_talking);
+            let mut started_while_talking = false;
+            loop {
+                tokio::select! {
+                    () = &mut keep_talking => break,
+                    frame = out.recv() => {
+                        started_while_talking |= frame.unwrap() == [2000; WA_FRAME_SAMPLES];
+                    }
+                }
+            }
+            let disposition = second.try_recv();
+            assert!(
+                matches!(disposition, Err(oneshot::error::TryRecvError::Empty)),
+                "reply was consumed while the caller was already speaking: {disposition:?}"
+            );
+            assert!(!started_while_talking, "reply started over the caller");
+            let continuation = transcripts.recv().await.unwrap();
+            assert!(!continuation.starts_with("[Caller interrupted"));
+            for _ in 0..20 {
+                while out.recv().await.unwrap() != [2000; WA_FRAME_SAMPLES] {}
+            }
+            assert_eq!(second.await.unwrap(), SpeechDisposition::Played);
+            for (index, text) in REPLIES.iter().enumerate().skip(2) {
+                let ack = send(text);
+                assert_eq!(renders.recv().await, Some(index));
+                for _ in 0..2 {
+                    while out.recv().await.unwrap() != [1000 * (index as i16 + 1); WA_FRAME_SAMPLES]
+                    {
+                    }
+                }
+                assert_eq!(ack.await.unwrap(), SpeechDisposition::Played);
+            }
+        })
+        .await;
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        result.expect("replies after a cut did not finish playing");
     }
 
     #[tokio::test(start_paused = true)]

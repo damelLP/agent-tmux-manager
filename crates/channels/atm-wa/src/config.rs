@@ -18,7 +18,7 @@ pub struct Config {
     pub calls: bool,
     #[serde(default = "enabled")]
     pub barge_in: bool,
-    #[serde(default = "enabled")]
+    #[serde(default)]
     call_filler: bool,
     // Legacy owner-only configs still load without migration.
     allow: Option<Vec<String>>,
@@ -410,13 +410,13 @@ atm = "atm"
     }
 
     #[test]
-    fn call_filler_requires_barge_in_and_both_default_on() {
+    fn call_filler_is_opt_in_and_requires_barge_in() {
         let defaults = Config::parse(EXAMPLE).unwrap();
         assert!(defaults.barge_in);
-        assert!(defaults.call_filler());
-        let no_filler = Config::parse(&format!("call_filler = false\n{EXAMPLE}")).unwrap();
-        assert!(no_filler.barge_in);
-        assert!(!no_filler.call_filler());
+        assert!(!defaults.call_filler());
+        let filler = Config::parse(&format!("call_filler = true\n{EXAMPLE}")).unwrap();
+        assert!(filler.barge_in);
+        assert!(filler.call_filler());
         let half_duplex =
             Config::parse(&format!("barge_in = false\ncall_filler = true\n{EXAMPLE}")).unwrap();
         assert!(!half_duplex.barge_in);

@@ -41,6 +41,13 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --no-default-features --all-targets --locked -- -D warnings  # Claude-only
 env -u ATM_CORE_HOME -u ATM_AGENT -u ATM_SOCKET TMPDIR=/tmp cargo test --workspace --locked --no-fail-fast
 
+# Build Claude-only, then with each optional adapter on its own.
+cargo build --locked --no-default-features
+cargo build --locked --no-default-features --features pi
+cargo build --locked --no-default-features --features codex
+cargo build --locked --no-default-features --features agy
+cargo build --locked --no-default-features --features freehand
+
 # atm-wa is a separate workspace.
 cargo fmt --manifest-path crates/channels/atm-wa/Cargo.toml --check
 cargo clippy --manifest-path crates/channels/atm-wa/Cargo.toml --all-targets --locked -- -D warnings

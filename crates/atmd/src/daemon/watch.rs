@@ -10,11 +10,12 @@ use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use atm_core::render::{check_command, one_line};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -326,6 +327,58 @@ impl Recovery {
     }
 }
 
+/// Only boot recovery registers here, before the local door starts serving requests.
+#[derive(Default)]
+pub(super) struct PendingRecovery {
+    ids: Mutex<HashSet<AgentId>>,
+    finished: Condvar,
+}
+
+impl PendingRecovery {
+    pub(super) fn wait(&self, id: &AgentId) {
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.finished
+                .wait_while(ids, |ids| ids.contains(id))
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
+
+struct Recovering {
+    d: Arc<Daemon>,
+    id: AgentId,
+    launcher: ProcId,
+}
+
+impl Recovering {
+    fn new(d: &Arc<Daemon>, id: AgentId, launcher: ProcId) -> Self {
+        d.boot_recovery
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+        Self {
+            d: Arc::clone(d),
+            id,
+            launcher,
+        }
+    }
+}
+
+impl Drop for Recovering {
+    fn drop(&mut self) {
+        // Also release pending ids if recovery cannot spawn or unwinds partway through.
+        let pending = &self.d.boot_recovery;
+        pending
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+        pending.finished.notify_all();
+    }
+}
+
 /// Restore live delivery immediately, and return the separate boot-recovery work for the peer door.
 pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
     let mut dead = Vec::new();
@@ -344,7 +397,7 @@ pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
                 route::attach(d, &record, false);
                 // Only absence observed by reload qualifies, not a later exit or a pidfd error.
                 match held {
-                    Ok(None) => dead.push((record.id, record.launcher)),
+                    Ok(None) => dead.push(Recovering::new(d, record.id, record.launcher)),
                     held => watch_launcher(d, &record, held),
                 }
             }
@@ -366,14 +419,15 @@ pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
     }
 }
 
-fn restore_dead(d: &Arc<Daemon>, dead: Vec<(AgentId, ProcId)>) {
+fn restore_dead(d: &Arc<Daemon>, dead: Vec<Recovering>) {
     let mut failures = Vec::new();
-    for (id, launcher) in dead {
-        match clean_exit(d, &id, launcher, true) {
+    for run in dead {
+        match clean_exit(d, &run.id, run.launcher, true) {
             Ok(Some(failure)) => failures.push(failure),
             Ok(None) => (),
-            Err(error) => eprintln!("atmd: watch {id}: {error}"),
+            Err(error) => eprintln!("atmd: watch {}: {error}", run.id),
         }
+        // Drop the pending marker after clean_exit releases its claim, not after the whole batch.
     }
     // A worker can fail before its lead's turn to start. Deliver only after all starts are done.
     restart::report_boot_failures(d, failures);

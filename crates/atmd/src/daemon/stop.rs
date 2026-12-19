@@ -17,6 +17,8 @@ pub fn stop(d: &Arc<Daemon>, caller: &Caller, p: StopParams) -> Result<StopResul
     let id: atm_core::id::AgentId =
         p.id.parse()
             .map_err(|_| WireError::new(code::NOT_FOUND, format!("no agent '{}'", p.id)))?;
+    // Let boot recovery remove the stale record or replace it before we claim the name.
+    d.boot_recovery.wait(&id);
     let busy = || WireError::new(code::CONFLICT, format!("{id} is busy"));
     let _claim = d.claim(&id).ok_or_else(busy)?;
     let record = d

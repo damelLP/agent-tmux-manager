@@ -295,6 +295,7 @@ fn done_6_stale_entry_spares_stranger() {
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 
     let _restarted = sb.atmd(&[]);
+    // The local door may answer before stale cleanup is done; stop itself waits for this id.
     assert_no_agent(&sb, &record.id);
     assert!(!path.exists());
     assert!(alive(real), "atmd signalled the unrelated sleeper");

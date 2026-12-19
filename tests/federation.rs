@@ -3234,7 +3234,12 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     gate.entered();
     assert_eq!(peer_list(&south)["door"]["listening"], false);
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
+    let unrelated_stop = south.call("stop", json!({"id": "other"}));
     gate.release();
+    assert!(
+        matches!(&unrelated_stop, Err(client::CallError::Daemon(error)) if error.code == "not_found"),
+        "unrelated stop during recovery: {unrelated_stop:?}"
+    );
     south_daemon.listening();
     south_lists_north(&north);
     next_final(&mut history, "after boot");

@@ -990,12 +990,56 @@ fn owner_voice_can_attach_files_and_images_without_widening_guest_reach() {
 }
 
 #[test]
+fn boxed_bridge_uses_sibling_atm_even_when_daemon_path_lacks_it() {
+    let d = Desk::new();
+    let install = d.0.dir.path().join("install");
+    fs::create_dir(&install).unwrap();
+    let atmd = install.join("atmd");
+    let atm = install.join("atm");
+    support::copy_executable(Path::new(env!("CARGO_BIN_EXE_atmd")), &atmd);
+    support::copy_executable(&atm_exe(), &atm);
+    let host_path = d.0.dir.path().join("bin"); // Contains only the fake harnesses.
+    let mut daemon = d.0.atmd_from(
+        &atmd,
+        &[
+            ("ATM_CORE_BWRAP", "/usr/bin/bwrap"),
+            ("PATH", host_path.to_str().unwrap()),
+        ],
+    );
+    let folder = d.0.user_home().join("relay");
+    fs::create_dir(&folder).unwrap();
+    let args = [
+        "-c",
+        "import signal, subprocess; subprocess.run(['atm', 'me'], check=True); signal.pause()",
+    ];
+    fs::write(d.0.paths.config(), format!("[[channel]]\nname = 'relay'\npeople = []\nbox = true\nfolder = {}\ncommand = '/usr/bin/python3'\nargs = {}\n", json!(folder), json!(args))).unwrap();
+    let start = || d.0.call("channel.start", json!({"name": "relay"})).unwrap();
+    let running = start();
+    assert_eq!(running["state"], "running", "{running}");
+    until("boxed atm answers", Duration::from_secs(30), || {
+        d.log("relay").contains("channel relay,")
+    });
+    d.atm(&["channel", "stop", "relay"]);
+
+    fs::remove_file(&atm).unwrap();
+    let failed = start();
+    assert_eq!(failed["state"], "restarting", "{failed}");
+    assert!(
+        failed["last_line"]
+            .as_str()
+            .is_some_and(|line| line.contains(&format!("missing binary {}", atm.display()))),
+        "{failed}"
+    );
+    assert!(!d.record("relay").exists());
+    shutdown(&mut daemon, Duration::from_secs(30));
+}
+
+#[test]
 fn boxed_voice_bridge_is_sealed_can_relay_its_files_and_drains_on_stop() {
     let d = Desk::new();
     let home = d.0.user_home();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
-    support::copy_executable(&atm_exe(), &bin.join("atm"));
     let folder = home.join("phone");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("fixture.txt"), "channel payload\n").unwrap();
@@ -1015,7 +1059,7 @@ fn boxed_voice_bridge_is_sealed_can_relay_its_files_and_drains_on_stop() {
     std::os::unix::fs::symlink(&outside, folder.join("link.txt")).unwrap();
 
     let preflight = r#"#!/usr/bin/python3
-import os, signal, subprocess, sys
+import os, shutil, signal, subprocess, sys
 from pathlib import Path
 folder, ssh, seat, outside, neighbour = map(Path, sys.argv[5:])
 assert Path.cwd() == folder == Path.home()
@@ -1036,7 +1080,8 @@ config = (root / 'config.toml').read_text()
 assert '[transcribe]' in config and '[speak]' in config
 assert not os.access(root / 'config.toml', os.W_OK)
 assert not os.access(sys.argv[0], os.W_OK)
-assert not os.access(Path(sys.argv[0]).with_name('atm'), os.W_OK)
+atm = shutil.which('atm')
+assert atm and not os.access(atm, os.W_OK)
 assert all(not Path('/proc/self/fd', fd).exists()
            for fd in os.listdir('/proc/self/fd') if int(fd) > 2)
 for net_file in ('resolv.conf', 'hosts', 'nsswitch.conf'):
@@ -1111,8 +1156,7 @@ sys.argv = sys.argv[:4]
     let config = d.0.paths.config();
     let settings = "[transcribe]\n[speak]\n";
     fs::write(&config, settings).unwrap();
-    let path =
-        std::env::join_paths([bin.as_path(), &work.join("bin"), Path::new("/usr/bin")]).unwrap();
+    let path = std::env::join_paths([&work.join("bin"), Path::new("/usr/bin")]).unwrap();
     let mut daemon =
         d.0.atmd_with(&[("ATM_CORE_BWRAP", "/usr/bin/bwrap")], |cmd| {
             cmd.env("PATH", path);

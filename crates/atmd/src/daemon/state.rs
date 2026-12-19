@@ -60,6 +60,7 @@ impl Daemon {
                 channel_paths,
                 config.host_home.clone(),
                 config.bwrap_exe.clone(),
+                config.atm_exe.clone(),
             )),
             peers: Peers::open(paths, limits, &store),
             registry: Registry::new(paths.clone()),
@@ -95,6 +96,7 @@ impl Daemon {
             channels: Arc::new(Channels::new(
                 paths.clone(),
                 home.to_path_buf(),
+                PathBuf::new(),
                 PathBuf::new(),
             )),
             peers: Peers::off(),

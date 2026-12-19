@@ -71,6 +71,7 @@ pub(super) struct Files {
     pub(super) paths: Paths,
     home: PathBuf,
     bwrap: PathBuf,
+    atm_exe: PathBuf,
     /// The owner's login, which no `people` line may name.
     owner: Option<String>,
 }
@@ -177,11 +178,12 @@ impl Process {
 }
 
 impl Files {
-    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf) -> Self {
+    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf, atm_exe: PathBuf) -> Self {
         Self {
             paths,
             home,
             bwrap,
+            atm_exe,
             owner: crate::procid::own_login(),
         }
     }
@@ -392,14 +394,11 @@ impl Files {
                 .folder
                 .as_deref()
                 .ok_or_else(|| io::Error::other("box = true requires folder"))?;
-            // The keeper inherits this PATH and cwd; resolve the CLI it would find there.
-            let atm_bin = super::super::start::on_path("atm", Some(&self.home))
-                .ok_or_else(|| io::Error::other("atm executable not found on PATH"))?;
             let prepared = atm_sandbox::prepare_channel(&atm_sandbox::ChannelSpec {
                 bwrap_program: &self.bwrap,
                 host_home: &self.home,
                 paths: &self.paths,
-                atm_bin: &atm_bin,
+                atm_bin: &self.atm_exe,
                 folder,
                 command: &spec.command,
                 args: &spec.args,
@@ -476,18 +475,23 @@ pub(crate) struct UpdateChannel {
 }
 
 pub(crate) fn update_channels(paths: &Paths, home: &Path) -> io::Result<Vec<UpdateChannel>> {
-    Files::new(paths.clone(), home.to_path_buf(), PathBuf::new())
-        .read_config(&paths.config())
-        .map(|specs| {
-            specs
-                .into_iter()
-                .map(|(name, spec)| UpdateChannel {
-                    name,
-                    command: spec.command,
-                    build: spec.build,
-                })
-                .collect()
-        })
+    Files::new(
+        paths.clone(),
+        home.to_path_buf(),
+        PathBuf::new(),
+        PathBuf::new(),
+    )
+    .read_config(&paths.config())
+    .map(|specs| {
+        specs
+            .into_iter()
+            .map(|(name, spec)| UpdateChannel {
+                name,
+                command: spec.command,
+                build: spec.build,
+            })
+            .collect()
+    })
 }
 
 fn read_specs(
@@ -649,7 +653,7 @@ mod tests {
         }
         let paths = Paths::at(dir.path());
         let config = paths.config();
-        Files::new(paths, dir.path().into(), PathBuf::new()).read_config(&config)
+        Files::new(paths, dir.path().into(), PathBuf::new(), PathBuf::new()).read_config(&config)
     }
 
     #[test]
@@ -665,7 +669,7 @@ mod tests {
         }
         let paths = Paths::at(&state);
         let config = paths.config();
-        let files = Files::new(paths, home.clone(), PathBuf::new());
+        let files = Files::new(paths, home.clone(), PathBuf::new(), PathBuf::new());
         let load = |lines: &str| {
             fs::write(&config, format!("{RELAY}{lines}")).unwrap();
             files.read_config(&config)
@@ -725,7 +729,12 @@ mod tests {
         let alias = dir.path().join("alias");
         fs::create_dir(&state).unwrap();
         std::os::unix::fs::symlink(&state, &alias).unwrap();
-        let files = Files::new(Paths::at(&state), dir.path().into(), PathBuf::new());
+        let files = Files::new(
+            Paths::at(&state),
+            dir.path().into(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
         let path = state.join("config.toml");
         for parent in [state, alias] {
             let command = parent.join("not-yet-created/relay");

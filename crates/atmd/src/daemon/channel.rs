@@ -113,9 +113,9 @@ impl Scoped {
 }
 
 impl Channels {
-    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf) -> Self {
+    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf, atm_exe: PathBuf) -> Self {
         Self {
-            files: Files::new(paths, home, bwrap),
+            files: Files::new(paths, home, bwrap, atm_exe),
             inner: Mutex::default(),
             wake: Condvar::new(),
         }

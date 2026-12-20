@@ -23,8 +23,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Bound, Range};
 
 /// How long a talk pane shows the end of a conversation before it counts as seen.
 pub const SEEN_AFTER_MS: u64 = 2_000;
@@ -395,6 +395,9 @@ impl Targets {
     }
 }
 
+/// The feed may replay, replace or withdraw an id in any order. A loaded id has just one place.
+type Messages = BTreeMap<u64, Message>;
+
 /// The count and end of the conversation at the moment we send `seen`.
 #[derive(Debug)]
 struct UnreadAnchor {
@@ -403,12 +406,12 @@ struct UnreadAnchor {
 }
 
 impl UnreadAnchor {
-    fn first(&self, messages: &[Message], agent: &str) -> Option<MessageId> {
+    fn first(&self, messages: &Messages, agent: &str) -> Option<MessageId> {
         let index = usize::try_from(self.count.checked_sub(1)?).ok()?;
         messages
-            .iter()
+            .range(..=self.end.number())
             .rev()
-            .skip_while(|m| m.id > self.end)
+            .map(|(_, m)| m)
             .filter(|m| {
                 matches!(&m.from, Address::Agent(id) if id == agent)
                     && matches!(&m.to, Address::Person(_))
@@ -442,14 +445,14 @@ impl UnreadMark {
         }
     }
 
-    fn first(&self, messages: &[Message], agent: &str, count: u64) -> Option<MessageId> {
+    fn first(&self, messages: &Messages, agent: &str, count: u64) -> Option<MessageId> {
         match self {
             Self::Off | Self::Dismissed => None,
             Self::Kept(anchor) => anchor.first(messages, agent),
             Self::Live(anchor) if count == 0 => anchor.as_ref()?.first(messages, agent),
             Self::Live(_) => UnreadAnchor {
                 count,
-                end: messages.last()?.id,
+                end: messages.values().next_back()?.id,
             }
             .first(messages, agent),
         }
@@ -628,8 +631,8 @@ enum Paging {
     AtStart,
     Loading {
         oldest: u64,
-        reset: bool,
-        older: bool,
+        // No batch row counts until the reset for this window arrives.
+        older: Option<bool>,
         then: Option<SearchStep>,
     },
 }
@@ -642,7 +645,7 @@ struct SearchStep {
 
 #[derive(Debug, Default)]
 struct Conversation {
-    messages: Vec<Message>,
+    messages: Messages,
     limit: usize,
     received: usize,
     paging: Paging,
@@ -653,30 +656,56 @@ impl Conversation {
         self.limit.max(PAGE)
     }
 
-    fn index(&self, id: MessageId) -> Option<usize> {
-        self.messages.binary_search_by_key(&id, |m| m.id).ok()
-    }
-
     fn get(&self, id: MessageId) -> Option<&Message> {
-        self.messages.get(self.index(id)?)
+        self.messages.get(&id.number())
     }
 
-    fn request(&mut self, next: usize, then: Option<SearchStep>) -> bool {
-        let Some(first) = self.messages.first() else {
+    fn newest(&self) -> Option<MessageId> {
+        self.messages.values().next_back().map(|m| m.id)
+    }
+
+    /// Read away from an exclusive message number in the chosen direction. Notices are never targets.
+    fn candidates(&self, origin: Option<u64>, newer: bool) -> impl Iterator<Item = &Message> {
+        use Bound::{Excluded, Unbounded};
+        let bound = origin.map_or(Unbounded, Excluded);
+        let bounds = if newer {
+            (bound, Unbounded)
+        } else {
+            (Unbounded, bound)
+        };
+        let mut range = self.messages.range(bounds);
+        std::iter::from_fn(move || {
+            if newer {
+                range.next()
+            } else {
+                range.next_back()
+            }
+        })
+        .map(|(_, m)| m)
+        .filter(|m| !m.notice)
+    }
+
+    fn request(&mut self, then: Option<SearchStep>) -> bool {
+        let Some((&oldest, _)) = self.messages.first_key_value() else {
             return false;
         };
+        let last = self.last();
         // A full window, including withdrawals and duplicates, is never proof of the start.
         if matches!(self.paging, Paging::Loading { .. })
-            || next <= self.last()
-            || (matches!(self.paging, Paging::AtStart) && self.received < self.last())
+            || last == usize::MAX
+            || (matches!(self.paging, Paging::AtStart) && self.received < last)
         {
             return false;
         }
-        self.limit = next;
+        // Search grows exponentially; scrolling asks for one more page.
+        self.limit = if then.is_some() {
+            last.saturating_mul(2)
+        } else {
+            last.saturating_add(PAGE)
+        };
         self.paging = Paging::Loading {
-            oldest: first.number(),
-            reset: false,
-            older: false,
+            oldest,
+            older: None,
             then,
         };
         true
@@ -691,8 +720,8 @@ impl Conversation {
                 ..Self::default()
             };
         } else if last == self.last() {
-            if let Paging::Loading { reset, .. } = &mut self.paging {
-                *reset = true;
+            if let Paging::Loading { older, .. } = &mut self.paging {
+                older.get_or_insert(false);
             }
         }
     }
@@ -700,32 +729,26 @@ impl Conversation {
     /// Withdrawals and edits evict the old id even if it arrived out of order.
     fn receive(&mut self, m: Message) -> (Option<MessageId>, Option<SearchStep>) {
         let number = m.number();
-        let newest = self.messages.last().map(Message::number);
+        let newest = self.messages.keys().next_back().copied();
         let keep = !m.withdrawn
-            && !self
-                .messages
-                .iter()
-                .any(|old| old.id == m.id || old.edits == Some(m.id));
+            && !self.messages.contains_key(&number)
+            && !self.messages.values().any(|old| old.edits == Some(m.id));
         let evicted = if m.withdrawn {
             Some(m.id)
-        } else if keep {
-            m.edits
         } else {
-            None
+            m.edits.filter(|_| keep)
         };
         self.received = self.received.saturating_add(1);
-        if let Some(i) = evicted.and_then(|id| self.index(id)) {
-            self.messages.remove(i);
+        if let Some(id) = evicted {
+            self.messages.remove(&id.number());
         }
         if keep {
-            let at = self.messages.partition_point(|old| old.number() < number);
-            self.messages.insert(at, m);
+            self.messages.insert(number, m);
         }
         // Late rows from the old stream cannot acknowledge or close the new batch.
         if let Paging::Loading {
             oldest,
-            reset: true,
-            older,
+            older: Some(older),
             then,
         } = &mut self.paging
         {
@@ -819,25 +842,22 @@ impl Seen {
             self.watching = None;
             return Vec::new();
         };
-        match self.watching {
-            Some((old, since)) if old == id => {
-                if a.unseen > 0
-                    && self.sent != Some(id)
-                    && now.saturating_sub(since) >= SEEN_AFTER_MS
-                {
-                    if let UnreadMark::Live(anchor) = &mut self.mark {
-                        *anchor = Some(UnreadAnchor {
-                            count: a.unseen,
-                            end: id,
-                        });
-                    }
-                    self.sent = Some(id);
-                    return vec![Effect::Seen(a.id.clone(), id.to_string())];
-                }
-            }
-            _ => self.watching = Some((id, now)),
+        let since = self
+            .watching
+            .filter(|(old, _)| *old == id)
+            .map_or(now, |(_, since)| since);
+        self.watching = Some((id, since));
+        if a.unseen == 0 || self.sent == Some(id) || now.saturating_sub(since) < SEEN_AFTER_MS {
+            return Vec::new();
         }
-        Vec::new()
+        if let UnreadMark::Live(anchor) = &mut self.mark {
+            *anchor = Some(UnreadAnchor {
+                count: a.unseen,
+                end: id,
+            });
+        }
+        self.sent = Some(id);
+        vec![Effect::Seen(a.id.clone(), id.to_string())]
     }
 }
 
@@ -938,9 +958,7 @@ impl Talk {
     pub fn tick(&mut self, c: &Common, now: u64) -> Vec<Effect> {
         let end = self
             .history
-            .messages
-            .last()
-            .map(|m| m.id)
+            .newest()
             .filter(|id| self.viewed.ids.contains(id));
         self.seen
             .tick(c, now, self.reader.scroll == 0 && self.viewed.end, end)
@@ -960,7 +978,7 @@ impl Talk {
             }
             Reply => c.say("j k pick a message, then r replies to it"),
             Edit => self.edit(c),
-            Copy => match self.picked().and_then(|id| self.history.get(id)) {
+            Copy => match self.picked_message() {
                 Some(m) => return vec![Effect::Copy(m.body.clone())],
                 None => c.say("j k pick a message, then y copies it"),
             },
@@ -1007,8 +1025,7 @@ impl Talk {
 
     fn editable(&self, c: &Common) -> Result<&Message, String> {
         let m = self
-            .picked()
-            .and_then(|id| self.history.get(id))
+            .picked_message()
             .ok_or("j k pick a message, then e edits it")?;
         let id = m.id;
         if matches!(m.from, Address::Agent(_)) || m.firing.is_some() {
@@ -1177,15 +1194,14 @@ impl Talk {
     }
 
     fn newest_pickable(&self) -> Option<MessageId> {
-        self.history
-            .messages
-            .iter()
-            .rfind(|m| !m.notice)
-            .map(|m| m.id)
+        self.history.candidates(None, false).next().map(|m| m.id)
     }
 
     pub fn picked(&self) -> Option<MessageId> {
         self.reader.picked()
+    }
+    fn picked_message(&self) -> Option<&Message> {
+        self.history.get(self.picked()?)
     }
     pub fn search(&self) -> Option<&str> {
         self.reader.query.as_deref()
@@ -1200,10 +1216,7 @@ impl Talk {
     }
 
     fn search_step(&mut self, c: &mut Common, newer: bool, times: usize) {
-        let before = self
-            .picked()
-            .and_then(|id| self.history.get(id))
-            .map_or(u64::MAX, Message::number);
+        let before = self.picked_message().map_or(u64::MAX, Message::number);
         self.step_search(
             c,
             newer,
@@ -1226,47 +1239,26 @@ impl Talk {
             *then = (!newer).then_some(step);
             return;
         }
-        // The screen width can hide a table or formula; the wide layout also counts as shown text.
+        // A narrow layout can hide a formula or flatten a table. Search both it and the wide layout.
         let matches = |m: &&Message| {
-            !m.notice
-                && [self.drawn_width, SEARCH_WIDTH]
-                    .into_iter()
-                    .filter(|w| *w != 0)
-                    .any(|w| {
-                        let (rows, _, kept) = markdown::rows_cut(&m.body, w);
-                        shown_text(&rows, &kept, |_, _, _| {}).contains(&needle)
-                    })
+            let at_width = |w| {
+                let (rows, _, kept) = markdown::rows_cut(&m.body, w);
+                shown_text(&rows, &kept, |_, _, _| {}).contains(&needle)
+            };
+            let w = self.drawn_width;
+            w != 0 && w != SEARCH_WIDTH && at_width(w) || at_width(SEARCH_WIDTH)
         };
-        let messages = &self.history.messages;
-        let mut candidates = messages.iter();
-        let before = step.before;
-        let hits = std::iter::from_fn(|| {
-            if newer {
-                candidates.next()
-            } else {
-                candidates.next_back()
-            }
-        })
-        .filter(|m| {
-            if newer {
-                m.number() > before
-            } else {
-                m.number() < before
-            }
-        })
-        .filter(matches);
+        let hits = self
+            .history
+            .candidates(Some(step.before), newer)
+            .filter(matches);
         for m in hits.take(step.remaining) {
             self.reader.select(Some(m.id));
             self.reader.follow = false;
             step.before = m.number();
             step.remaining -= 1;
         }
-        if step.remaining == 0
-            || (!newer
-                && self
-                    .history
-                    .request(self.last().saturating_mul(2), Some(step)))
-        {
+        if step.remaining == 0 || (!newer && self.history.request(Some(step))) {
             return;
         }
         c.say(if newer {
@@ -1283,22 +1275,11 @@ impl Talk {
 
     /// The first press picks the lowest visible message. Subsequent presses step to the next one, skipping notices.
     fn pick(&mut self, by: isize) {
-        let pickable = |m: &Message| !m.notice;
-        let current = self.picked().and_then(|id| self.history.index(id));
-        let next = match current {
-            None => self
-                .history
-                .messages
-                .iter()
-                .rfind(|m| pickable(m) && self.viewed.ids.contains(&m.id)),
-            Some(i) if by < 0 => self.history.messages.iter().take(i).rfind(|m| pickable(m)),
-            Some(i) => self
-                .history
-                .messages
-                .iter()
-                .skip(i + 1)
-                .find(|m| pickable(m)),
-        };
+        let origin = self.picked_message().map(Message::number);
+        let next = self
+            .history
+            .candidates(origin, origin.is_some() && by > 0)
+            .find(|m| origin.is_some() || self.viewed.ids.contains(&m.id));
         self.reader.select(next.map(|m| m.id).or(self.picked()));
     }
 
@@ -1495,7 +1476,7 @@ impl Talk {
         self.drawn_width = frame.text_width;
         self.viewed = frame.viewed;
         if frame.need_older {
-            self.history.request(self.last().saturating_add(PAGE), None);
+            self.history.request(None);
         }
         frame.targets
     }
@@ -1575,10 +1556,8 @@ impl Talk {
         if off > 0
             && self.reader.scroll == 0
             && self
-                .history
-                .messages
-                .last()
-                .is_some_and(|m| Some(m.id) == self.picked())
+                .picked()
+                .is_some_and(|id| Some(id) == self.history.newest())
         {
             selection_edge(off, col, '╰', '╯')
         } else {
@@ -1662,9 +1641,8 @@ impl Talk {
                 row.spans.push(Span::styled(format!("{fill} │"), border));
             }
             let title = self
-                .picked()
+                .picked_message()
                 .filter(|_| writing)
-                .and_then(|id| self.history.get(id))
                 .map(|m| match self.editing(c) {
                     Some(id) => format!("editing {id}"),
                     None => format!("reply to {}", preview(m)),
@@ -1810,7 +1788,7 @@ impl<'a> Layout<'a> {
         let (mut base, mut day, mut above) = (0, None, None);
         let mut blocks = Vec::with_capacity(messages.len());
         let mut below_pick = false;
-        for m in messages {
+        for m in messages.values() {
             let mut b = Block {
                 base,
                 id: Some(m.id),
@@ -2038,7 +2016,7 @@ impl<'a> Layout<'a> {
             }
         }
         screen.render_widget(Paragraph::new(lines), body);
-        let newest = self.talk.history.messages.last().map(|m| m.id);
+        let newest = self.talk.history.newest();
         viewed.end = scroll == 0
             && self.c.status().is_some()
             && newest.is_some_and(|id| viewed.ids.contains(&id));

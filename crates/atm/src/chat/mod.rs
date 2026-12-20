@@ -31,8 +31,6 @@ mod wav;
 
 #[cfg(test)]
 mod fixtures;
-#[cfg(test)]
-mod replay;
 
 pub use app::Kind;
 pub use choices::run as choose;

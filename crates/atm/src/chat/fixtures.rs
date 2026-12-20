@@ -1,6 +1,6 @@
 //! What the parts' tests share: keys, agents, messages, and a part already showing three agents.
 
-use super::app::{App, Kind, Part};
+use super::app::{App, Kind};
 use super::feed::Update;
 use atm_core::message::Message;
 use atm_protocol::{AgentStatus, StatusLine, Work};
@@ -51,9 +51,7 @@ pub fn working(since: u64, step: &str) -> Work {
 /// A part in tmux with the plain composer, regardless of whether the test machine has Vim.
 pub fn app(kind: Kind) -> App {
     let mut a = app_with_vim(kind);
-    if let Part::Talk(talk) = &mut a.part {
-        talk.without_nvim();
-    }
+    a.test_box(None);
     a
 }
 

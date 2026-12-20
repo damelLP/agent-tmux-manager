@@ -2167,6 +2167,127 @@ mod tests {
     use crate::chat::fixtures::{alt, app, key, message, status, text, working};
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+    // Reading the selected id without drawing avoids triggering a scroll or a history load.
+    fn picked(a: &App) -> Option<MessageId> {
+        let Part::Talk(t) = &a.part else {
+            panic!("not a talk pane")
+        };
+        t.picked()
+    }
+
+    impl App {
+        /// Choose the editor before entering the box; None means always use the plain box.
+        pub(in crate::chat) fn test_box(&mut self, program: Option<std::path::PathBuf>) {
+            if let Part::Talk(t) = &mut self.part {
+                match program {
+                    Some(path) => *t.editor = Editor::with_program(path),
+                    None => t.without_nvim(),
+                }
+            }
+        }
+    }
+
+    fn receive(a: &mut App, messages: impl IntoIterator<Item = Message>) {
+        let agent = a.common.agent().unwrap().to_owned();
+        for m in messages {
+            a.update(Update::Message(agent.clone(), m));
+        }
+    }
+
+    fn statuses(a: &mut App, change: impl FnOnce(&mut Vec<atm_protocol::AgentStatus>)) {
+        let mut agents = a.common.agents.clone();
+        change(&mut agents);
+        a.update(Update::Status(atm_protocol::StatusLine {
+            agents,
+            ..Default::default()
+        }));
+    }
+
+    fn chief_status(a: &mut App, change: impl FnOnce(&mut atm_protocol::AgentStatus)) {
+        statuses(a, |agents| {
+            change(agents.iter_mut().find(|s| s.id == "chief").unwrap())
+        });
+    }
+
+    type Terminal = ratatui::Terminal<ratatui::backend::TestBackend>;
+
+    fn lines(term: &Terminal) -> Vec<Line<'static>> {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut spans: Vec<Span> = Vec::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let cell = &buf[(x, y)];
+                    let style = cell.style();
+                    match spans.last_mut() {
+                        Some(span) if span.style == style => {
+                            span.content.to_mut().push_str(cell.symbol())
+                        }
+                        _ => spans.push(Span::styled(cell.symbol().to_owned(), style)),
+                    }
+                    x += width(cell.symbol()).max(1) as u16;
+                }
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    fn screen(a: &mut App, cols: usize, rows: u16) -> Vec<String> {
+        lines(&drawn_at(a, cols as u16, rows))
+            .iter()
+            .map(|r| text(r).trim_end().to_owned())
+            .collect()
+    }
+
+    fn headers(a: &mut App) -> Vec<String> {
+        screen(a, 41, (10 + history_limit(a) * 4).min(1550) as u16)
+            .iter()
+            .filter_map(|row| {
+                let id = row.trim_end_matches('│').split_whitespace().last()?;
+                id.parse::<MessageId>().ok().map(|n| n.to_string())
+            })
+            .collect()
+    }
+
+    fn history_limit(a: &App) -> usize {
+        a.streams()
+            .into_iter()
+            .find_map(|s| match s {
+                Stream::History(_, last) => Some(last),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Replay a short first page, then answer the reader's first request for more with the same page.
+    fn complete_history(a: &mut App, messages: Vec<Message>) {
+        receive(a, messages.clone());
+        run_search(a, "zz-absent");
+        let agent = a.common.agent().unwrap().to_owned();
+        feed_history(a, &agent, history_limit(a), &messages);
+        a.key(key(KeyCode::Esc));
+    }
+
+    fn editing(a: &App) -> Option<MessageId> {
+        let footer = footer(a);
+        let words = footer.split_whitespace().collect::<Vec<_>>();
+        words.windows(2).find_map(|w| {
+            matches!(w[0], "replaces" | "editing")
+                .then(|| w[1].parse().ok())
+                .flatten()
+        })
+    }
+
+    fn help_rows(kind: Kind) -> Vec<String> {
+        let mut a = app(kind);
+        a.key(key(KeyCode::Char('?')));
+        screen(&mut a, 104, 100)
+            .into_iter()
+            .map(|r| r.trim().to_owned())
+            .collect()
+    }
+
     fn talk(a: &App) -> &Talk {
         let Part::Talk(t) = &a.part else {
             panic!("not a talk part")
@@ -4241,9 +4362,9 @@ mod tests {
     }
 
     fn set_untaken(a: &mut App, ids: &[&str]) {
-        if let Some(s) = a.common.agents.iter_mut().find(|s| s.id == "chief") {
-            s.untaken = ids.iter().map(|id| id.to_string()).collect();
-        }
+        chief_status(a, |s| {
+            s.untaken = ids.iter().map(|id| id.to_string()).collect()
+        });
     }
 
     /// A talk part on chief with three of his messages and one of chief's; m2 and m4 are not yet taken.
@@ -5619,18 +5740,20 @@ mod tests {
 
     fn search_app() -> App {
         let mut a = app(Kind::Talk);
-        a.common.agents[1].unseen = 1; // designer3 needs attention for fallback `n`
+        statuses(&mut a, |agents| agents[1].unseen = 1); // designer3 needs attention for fallback `n`
         let mut notice = message("m4", "chief", "@me", "Alpha notice should never match");
         notice.notice = true;
-        talk_mut(&mut a).messages = vec![
-            message("m1", "chief", "@me", "Alpha one at the start"),
-            message("m2", "@me", "chief", "unrelated middle"),
-            message("m3", "chief", "@me", "second ALPHA match"),
-            notice,
-            message("m5", "@me", "chief", "alpha three newest [a.b]"),
-            message("m6", "chief", "@me", "plain tail"),
-        ];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(
+            &mut a,
+            vec![
+                message("m1", "chief", "@me", "Alpha one at the start"),
+                message("m2", "@me", "chief", "unrelated middle"),
+                message("m3", "chief", "@me", "second ALPHA match"),
+                notice,
+                message("m5", "@me", "chief", "alpha three newest [a.b]"),
+                message("m6", "chief", "@me", "plain tail"),
+            ],
+        );
         on_screen(&mut a, 24);
         a
     }
@@ -5654,23 +5777,23 @@ mod tests {
         a.paste("l\npha");
         assert_eq!(footer(&a), "search: al pha");
         // Conversation does not move while typing.
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         // Esc closes prompt without changing pick or starting a search.
         a.key(key(KeyCode::Esc));
         assert_eq!(a.common.mode, Mode::Normal);
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
 
         // Start a real search, then Esc and empty Enter inside a second prompt keep it intact.
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         a.key(key(KeyCode::Char('/')));
         a.key(key(KeyCode::Char('z')));
         a.key(key(KeyCode::Esc));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /alpha · n older · N newer · Esc ends");
         a.key(key(KeyCode::Char('/')));
         a.key(key(KeyCode::Enter));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /alpha · n older · N newer · Esc ends");
 
         // `/` still jumps to an agent in Agents, Profile and Trace.
@@ -5707,13 +5830,17 @@ mod tests {
     #[test]
     fn slash_from_idle_vim_box_opens_search_and_returns_to_normal_mode() {
         let Some(mut a) = vim_app() else { return };
-        talk_mut(&mut a).messages = vec![
-            message("m1", "chief", "@me", "needle older"),
-            message("m2", "chief", "@me", "other"),
-        ];
+        receive(
+            &mut a,
+            [
+                message("m1", "chief", "@me", "needle older"),
+                message("m2", "chief", "@me", "other"),
+            ],
+        );
         a.key(key(KeyCode::Char('i')));
         a.key(key(KeyCode::Esc));
-        assert!(a.vim_idle());
+        assert!(footer(&a).starts_with("NORMAL"));
+        assert_eq!(a.cursor_bar(), Some(false));
         a.key(key(KeyCode::Char('/')));
         assert_eq!(footer(&a), "search:");
         for c in "needle".chars() {
@@ -5721,7 +5848,7 @@ mod tests {
         }
         a.key(key(KeyCode::Enter));
         assert_eq!(a.common.mode, Mode::Normal);
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
     }
 
     #[test]
@@ -5729,7 +5856,7 @@ mod tests {
         let mut a = search_app();
         // From no pick, newest match (m5) is picked; case does not matter.
         run_search(&mut a, "aLpHa");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /aLpHa · n older · N newer · Esc ends");
         // Full search footer fits at exact width (45); narrower switches to short form with fitted query.
         assert_eq!(
@@ -5769,41 +5896,41 @@ mod tests {
 
         // Searching again while on m5 skips m5 itself and skips notice m4, picking m3.
         run_search(&mut a, "ALPHA");
-        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        assert_eq!(picked(&a), "m3".parse().ok());
         // An off-screen match is scrolled into view when drawn.
         let mut tall = app(Kind::Talk);
-        talk_mut(&mut tall).messages = (1..=30)
-            .map(|n| {
+        receive(
+            &mut tall,
+            (1..=30).map(|n| {
                 let body = if n == 2 {
                     "early buried treasure"
                 } else {
                     "filler line"
                 };
                 message(&format!("m{n}"), "chief", "@me", body)
-            })
-            .collect();
-        on_screen(&mut tall, 16);
+            }),
+        );
+        let before = screen(&mut tall, 60, 16);
         let m2: MessageId = "m2".parse().unwrap();
-        assert!(!talk(&tall).drawn.contains(&m2));
+        assert!(!before.iter().any(|r| r.contains("early buried treasure")));
         run_search(&mut tall, "treasure");
-        assert_eq!(talk(&tall).picked(), Some(m2));
+        assert_eq!(picked(&tall), Some(m2));
         let terminal = drawn(&mut tall, 16);
-        assert!(talk(&tall).drawn.contains(&m2));
         let _ = find(&terminal, "early buried treasure");
         // Plain text, no regex: `[a.b]` matches m5 literally, not `aXb`.
         a.key(key(KeyCode::Esc));
         run_search(&mut a, "[a.b]");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         // No older match from a picked message: keeps pick and says `no older match`.
         run_search(&mut a, "absent");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert_eq!(footer(&a), "NORMAL  no older match");
         a.key(key(KeyCode::Char('n')));
         assert_eq!(footer(&a), "NORMAL  no older match");
         // No match when nothing is picked: says `no match for 'X'`.
         a.key(key(KeyCode::Esc));
         run_search(&mut a, "absent");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
     }
 
@@ -5818,34 +5945,34 @@ mod tests {
 
         // Start search: newest match m5, then n -> m3 -> m1 -> end; N -> m3 -> m5 -> end.
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert!(a.key(key(KeyCode::Char('n'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        assert_eq!(picked(&a), "m3".parse().ok());
         assert!(a.key(key(KeyCode::Char('n'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         assert!(a.key(key(KeyCode::Char('n'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         assert_eq!(footer(&a), "NORMAL  no older match");
 
         assert!(a.key(key(KeyCode::Char('N'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        assert_eq!(picked(&a), "m3".parse().ok());
         assert!(a.key(key(KeyCode::Char('N'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert!(a.key(key(KeyCode::Char('N'))).is_empty());
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         assert_eq!(footer(&a), "NORMAL  no newer match");
 
         // Counts repeat n and N.
         a.key(key(KeyCode::Char('2')));
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         a.key(key(KeyCode::Char('2')));
         a.key(key(KeyCode::Char('N')));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         // 3n runs out after 2 matches, stays on m1 and reports end.
         a.key(key(KeyCode::Char('3')));
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         assert_eq!(footer(&a), "NORMAL  no older match");
 
         // Manual moves, y and G keep the search on.
@@ -5854,18 +5981,18 @@ mod tests {
             [Effect::Copy("Alpha one at the start".into())]
         );
         a.key(key(KeyCode::Char('j'))); // moves to m2
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /alpha · n older · N newer · Esc ends");
         a.key(key(KeyCode::Char('N'))); // next newer from m2 is m3
-        assert_eq!(talk(&a).picked(), "m3".parse().ok());
+        assert_eq!(picked(&a), "m3".parse().ok());
 
         // G clears pick while keeping search on: N reports no newer match, n starts from end (m5).
         a.key(key(KeyCode::Char('G')));
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         a.key(key(KeyCode::Char('N')));
         assert_eq!(footer(&a), "NORMAL  no newer match");
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
     }
 
     #[test]
@@ -5875,9 +6002,9 @@ mod tests {
         // 1. Esc in Normal mode ends search and clears pick in one press.
         let mut a = search_app();
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         a.key(key(KeyCode::Esc));
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(a.key(key(KeyCode::Char('n'))), needs_you);
 
         // 2. `i` ends search.
@@ -5899,7 +6026,7 @@ mod tests {
         run_search(&mut a, "alpha");
         a.key(key(KeyCode::Char('r')));
         assert_eq!(a.common.mode, Mode::Insert);
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         a.key(key(KeyCode::Esc));
         assert_eq!(a.key(key(KeyCode::Char('n'))), needs_you);
 
@@ -5909,7 +6036,7 @@ mod tests {
         run_search(&mut a, "alpha");
         a.key(key(KeyCode::Char('e')));
         assert_eq!(a.common.mode, Mode::Insert);
-        assert_eq!(talk(&a).editing(&a.common), "m5".parse().ok());
+        assert_eq!(editing(&a), "m5".parse().ok());
         a.key(key(KeyCode::Esc));
         assert_eq!(a.key(key(KeyCode::Char('n'))), needs_you);
 
@@ -5944,45 +6071,48 @@ mod tests {
 
         // 9. Outside tmux, search works locally in the talk part.
         let mut a = App::new(Kind::Talk, Some("chief".into()), false);
-        talk_mut(&mut a).without_nvim();
-        talk_mut(&mut a).messages = vec![
-            message("m1", "chief", "@me", "alpha first"),
-            message("m2", "chief", "@me", "alpha second"),
-        ];
+        a.test_box(None);
+        receive(
+            &mut a,
+            [
+                message("m1", "chief", "@me", "alpha first"),
+                message("m2", "chief", "@me", "alpha second"),
+            ],
+        );
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
     }
 
     #[test]
     fn search_uses_live_messages_on_arrival_and_edit() {
         let mut a = search_app();
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
 
         // New matching message arrives: pick does not move, N reaches it.
         a.update(Update::Message(
             "chief".into(),
             message("m7", "chief", "@me", "fresh ALPHA arrival"),
         ));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
         a.key(key(KeyCode::Char('N')));
-        assert_eq!(talk(&a).picked(), "m7".parse().ok());
+        assert_eq!(picked(&a), "m7".parse().ok());
 
         // Picked message replaced by a non-matching edit: pick goes, search stays on, n starts from end.
         let mut edited = message("m8", "chief", "@me", "rewritten without keyword");
         edited.edits = "m7".parse().ok();
         a.update(Update::Message("chief".into(), edited));
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  /alpha · n older · N newer · Esc ends");
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
     }
 
     #[test]
     fn help_table_describes_slash_n_and_f_per_part() {
-        let talk_help: Vec<String> = app(Kind::Talk).help_body(100).iter().map(text).collect();
+        let talk_help: Vec<String> = help_rows(Kind::Talk);
         assert!(
             talk_help
                 .iter()
@@ -6002,7 +6132,7 @@ mod tests {
             "{talk_help:?}"
         );
         for kind in [Kind::Agents, Kind::Profile, Kind::Trace] {
-            let rows: Vec<String> = app(kind).help_body(100).iter().map(text).collect();
+            let rows: Vec<String> = help_rows(kind);
             assert_eq!(
                 rows.iter()
                     .filter(|row| row.contains("jump to an agent"))
@@ -6057,15 +6187,16 @@ mod tests {
     fn editing_in_normal_mode_refuses_search_until_finished_or_escaped() {
         let mut a = search_app();
         set_untaken(&mut a, &["m5"]);
-        pick_message(&mut a, "m5");
+        let frame = drawn(&mut a, 35);
+        click(&mut a, find(&frame, "m5"));
         a.key(key(KeyCode::Char('e')));
         a.key(key(KeyCode::Esc));
         assert_eq!(a.common.mode, Mode::Normal);
-        assert_eq!(talk(&a).editing(&a.common), "m5".parse().ok());
+        assert_eq!(editing(&a), "m5".parse().ok());
         a.key(key(KeyCode::Char('/')));
         assert_eq!(a.common.mode, Mode::Normal);
         assert_eq!(footer(&a), "NORMAL  finish or Esc the edit first");
-        assert_eq!(talk(&a).picked(), "m5".parse().ok());
+        assert_eq!(picked(&a), "m5".parse().ok());
     }
 
     fn feed_history(a: &mut App, agent: &str, last: usize, msgs: &[Message]) {
@@ -6097,7 +6228,7 @@ mod tests {
             .contains(&Stream::History("chief".into(), 2 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
         assert_eq!(text(&a.footer(33).0), "NORMAL  searching older…");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
 
         // A late message from the previous stream arriving before Reset(400) must not close the 400 batch.
         let m501 = message("m501", "chief", "@me", "late arrival");
@@ -6114,29 +6245,29 @@ mod tests {
             .streams()
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
 
         // Second doubled page (800): stream sends oldest first; wait for batch completion so nearest match (m80) wins.
         a.update(Update::Reset(Stream::History("chief".into(), 4 * PAGE)));
         for m in store.iter().take(500) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  searching older…");
         a.update(Update::Message("chief".into(), store[500].clone()));
-        assert_eq!(talk(&a).picked(), "m80".parse().ok());
+        assert_eq!(picked(&a), "m80".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
 
         // Next n steps to m20; one more n confirms nothing older than m1 exists (1600), then stops asking.
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m20".parse().ok());
+        assert_eq!(picked(&a), "m20".parse().ok());
         a.key(key(KeyCode::Char('n')));
         assert!(a
             .streams()
             .contains(&Stream::History("chief".into(), 8 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 8 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m20".parse().ok());
+        assert_eq!(picked(&a), "m20".parse().ok());
         assert_eq!(footer(&a), "NORMAL  no older match");
         a.key(key(KeyCode::Char('n')));
         assert_eq!(footer(&a), "NORMAL  no older match");
@@ -6162,7 +6293,7 @@ mod tests {
         // Replay returns all 200 messages (< 400 asked): start of conversation is loaded.
         feed_history(&mut a, "chief", 2 * PAGE, &store);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
 
         // Another n makes no further request.
         a.key(key(KeyCode::Char('n')));
@@ -6184,7 +6315,7 @@ mod tests {
         store[199].withdrawn = true;
         store[200].edits = "m200".parse().ok();
         feed_history(&mut a, "chief", PAGE, &store);
-        assert_eq!(talk(&a).messages.len(), PAGE - 1);
+        assert_eq!(headers(&mut a).len(), PAGE - 1);
 
         run_search(&mut a, "needle");
         assert!(a
@@ -6193,7 +6324,7 @@ mod tests {
         assert_eq!(footer(&a), "NORMAL  searching older…");
 
         feed_history(&mut a, "chief", 2 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m30".parse().ok());
+        assert_eq!(picked(&a), "m30".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6216,31 +6347,31 @@ mod tests {
         for m in store.iter().skip(100).take(50) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert_eq!(talk(&a).messages.len(), PAGE + 50);
+        assert_eq!(headers(&mut a).len(), PAGE + 50);
 
         // Pressing `k` stops looking, acts as `k` normally does, and keeps what was loaded.
         a.key(key(KeyCode::Char('k')));
-        assert_eq!(talk(&a).picked(), "m500".parse().ok());
+        assert_eq!(picked(&a), "m500".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
-        assert_eq!(talk(&a).messages.len(), PAGE + 50);
+        assert_eq!(headers(&mut a).len(), PAGE + 50);
         // Finishing the in-flight batch must not jump to m110 or double to 800.
         for m in store.iter().skip(150) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert_eq!(talk(&a).picked(), "m500".parse().ok());
+        assert_eq!(picked(&a), "m500".parse().ok());
         assert!(a
             .streams()
             .contains(&Stream::History("chief".into(), 2 * PAGE)));
 
         // Esc while looking stops looking, ends search and clears pick, keeping loaded messages.
         a.key(key(KeyCode::Char('n'))); // picks m110 now that it's loaded
-        assert_eq!(talk(&a).picked(), "m110".parse().ok());
+        assert_eq!(picked(&a), "m110".parse().ok());
         a.key(key(KeyCode::Char('n'))); // asks for 800
         assert_eq!(footer(&a), "NORMAL  searching older…");
         a.key(key(KeyCode::Esc));
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  j k pick a message · ? keys");
-        assert_eq!(talk(&a).messages.len(), 2 * PAGE);
+        assert_eq!(headers(&mut a).len(), 2 * PAGE);
     }
 
     #[test]
@@ -6251,7 +6382,7 @@ mod tests {
 
         // Agent switch ends both looking and search.
         let mut a = app(Kind::Talk);
-        a.common.agents[1].unseen = 1;
+        statuses(&mut a, |agents| agents[1].unseen = 1);
         feed_history(&mut a, "chief", PAGE, &store);
         run_search(&mut a, "absent");
         assert_eq!(footer(&a), "NORMAL  searching older…");
@@ -6294,7 +6425,6 @@ mod tests {
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 2 * PAGE, &store);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
-        assert!(talk(&a).start_reached);
         a.key(key(KeyCode::Char('n')));
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
         assert!(a
@@ -6307,12 +6437,11 @@ mod tests {
         on_screen(&mut b, 8);
         b.key(key(KeyCode::Char('g')));
         on_screen(&mut b, 8);
-        assert!(talk(&b).scroll > 0);
+        assert!(screen(&mut b, 80, 8).last().unwrap().contains("more below"));
         assert!(b
             .streams()
             .contains(&Stream::History("chief".into(), 2 * PAGE)));
         feed_history(&mut b, "chief", 2 * PAGE, &store);
-        assert!(talk(&b).start_reached);
         b.key(key(KeyCode::Char('g')));
         on_screen(&mut b, 8);
         assert!(b
@@ -6335,7 +6464,7 @@ mod tests {
         feed_history(&mut a, "chief", PAGE, &store);
         // Start search (picks m450), then 2n needs m150 (in page 2) and m50 (in page 3).
         run_search(&mut a, "needle");
-        assert_eq!(talk(&a).picked(), "m450".parse().ok());
+        assert_eq!(picked(&a), "m450".parse().ok());
         a.key(key(KeyCode::Char('2')));
         a.key(key(KeyCode::Char('n')));
         assert!(a
@@ -6344,13 +6473,13 @@ mod tests {
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 2 * PAGE, &store);
         // m150 picked (1 step left), so it automatically doubles to 800 for the 2nd step.
-        assert_eq!(talk(&a).picked(), "m150".parse().ok());
+        assert_eq!(picked(&a), "m150".parse().ok());
         assert!(a
             .streams()
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m50".parse().ok());
+        assert_eq!(picked(&a), "m50".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6368,13 +6497,16 @@ mod tests {
     #[test]
     fn search_marks_matches_in_picked_message_with_reverse_video_only() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![
-            message("m1", "chief", "@me", "unpicked alpha here"),
-            message("m2", "chief", "@me", "Say **Al**pha and ALPHA here"),
-        ];
+        receive(
+            &mut a,
+            [
+                message("m1", "chief", "@me", "unpicked alpha here"),
+                message("m2", "chief", "@me", "Say **Al**pha and ALPHA here"),
+            ],
+        );
         on_screen(&mut a, 24);
         run_search(&mut a, "alpha");
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
 
         let terminal = drawn(&mut a, 24);
         // Both matches in the picked message (including across bold span) are reversed, keeping original styles.
@@ -6410,12 +6542,15 @@ mod tests {
     #[test]
     fn search_marks_match_wrapped_across_two_rows() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message(
-            "m1",
-            "chief",
-            "@me",
-            "prefix padding words needle phrase trailing",
-        )];
+        receive(
+            &mut a,
+            [message(
+                "m1",
+                "chief",
+                "@me",
+                "prefix padding words needle phrase trailing",
+            )],
+        );
         run_search(&mut a, "needle phrase");
         let backend = ratatui::backend::TestBackend::new(34, 16);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -6444,15 +6579,18 @@ mod tests {
         let tall_body = lines.join("\n");
 
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![
-            message("m1", "chief", "@me", &tall_body),
-            message("m2", "chief", "@me", "short tail"),
-        ];
+        receive(
+            &mut a,
+            [
+                message("m1", "chief", "@me", &tall_body),
+                message("m2", "chief", "@me", "short tail"),
+            ],
+        );
         on_screen(&mut a, 16);
 
         // Tall message with rendered match: scrolls so the match row is in view, not the message's top.
         run_search(&mut a, "deep_needle_row");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "DEEP_NEEDLE_ROW")
             .iter()
@@ -6476,9 +6614,12 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     #[test]
     fn search_matches_and_marks_phrase_across_inline_code() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "run `cargo test` now")];
+        receive(
+            &mut a,
+            [message("m1", "chief", "@me", "run `cargo test` now")],
+        );
         run_search(&mut a, "run cargo test");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "run cargo test")
             .iter()
@@ -6488,9 +6629,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     #[test]
     fn search_matches_and_marks_phrase_across_bold() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "**bold** word")];
+        receive(&mut a, [message("m1", "chief", "@me", "**bold** word")]);
         run_search(&mut a, "bold word");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         let mods = cell_modifiers(&terminal, "bold word");
         assert!(mods.iter().all(|m| m.contains(Modifier::REVERSED)));
@@ -6501,9 +6642,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     #[test]
     fn search_matches_and_marks_rendered_formula() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", FORMULA_BODY)];
+        receive(&mut a, [message("m1", "chief", "@me", FORMULA_BODY)]);
         run_search(&mut a, "λ₁c");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "λ₁c")
             .iter()
@@ -6513,29 +6654,30 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     #[test]
     fn search_does_not_match_hidden_formula_source() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", FORMULA_BODY)];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(&mut a, vec![message("m1", "chief", "@me", FORMULA_BODY)]);
         run_search(&mut a, "lambda");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  no match for 'lambda'");
     }
 
     #[test]
     fn search_does_not_match_hidden_link_address() {
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message(
-            "m1",
-            "chief",
-            "@me",
-            "Read [click label](https://secret-target.example) now",
-        )];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(
+            &mut a,
+            vec![message(
+                "m1",
+                "chief",
+                "@me",
+                "Read [click label](https://secret-target.example) now",
+            )],
+        );
         run_search(&mut a, "secret-target");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  no match for 'secret-target'");
         // The shown link text itself still matches and is marked.
         run_search(&mut a, "click label");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "click label")
             .iter()
@@ -6547,20 +6689,22 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         let mut a = app(Kind::Talk);
         let mut notice = message("m1", "chief", "@me", "system notice marker");
         notice.notice = true;
-        talk_mut(&mut a).messages = vec![
-            notice,
-            message("m2", "chief", "@me", "Plain Word and ΟΔΥΣΣΕΥΣ here"),
-        ];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(
+            &mut a,
+            vec![
+                notice,
+                message("m2", "chief", "@me", "Plain Word and ΟΔΥΣΣΕΥΣ here"),
+            ],
+        );
 
         // Notice text is never matched.
         run_search(&mut a, "notice marker");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  no match for 'notice marker'");
 
         // Plain message matches case-insensitively and is marked.
         run_search(&mut a, "PLAIN word");
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "Plain Word")
             .iter()
@@ -6569,7 +6713,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         // Final Greek sigma folds identically in search and mark (both per-char lowercase).
         a.key(key(KeyCode::Esc));
         run_search(&mut a, "ΟΔΥΣΣΕΥΣ");
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "ΟΔΥΣΣΕΥΣ")
             .iter()
@@ -6585,7 +6729,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         store[248].withdrawn = true;
         store[249].edits = "m249".parse().ok();
         feed_history(&mut a, "chief", PAGE, &store);
-        assert_eq!(talk(&a).messages.len(), PAGE - 1);
+        assert_eq!(headers(&mut a).len(), PAGE - 1);
 
         on_screen(&mut a, 12);
         a.key(key(KeyCode::Char('g')));
@@ -6596,14 +6740,13 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Earlier messages arrive; message 1 is now loaded. One confirmation scroll reaches start, then stops.
         feed_history(&mut a, "chief", 2 * PAGE, &store);
-        assert_eq!(talk(&a).messages.first().map(|m| m.id), "m1".parse().ok());
+        assert_eq!(headers(&mut a).first().map(String::as_str), Some("m1"));
         a.key(key(KeyCode::Char('g')));
         on_screen(&mut a, 12);
         assert!(a
             .streams()
             .contains(&Stream::History("chief".into(), 3 * PAGE)));
         feed_history(&mut a, "chief", 3 * PAGE, &store);
-        assert!(talk(&a).start_reached);
         a.key(key(KeyCode::Char('g')));
         on_screen(&mut a, 12);
         assert!(a
@@ -6666,7 +6809,6 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // 800 brings nothing older than m1 -> start_reached -> no match, no further request.
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert!(talk(&a).start_reached);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
         a.key(key(KeyCode::Char('n')));
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
@@ -6699,10 +6841,10 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         for m in &store {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert_eq!(talk(&a).picked(), "m150".parse().ok());
-        assert_eq!(talk(&a).reload, None);
-        assert!(!talk(&a).start_reached);
+        assert_eq!(picked(&a), "m150".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(history_limit(&a), 4 * PAGE);
     }
 
     #[test]
@@ -6720,9 +6862,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .collect();
         feed_history(&mut a, "chief", PAGE, &store);
         run_search(&mut a, "needle");
-        assert_eq!(talk(&a).picked(), "m390".parse().ok());
+        assert_eq!(picked(&a), "m390".parse().ok());
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m350".parse().ok());
+        assert_eq!(picked(&a), "m350".parse().ok());
 
         // Start a 400 reload via scrolling, receive partial backlog.
         a.key(key(KeyCode::Char('g')));
@@ -6734,8 +6876,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Pressing N during reload must do nothing (keep m350, no error, not looking).
         a.key(key(KeyCode::Char('N')));
-        assert_eq!(talk(&a).picked(), "m350".parse().ok());
-        assert_eq!(talk(&a).looking, None);
+        assert_eq!(picked(&a), "m350".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
 
         // Once the reload completes, N steps normally to m390.
@@ -6743,7 +6884,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             a.update(Update::Message("chief".into(), m.clone()));
         }
         a.key(key(KeyCode::Char('N')));
-        assert_eq!(talk(&a).picked(), "m390".parse().ok());
+        assert_eq!(picked(&a), "m390".parse().ok());
     }
 
     #[test]
@@ -6760,7 +6901,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             "chief".into(),
             message("m500", "chief", "@me", "far newer"),
         ));
-        assert!(!talk(&a).start_reached);
+        assert_eq!(history_limit(&a), 4 * PAGE);
 
         // Editing message #1 leaves a withdrawn m1 before kept m2..=m5; reload still reaches start cleanly.
         let mut b = app(Kind::Talk);
@@ -6775,7 +6916,6 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .streams()
             .contains(&Stream::History("chief".into(), 2 * PAGE)));
         feed_history(&mut b, "chief", 2 * PAGE, &edited_start);
-        assert!(talk(&b).start_reached);
         assert_eq!(footer(&b), "NORMAL  no match for 'absent'");
     }
 
@@ -6811,7 +6951,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         // Trailing m501 arrives before Reset(800), then the 800 replay completes and picks m50.
         a.update(Update::Message("chief".into(), store[500].clone()));
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m50".parse().ok());
+        assert_eq!(picked(&a), "m50".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6830,7 +6970,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .collect();
         feed_history(&mut a, "chief", PAGE, &store);
         run_search(&mut a, "needle");
-        assert_eq!(talk(&a).picked(), "m350".parse().ok());
+        assert_eq!(picked(&a), "m350".parse().ok());
 
         // Start a 400 reload via scrolling, receive Reset(400) and only m1..=m50 (leaving a hole m51..=m200).
         a.key(key(KeyCode::Char('g')));
@@ -6845,14 +6985,14 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Pressing n while the reload has a hole must wait, NOT pick m10 and skip m190.
         a.key(key(KeyCode::Char('n')));
-        assert_eq!(talk(&a).picked(), "m350".parse().ok());
+        assert_eq!(picked(&a), "m350".parse().ok());
         assert_eq!(footer(&a), "NORMAL  searching older…");
 
         // Finish the reload: m190 arrives and is picked.
         for m in store.iter().skip(50) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert_eq!(talk(&a).picked(), "m190".parse().ok());
+        assert_eq!(picked(&a), "m190".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6871,7 +7011,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .collect();
         feed_history(&mut a, "chief", PAGE, &store);
         run_search(&mut a, "needle");
-        assert_eq!(talk(&a).picked(), "m350".parse().ok());
+        assert_eq!(picked(&a), "m350".parse().ok());
 
         // Step older from m350 -> asks for 400.
         a.key(key(KeyCode::Char('n')));
@@ -6883,11 +7023,11 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         store[349].withdrawn = true;
         store.push(edit.clone());
         a.update(Update::Message("chief".into(), edit));
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
 
         // Reload completes: search resumes before 350 and picks m190, NOT m401.
         feed_history(&mut a, "chief", 2 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m190".parse().ok());
+        assert_eq!(picked(&a), "m190".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6922,7 +7062,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m50".parse().ok());
+        assert_eq!(picked(&a), "m50".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -6930,9 +7070,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     fn case5a_marks_fold_final_greek_sigma_on_both_sides() {
         // Greek capitals ΟΣ found and marked by final-sigma query ος.
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", "Say ΟΣ here")];
+        receive(&mut a, [message("m1", "chief", "@me", "Say ΟΣ here")]);
         run_search(&mut a, "ος");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn(&mut a, 16);
         assert!(cell_modifiers(&terminal, "ΟΣ")
             .iter()
@@ -6943,9 +7083,12 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     fn case5b_marks_keep_combining_marks_in_one_cluster_span() {
         // Combining acute accent on Cafe + U+0301 stays attached to 'e' and is marked when searching "cafe".
         let mut b = app(Kind::Talk);
-        talk_mut(&mut b).messages = vec![message("m1", "chief", "@me", "Visit Cafe\u{0301} now")];
+        receive(
+            &mut b,
+            [message("m1", "chief", "@me", "Visit Cafe\u{0301} now")],
+        );
         run_search(&mut b, "cafe");
-        assert_eq!(talk(&b).picked(), "m1".parse().ok());
+        assert_eq!(picked(&b), "m1".parse().ok());
         let terminal = drawn(&mut b, 16);
         let (x, y) = find(&terminal, "Caf");
         let buf = terminal.backend().buffer();
@@ -6979,7 +7122,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Search picks m450, then n asks for 400 (held m301..=m500).
         run_search(&mut a, "needle");
-        assert_eq!(talk(&a).picked(), "m450".parse().ok());
+        assert_eq!(picked(&a), "m450".parse().ok());
         a.key(key(KeyCode::Char('n')));
         assert!(a
             .streams()
@@ -6995,14 +7138,14 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             a.update(Update::Message("chief".into(), m.clone()));
         }
         // At m500 nothing older than m301 arrived and closing number == 500, so it says "no older match" once.
-        assert!(!talk(&a).may_have_earlier());
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(history_limit(&a), 2 * PAGE);
         assert_eq!(footer(&a), "NORMAL  no older match");
 
         // As the rest of the 400-message snapshot (m501..=m700) arrives, count reaches 400 and may_have_earlier heals.
         for m in store.iter().skip(500) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert!(talk(&a).may_have_earlier());
 
         // Next n doubles to 800 and finds m50.
         a.key(key(KeyCode::Char('n')));
@@ -7011,7 +7154,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         assert_eq!(footer(&a), "NORMAL  searching older…");
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m50".parse().ok());
+        assert_eq!(picked(&a), "m50".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -7041,7 +7184,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         a.update(Update::Reset(Stream::History("chief".into(), 2 * PAGE)));
         a.update(Update::Message("chief".into(), m501));
         // Early close at 501 != 500 must NOT set start_reached; search doubles to 800 instead.
-        assert!(!talk(&a).start_reached);
+        assert_eq!(history_limit(&a), 4 * PAGE);
         assert!(a
             .streams()
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
@@ -7051,9 +7194,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         for m in store.iter().skip(101) {
             a.update(Update::Message("chief".into(), m.clone()));
         }
-        assert!(!talk(&a).start_reached);
+        assert_eq!(history_limit(&a), 4 * PAGE);
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m150".parse().ok());
+        assert_eq!(picked(&a), "m150".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -7068,8 +7211,8 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         // One empty request (400) sets start_reached.
         run_search(&mut a, "absent");
         feed_history(&mut a, "chief", 2 * PAGE, &store);
-        assert!(talk(&a).start_reached);
-        assert!(!talk(&a).may_have_earlier());
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(history_limit(&a), 2 * PAGE);
 
         // 394 live messages later (399 total on this stream < 400): still start_reached.
         for n in 6..=399 {
@@ -7077,14 +7220,13 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             store.push(m.clone());
             a.update(Update::Message("chief".into(), m));
         }
-        assert!(talk(&a).start_reached);
-        assert!(!talk(&a).may_have_earlier());
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(history_limit(&a), 2 * PAGE);
 
         // The 395th live message brings stream_received to 400 == last(): may_have_earlier is true again.
         let m400 = message("m400", "chief", "@me", "live");
         store.push(m400.clone());
         a.update(Update::Message("chief".into(), m400));
-        assert!(talk(&a).may_have_earlier());
 
         // One request (800) brings nothing older and sets start_reached again.
         a.key(key(KeyCode::Char('n')));
@@ -7092,8 +7234,8 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .streams()
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert!(talk(&a).start_reached);
-        assert!(!talk(&a).may_have_earlier());
+        a.key(key(KeyCode::Char('n')));
+        assert_eq!(history_limit(&a), 4 * PAGE);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
     }
 
@@ -7126,7 +7268,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         assert_eq!(footer(&a), "NORMAL  searching older…");
 
         feed_history(&mut a, "chief", 4 * PAGE, &store);
-        assert_eq!(talk(&a).picked(), "m50".parse().ok());
+        assert_eq!(picked(&a), "m50".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
     }
 
@@ -7167,16 +7309,13 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             a.update(Update::Message("chief".into(), m.clone()));
         }
         // At close (m500), stale m450 was already evicted by its withdrawn row, so m150 is picked (never m450).
-        assert_eq!(talk(&a).picked(), "m150".parse().ok());
+        assert_eq!(picked(&a), "m150".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
 
         // Trailing non-matching replacement m501 arrives; m150 stays picked.
         a.update(Update::Message("chief".into(), edit));
-        assert_eq!(talk(&a).picked(), "m150".parse().ok());
-        assert!(!talk(&a)
-            .messages
-            .iter()
-            .any(|m| m.id == "m450".parse().unwrap()));
+        assert_eq!(picked(&a), "m150".parse().ok());
+        assert!(!headers(&mut a).iter().any(|id| id == "m450"));
     }
 
     fn drawn_at(
@@ -7196,19 +7335,18 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     fn search_finds_and_marks_narrow_one_line_matrix_only_after_draw() {
         let matrix = r"\[\begin{bmatrix}1111111111&2222222222&3333333333\\41&52&63\end{bmatrix}\]";
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", matrix)];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(&mut a, vec![message("m1", "chief", "@me", matrix)]);
 
         // Before any draw, search lays out only at SEARCH_WIDTH (stacked matrix, no semicolon).
         run_search(&mut a, "3333333333;");
-        assert_eq!(talk(&a).picked(), None);
+        assert_eq!(picked(&a), None);
         assert_eq!(footer(&a), "NORMAL  no match for '3333333333;'");
 
         // After drawing at 33 columns, the matrix falls back to its one-line form with `;` and matches + marks.
         let _ = drawn_at(&mut a, 33, 16);
         a.key(key(KeyCode::Esc));
         run_search(&mut a, "3333333333;");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         let terminal = drawn_at(&mut a, 33, 16);
         assert!(cell_modifiers(&terminal, "3333333333;")
             .iter()
@@ -7216,10 +7354,9 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Switching agents keeps the pane's last drawn width.
         a.switched();
-        talk_mut(&mut a).messages = vec![message("m2", "chief", "@me", matrix)];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(&mut a, vec![message("m2", "chief", "@me", matrix)]);
         run_search(&mut a, "3333333333;");
-        assert_eq!(talk(&a).picked(), "m2".parse().ok());
+        assert_eq!(picked(&a), "m2".parse().ok());
     }
 
     #[test]
@@ -7228,8 +7365,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
                      |---|---|---|\n\
                      | one | the quick brown fox jumps over the lazy dog near the river | ready |";
         let mut a = app(Kind::Talk);
-        talk_mut(&mut a).messages = vec![message("m1", "chief", "@me", table)];
-        talk_mut(&mut a).start_reached = true;
+        complete_history(&mut a, vec![message("m1", "chief", "@me", table)]);
 
         // Draw at 48 columns and verify the target phrase actually wraps across table rows.
         let terminal = drawn_at(&mut a, 48, 16);
@@ -7248,7 +7384,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
 
         // Wide fallback still matches the phrase inside the wrapped table cell.
         run_search(&mut a, "jumps over");
-        assert_eq!(talk(&a).picked(), "m1".parse().ok());
+        assert_eq!(picked(&a), "m1".parse().ok());
         assert_eq!(
             footer(&a),
             "NORMAL  /jumps over · n older · N newer · Esc ends"

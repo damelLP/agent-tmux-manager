@@ -3,6 +3,7 @@
 //! Up, Down and Tab) are typing, not actions.
 
 use super::app::{App, Effect, Kind, Mode};
+use super::talk::Action;
 use super::text::now_ms;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -19,7 +20,7 @@ impl App {
     }
 
     fn key_effects(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
-        self.stop_looking();
+        self.converse(Action::StopLooking);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if let Mode::CreatingSeat(kept) | Mode::FinishingSeat(_, kept) = &mut self.common.mode {
@@ -189,16 +190,13 @@ impl App {
             Mode::Insert => match key.code {
                 KeyCode::Enter if alt => self.send_held(),
                 KeyCode::Enter => self.send(key.modifiers.is_empty()),
-                KeyCode::Tab
-                    if !ctrl
-                        && !alt
-                        && self.step_emoji(key.modifiers.contains(KeyModifiers::SHIFT)) =>
-                {
-                    Vec::new()
-                }
-                KeyCode::BackTab if !ctrl && !alt && self.step_emoji(true) => Vec::new(),
-                KeyCode::Char(c @ ('n' | 'p')) if ctrl && !alt && self.step_emoji(c == 'p') => {
-                    Vec::new()
+                KeyCode::Tab if !ctrl && !alt => self.converse(Action::CycleEmoji(
+                    key,
+                    key.modifiers.contains(KeyModifiers::SHIFT),
+                )),
+                KeyCode::BackTab if !ctrl && !alt => self.converse(Action::CycleEmoji(key, true)),
+                KeyCode::Char(c @ ('n' | 'p')) if ctrl && !alt => {
+                    self.converse(Action::CycleEmoji(key, c == 'p'))
                 }
                 KeyCode::PageUp if self.vim_mode().is_some() => self.half_up(),
                 KeyCode::PageDown if self.vim_mode().is_some() => self.half_down(),
@@ -210,11 +208,8 @@ impl App {
                 KeyCode::Char(' ') if space && self.vim_idle() => self.dictate(now, recent_space),
                 // The clipboard's picture, where the key would otherwise type nothing. On Vim's keys it stays
                 // Vim's (a block selection).
-                KeyCode::Char('v') if ctrl && self.writing_text() => self.picture(),
-                _ => {
-                    self.type_draft(key);
-                    Vec::new()
-                }
+                KeyCode::Char('v') if ctrl && self.writing_text() => self.converse(Action::Picture),
+                _ => self.converse(Action::Type(key)),
             },
             Mode::Normal => match key.code {
                 KeyCode::Char('c') if ctrl => self.quit(),
@@ -253,8 +248,8 @@ impl App {
                 KeyCode::Char(' ') if space && self.kind() == Kind::Talk => {
                     self.dictate(now, recent_space)
                 }
-                KeyCode::Char('r') if self.kind() == Kind::Talk => self.reply(),
-                KeyCode::Char('e') if self.kind() == Kind::Talk => self.edit(),
+                KeyCode::Char('r') if self.kind() == Kind::Talk => self.converse(Action::Reply),
+                KeyCode::Char('e') if self.kind() == Kind::Talk => self.converse(Action::Edit),
                 KeyCode::Char('e')
                     if !alt && matches!(self.kind(), Kind::Agents | Kind::Profile) =>
                 {
@@ -265,7 +260,7 @@ impl App {
                 {
                     self.choose_skills()
                 }
-                KeyCode::Char('y') if self.kind() == Kind::Talk => self.copy_message(),
+                KeyCode::Char('y') if self.kind() == Kind::Talk => self.converse(Action::Copy),
                 KeyCode::Enter => match self.kind() {
                     Kind::Agents => self.go_talk(),
                     Kind::Talk => self.write(),

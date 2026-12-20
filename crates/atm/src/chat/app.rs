@@ -14,7 +14,7 @@ use super::name_popup::invalid_seat_name_hint;
 use super::profile::{self, Profile};
 use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
-use super::talk::{self, Talk, Targets};
+use super::talk::{self, Action, Submit, Talk, Targets};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::tmux::TalkRequest;
 use super::trace::{self, Trace};
@@ -550,9 +550,7 @@ impl App {
             }
             Update::Lost(why) => {
                 self.common.lost = Some(why);
-                if let Part::Talk(t) = &mut self.part {
-                    t.stop_looking();
-                }
+                self.converse(Action::StopLooking);
             }
             Update::Said(said) => self.common.said = Some(said),
             Update::Usage(answer) => self.usage = Usage::Answered(answer),
@@ -815,40 +813,22 @@ impl App {
         matches!(&self.part, Part::Talk(t) if t.search().is_some())
     }
 
-    pub(super) fn stop_looking(&mut self) {
-        if let Part::Talk(t) = &mut self.part {
-            t.stop_looking();
+    pub(super) fn converse(&mut self, action: Action<'_>) -> Vec<Effect> {
+        match &mut self.part {
+            Part::Talk(talk) => talk.act(&mut self.common, action),
+            _ => Vec::new(),
         }
     }
 
-    /// Searches the open conversation in Talk. With none, asks for the text on the last row; with empty text,
-    /// closes the prompt without disturbing an active search or pick.
     pub fn search_conversation(&mut self, text: Option<String>) -> Vec<Effect> {
-        let Part::Talk(t) = &mut self.part else {
-            return Vec::new();
-        };
-        let Some(text) = text else {
-            if t.editing(&self.common).is_some() {
-                self.common.say("finish or Esc the edit first");
-                return Vec::new();
-            }
-            self.common.mode = Mode::Search(String::new());
-            return Vec::new();
-        };
-        self.common.mode = Mode::Normal;
-        if !text.is_empty() {
-            t.search_for(&mut self.common, text);
-        }
-        Vec::new()
+        self.converse(Action::Search(text))
     }
 
-    /// Steps to the next older (`newer == false`) or newer (`newer == true`) match of the active search.
     pub fn search_next(&mut self, newer: bool) -> Vec<Effect> {
-        let times = self.count.unwrap_or(1);
-        if let Part::Talk(t) = &mut self.part {
-            t.search_step(&mut self.common, newer, times);
-        }
-        Vec::new()
+        self.converse(Action::Find {
+            newer,
+            times: self.count.unwrap_or(1),
+        })
     }
 
     /// Ends the selected agent's turn.
@@ -934,9 +914,9 @@ impl App {
     }
 
     pub fn talk_request(&mut self, request: TalkRequest) -> Vec<Effect> {
-        let Part::Talk(talk) = &mut self.part else {
+        if self.kind() != Kind::Talk {
             return Vec::new();
-        };
+        }
         match self.common.mode {
             Mode::CreatingSeat(_) | Mode::FinishingSeat(..) | Mode::Dictate { .. } => {
                 return Vec::new();
@@ -953,7 +933,9 @@ impl App {
             Mode::Output if self.ran.as_ref().is_some_and(|r| r.ended.is_none()) => {
                 return Vec::new();
             }
-            Mode::Insert => talk.leave_box(&mut self.common),
+            Mode::Insert => {
+                self.converse(Action::LeaveBox);
+            }
             Mode::Normal => (),
             _ => {
                 self.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -1180,9 +1162,7 @@ impl App {
             self.common.say("no agent selected");
             return Vec::new();
         };
-        if let Part::Talk(t) = &mut self.part {
-            t.begin_dictation(agent);
-        }
+        self.converse(Action::StartSpeech(agent));
         self.dictations += 1;
         self.common.mode = Mode::Dictate {
             id: self.dictations,
@@ -1213,9 +1193,7 @@ impl App {
         };
         self.common.mode = Mode::Normal;
         self.common.said = None;
-        if let Part::Talk(t) = &mut self.part {
-            t.cancel_dictation();
-        }
+        self.converse(Action::DropSpeech);
         vec![Effect::DropDictation(id)]
     }
 
@@ -1226,10 +1204,7 @@ impl App {
     /// Writes to the agent: here in a talk part, else in the window's talk pane.
     pub fn write(&mut self) -> Vec<Effect> {
         match &mut self.part {
-            Part::Talk(t) => {
-                t.write(&mut self.common);
-                Vec::new()
-            }
+            Part::Talk(_) => self.converse(Action::Write),
             _ if self.common.in_tmux => vec![Effect::GoTalk { insert: true }],
             _ => {
                 self.common.say("write in a talk part: atm chat talk ID");
@@ -1238,37 +1213,12 @@ impl App {
         }
     }
 
-    /// Starts a reply to the message selected in Talk.
-    /// The picked message's text goes into the box, to replace the message when sent.
-    pub fn edit(&mut self) -> Vec<Effect> {
-        if let Part::Talk(t) = &mut self.part {
-            t.edit(&mut self.common);
-        }
-        Vec::new()
-    }
-
-    pub fn reply(&mut self) -> Vec<Effect> {
-        if let Part::Talk(t) = &mut self.part {
-            t.reply(&mut self.common);
-        }
-        Vec::new()
-    }
-
-    /// Plain Enter takes an offered emoji or continues the line after a backslash; otherwise send.
     pub fn send(&mut self, plain_enter: bool) -> Vec<Effect> {
-        if let (true, Part::Talk(t)) = (plain_enter, &mut self.part) {
-            if t.take_emoji(&mut self.common) || t.continue_line(&mut self.common) {
-                return Vec::new();
-            }
-        }
-        self.send_draft(false)
-    }
-
-    pub(super) fn step_emoji(&mut self, back: bool) -> bool {
-        match &mut self.part {
-            Part::Talk(t) => t.step_emoji(&self.common, back),
-            _ => false,
-        }
+        self.converse(Action::Submit(if plain_enter {
+            Submit::Enter
+        } else {
+            Submit::Send
+        }))
     }
 
     /// Compare either side of an input action only when the pick could need resetting.
@@ -1286,39 +1236,7 @@ impl App {
 
     /// Sends the draft as a plain message, held until the agent's turn ends.
     pub fn send_held(&mut self) -> Vec<Effect> {
-        self.send_draft(true)
-    }
-
-    fn send_draft(&mut self, hold: bool) -> Vec<Effect> {
-        let Part::Talk(t) = &mut self.part else {
-            self.common.mode = Mode::Normal;
-            self.common.say("write in a talk part: atm chat talk ID");
-            return Vec::new();
-        };
-        match t.take_command(&mut self.common) {
-            Some(setting) => self.choose(setting),
-            None => t.send(&mut self.common, hold),
-        }
-    }
-
-    /// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
-    fn choose(&mut self, setting: Setting) -> Vec<Effect> {
-        let c = &mut self.common;
-        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
-            c.say("no agent selected");
-            return Vec::new();
-        };
-        if !c.in_tmux {
-            c.say(format!("/{} needs tmux", setting.field()));
-            return Vec::new();
-        }
-        let harness = c.status().map(|agent| agent.harness.clone());
-        c.mode = Mode::Choosing;
-        vec![Effect::Choose {
-            seat,
-            setting,
-            harness,
-        }]
+        self.converse(Action::Submit(Submit::Hold))
     }
 
     // About the window: carried out by asking tmux.
@@ -1406,17 +1324,11 @@ impl App {
 
     /// j/k select messages; j past the last selection enters the Vim box when available.
     pub fn step_message(&mut self, by: isize) -> Vec<Effect> {
-        let times = self.times();
-        if let Part::Talk(t) = &mut self.part {
-            for _ in 0..times {
-                if by > 0 && t.down_into_box(&mut self.common) {
-                    break;
-                }
-                t.pick(by);
-            }
-            Vec::new()
+        let steps = by * self.times();
+        if self.kind() == Kind::Talk {
+            self.converse(Action::Pick(steps))
         } else {
-            self.move_by(by * times)
+            self.move_by(steps)
         }
     }
 
@@ -1430,14 +1342,6 @@ impl App {
             && self
                 .vim_mode()
                 .is_none_or(|mode| mode.starts_with(['i', 'R']))
-    }
-
-    /// Ctrl-V while writing, or a paste that brings no text: the clipboard may hold a picture for the draft.
-    pub fn picture(&mut self) -> Vec<Effect> {
-        match &self.part {
-            Part::Talk(t) => t.picture(&self.common),
-            _ => Vec::new(),
-        }
     }
 
     pub fn mouse(&mut self, event: MouseEvent) -> Vec<Effect> {
@@ -1562,9 +1466,7 @@ impl App {
                         TalkHit::Draft if self.common.mode == Mode::Normal => return self.write(),
                         TalkHit::Message(id) => {
                             let writing = self.common.mode == Mode::Insert;
-                            if let Part::Talk(t) = &mut self.part {
-                                t.pick_at(&mut self.common, id);
-                            }
+                            self.converse(Action::Select(id));
                             // Like k after Esc, don't bring a notice from before the draft back.
                             if writing && self.common.mode == Mode::Normal {
                                 self.clear_mouse_key_state();
@@ -1602,21 +1504,6 @@ impl App {
     pub fn unselect(&mut self) {
         self.talk_press = None;
         self.selection = None;
-    }
-
-    /// y: the picked message, as it was written, goes to the clipboard.
-    pub fn copy_message(&mut self) -> Vec<Effect> {
-        let text = match &self.part {
-            Part::Talk(t) => t.picked_text(),
-            _ => None,
-        };
-        match text {
-            Some(text) => vec![Effect::Copy(text)],
-            None => {
-                self.common.say("j k pick a message, then y copies it");
-                Vec::new()
-            }
-        }
     }
 
     /// The embedded editor's mode, only while its box owns the keys.
@@ -1695,7 +1582,7 @@ impl App {
             }
             _ => match &mut self.part {
                 Part::Agents(list) => list.scroll_by(&self.common, by),
-                Part::Talk(t) => t.scroll_by(by),
+                Part::Talk(_) => self.converse(Action::Scroll(by)),
                 Part::Trace(t) => t.scroll_by(&self.common, by),
                 Part::Profile(p) => {
                     p.scroll_by(by);
@@ -1765,10 +1652,7 @@ impl App {
     /// Clears the last row's notice and any picked message.
     pub fn dismiss(&mut self) -> Vec<Effect> {
         self.common.said = None;
-        if let Part::Talk(t) = &mut self.part {
-            t.let_go();
-        }
-        Vec::new()
+        self.converse(Action::Dismiss)
     }
 
     /// Back to normal mode: stops writing, drops what is typed on the last row, closes an overlay. Closing a
@@ -1850,14 +1734,6 @@ impl App {
             _ => {}
         }
         self.common.mode = Mode::Command(text);
-    }
-
-    /// A key typed into the draft, while writing.
-    pub fn type_draft(&mut self, key: KeyEvent) {
-        match &mut self.part {
-            Part::Talk(t) => t.type_key(&mut self.common, key),
-            _ => self.common.mode = Mode::Normal,
-        }
     }
 
     // ---- what the actions share ----
@@ -1944,14 +1820,9 @@ impl App {
             return Vec::new();
         }
         if text.is_empty() {
-            return self.picture();
+            return self.converse(Action::Picture);
         }
-        self.track_emoji(|app| {
-            if let Part::Talk(t) = &mut app.part {
-                t.paste(&mut app.common, text);
-            }
-        });
-        Vec::new()
+        self.track_emoji(|app| app.converse(Action::Paste(text)))
     }
 }
 

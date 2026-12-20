@@ -738,6 +738,37 @@ struct Viewed {
     end: bool,
 }
 
+/// Conversation actions, independent of whether they came from a key, click, paste or pane request.
+pub(super) enum Action<'a> {
+    Write,
+    Reply,
+    Edit,
+    Copy,
+    Pick(isize),
+    Select(MessageId),
+    Scroll(isize),
+    Dismiss,
+    LeaveBox,
+    StopLooking,
+    Search(Option<String>),
+    Find { newer: bool, times: usize },
+    Type(KeyEvent),
+    CycleEmoji(KeyEvent, bool),
+    Paste(&'a str),
+    Picture,
+    Submit(Submit),
+    StartSpeech(String),
+    DropSpeech,
+}
+
+/// Only a bare Enter accepts a completion or continues a line. Alt-Enter always holds a send.
+#[derive(PartialEq, Eq)]
+pub(super) enum Submit {
+    Enter,
+    Send,
+    Hold,
+}
+
 #[derive(Debug, Default)]
 pub struct Talk {
     history: Conversation,
@@ -806,23 +837,60 @@ impl Talk {
             .tick(c, now, self.reader.scroll == 0 && self.viewed.end, end)
     }
 
-    /// i or Enter: start writing to the agent shown.
-    pub fn write(&mut self, c: &mut Common) {
-        if c.agent().is_some() {
-            self.reader.select(None);
-            self.enter_box(c, true);
-        } else {
-            c.say("no agent selected");
+    pub(super) fn act(&mut self, c: &mut Common, action: Action<'_>) -> Vec<Effect> {
+        use Action::*;
+        match action {
+            Write if c.agent().is_none() => c.say("no agent selected"),
+            Write => {
+                self.reader.select(None);
+                self.enter_box(c, true);
+            }
+            Reply if self.picked().is_some() && c.agent().is_some() => {
+                self.reader.follow = true;
+                self.enter_box(c, true);
+            }
+            Reply => c.say("j k pick a message, then r replies to it"),
+            Edit => self.edit(c),
+            Copy => match self.picked().and_then(|id| self.history.get(id)) {
+                Some(m) => return vec![Effect::Copy(m.body.clone())],
+                None => c.say("j k pick a message, then y copies it"),
+            },
+            Pick(steps) => {
+                for _ in 0..steps.unsigned_abs() {
+                    if steps > 0 && self.down_into_box(c) {
+                        break;
+                    }
+                    self.pick(steps);
+                }
+            }
+            Select(id) => self.pick_at(c, id),
+            Scroll(by) => self.scroll_by(by),
+            Dismiss => self.let_go(),
+            LeaveBox => self.leave_box(c),
+            StopLooking => self.stop_looking(),
+            Search(None) if self.editing(c).is_some() => c.say("finish or Esc the edit first"),
+            Search(None) => c.mode = Mode::Search(String::new()),
+            Search(Some(query)) => {
+                c.mode = Mode::Normal;
+                if !query.is_empty() && !matches!(self.reader.target, Target::Edit(..)) {
+                    self.reader.query = Some(query);
+                    self.search_step(c, false, 1);
+                }
+            }
+            Find { newer, times } => self.search_step(c, newer, times),
+            CycleEmoji(_, back) if self.step_emoji(c, back) => (),
+            CycleEmoji(key, _) | Type(key) => self.type_key(c, key),
+            Paste(text) => self.paste(c, text),
+            Picture => {
+                if let Some(agent) = c.agent().filter(|_| c.mode == Mode::Insert) {
+                    return vec![Effect::Picture(agent.into())];
+                }
+            }
+            Submit(how) => return self.submit(c, how),
+            StartSpeech(agent) => self.begin_dictation(agent),
+            DropSpeech => self.cancel_dictation(),
         }
-    }
-
-    pub fn reply(&mut self, c: &mut Common) {
-        if self.picked().is_some() && c.agent().is_some() {
-            self.reader.follow = true;
-            self.enter_box(c, true);
-        } else {
-            c.say("j k pick a message, then r replies to it");
-        }
+        Vec::new()
     }
 
     fn editable(&self, c: &Common) -> Result<&Message, String> {
@@ -843,7 +911,7 @@ impl Talk {
         Ok(m)
     }
 
-    pub fn edit(&mut self, c: &mut Common) {
+    fn edit(&mut self, c: &mut Common) {
         let Some(agent) = c.agent() else { return };
         if self.editing(c).is_some() {
             return self.enter_box(c, true);
@@ -880,7 +948,7 @@ impl Talk {
     }
 
     /// Esc drops the edit, but not a speech preview already displayed over its text.
-    pub fn let_go(&mut self) {
+    fn let_go(&mut self) {
         if let Target::Edit(agent, _) = std::mem::take(&mut self.reader.target) {
             if let Some(d) = self.drafts.get_mut(&agent) {
                 if !d.speech.as_ref().is_some_and(|s| s.preview.is_some()) {
@@ -913,7 +981,7 @@ impl Talk {
         self.drafts.iter_mut().find(|(_, d)| d.speech.is_some())
     }
 
-    pub fn begin_dictation(&mut self, agent: String) {
+    fn begin_dictation(&mut self, agent: String) {
         self.reader.query = None;
         self.stop_looking();
         if let Some((_, old)) = self.speaking() {
@@ -935,7 +1003,7 @@ impl Talk {
         }
     }
 
-    pub fn cancel_dictation(&mut self) {
+    fn cancel_dictation(&mut self) {
         if let Some((_, d)) = self.speaking() {
             if let Some(s) = d.speech.take() {
                 d.letter.text = s.base;
@@ -976,7 +1044,7 @@ impl Talk {
     }
 
     /// j from the newest message or no selection hands the keys to the Vim box if available.
-    pub fn down_into_box(&mut self, c: &mut Common) -> bool {
+    fn down_into_box(&mut self, c: &mut Common) -> bool {
         if c.agent().is_none()
             || (self.picked().is_some() && self.picked() != self.newest_pickable())
         {
@@ -1024,20 +1092,13 @@ impl Talk {
     pub fn searching_earlier(&self) -> bool {
         matches!(self.history.paging, Paging::Loading { then: Some(_), .. })
     }
-    pub fn stop_looking(&mut self) {
+    fn stop_looking(&mut self) {
         if let Paging::Loading { then, .. } = &mut self.history.paging {
             *then = None;
         }
     }
 
-    pub fn search_for(&mut self, c: &mut Common, query: String) {
-        if !matches!(self.reader.target, Target::Edit(..)) {
-            self.reader.query = Some(query);
-            self.search_step(c, false, 1);
-        }
-    }
-
-    pub fn search_step(&mut self, c: &mut Common, newer: bool, times: usize) {
+    fn search_step(&mut self, c: &mut Common, newer: bool, times: usize) {
         let before = self
             .picked()
             .and_then(|id| self.history.get(id))
@@ -1119,12 +1180,8 @@ impl Talk {
         });
     }
 
-    pub fn picked_text(&self) -> Option<String> {
-        Some(self.history.get(self.picked()?)?.body.clone())
-    }
-
     /// The first press picks the lowest visible message. Subsequent presses step to the next one, skipping notices.
-    pub fn pick(&mut self, by: isize) {
+    fn pick(&mut self, by: isize) {
         let pickable = |m: &Message| !m.notice;
         let current = self.picked().and_then(|id| self.history.index(id));
         let next = match current {
@@ -1145,7 +1202,7 @@ impl Talk {
     }
 
     /// A click outside the composer leaves it without changing the draft, then picks the clicked message.
-    pub(super) fn pick_at(&mut self, c: &mut Common, id: MessageId) {
+    fn pick_at(&mut self, c: &mut Common, id: MessageId) {
         self.stop_looking();
         if !self.history.get(id).is_some_and(|m| !m.notice) {
             return;
@@ -1158,7 +1215,7 @@ impl Talk {
     }
 
     /// Close the composer from any Vim mode, leaving this agent's draft as it is.
-    pub(super) fn leave_box(&mut self, c: &mut Common) {
+    fn leave_box(&mut self, c: &mut Common) {
         if let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) {
             self.composer
                 .editor
@@ -1171,7 +1228,7 @@ impl Talk {
     }
 
     /// Down (`by` > 0) moves toward the newest.
-    pub fn scroll_by(&mut self, by: isize) -> Vec<Effect> {
+    fn scroll_by(&mut self, by: isize) {
         self.reader.reveal = false;
         self.reader.follow = false;
         if by == isize::MAX {
@@ -1183,23 +1240,11 @@ impl Talk {
             by if by > 0 => self.reader.scroll.saturating_sub(by as usize),
             by => self.reader.scroll.saturating_add(by.unsigned_abs()),
         };
-        Vec::new()
-    }
-
-    pub fn continue_line(&mut self, c: &mut Common) -> bool {
-        let escaped = c
-            .agent()
-            .and_then(|id| self.drafts.get_mut(id))
-            .is_some_and(|d| self.composer.continue_line(&mut d.letter.text));
-        if escaped {
-            self.composer.report(c);
-        }
-        escaped
     }
 
     /// A draft that is one bare `/model` or `/effort` is not sent: the box is emptied and left, and the setting
     /// to pick is returned. Not while the box holds an edit of a message.
-    pub fn take_command(&mut self, c: &mut Common) -> Option<Setting> {
+    fn take_command(&mut self, c: &mut Common) -> Option<Setting> {
         if self.editing(c).is_some() {
             return None;
         }
@@ -1217,7 +1262,23 @@ impl Talk {
         Some(setting)
     }
 
-    pub fn send(&mut self, c: &mut Common, hold: bool) -> Vec<Effect> {
+    fn submit(&mut self, c: &mut Common, how: Submit) -> Vec<Effect> {
+        if how == Submit::Enter {
+            if self.take_emoji(c) {
+                return Vec::new();
+            }
+            if c.agent()
+                .and_then(|id| self.drafts.get_mut(id))
+                .is_some_and(|d| self.composer.continue_line(&mut d.letter.text))
+            {
+                self.composer.report(c);
+                return Vec::new();
+            }
+        }
+        if let Some(setting) = self.take_command(c) {
+            return choose(c, setting);
+        }
+        let hold = how == Submit::Hold;
         let Some(agent) = c.agent() else {
             c.mode = Mode::Normal;
             return Vec::new();
@@ -1324,14 +1385,6 @@ impl Talk {
         false
     }
 
-    /// Asks for the clipboard's picture, for the draft being written.
-    pub fn picture(&self, c: &Common) -> Vec<Effect> {
-        match c.agent() {
-            Some(agent) if c.mode == Mode::Insert => vec![Effect::Picture(agent.to_owned())],
-            _ => Vec::new(),
-        }
-    }
-
     /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
     /// used twice in one draft, so undoing a deleted label brings back the picture it stood for; nor is the
     /// number of a picture held by a send in flight, which a refusal brings back into this draft.
@@ -1376,7 +1429,7 @@ impl Talk {
         self.composer.emoji.after(before, after.as_ref());
     }
 
-    pub(super) fn step_emoji(&mut self, c: &Common, back: bool) -> bool {
+    fn step_emoji(&mut self, c: &Common, back: bool) -> bool {
         let Some(offer) = self.emoji_offer(c) else {
             return false;
         };
@@ -1384,7 +1437,7 @@ impl Talk {
         true
     }
 
-    pub(super) fn take_emoji(&mut self, c: &mut Common) -> bool {
+    fn take_emoji(&mut self, c: &mut Common) -> bool {
         let Some(offer) = self.emoji_offer(c) else {
             return false;
         };
@@ -1402,7 +1455,7 @@ impl Talk {
     }
 
     /// A key typed into the draft for the agent shown.
-    pub fn type_key(&mut self, c: &mut Common, key: KeyEvent) {
+    fn type_key(&mut self, c: &mut Common, key: KeyEvent) {
         let Some(agent) = c.agent() else {
             c.mode = Mode::Normal;
             return;
@@ -1420,7 +1473,7 @@ impl Talk {
     }
 
     /// Text pasted in one go, while writing.
-    pub fn paste(&mut self, c: &mut Common, text: &str) {
+    fn paste(&mut self, c: &mut Common, text: &str) {
         if c.mode != Mode::Insert {
             return;
         }
@@ -2078,6 +2131,25 @@ impl<'a> Layout<'a> {
             need_older: scroll > 0 && near_top,
         }
     }
+}
+
+/// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
+fn choose(c: &mut Common, setting: Setting) -> Vec<Effect> {
+    let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
+        c.say("no agent selected");
+        return Vec::new();
+    };
+    if !c.in_tmux {
+        c.say(format!("/{} needs tmux", setting.field()));
+        return Vec::new();
+    }
+    let harness = c.status().map(|agent| agent.harness.clone());
+    c.mode = Mode::Choosing;
+    vec![Effect::Choose {
+        seat,
+        setting,
+        harness,
+    }]
 }
 
 fn span_width(spans: &[Span<'_>]) -> usize {

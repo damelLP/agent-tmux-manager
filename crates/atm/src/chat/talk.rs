@@ -2169,18 +2169,23 @@ mod tests {
     use crate::chat::fixtures::{alt, app, key, message, status, text, working};
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-    // Read-only seam. Drawing to read the pick can scroll or request history; switching agents to
+    // Test seam. Drawing to read the pick can scroll or request history; switching agents to
     // inspect an exact draft drops the edit and the selection. Neither is a passive observation.
-    fn picked(a: &App) -> Option<MessageId> {
+    fn talk(a: &App) -> &Talk {
         let Part::Talk(t) = &a.part else {
             panic!("not a talk pane")
         };
-        t.picked()
+        t
+    }
+    fn picked(a: &App) -> Option<MessageId> {
+        talk(a).picked()
+    }
+    // A send or a fault hides the edit hint. Clearing either would change the draft being tested.
+    fn editing(a: &App) -> Option<MessageId> {
+        talk(a).editing(&a.common)
     }
     fn draft(a: &App, agent: &str) -> String {
-        let Part::Talk(t) = &a.part else {
-            panic!("not a talk pane")
-        };
+        let t = talk(a);
         t.drafts
             .get(agent)
             .map(|d| d.letter.text.clone())
@@ -2188,11 +2193,8 @@ mod tests {
     }
     // A real draw changes which message the two-second seen clock is watching.
     fn below_new_line(a: &App) -> Option<String> {
-        let Part::Talk(t) = &a.part else {
-            panic!("not a talk pane")
-        };
-        let blocks = Layout::new(t, &a.common, 60).blocks();
-        let mut rows = blocks.iter().flat_map(|b| &b.rows).map(|r| &r.line);
+        let rows = body_rows(a, 60);
+        let mut rows = rows.iter();
         rows.find(|r| text(r).contains("─ new ─"))?;
         text(rows.nth(1)?)
             .split_whitespace()
@@ -2202,10 +2204,50 @@ mod tests {
 
     // A draw would clamp this offset and consume any one-shot request to reveal a selection.
     fn scroll_before_draw(a: &App) -> usize {
-        let Part::Talk(t) = &a.part else {
+        let t = talk(a);
+        t.reader.scroll
+    }
+
+    // Reading the terminal cannot tell whether a visible id was recorded for the next pick/seen tick.
+    fn recorded_on_screen(a: &App, id: MessageId) -> bool {
+        talk(a).viewed.ids.contains(&id)
+    }
+
+    // The terminal crops every row to its width. Check row budgets *before* that crop.
+    fn body_rows(a: &App, cols: usize) -> Vec<Line<'static>> {
+        Layout::new(talk(a), &a.common, cols)
+            .blocks()
+            .into_iter()
+            .flat_map(|b| b.rows.into_iter().map(|r| r.line))
+            .collect()
+    }
+
+    fn lower_rows(a: &mut App, cols: usize) -> Vec<Line<'static>> {
+        let Part::Talk(t) = &mut a.part else {
             panic!("not a talk pane")
         };
-        t.reader.scroll
+        t.below(&a.common, cols, 12, 0)
+            .0
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn narrow_offer_between_keys(a: &mut App) {
+        let Part::Talk(t) = &mut a.part else {
+            panic!("not a talk pane")
+        };
+        t.drafts.get_mut("chief").unwrap().letter.text.push('c');
+    }
+
+    // The chooser hides in-flight state; probing it with another send would change that state.
+    fn pending(a: &App, agent: &str) -> bool {
+        talk(a).send_pending(agent)
+    }
+
+    // In chat NORMAL the cursor is always hidden, whether the lazy editor has started or not.
+    fn editor_started(a: &App) -> bool {
+        talk(a).vim_mode().is_some()
     }
 
     impl App {
@@ -2264,6 +2306,10 @@ mod tests {
     }
 
     type Terminal = ratatui::Terminal<ratatui::backend::TestBackend>;
+
+    fn cell_style(style: Style) -> Style {
+        ratatui::buffer::Cell::default().set_style(style).style()
+    }
 
     fn lines(term: &Terminal) -> Vec<Line<'static>> {
         let buf = term.backend().buffer();
@@ -2379,16 +2425,6 @@ mod tests {
         a.key(key(KeyCode::Esc));
     }
 
-    fn editing(a: &App) -> Option<MessageId> {
-        let footer = footer(a);
-        let words = footer.split_whitespace().collect::<Vec<_>>();
-        words.windows(2).find_map(|w| {
-            matches!(w[0], "replaces" | "editing")
-                .then(|| w[1].parse().ok())
-                .flatten()
-        })
-    }
-
     fn offered(a: &mut App) -> bool {
         screen(a, 80, 18).iter().any(|r| r.contains("Enter emoji"))
     }
@@ -2490,12 +2526,32 @@ mod tests {
 
     #[test]
     fn a_pick_past_the_current_offer_shows_and_takes_its_first_item() {
+        let mut plain = app(Kind::Talk);
+        plain.key(key(KeyCode::Char('i')));
+        plain.paste(":mus");
+        plain.key(key(KeyCode::BackTab));
+        assert!(
+            emoji::offer(":musc", 5, true).unwrap().len()
+                < emoji::offer(":mus", 4, true).unwrap().len()
+        );
+        // Simulate a draft change between keys: ordinary typing would reset the stale pick.
+        narrow_offer_between_keys(&mut plain);
+        assert_eq!(selected_emoji(&mut plain, 60), "💪 muscle");
+        assert!(offered(&mut plain));
+        plain.key(key(KeyCode::Enter));
+        assert_eq!(draft(&plain, "chief"), "💪");
+
         let Some(mut a) = vim_app() else { return };
         type_text(&mut a, "ihello ");
         assert_eq!(enter_sends(&mut a).body, "hello");
         a.paste(":mus");
         a.key(key(KeyCode::BackTab)); // last of several items
-        assert_ne!(selected_emoji(&mut a, 60), "💪 muscle");
+        let offer = emoji::offer(":mus", 4, true).unwrap();
+        let last = offer.items().next_back().unwrap();
+        assert_eq!(
+            selected_emoji(&mut a, 60),
+            format!("{} {}", last.glyph, last.name)
+        );
         // The refusal prepends the old text. On its next key Vim reloads that draft, not the old cursor.
         a.update(Update::Sent("chief".into(), Err("offline".into())));
         a.key(key(KeyCode::Char('c')));
@@ -2672,7 +2728,8 @@ mod tests {
                 a.paste(text);
                 assert_eq!(a.key(enter), [choose("reviewer", setting)], "{text:?}");
                 assert_eq!(draft(&a, "reviewer"), "");
-
+                // The chooser covers the footer. Typing another letter would no longer probe the empty draft.
+                assert!(!pending(&a, "reviewer"));
                 assert_eq!(a.common.mode, Mode::Choosing);
                 assert_eq!(footer(&a), "CHOOSE  j k · Enter picks · Esc closes");
                 // The popup has the keys: one that reaches the pane before it opens does nothing here.
@@ -2721,7 +2778,15 @@ mod tests {
             (p.edits.as_deref(), p.body.as_str()),
             (Some("m2"), "/model")
         );
+        // Acknowledgement ends the flight; it cannot prove the edit was released while still sending.
         assert_eq!(editing(&a), None);
+        // Once acknowledged, another /model opens its picker; a stale edit would send it again.
+        a.update(Update::Sent("chief".into(), Ok("m5 sent".into())));
+        a.paste("/model");
+        assert_eq!(
+            a.key(key(KeyCode::Enter)),
+            [choose("chief", Setting::Model)]
+        );
         // Enter ends a recording, whatever the draft under it holds.
         let mut a = app(Kind::Talk);
         leave_draft(&mut a, "chief", "/model");
@@ -2750,7 +2815,9 @@ mod tests {
         assert_eq!(text(&line).trim_end(), format!("NORMAL  {APPLIED}"));
         assert_eq!(line.spans[1].style, GREEN);
         // It goes at the next key, as any notice does, and i writes again in an empty box.
-        type_text(&mut a, "ix");
+        a.key(key(KeyCode::Char('i')));
+        assert_eq!(a.common.said, None, "first key clears the picker notice");
+        a.key(key(KeyCode::Char('x')));
         assert_eq!(
             (a.common.mode.clone(), draft(&a, "chief")),
             (Mode::Insert, "x".into())
@@ -2848,9 +2915,11 @@ mod tests {
             a.key(key(KeyCode::Enter)),
             [choose("chief", Setting::Model)]
         );
+        assert!(pending(&a, "chief"));
         // The pick's command went from the picker itself: the part sends nothing and its own send still waits.
         assert!(a.update(chosen(Ok(Some(APPLIED)))).is_empty());
         assert_eq!(footer(&a), format!("NORMAL  {APPLIED}"));
+        assert!(pending(&a, "chief"));
         type_text(&mut a, "isecond");
         assert!(footer(&a).contains("sending draft"));
         assert!(a.key(key(KeyCode::Enter)).is_empty());
@@ -2910,7 +2979,10 @@ mod tests {
         // On Vim's own keys Enter sends too: the command is caught there as well.
         type_text(&mut a, "ddi/effort");
         a.key(key(KeyCode::Esc));
-        assert_eq!(box_tag(&a), "NORMAL");
+        assert!(
+            a.vim_idle(),
+            "NORMAL, not an operator waiting for its motion"
+        );
         assert_eq!(
             a.key(key(KeyCode::Enter)),
             [choose("chief", Setting::Effort)]
@@ -2952,7 +3024,7 @@ mod tests {
         a.key(key(KeyCode::Esc));
         a.key(key(KeyCode::Char('i')));
         assert_eq!(a.common.mode, Mode::Insert);
-        assert!(footer(&a).starts_with("INSERT  Enter send"));
+        assert_eq!(a.common.said, None, "no second fallback notice was queued");
     }
 
     #[test]
@@ -2969,7 +3041,9 @@ mod tests {
         assert_eq!(a.common.mode, Mode::Normal);
         assert_eq!(picked(&a), "m1".parse().ok());
 
-        type_text(&mut a, "ihello 0dd");
+        a.key(key(KeyCode::Char('i')));
+        assert_eq!(a.common.said, None, "silent fallback on first entry");
+        type_text(&mut a, "hello 0dd");
         a.key(key(KeyCode::Backspace));
         let (rows, cursor) = input(&mut a, 20, 3);
         assert_eq!(text(&rows[1]), "│ hello 0d         │");
@@ -3058,7 +3132,11 @@ mod tests {
                 message(id, "chief", "@me", body),
             ));
         }
-        assert_eq!(a.cursor_bar(), None, "the box has not taken the cursor");
+        // App has no box cursor in chat NORMAL, even if Vim was accidentally started already.
+        assert!(
+            !editor_started(&a),
+            "Vim must not start before the first entry"
+        );
         on_screen(&mut a, 25);
         type_text(&mut a, "krhelo world");
         assert_eq!(box_tag(&a), "INSERT");
@@ -3086,6 +3164,17 @@ mod tests {
         assert_eq!(a.common.mode, Mode::Normal);
         type_text(&mut a, "j:");
         assert_eq!(a.common.mode, Mode::Command(String::new()));
+    }
+
+    #[test]
+    fn a_full_vim_row_leaves_its_writing_cursor_on_the_next_empty_row() {
+        let Some(mut a) = vim_app() else { return };
+        a.key(key(KeyCode::Char('i')));
+        a.paste("0123456789abcdef"); // A 20-column box has 16 text cells between its edges.
+        let (rows, cursor) = input(&mut a, 20, 3);
+        assert_eq!(text(&rows[1]), "│ 0123456789abcdef │");
+        assert_eq!(cursor, Some(Position::new(2, 2)));
+        assert_eq!(text(&rows[2]), "│                  │");
     }
 
     #[test]
@@ -3225,7 +3314,7 @@ mod tests {
         press(&mut a, 'r');
         assert_eq!(a.common.mode, Mode::Normal);
         on_screen(&mut a, 25);
-        let unpicked = rows(&mut a, 60);
+        let unpicked = body_rows(&a, 60).len();
         press(&mut a, 'k');
         assert_eq!(picked(&a).as_deref(), Some("m4"));
         assert!(rows(&mut a, 60)
@@ -3235,7 +3324,11 @@ mod tests {
         assert_eq!(picked(&a).as_deref(), Some("m2"));
         let body = rows(&mut a, 60);
         let i = body.iter().position(|row| row.contains("m2")).unwrap();
-        assert_eq!(unpicked.len(), body.len());
+        assert_eq!(
+            unpicked,
+            body_rows(&a, 60).len(),
+            "the outline borrows existing rows"
+        );
         assert!(body[i - 1].starts_with(" ╭─") && body[i + 3].ends_with('╯'));
         assert!(body[i..i + 3]
             .iter()
@@ -3434,8 +3527,8 @@ mod tests {
             );
             a.key(key(down));
             assert_eq!(
-                (picked(&a), a.common.mode.clone(), box_tag(&a)),
-                (None, Mode::Insert, "NORMAL".into()),
+                (picked(&a), a.common.mode.clone(), a.vim_mode()),
+                (None, Mode::Insert, Some("n")),
                 "{down:?}"
             );
         }
@@ -3621,6 +3714,21 @@ mod tests {
         assert_eq!(a.common.mode, Mode::Insert);
         assert_eq!(picked(&a), Some("m1".parse().unwrap()));
         assert!(text(&input(&mut a, 60, 4).0[0]).contains("reply to chief"));
+        // The title can keep saying “first message” after its block has gone off screen.
+        // Fill the view, then grow the reply box: the original message header must stay visible.
+        receive(
+            &mut a,
+            (3..=20).map(|n| message(&format!("m{n}"), "chief", "@me", "later")),
+        );
+        a.paste("\nline two\nline three\nline four");
+        let frame = drawn(&mut a, 20);
+        find(&frame, "line four");
+        assert!(
+            lines(&frame).iter().map(text).any(|r| r
+                .trim_end_matches(|c: char| c.is_whitespace() || c == '│')
+                .ends_with("m1")),
+            "the reply target's header must still be visible"
+        );
     }
 
     #[test]
@@ -4373,7 +4481,7 @@ mod tests {
         pick_message(&mut a, "m1");
         let term = drawn(&mut a, 35);
         let (x, y) = find(&term, "─ new ─");
-        assert_eq!(term.backend().buffer()[(x, y)].fg, RED.fg.unwrap());
+        assert_eq!(term.backend().buffer()[(x, y)].style(), cell_style(RED));
         let rows = lines(&term);
         assert!(
             text(&rows[usize::from(y) - 1]).contains("Jan"),
@@ -4441,7 +4549,15 @@ mod tests {
             );
         });
         let joined = screen(&mut a, 30, 35);
-        assert!(joined.iter().all(|row| width(row) <= 30));
+        for row in body_rows(&a, 30)
+            .into_iter()
+            .chain([a.title(30), a.footer(30).0])
+        {
+            assert!(row.width() <= 30, "{row}");
+        }
+        for row in lower_rows(&mut a, 30) {
+            assert!(row.width() <= 30, "{row}");
+        }
         assert!(joined.iter().any(|r| r.contains("asks you")), "{joined:?}");
         assert!(
             joined.iter().any(|r| r.contains("◐ working 1m")),
@@ -4583,7 +4699,15 @@ mod tests {
         a.key(key(KeyCode::Char('e')));
         assert_eq!(fault(&a), "the box has a draft; send or clear it first");
         assert_eq!(draft(&a, "chief"), "half a thought");
-        assert_eq!((a.common.mode.clone(), editing(&a)), (Mode::Normal, None));
+        assert_eq!(a.common.mode, Mode::Normal);
+        // Probe the transient target too: the next key clears the fault before acting.
+        assert_eq!(editing(&a), None);
+        a.key(key(KeyCode::Char('i')));
+        let next = enter_sends(&mut a);
+        assert_eq!(
+            (next.edits, next.to.as_deref(), next.body.as_str()),
+            (None, Some("chief"), "half a thought")
+        );
         // Nor is a message with a picture edited.
         let mut a = app(Kind::Talk);
         let mut photo = message("m4", "@me", "chief", "a photo");
@@ -4707,6 +4831,7 @@ mod tests {
         let header = |a: &mut App, id: &str| {
             screen(a, 60, 35)
                 .into_iter()
+                .skip_while(|r| !(r.contains("Jan") || r.contains("Dec"))) // The date rule precedes the headers.
                 .find(|r| r.ends_with(id))
                 .unwrap()
         };
@@ -4764,7 +4889,7 @@ mod tests {
     fn the_box_and_conversation_fill_wide_and_narrow_panes() {
         let mut a = app(Kind::Talk);
         receive(&mut a, [message("m1", "chief", "@me", &"word ".repeat(80))]);
-        for (pane, pad) in [(270, 2), (150, 2), (30, 1), (20, 0)] {
+        for (pane, pad) in [(270, 2), (150, 2), (40, 2), (39, 1), (30, 1), (20, 0)] {
             let rows = screen(&mut a, pane, 45);
             let day = rows
                 .iter()
@@ -4777,7 +4902,9 @@ mod tests {
             let edge = text(&input(&mut a, pane, 3).0[0]);
             assert_eq!(width(&edge), pane - pad);
             assert_eq!(width(&edge) - width(edge.trim_start()), pad);
-            assert!(rows.iter().all(|row| width(row) <= pane - pad));
+            assert!(body_rows(&a, pane)
+                .iter()
+                .all(|row| row.width() <= pane - pad));
             let header = &rows[2];
             assert_eq!(header.ends_with("m1"), pane >= IDS_FROM);
             if pane >= IDS_FROM {
@@ -4966,30 +5093,31 @@ mod tests {
     fn the_dictation_box_is_lit_from_an_empty_start_through_the_final_pass() {
         let mut a = app(Kind::Talk);
         assert_eq!(space(&mut a, 0), [Effect::StartDictation(1)]);
-        let lit_rows = |a: &mut App| {
-            let (rows, cursor) = input(a, 40, 2);
-            assert!(cursor.is_none());
-            for row in &rows {
-                let edge = row
-                    .spans
+        let lit_rows =
+            |a: &mut App| {
+                let (rows, cursor) = input(a, 40, 2);
+                assert!(cursor.is_none());
+                for row in &rows {
+                    let edge = row
+                        .spans
+                        .iter()
+                        .find(|s| s.content.contains(['╭', '│', '╰']))
+                        .unwrap();
+                    assert_eq!(edge.style, cell_style(GREEN));
+                }
+                rows[1..rows.len() - 1]
                     .iter()
-                    .find(|s| s.content.contains(['╭', '│', '╰']))
-                    .unwrap();
-                assert_eq!(edge.style.fg, GREEN.fg);
-            }
-            rows[1..rows.len() - 1]
-                .iter()
-                .map(|row| {
-                    let s = text(row);
-                    let content = s.trim().trim_matches('│').trim();
-                    if !content.is_empty() {
-                        assert!(row.spans.iter().any(|s| s.content.trim() == content
-                            && s.style.fg == Some(ratatui::style::Color::Reset)));
-                    }
-                    content.to_owned()
-                })
-                .collect::<Vec<_>>()
-        };
+                    .map(|row| {
+                        let s = text(row);
+                        let content = s.trim().trim_matches('│').trim();
+                        if !content.is_empty() {
+                            assert!(row.spans.iter().any(|s| s.content.trim() == content
+                                && s.style == cell_style(Style::new())));
+                        }
+                        content.to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            };
         assert_eq!(lit_rows(&mut a), [""]);
         a.update(Update::DictationPreview(1, "first\nsecond\nthird".into()));
         assert_eq!(lit_rows(&mut a), ["second", "third"]);
@@ -5008,18 +5136,18 @@ mod tests {
         space(&mut a, 0);
         let (rows, cursor) = input(&mut a, 40, 2);
         assert!(cursor.is_none());
-        assert_eq!(rows[0].spans[1].style.fg, GREEN.fg);
+        assert_eq!(rows[0].spans[1].style, cell_style(GREEN));
         assert_eq!(rows[1].spans[2].content, "second");
         assert_eq!(rows[2].spans[2].content, "third");
         a.common.focus = Some("reviewer".into());
         a.switched();
         let (idle, cursor) = input(&mut a, 40, 2);
         assert!(cursor.is_none());
-        assert_eq!(idle[0].spans[1].style.fg, DIM.fg);
+        assert_eq!(idle[0].spans[1].style, cell_style(DIM));
         assert!(idle[1]
             .spans
             .iter()
-            .any(|s| s.style.fg == DIM.fg && s.content.contains("another draft")));
+            .any(|s| s.style == cell_style(DIM) && s.content.contains("another draft")));
         a.update(Update::DictationPreview(1, "still for chief".into()));
         assert_eq!(input(&mut a, 40, 2), (idle, None));
     }
@@ -5065,6 +5193,11 @@ mod tests {
         let line = a.footer(100).0;
         assert_eq!(text(&line), "NORMAL  heard nothing");
         assert_eq!(line.spans.last().unwrap().style.fg, RED.fg);
+        // A pending Vim command can also say NORMAL, but would consume the space itself.
+        assert!(matches!(
+            space(&mut a, 4_000).as_slice(),
+            [Effect::StartDictation(_)]
+        ));
     }
 
     #[test]
@@ -5195,14 +5328,22 @@ mod tests {
                 a.talk_request(TalkRequest::Quick),
                 [Effect::CreateQuickSeat]
             );
-            assert_eq!(
-                a.cursor_bar(),
-                None,
-                "Vim no longer has the keys after {keys:?}"
-            );
+            // j would itself take insert/replace back to normal. Observe these *before* re-entry.
+            if matches!(mode, "INSERT" | "REPLACE") {
+                assert!(a.vim_idle(), "Vim left {mode} before opening the chooser");
+            }
             assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
             assert_eq!(draft(&a, "chief"), "old draft");
             a.update(Update::SeatCreated(Err("refused".into())));
+            a.key(key(KeyCode::Char('j')));
+            type_text(&mut a, "0x");
+            assert_eq!(
+                draft(&a, "chief"),
+                "ld draft",
+                "from {mode} the next keys are normal-mode commands"
+            );
+            a.key(key(KeyCode::Char('u')));
+            a.key(key(KeyCode::Esc));
         }
     }
 
@@ -5760,6 +5901,10 @@ mod tests {
         assert_eq!(text(&a.footer(80).0), format!("INSERT  {none}"));
         a.key(key(KeyCode::Char('x')));
         assert!(text(&a.footer(80).0).starts_with("INSERT  Enter send"));
+        assert_eq!(
+            a.common.said, None,
+            "cleared, not replaced by a hidden notice"
+        );
         // What went well is not shown over the keys while writing: it waits, as before.
         a.update(Update::Said(Ok("m9 sent to chief".into())));
         a.key(key(KeyCode::Char('y')));
@@ -5978,10 +6123,12 @@ mod tests {
         let before = screen(&mut tall, 60, 16);
         let m2: MessageId = "m2".parse().unwrap();
         assert!(!before.iter().any(|r| r.contains("early buried treasure")));
+        assert!(!recorded_on_screen(&tall, m2));
         run_search(&mut tall, "treasure");
         assert_eq!(picked(&tall), Some(m2));
         let terminal = drawn(&mut tall, 16);
-        let _ = find(&terminal, "early buried treasure");
+        find(&terminal, "early buried treasure");
+        assert!(recorded_on_screen(&tall, m2));
         // Plain text, no regex: `[a.b]` matches m5 literally, not `aXb`.
         a.key(key(KeyCode::Esc));
         run_search(&mut a, "[a.b]");
@@ -6885,7 +7032,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
     #[test]
     fn reload_restarted_by_second_reset_still_closes_cleanly() {
         let mut a = app(Kind::Talk);
-        let store: Vec<Message> = (1..=400)
+        let store: Vec<Message> = (1..=350)
             .map(|n| {
                 let body = if n == 150 { "needle hit" } else { "ordinary" };
                 message(&format!("m{n}"), "chief", "@me", body)
@@ -6908,6 +7055,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         }
         assert_eq!(picked(&a), "m150".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
+        // A full 400-row replay could ask again even after falsely concluding it was at the start.
         a.key(key(KeyCode::Char('n')));
         assert_eq!(history_limit(&a), 4 * PAGE);
     }
@@ -7260,6 +7408,8 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             a.update(Update::Message("chief".into(), m.clone()));
         }
         assert_eq!(history_limit(&a), 4 * PAGE);
+        assert_eq!(footer(&a), "NORMAL  searching older…");
+        assert_eq!(picked(&a), None);
         feed_history(&mut a, "chief", 4 * PAGE, &store);
         assert_eq!(picked(&a), "m150".parse().ok());
         assert_eq!(footer(&a), "NORMAL  /needle · n older · N newer · Esc ends");
@@ -7276,6 +7426,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
         // One empty request (400) sets start_reached.
         run_search(&mut a, "absent");
         feed_history(&mut a, "chief", 2 * PAGE, &store);
+        assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
         a.key(key(KeyCode::Char('n')));
         assert_eq!(history_limit(&a), 2 * PAGE);
 
@@ -7299,6 +7450,7 @@ x^\top S x &= (c_1 q_1 + c_2 q_2)^\top S (c_1 q_1 + c_2 q_2) \\
             .streams()
             .contains(&Stream::History("chief".into(), 4 * PAGE)));
         feed_history(&mut a, "chief", 4 * PAGE, &store);
+        assert_eq!(footer(&a), "NORMAL  no match for 'absent'");
         a.key(key(KeyCode::Char('n')));
         assert_eq!(history_limit(&a), 4 * PAGE);
         assert_eq!(footer(&a), "NORMAL  no match for 'absent'");

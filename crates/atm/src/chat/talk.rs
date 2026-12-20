@@ -153,6 +153,80 @@ struct Draft {
     speech: Option<Speech>,
 }
 
+impl Draft {
+    /// Validate the letter and its destination before moving either one into the flight.
+    fn deliver(
+        &mut self,
+        c: &Common,
+        agent: String,
+        hold: bool,
+        reader: &mut Reader,
+    ) -> Result<Option<Effect>, String> {
+        if self.sending.is_some() {
+            return Err("still sending this draft".into());
+        }
+        let body = self.letter.text.trim();
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let images = self.letter.images()?;
+        let edits = reader.editing(&agent);
+        if edits.is_some_and(|id| !untaken(c).contains(&id)) {
+            // Taken during composition: leave the words in the box but release the edit.
+            reader.release();
+            return Err("the agent has seen that message; Enter sends this as a new one".into());
+        }
+        let blocked = c.status().map_or(&[][..], |s| s.blocked.as_slice());
+        // An edit keeps its urgency. A new message answers the oldest question unless held or addressed.
+        let reply_to = match (edits, reader.picked()) {
+            (Some(_), _) => None,
+            (_, Some(id)) => Some(id.to_string()),
+            _ if !hold => blocked.first().cloned(),
+            _ => None,
+        };
+        let params = SendParams {
+            to: (edits.is_none() && reply_to.is_none()).then(|| agent.clone()),
+            blocker: edits.is_none()
+                && !hold
+                && !reply_to.as_ref().is_some_and(|id| blocked.contains(id)),
+            reply_to,
+            edits: edits.map(String::from),
+            body: body.into(),
+            images,
+            as_: None,
+            sent_at: None,
+            wait: false,
+            fyi: false,
+            files: Vec::new(),
+        };
+        // Focus can change before the runner reports a switch; don't consume another agent's edit.
+        let target = match (&reader.target, edits) {
+            (Target::Edit(_, id), None) => Target::Picked(*id),
+            _ => reader.release(),
+        };
+        self.sending = Some((std::mem::take(&mut self.letter), target));
+        Ok(Some(Effect::Send(agent, params)))
+    }
+
+    /// Settle in the originating draft; the screen may have switched away or begun another letter.
+    fn settle(&mut self, sent: bool) -> Option<Target> {
+        let (letter, target) = self.sending.take()?;
+        if sent {
+            for (_, p) in letter.pictures {
+                let _ = std::fs::remove_file(p.path);
+            }
+        } else {
+            self.letter.text.insert_str(0, &letter.text);
+            self.letter.pictures.splice(..0, letter.pictures);
+            // Each new speech preview is written from its base, not from what's currently displayed.
+            if let Some(s) = &mut self.speech {
+                s.base.insert_str(0, &letter.text);
+            }
+        }
+        Some(target)
+    }
+}
+
 #[derive(Debug)]
 struct Speech {
     base: String,
@@ -226,29 +300,22 @@ impl Composer {
 
     /// A bare Enter belongs to the editor before it belongs to delivery.
     fn accept_enter(&mut self, c: &mut Common, text: &mut String) -> bool {
-        if let Some(offer) = self.offer(text, c) {
+        let Some(at) = self.cursor(text) else {
+            return false;
+        };
+        if let Some(offer) = emoji::offer(text, at, c.mode == Mode::Insert) {
             self.emoji(text, offer.erase, self.emoji.at(&offer).1.glyph);
-        } else if !self.continue_line(text) {
+        } else if text.get(..at).is_some_and(|s| s.ends_with('\\')) {
+            if self.editor.on {
+                self.editor.keys(text, "<BS><CR>");
+            } else {
+                text.pop();
+                text.push('\n');
+            }
+        } else {
             return false;
         }
         self.report(c);
-        true
-    }
-
-    fn continue_line(&mut self, text: &mut String) -> bool {
-        if !self
-            .cursor(text)
-            .and_then(|i| text.get(..i))
-            .is_some_and(|s| s.ends_with('\\'))
-        {
-            return false;
-        }
-        if self.editor.on {
-            self.editor.keys(text, "<BS><CR>");
-        } else {
-            text.pop();
-            text.push('\n');
-        }
         true
     }
 
@@ -709,6 +776,13 @@ impl Reader {
         }
     }
 
+    fn editing(&self, shown: &str) -> Option<MessageId> {
+        match &self.target {
+            Target::Edit(agent, id) if agent == shown => Some(*id),
+            _ => None,
+        }
+    }
+
     fn select(&mut self, id: Option<MessageId>) {
         if !matches!(self.target, Target::Edit(..)) {
             self.target = id.map_or(Target::None, Target::Picked);
@@ -921,7 +995,10 @@ impl Talk {
                     return vec![Effect::Picture(agent.into())];
                 }
             }
-            Submit(how) => return self.submit(c, how),
+            Submit(how) => match self.submit(c, how) {
+                Ok(effect) => return effect.into_iter().collect(),
+                Err(why) => c.say(why),
+            },
             StartSpeech(agent) => self.begin_dictation(agent),
             DropSpeech => self.cancel_dictation(),
         }
@@ -949,7 +1026,8 @@ impl Talk {
     fn edit(&mut self, c: &mut Common) {
         let Some(agent) = c.agent() else { return };
         if self.editing(c).is_some() {
-            return self.enter_box(c, true);
+            self.enter_box(c, true);
+            return;
         }
         let (id, text) = match self.editable(c) {
             Ok(m) => (m.id, m.body.clone()),
@@ -976,10 +1054,7 @@ impl Talk {
     }
 
     pub fn editing(&self, c: &Common) -> Option<MessageId> {
-        match &self.reader.target {
-            Target::Edit(agent, id) if c.agent() == Some(agent) => Some(*id),
-            _ => None,
-        }
+        self.reader.editing(c.agent()?)
     }
 
     /// Esc drops the edit, but not a speech preview already displayed over its text.
@@ -1000,28 +1075,37 @@ impl Talk {
         self.stop_looking();
     }
 
-    fn enter_box(&mut self, c: &mut Common, writing: bool) {
-        let Some(agent) = c.agent() else { return };
+    /// Writing always has a plain fallback; stepping down onto Vim's keys needs a working editor.
+    fn enter_box(&mut self, c: &mut Common, writing: bool) -> bool {
+        let Some(agent) = c.agent() else { return false };
+        if !self.composer.editor.activate() && !writing {
+            self.composer.report(c);
+            return false;
+        }
+        if !writing {
+            self.reader.select(None);
+        }
         self.reader.query = None;
         self.stop_looking();
-        self.composer.editor.activate();
         let draft = self.drafts.entry(agent.to_owned()).or_default();
         self.composer.editor.enter(&mut draft.letter.text, writing);
         c.mode = Mode::Insert;
         self.composer.report(c);
+        true
     }
 
-    // Only one microphone. Find the draft that owns it, not the agent currently on screen.
-    fn speaking(&mut self) -> Option<(&String, &mut Draft)> {
-        self.drafts.iter_mut().find(|(_, d)| d.speech.is_some())
+    // The one microphone stays with its originating draft. Only a preview continues the session.
+    fn take_speech(&mut self) -> Option<(&String, &mut Draft, Speech)> {
+        self.drafts.iter_mut().find_map(|(agent, d)| {
+            let speech = d.speech.take()?;
+            Some((agent, d, speech))
+        })
     }
 
     fn begin_dictation(&mut self, agent: String) {
         self.reader.query = None;
         self.stop_looking();
-        if let Some((_, old)) = self.speaking() {
-            old.speech = None;
-        }
+        self.take_speech();
         let d = self.drafts.entry(agent).or_default();
         d.speech = Some(Speech {
             base: d.letter.text.clone(),
@@ -1030,19 +1114,16 @@ impl Talk {
     }
 
     pub fn dictation_preview(&mut self, text: String) {
-        if let Some((_, d)) = self.speaking() {
-            if let Some(s) = &mut d.speech {
-                d.letter.text = s.with(&text);
-                s.preview = Some(text);
-            }
+        if let Some((_, d, mut speech)) = self.take_speech() {
+            d.letter.text = speech.with(&text);
+            speech.preview = Some(text);
+            d.speech = Some(speech);
         }
     }
 
     fn cancel_dictation(&mut self) {
-        if let Some((_, d)) = self.speaking() {
-            if let Some(s) = d.speech.take() {
-                d.letter.text = s.base;
-            }
+        if let Some((_, d, speech)) = self.take_speech() {
+            d.letter.text = speech.base;
         }
     }
 
@@ -1052,8 +1133,7 @@ impl Talk {
         c: &mut Common,
         result: Result<String, String>,
     ) -> Option<String> {
-        let (agent, d) = self.speaking()?;
-        let s = d.speech.take()?;
+        let (agent, d, s) = self.take_speech()?;
         let words = match &result {
             Ok(text) => text,
             Err(why) => {
@@ -1067,31 +1147,17 @@ impl Talk {
         }
         self.reader.select(None);
         self.composer.editor.forget_draft();
-        if self.composer.editor.activate() {
-            self.enter_box(c, false);
-            if !self.composer.editor.on {
-                c.mode = Mode::Normal;
-            }
-        } else {
-            self.composer.report(c);
+        self.enter_box(c, false);
+        if !self.composer.editor.on {
+            c.mode = Mode::Normal;
         }
         None
     }
 
     /// j from the newest message or no selection hands the keys to the Vim box if available.
     fn down_into_box(&mut self, c: &mut Common) -> bool {
-        if c.agent().is_none()
-            || (self.picked().is_some() && self.picked() != self.newest_pickable())
-        {
-            return false;
-        }
-        if !self.composer.editor.activate() {
-            self.composer.report(c);
-            return false;
-        }
-        self.reader.select(None);
-        self.enter_box(c, false);
-        true
+        (self.picked().is_none() || self.picked() == self.newest_pickable())
+            && self.enter_box(c, false)
     }
 
     pub fn vim_idle(&self) -> bool {
@@ -1277,100 +1343,34 @@ impl Talk {
         };
     }
 
-    /// A draft that is one bare `/model` or `/effort` is not sent: the box is emptied and left, and the setting
-    /// to pick is returned. Not while the box holds an edit of a message.
-    fn take_command(&mut self, c: &mut Common) -> Option<Setting> {
-        if self.editing(c).is_some() {
-            return None;
-        }
-        let draft = self.drafts.get_mut(c.agent()?)?;
-        let setting = Setting::of(&draft.letter.text)?;
-        // Out of Vim's writing mode first, as Esc would; then the text goes, with nothing of it left to undo.
-        self.composer
-            .editor
-            .keys(&mut draft.letter.text, "<C-\\><C-n>");
-        draft.letter.text.clear();
-        self.composer.fresh();
-        self.reader.follow = false;
-        c.mode = Mode::Normal;
-        self.composer.report(c);
-        Some(setting)
-    }
-
-    fn submit(&mut self, c: &mut Common, how: Submit) -> Vec<Effect> {
-        if how == Submit::Enter
-            && c.agent()
-                .and_then(|a| self.drafts.get_mut(a))
-                .is_some_and(|d| self.composer.accept_enter(c, &mut d.letter.text))
-        {
-            return Vec::new();
-        }
-        if let Some(setting) = self.take_command(c) {
-            return choose(c, setting);
-        }
-        let hold = how == Submit::Hold;
-        let Some(agent) = c.agent() else {
+    fn submit(&mut self, c: &mut Common, how: Submit) -> Result<Option<Effect>, String> {
+        let Some(agent) = c.agent().map(str::to_owned) else {
             c.mode = Mode::Normal;
-            return Vec::new();
+            return Ok(None);
         };
-        let edits = self.editing(c);
-        let picked = self.picked();
-        let Some(d) = self.drafts.get_mut(agent) else {
-            return Vec::new();
+        let Some(draft) = self.drafts.get_mut(&agent) else {
+            return Ok(None);
         };
-        if d.sending.is_some() {
-            c.say("still sending this draft");
-            return Vec::new();
+        let text = &mut draft.letter.text;
+        if how == Submit::Enter && self.composer.accept_enter(c, text) {
+            return Ok(None);
         }
-        let body = d.letter.text.trim();
-        if body.is_empty() {
-            return Vec::new();
+        let edit = self.reader.editing(&agent);
+        if let Some(setting) = Setting::of(text).filter(|_| edit.is_none()) {
+            // As with Esc, stop writing before forgetting the buffer: a command leaves nothing to undo.
+            self.composer.editor.keys(text, "<C-\\><C-n>");
+            text.clear();
+            self.composer.fresh();
+            self.reader.follow = false;
+            c.mode = Mode::Normal;
+            self.composer.report(c);
+            return choose(c, setting).map(Some);
         }
-        let images = match d.letter.images() {
-            Ok(images) => images,
-            Err(why) => {
-                c.say(why);
-                return Vec::new();
-            }
-        };
-        if edits.is_some_and(|id| !untaken(c).contains(&id)) {
-            // It was taken meanwhile: the same text is now an ordinary draft.
-            self.reader.release();
-            c.say("the agent has seen that message; Enter sends this as a new one");
-            return Vec::new();
+        let effect = draft.deliver(c, agent, how == Submit::Hold, &mut self.reader)?;
+        if effect.is_some() {
+            self.composer.fresh();
         }
-        let blocked = c.status().map_or(&[][..], |s| s.blocked.as_slice());
-        // An edit keeps its urgency. Otherwise Enter answers the oldest question unless held or addressed.
-        let reply_to = if edits.is_some() {
-            None
-        } else {
-            picked
-                .map(|id| id.to_string())
-                .or_else(|| (!hold).then(|| blocked.first().cloned()).flatten())
-        };
-        let params = SendParams {
-            to: (edits.is_none() && reply_to.is_none()).then(|| agent.into()),
-            blocker: edits.is_none()
-                && !hold
-                && !reply_to.as_ref().is_some_and(|id| blocked.contains(id)),
-            reply_to,
-            edits: edits.map(|id| id.to_string()),
-            body: body.into(),
-            images,
-            as_: None,
-            sent_at: None,
-            wait: false,
-            fyi: false,
-            files: Vec::new(),
-        };
-        // Focus can change before the runner reports a switch; never consume the old agent's edit.
-        let target = match (&self.reader.target, edits) {
-            (Target::Edit(_, id), None) => Target::Picked(*id),
-            _ => self.reader.release(),
-        };
-        d.sending = Some((std::mem::take(&mut d.letter), target));
-        self.composer.fresh();
-        vec![Effect::Send(agent.to_owned(), params)]
+        Ok(effect)
     }
 
     pub fn send_pending(&self, agent: &str) -> bool {
@@ -1378,41 +1378,26 @@ impl Talk {
     }
 
     pub fn finish_send(&mut self, c: &Common, agent: &str, sent: bool) -> bool {
-        let Some(d) = self.drafts.get_mut(agent) else {
+        let Some(target) = self.drafts.get_mut(agent).and_then(|d| d.settle(sent)) else {
             return false;
         };
-        let Some((letter, target)) = d.sending.take() else {
-            return false;
-        };
-        let shown = c.agent() == Some(agent);
-        if !sent {
-            // Restore in front of anything written meanwhile, including the base for future speech previews.
-            d.letter.text.insert_str(0, &letter.text);
-            d.letter.pictures.splice(..0, letter.pictures);
-            if let Some(s) = &mut d.speech {
-                s.base.insert_str(0, &letter.text);
-            }
-            if shown {
+        if c.agent() == Some(agent) {
+            if sent {
+                self.seen.mark = if c.status().is_some_and(|a| a.unseen > 0) {
+                    UnreadMark::Dismissed
+                } else {
+                    UnreadMark::Off
+                };
+                self.reader.scroll = 0;
+            } else {
                 self.composer.editor.forget_draft();
                 if let (Target::None, Target::Picked(id)) = (&self.reader.target, &target) {
                     self.reader.target = Target::Picked(*id);
                 }
             }
-            // A refused edit comes back as an ordinary draft, not picked or pinned.
-            return matches!(target, Target::Edit(..));
         }
-        for (_, p) in letter.pictures {
-            let _ = std::fs::remove_file(p.path);
-        }
-        if shown {
-            self.seen.mark = if c.status().is_some_and(|a| a.unseen > 0) {
-                UnreadMark::Dismissed
-            } else {
-                UnreadMark::Off
-            };
-            self.reader.scroll = 0;
-        }
-        false
+        // The app explains that a refused edit is now an ordinary draft.
+        !sent && matches!(target, Target::Edit(..))
     }
 
     /// The clipboard's picture, read for the draft to `agent`: its label goes in at the cursor. A number is not
@@ -2100,22 +2085,20 @@ impl Reader {
 }
 
 /// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
-fn choose(c: &mut Common, setting: Setting) -> Vec<Effect> {
-    let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
-        c.say("no agent selected");
-        return Vec::new();
-    };
+fn choose(c: &mut Common, setting: Setting) -> Result<Effect, String> {
+    let seat = c
+        .agent()
+        .and_then(|id| id.parse().ok())
+        .ok_or("no agent selected")?;
     if !c.in_tmux {
-        c.say(format!("/{} needs tmux", setting.field()));
-        return Vec::new();
+        return Err(format!("/{} needs tmux", setting.field()));
     }
-    let harness = c.status().map(|agent| agent.harness.clone());
     c.mode = Mode::Choosing;
-    vec![Effect::Choose {
+    Ok(Effect::Choose {
         seat,
         setting,
-        harness,
-    }]
+        harness: c.status().map(|a| a.harness.clone()),
+    })
 }
 
 fn span_width(spans: &[Span<'_>]) -> usize {

@@ -826,6 +826,81 @@ fn random_flow(d: &mut Driver, mut rng: Random, keys: &[KeyEvent]) {
     }
 }
 
+// Keep the rest of the tape as the original prefix; these runs probe both sides of each boundary.
+fn boundary_sweep(j: &mut Judge) {
+    for state in ["multiline", "reply", "preview", "emoji", "match"] {
+        let mut d = j.start(&format!("resize {state}"), 0, false);
+        d.begin();
+        d.msg("chief", row(1, 9));
+        match state {
+            "multiline" => {
+                d.keys("i");
+                d.paste("first line\na long middle line with a wide character 界\nlast line");
+            }
+            "reply" => {
+                d.click("wide");
+                d.keys("r");
+                d.paste("a reply");
+            }
+            "preview" => {
+                d.keys(" ");
+                d.update(Update::DictationPreview(1, "words so far".into()));
+            }
+            "emoji" => {
+                d.keys("i");
+                d.paste(":mus");
+            }
+            "match" => {
+                d.keys("/wide");
+                d.code(K::Enter);
+            }
+            other => panic!("unknown resize state {other}"),
+        }
+        for width in 1..=100 {
+            d.resize(width, 24);
+        }
+        for height in 1..=40 {
+            d.resize(80, height);
+        }
+    }
+    for width in [20, 40, 80] {
+        let mut d = j.start(&format!("full draft rows {width}"), 0, false);
+        d.begin();
+        d.resize(width, 24);
+        d.keys("i");
+        for _ in 0..2 * width {
+            d.code(K::Char('x'));
+        }
+    }
+    let mut d = j.start("seen deadline", 0, false);
+    d.begin();
+    d.update(Update::Status(statuses(8)));
+    d.msg("chief", row(1, 9));
+    let tick = |d: &mut Driver, delta| {
+        // Ordinary events advance by 17 ms. Land this tick exactly delta ms after the last frame.
+        d.now = d.now + delta - 17;
+        d.event(format!("tick exact +{delta}"), |a, now| a.tick(now));
+    };
+    let deadline = |d: &mut Driver| {
+        // The first tick observes the newly drawn end and starts the watch.
+        for delta in [0, 1999, 1, 1] {
+            tick(d, delta);
+        }
+    };
+    deadline(&mut d);
+    d.update(Update::NotSeen(
+        "chief".into(),
+        "m1".into(),
+        "refused".into(),
+    ));
+    deadline(&mut d);
+    d.shown(false);
+    d.msg("chief", row(2, 9));
+    tick(&mut d, 3000);
+    d.shown(true);
+    deadline(&mut d);
+}
+
 #[test]
 fn conversation_replay() {
     let Ok(mode) = std::env::var("ATM_CHAT_REPLAY") else {
@@ -908,6 +983,7 @@ fn conversation_replay() {
             d.key(k);
         }
     }
+    boundary_sweep(&mut j);
     j.finish();
     REPLAY_NOW.set(None);
 }

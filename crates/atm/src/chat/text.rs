@@ -203,11 +203,23 @@ pub fn clock(ms: u64) -> String {
 
 pub fn local_time(ms: u64) -> Option<jiff::Zoned> {
     let stamp = jiff::Timestamp::from_millisecond(i64::try_from(ms).ok()?).ok()?;
+    #[cfg(test)]
+    if REPLAY_NOW.get().is_some() {
+        return Some(stamp.to_zoned(jiff::tz::TimeZone::UTC));
+    }
     Some(stamp.to_zoned(jiff::tz::TimeZone::system()))
 }
 
+// A replay owns its clock and zone without changing either for other tests in this process.
+#[cfg(test)]
+thread_local! { pub(super) static REPLAY_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = REPLAY_NOW.get() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

@@ -2,7 +2,7 @@
 //! agent.
 
 use super::agents::working;
-use super::app::{bottom, margin, Common, Effect, Mode, BLUE, BOLD, DIM, GREEN, RED, YELLOW};
+use super::app::{margin, Common, Effect, Mode, BLUE, BOLD, DIM, GREEN, RED, YELLOW};
 use super::choices::Setting;
 use super::copy::{Cut, Join};
 use super::emoji::{self, Item, Offer, Pick};
@@ -21,9 +21,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// How long a talk pane shows the end of a conversation before it counts as seen.
 pub const SEEN_AFTER_MS: u64 = 2_000;
@@ -157,14 +158,14 @@ impl Speech {
 struct Composer {
     editor: Editor,
     emoji: Pick,
-    top: Cell<usize>,
+    top: usize,
 }
 
 impl Composer {
     fn fresh(&mut self) {
         self.editor.forget_draft();
         self.emoji = Pick::default();
-        self.top.set(0);
+        self.top = 0;
     }
 
     fn cursor(&self, text: &str) -> Option<usize> {
@@ -274,12 +275,14 @@ impl Composer {
 
 /// The message (if any) under each visible row of the conversation, including a picked outline.
 #[derive(Default)]
-pub(super) struct MessageRows {
+pub(super) struct Targets {
+    pub links: Vec<Link>,
+    pub cuts: Vec<Cut>,
     area: Rect,
     ids: Vec<Option<MessageId>>,
 }
 
-impl MessageRows {
+impl Targets {
     pub fn at(&self, at: Position) -> Option<MessageId> {
         if !self.area.contains(at) {
             return None;
@@ -352,15 +355,55 @@ impl UnreadMark {
     }
 }
 
-/// What `Talk::rows` computes for one frame: the laid-out rows, each message's row span, links, copy cuts,
-/// the first row holding a rendered search match inside the picked message (if any), and the body text width.
-struct BodyRows {
-    rows: Vec<Line<'static>>,
-    spans: Vec<(usize, usize)>,
+type Lines = Vec<Line<'static>>;
+
+/// A copy range is local to a row's text, not the margin, bar, or a terminal rectangle.
+#[derive(Default)]
+struct Row {
+    line: Line<'static>,
+    copy: Option<(Range<usize>, Join)>,
+    message: Option<MessageId>,
+    pick: Option<MessageId>,
+}
+
+impl Row {
+    fn of(line: impl Into<Line<'static>>) -> Self {
+        Self {
+            line: line.into(),
+            ..Self::default()
+        }
+    }
+    fn kept(mut self, range: Range<usize>, join: Join) -> Self {
+        self.copy = Some((range, join));
+        self
+    }
+}
+
+/// One laid-out message. Markdown returns links in source order (not screen order in a wrapped table).
+#[derive(Default)]
+struct Block {
+    rows: Vec<Row>,
+    markdown_at: usize,
     links: Vec<Link>,
-    cuts: Vec<Cut>,
-    match_row: Option<usize>,
-    text_w: usize,
+    marked: Option<usize>,
+}
+
+#[derive(Default)]
+struct Page {
+    rows: Vec<Row>,
+    links: Vec<(usize, Vec<Link>)>,
+    pick: Option<Range<usize>>,
+    marked: Option<usize>,
+}
+
+/// Facts for the app and reader from exactly one projection of the body.
+#[derive(Default)]
+struct TalkFrame {
+    targets: Targets,
+    viewed: Viewed,
+    scroll: usize,
+    text_width: usize,
+    need_older: bool,
 }
 
 /// Wide body width used when searching: the layout with room for tables and display formulas without wrapping,
@@ -845,7 +888,7 @@ impl Talk {
                 }
             }
             self.composer.editor.forget_draft();
-            self.composer.top.set(0);
+            self.composer.top = 0;
         }
         self.reader = Reader {
             scroll: self.reader.scroll,
@@ -1388,126 +1431,27 @@ impl Talk {
         }
     }
 
-    /// The conversation in `area`, the newest at the bottom. Notes which messages are on screen, and scrolled to
-    /// the top of a full page, asks for the next. Returns links, cuts for copying text, and the message
-    /// under each visible row, all in the same frame coordinates.
-    pub(super) fn draw(
-        &mut self,
-        c: &Common,
-        frame: &mut Frame,
-        area: Rect,
-    ) -> (Vec<Link>, Vec<Cut>, MessageRows) {
-        self.viewed.ids.clear();
-        self.viewed.end = false;
+    pub(super) fn draw(&mut self, c: &Common, screen: &mut Frame, area: Rect) -> Targets {
         if area.is_empty() {
-            return (Vec::new(), Vec::new(), MessageRows::default());
+            self.viewed = Viewed::default();
+            return Targets::default();
         }
-        let BodyRows {
-            rows,
-            spans,
-            links,
-            cuts,
-            match_row,
-            text_w,
-        } = self.rows(c, area.width as usize);
-        self.drawn_width = text_w;
-        let total = rows.len();
-        let height = area.height as usize;
-        let picked = self.picked().and_then(|id| self.history.index(id));
-        if std::mem::take(&mut self.reader.reveal) || (c.mode == Mode::Insert && self.reader.follow)
-        {
-            if let Some((first, last)) = picked.and_then(|i| spans.get(i)).copied() {
-                let border = usize::from(margin(area.width as usize) > 0);
-                let top = first.saturating_sub(border);
-                let foot = (last + border).min(total);
-                let end = total - self.reader.scroll.min(total.saturating_sub(height));
-                let start = end.saturating_sub(height);
-                let start = if foot - top > height {
-                    match match_row {
-                        Some(row) => row
-                            .saturating_sub(height / 3)
-                            .max(top)
-                            .min(foot.saturating_sub(height)),
-                        None => top,
-                    }
-                } else if top < start {
-                    top
-                } else {
-                    start.max(foot.saturating_sub(height))
-                };
-                self.reader.scroll = total.saturating_sub(start + height);
-            }
+        let layout = Layout::new(self, c, area.width.into());
+        let frame = layout.frame(c, screen, area);
+        // Scrolling, a one-shot reveal, and asking for history depend on what *actually fit*.
+        self.reader.reveal = false;
+        self.reader.scroll = frame.scroll;
+        self.drawn_width = frame.text_width;
+        self.viewed = frame.viewed;
+        if frame.need_older {
+            self.history.request(self.last().saturating_add(PAGE), None);
         }
-        self.reader.scroll = bottom(frame, area, rows, self.reader.scroll);
-        let end = total.saturating_sub(self.reader.scroll);
-        let start = end.saturating_sub(area.height as usize);
-        // The rows sit at the bottom of the area when they do not fill it.
-        let top = area.y as usize + height - (end - start);
-        let links = links
-            .into_iter()
-            .filter(|link| (start..end).contains(&link.row))
-            .map(|link| Link {
-                row: top + link.row - start,
-                col: area.x as usize + link.col,
-                ..link
-            })
-            .collect();
-        let cuts = cuts
-            .into_iter()
-            .filter(|cut| (start..end).contains(&cut.row))
-            .map(|cut| Cut {
-                row: top + cut.row - start,
-                from: area.x as usize + cut.from,
-                to: area.x as usize + cut.to,
-                ..cut
-            })
-            .collect();
-        let outlined = self.outlined(area.width as usize);
-        let hits_end = end + usize::from(self.outline_in_gap(area.width as usize));
-        let mut ids = vec![None; hits_end - start];
-        for (m, &(from, to)) in self.history.messages.iter().zip(&spans) {
-            if c.shown && from < end && to > start {
-                self.viewed.ids.insert(m.id);
-            }
-            if !m.notice {
-                let edge = usize::from(outlined == Some(m.id));
-                let first = from.saturating_sub(edge).max(start);
-                let last = (to + edge).min(hits_end);
-                if first < last {
-                    if let Some(hits) = ids.get_mut(first - start..last - start) {
-                        hits.fill(Some(m.id));
-                    }
-                }
-            }
-        }
-        self.viewed.end = self.reader.scroll == 0
-            && c.status().is_some()
-            && self
-                .history
-                .messages
-                .last()
-                .is_some_and(|m| self.viewed.ids.contains(&m.id));
-        let hits = MessageRows {
-            area: Rect {
-                y: top as u16,
-                height: ids.len() as u16,
-                ..area
-            },
-            ids,
-        };
-        // The first picked block's top can be just below the date rule; still load earlier messages there.
-        let at_first_pick =
-            picked == Some(0) && spans.first().is_some_and(|(first, _)| start <= *first);
-        if (start == 0 || at_first_pick) && self.reader.scroll > 0 {
-            let next = self.last().saturating_add(PAGE);
-            self.history.request(next, None);
-        }
-        (links, cuts, hits)
+        frame.targets
     }
 
     /// The rows below the body: a gap, the agent's status, and the input box (with a cursor relative to the box).
     pub fn below(
-        &self,
+        &mut self,
         c: &Common,
         width_: usize,
         height: usize,
@@ -1523,7 +1467,8 @@ impl Talk {
             })
             .collect();
         let max = (height / 3).clamp(1, INPUT_ROWS);
-        let (input, cursor) = self.input(c, width_, max);
+        let (input, cursor, top) = self.input(c, width_, max);
+        self.composer.top = top;
         let mut gap = vec![Line::raw("")];
         if let Some(row) = self.emoji_row(c, off, col) {
             // Spend the conversation's last row, or its gap if there is no conversation room left.
@@ -1576,318 +1521,27 @@ impl Talk {
         Some(Line::from(spans))
     }
 
-    fn outlined(&self, width: usize) -> Option<MessageId> {
-        self.picked().filter(|_| margin(width) > 0)
-    }
-
-    fn outline_in_gap(&self, width: usize) -> bool {
-        self.outlined(width).is_some_and(|id| {
-            self.reader.scroll == 0 && self.history.messages.last().is_some_and(|m| m.id == id)
-        })
-    }
-
-    /// Close a highlighted newest message in the reserved gap below the conversation.
+    /// The newest selection borrows the reserved gap below the conversation for its bottom edge.
     pub fn gap(&self, width: usize) -> Line<'static> {
-        if self.outline_in_gap(width) {
-            let (pad, col) = column(width);
-            selection_edge(pad, col, '╰', '╯')
+        let (off, col) = column(width);
+        if off > 0
+            && self.reader.scroll == 0
+            && self
+                .history
+                .messages
+                .last()
+                .is_some_and(|m| Some(m.id) == self.picked())
+        {
+            selection_edge(off, col, '╰', '╯')
         } else {
             Line::raw("")
         }
     }
 
-    /// The conversation, oldest first, wrapped to `width_`.
-    #[cfg(test)]
-    pub fn body(&self, c: &Common, width_: usize) -> Vec<Line<'static>> {
-        self.rows(c, width_).rows
-    }
-
-    /// The body, each message's rows in it (first, and one past its last), in the order of `messages`, and the
-    /// web links by the body's rows and columns. A message is a block: the line it answers (when that is not the
-    /// message right above), its header, its text. Last, what of each row is text to copy: a message's name and
-    /// time, its text, a notice, and the gap between two messages; not the bar, an id, a flag or a quoted line.
-    fn rows(&self, c: &Common, width_: usize) -> BodyRows {
-        let (off, col) = column(width_);
-        let pad = " ".repeat(off);
-        // Align the body with the composer text, leaving space for the bar and matching space at the right.
-        let gutter = usize::from(col >= 3) + usize::from(col >= 5);
-        let text_w = col.saturating_sub(2 * gutter);
-        let aside = |text: String, style: Style| {
-            Line::from(vec![
-                Span::raw(format!("{pad}{}", " ".repeat(gutter))),
-                Span::styled(text, style),
-            ])
-        };
-        let Some(agent) = c.agent() else {
-            let rows = wrap(
-                "No agent selected. Choose one in the agents pane, or J/K.",
-                text_w,
-            )
-            .into_iter()
-            .map(|r| aside(r, DIM))
-            .collect();
-            return BodyRows {
-                rows,
-                spans: Vec::new(),
-                links: Vec::new(),
-                cuts: Vec::new(),
-                match_row: None,
-                text_w,
-            };
-        };
-        if self.history.messages.is_empty() {
-            let row = aside(
-                fit(&format!("Nothing between you and {agent} yet."), text_w),
-                DIM,
-            );
-            return BodyRows {
-                rows: vec![row],
-                spans: Vec::new(),
-                links: Vec::new(),
-                cuts: Vec::new(),
-                match_row: None,
-                text_w,
-            };
-        }
-        let open: Vec<MessageId> = c
-            .status()
-            .map(|s| s.blocked.iter().filter_map(|id| id.parse().ok()).collect())
-            .unwrap_or_default();
-        let untaken = untaken(c);
-        let mut rows = Vec::new();
-        let mut spans = Vec::new();
-        let mut links = Vec::new();
-        let mut cuts = Vec::new();
-        let mut match_row = None;
-        // Where a message's text starts: past the margin and the bar.
-        let text_at = off + gutter;
-        let day_rule = |label: &str, style| {
-            let fill = col.saturating_sub(width(label));
-            let rule = format!(
-                "{}{label}{}",
-                "─".repeat(fill / 2),
-                "─".repeat(fill - fill / 2)
-            );
-            Line::styled(format!("{pad}{}", fit(&rule, col)), style)
-        };
-        let unseen = c.status().map_or(0, |s| s.unseen);
-        let first_unread = self.seen.mark.first(&self.history.messages, agent, unseen);
-        let mut shown_day = None;
-        let mut above = None;
-        for m in &self.history.messages {
-            let when = local_time(m.at);
-            // Compare full local dates, even though the displayed label doesn't show the year.
-            let day = when
-                .as_ref()
-                .map(|t| t.date())
-                .filter(|d| Some(*d) != shown_day);
-            let starts_unread = first_unread == Some(m.id);
-            if (day.is_some() || starts_unread) && !rows.is_empty() {
-                // Leave an outline's bottom edge a gap rather than a separator to draw over.
-                rows.push(Line::raw(""));
-            }
-            if let Some(date) = day {
-                rows.push(day_rule(&format!(" {} ", date.strftime("%a %-d %b")), DIM));
-                shown_day = Some(date);
-            }
-            if starts_unread {
-                rows.push(day_rule(" new ", RED));
-            }
-            // This gap also gives the selection an edge above the first message, even without a date rule.
-            cuts.push(Cut {
-                row: rows.len(),
-                from: 0,
-                to: 0,
-                join: Join::Line,
-            });
-            rows.push(Line::raw(""));
-            let first = rows.len();
-            let time = when.map_or_else(|| "--:--".into(), |t| t.strftime("%H:%M").to_string());
-            if m.notice {
-                // Nobody said it: one row, with its time and no bar.
-                let text = fit(&format!("{time}  {}", m.body), text_w);
-                cuts.push(Cut {
-                    row: rows.len(),
-                    from: text_at,
-                    to: text_at + width(&text),
-                    join: Join::Line,
-                });
-                rows.push(aside(text, DIM.add_modifier(Modifier::ITALIC)));
-                spans.push((first, rows.len()));
-                continue;
-            }
-            let from_agent =
-                matches!(&m.from, Address::Agent(id) if id == agent) && m.firing.is_none();
-            let colour = match (&m.firing, from_agent) {
-                (Some(_), _) => YELLOW,
-                (None, true) => GREEN,
-                (None, false) => BLUE,
-            };
-            let narrow_pick = self.picked() == Some(m.id) && off == 0;
-            let bar = if gutter == 0 {
-                ""
-            } else if narrow_pick {
-                "█"
-            } else {
-                "▎"
-            };
-            let lead = || {
-                vec![
-                    Span::raw(pad.clone()),
-                    Span::styled(bar, colour),
-                    Span::raw(if gutter == 2 { " " } else { "" }),
-                ]
-            };
-            // The line this answers, unless that is the message right above (notices aside).
-            if let Some(id) = m.reply_to.filter(|r| Some(*r) != above) {
-                let quote = self.history.get(id).map_or_else(
-                    || format!("╭ re {id}"),
-                    |message| format!("╭ {}", preview(message)),
-                );
-                let mut row = lead();
-                row.push(Span::styled(fit(&quote, text_w), DIM));
-                rows.push(Line::from(row));
-            }
-            above = Some(m.id);
-
-            // The header: who, when, what is true of the message, and its id at the right.
-            let (flag, flag_style) = if m.blocker && from_agent {
-                if open.contains(&m.id) {
-                    ("  asks you, waiting", RED)
-                } else {
-                    ("  asked you", DIM)
-                }
-            } else if !from_agent && untaken.contains(&m.id) {
-                if m.edits.is_some() {
-                    ("  edited · not yet seen", DIM)
-                } else {
-                    ("  not yet seen", DIM)
-                }
-            } else if m.edits.is_some() {
-                ("  edited", DIM)
-            } else {
-                ("", DIM)
-            };
-            let mut head = lead();
-            let mut used = 0;
-            let mut named = 0;
-            let name_style = colour.patch(BOLD);
-            let name_style = if narrow_pick {
-                name_style.add_modifier(Modifier::REVERSED)
-            } else {
-                name_style
-            };
-            for (n, (text, style)) in [
-                (sender(m), name_style),
-                (format!("  {time}"), DIM),
-                (flag.into(), flag_style),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let text = fit(&text, text_w.saturating_sub(used));
-                used += width(&text);
-                // The name and the time are text to copy; the flag after them is not.
-                if n < 2 {
-                    named = used;
-                }
-                head.push(Span::styled(text, style));
-            }
-            cuts.push(Cut {
-                row: rows.len(),
-                from: text_at,
-                to: text_at + named,
-                join: Join::Line,
-            });
-            let id = m.id.to_string();
-            if width_ >= IDS_FROM && used + 2 + width(&id) <= text_w {
-                head.push(Span::raw(" ".repeat(text_w - used - width(&id))));
-                head.push(Span::styled(id, DIM));
-            }
-            rows.push(Line::from(head));
-            let body_start = rows.len();
-            let (mut text, found, kept) = markdown::rows_cut(&m.body, text_w);
-            if self.picked() == Some(m.id) {
-                if let Some(query) = self.reader.query.as_deref() {
-                    if let Some(rel) = mark_matches(&mut text, &kept, query) {
-                        match_row = Some(body_start + rel);
-                    }
-                }
-            }
-            links.extend(found.into_iter().map(|link| Link {
-                row: rows.len() + link.row,
-                // Past the margin and the bar.
-                col: off + gutter + link.col,
-                ..link
-            }));
-            for (row, kept) in text.into_iter().zip(kept) {
-                if let Some((skip, join)) = kept {
-                    let wide: usize = row.iter().map(|span| width(&span.content)).sum();
-                    cuts.push(Cut {
-                        row: rows.len(),
-                        from: text_at + skip.min(wide),
-                        to: text_at + wide,
-                        join,
-                    });
-                }
-                let mut line = lead();
-                line.extend(row);
-                rows.push(Line::from(line));
-            }
-            // The pictures that went with it, one to a row.
-            for image in &m.images {
-                let words = picture::words(image.number, &image.media_type, image.bytes);
-                let mut line = lead();
-                line.push(Span::styled(fit(&format!("▸ {words}"), text_w), DIM));
-                rows.push(Line::from(line));
-            }
-            spans.push((first, rows.len()));
-        }
-        // Reuse gap rows and margin columns for the outline; no message moves when it is highlighted.
-        if let Some(&(first, last)) = self
-            .outlined(width_)
-            .and_then(|id| self.history.index(id))
-            .and_then(|i| spans.get(i))
-        {
-            if let Some(row) = first.checked_sub(1).and_then(|i| rows.get_mut(i)) {
-                *row = selection_edge(off, col, '╭', '╮');
-            }
-            for row in rows.get_mut(first..last).into_iter().flatten() {
-                let used = row
-                    .spans
-                    .iter()
-                    .map(|span| width(&span.content))
-                    .sum::<usize>();
-                if let Some(lead) = row.spans.first_mut() {
-                    *lead = Span::raw(format!("{}│", " ".repeat(off - 1)));
-                }
-                row.spans.push(Span::raw(format!(
-                    "{}│",
-                    " ".repeat((off + col).saturating_sub(used))
-                )));
-            }
-            if let Some(row) = rows.get_mut(last) {
-                *row = selection_edge(off, col, '╰', '╯');
-            }
-        }
-        BodyRows {
-            rows,
-            spans,
-            links,
-            cuts,
-            match_row,
-            text_w,
-        }
-    }
-
     /// Writing or dictating: the wrapped draft and a green border, with a cursor only when writing.
     /// Inactive: a dim preview or hint.
-    fn input(
-        &self,
-        c: &Common,
-        width_: usize,
-        max: usize,
-    ) -> (Vec<Line<'static>>, Option<Position>) {
+    fn input(&self, c: &Common, width_: usize, max: usize) -> (Lines, Option<Position>, usize) {
+        let mut box_top = self.composer.top;
         let (off, col) = column(width_);
         let pad = " ".repeat(off);
         let boxed = col >= 5;
@@ -1906,7 +1560,8 @@ impl Talk {
         let max = max.max(1);
         let one = |text: &str| vec![Span::styled(fit(text, inner), text_style)];
         let (texts, caret) = if writing && inner > 0 && self.composer.editor.on {
-            let (rows, at) = self.composer.vim_rows(draft, inner, max);
+            let (rows, at, top) = self.composer.vim_rows(draft, inner, max);
+            box_top = top;
             (rows, Some(at))
         } else if writing || dictating {
             let mut rows = wrap(draft, inner);
@@ -1936,7 +1591,7 @@ impl Talk {
             Position::new(x as u16, (y + usize::from(boxed)) as u16)
         });
         if !boxed {
-            return (texts.into_iter().map(Line::from).collect(), cursor);
+            return (texts.into_iter().map(Line::from).collect(), cursor, box_top);
         }
         let edge = |left, right, label: Option<String>| {
             let mut spans = vec![Span::raw(pad.clone())];
@@ -1991,7 +1646,7 @@ impl Talk {
             }
         });
         rows.push(edge('╰', '╯', label));
-        (rows, cursor)
+        (rows, cursor, box_top)
     }
 }
 
@@ -2002,7 +1657,7 @@ impl Composer {
         draft: &str,
         inner: usize,
         max: usize,
-    ) -> (Vec<Vec<Span<'static>>>, (usize, usize)) {
+    ) -> (Vec<Vec<Span<'static>>>, (usize, usize), usize) {
         let known = self.editor.holds(draft);
         let (line, byte) = if known {
             self.editor.at
@@ -2036,11 +1691,10 @@ impl Composer {
                 (x, row)
             };
         }
-        let top = self.top.get().clamp(
+        let top = self.top.clamp(
             (caret.1 + 1).saturating_sub(max),
             caret.1.min(wrapped.len().saturating_sub(max)),
         );
-        self.top.set(top);
         let reversed = Style::new().add_modifier(Modifier::REVERSED);
         let rows = wrapped
             .into_iter()
@@ -2065,8 +1719,369 @@ impl Composer {
                 }))
             })
             .collect();
-        (rows, (caret.0, caret.1 - top))
+        (rows, (caret.0, caret.1 - top), top)
     }
+}
+
+/// All horizontal measurements share the same inset and align the text with the composer.
+struct Layout<'a> {
+    talk: &'a Talk,
+    agent: Option<&'a str>,
+    open: Vec<MessageId>,
+    untaken: Vec<MessageId>,
+    unread: Option<MessageId>,
+    width: usize,
+    off: usize,
+    col: usize,
+    gutter: usize,
+    text: usize,
+}
+
+impl<'a> Layout<'a> {
+    fn new(talk: &'a Talk, c: &'a Common, width: usize) -> Self {
+        let (off, col) = column(width);
+        let gutter = usize::from(col >= 3) + usize::from(col >= 5);
+        let status = c.status();
+        let agent = c.agent();
+        let open = status
+            .into_iter()
+            .flat_map(|s| &s.blocked)
+            .filter_map(|id| id.parse().ok())
+            .collect();
+        let unread = agent.and_then(|id| {
+            talk.seen
+                .mark
+                .first(&talk.history.messages, id, status.map_or(0, |s| s.unseen))
+        });
+        Self {
+            talk,
+            agent,
+            open,
+            untaken: untaken(c),
+            unread,
+            off,
+            col,
+            gutter,
+            text: col.saturating_sub(2 * gutter),
+            width,
+        }
+    }
+
+    fn aside(&self, text: String, style: Style) -> Row {
+        Row::of(vec![
+            Span::raw(" ".repeat(self.off + self.gutter)),
+            Span::styled(text, style),
+        ])
+    }
+
+    fn rule(&self, label: &str, style: Style) -> Row {
+        let fill = self.col.saturating_sub(width(label));
+        let rule = format!(
+            "{}{label}{}",
+            "─".repeat(fill / 2),
+            "─".repeat(fill - fill / 2)
+        );
+        Row::of(Line::styled(
+            format!("{}{}", " ".repeat(self.off), fit(&rule, self.col)),
+            style,
+        ))
+    }
+
+    fn page(&self) -> Page {
+        let mut p = Page::default();
+        let Some(agent) = self.agent else {
+            p.rows.extend(
+                wrap(
+                    "No agent selected. Choose one in the agents pane, or J/K.",
+                    self.text,
+                )
+                .into_iter()
+                .map(|s| self.aside(s, DIM)),
+            );
+            return p;
+        };
+        let mut day = None;
+        let mut above = None;
+        for m in &self.talk.history.messages {
+            let when = local_time(m.at);
+            // Compare full local dates, even though the label leaves out the year.
+            let date = when.as_ref().map(|t| t.date()).filter(|d| Some(*d) != day);
+            let unread = self.unread == Some(m.id);
+            if (unread || date.is_some()) && !p.rows.is_empty() {
+                p.rows.push(Row::default());
+            }
+            if let Some(d) = date {
+                p.rows
+                    .push(self.rule(&format!(" {} ", d.strftime("%a %-d %b")), DIM));
+                day = Some(d);
+            }
+            if unread {
+                p.rows.push(self.rule(" new ", RED));
+            }
+            // A gap copies as one empty line; date/unread rules and outline ink never copy.
+            p.rows.push(Row::default().kept(0..0, Join::Line));
+            let time = when.map_or_else(|| "--:--".into(), |t| t.strftime("%H:%M").to_string());
+            let block = self.block(m, time, above);
+            let first = p.rows.len();
+            let markdown_at = first + block.markdown_at;
+            if !block.links.is_empty() {
+                p.links.push((markdown_at, block.links));
+            }
+            for mut row in block.rows {
+                row.message = Some(m.id);
+                row.pick = (!m.notice).then_some(m.id);
+                p.rows.push(row);
+            }
+            if self.talk.picked() == Some(m.id) {
+                p.pick = Some(first..p.rows.len());
+                p.marked = block.marked.map(|n| markdown_at + n);
+            }
+            if !m.notice {
+                above = Some(m.id);
+            }
+        }
+        if p.rows.is_empty() {
+            p.rows.push(self.aside(
+                fit(&format!("Nothing between you and {agent} yet."), self.text),
+                DIM,
+            ));
+        }
+        if let (Some(range), true) = (&p.pick, self.off > 0) {
+            self.outline(&mut p.rows, range.clone());
+        }
+        p
+    }
+
+    fn block(&self, m: &Message, time: String, above: Option<MessageId>) -> Block {
+        let mut b = Block::default();
+        if m.notice {
+            let text = fit(&format!("{time}  {}", m.body), self.text);
+            let cells = width(&text);
+            b.rows.push(
+                self.aside(text, DIM.add_modifier(Modifier::ITALIC))
+                    .kept(0..cells, Join::Line),
+            );
+            return b;
+        }
+        let from_agent = matches!(&m.from, Address::Agent(id) if Some(id.as_str()) == self.agent)
+            && m.firing.is_none();
+        let colour = if m.firing.is_some() {
+            YELLOW
+        } else if from_agent {
+            GREEN
+        } else {
+            BLUE
+        };
+        let picked = self.talk.picked() == Some(m.id);
+        let narrow = picked && self.off == 0;
+        if let Some(id) = m.reply_to.filter(|r| Some(*r) != above) {
+            let quote = self
+                .talk
+                .history
+                .get(id)
+                .map_or_else(|| format!("re {id}"), preview);
+            b.rows.push(Row::of(Span::styled(
+                fit(&format!("╭ {quote}"), self.text),
+                DIM,
+            )));
+        }
+        let name = if narrow {
+            colour.patch(BOLD).add_modifier(Modifier::REVERSED)
+        } else {
+            colour.patch(BOLD)
+        };
+        b.rows.push(self.header(m, &time, name, from_agent));
+        let (mut rows, links, kept) = markdown::rows_cut(&m.body, self.text);
+        b.markdown_at = b.rows.len();
+        b.links = links;
+        if let Some(query) = self.talk.search().filter(|_| picked) {
+            b.marked = mark_matches(&mut rows, &kept, query);
+        }
+        for (spans, cut) in rows.into_iter().zip(kept) {
+            let cells = span_width(&spans);
+            let mut row = Row::of(spans);
+            row.copy = cut.map(|(skip, join)| (skip.min(cells)..cells, join));
+            b.rows.push(row);
+        }
+        for image in &m.images {
+            let words = picture::words(image.number, &image.media_type, image.bytes);
+            b.rows.push(Row::of(Span::styled(
+                fit(&format!("▸ {words}"), self.text),
+                DIM,
+            )));
+        }
+        let bar = match (self.gutter, narrow) {
+            (0, _) => "",
+            (_, true) => "█",
+            _ => "▎",
+        };
+        let prefix = [
+            Span::raw(" ".repeat(self.off)),
+            Span::styled(bar, colour),
+            Span::raw(if self.gutter == 2 { " " } else { "" }),
+        ];
+        for row in &mut b.rows {
+            row.line.spans.splice(..0, prefix.clone());
+        }
+        b
+    }
+
+    fn header(&self, m: &Message, time: &str, name: Style, from_agent: bool) -> Row {
+        let flag = match (from_agent, m.blocker, m.edits.is_some()) {
+            (true, true, _) if self.open.contains(&m.id) => ("  asks you, waiting", RED),
+            (true, true, _) => ("  asked you", DIM),
+            (false, _, true) if self.untaken.contains(&m.id) => ("  edited · not yet seen", DIM),
+            (false, _, false) if self.untaken.contains(&m.id) => ("  not yet seen", DIM),
+            (_, _, true) => ("  edited", DIM),
+            _ => ("", DIM),
+        };
+        let who = fit(&sender(m), self.text);
+        let when = fit(&format!("  {time}"), self.text - width(&who));
+        let named = width(&who) + width(&when);
+        let label = fit(flag.0, self.text - named);
+        let room = self.text - named - width(&label);
+        let mut row = vec![
+            Span::styled(who, name),
+            Span::styled(when, DIM),
+            Span::styled(label, flag.1),
+        ];
+        let id = m.id.to_string();
+        if self.width >= IDS_FROM && room >= 2 + width(&id) {
+            row.extend([
+                Span::raw(" ".repeat(room - width(&id))),
+                Span::styled(id, DIM),
+            ]);
+        }
+        Row::of(row).kept(0..named, Join::Line) // name and time, never the flag or id
+    }
+
+    /// Borrow the margin and the adjacent gap rows: picking a message must not reflow the page.
+    fn outline(&self, rows: &mut [Row], range: Range<usize>) {
+        let id = rows.get(range.start).and_then(|r| r.pick);
+        for (at, left, right) in [
+            (range.start.saturating_sub(1), '╭', '╮'),
+            (range.end, '╰', '╯'),
+        ] {
+            if let Some(r) = rows.get_mut(at) {
+                r.line = selection_edge(self.off, self.col, left, right);
+                r.pick = id;
+            }
+        }
+        for r in rows.get_mut(range).into_iter().flatten() {
+            let used = span_width(&r.line.spans);
+            if let Some(lead) = r.line.spans.first_mut() {
+                *lead = Span::raw(format!("{}│", " ".repeat(self.off - 1)));
+            }
+            r.line.spans.push(Span::raw(format!(
+                "{}│",
+                " ".repeat((self.off + self.col).saturating_sub(used))
+            )));
+        }
+    }
+
+    fn frame(&self, c: &Common, screen: &mut Frame, area: Rect) -> TalkFrame {
+        let p = self.page();
+        let total = p.rows.len();
+        let height = usize::from(area.height);
+        let reader = &self.talk.reader;
+        let mut start = total.saturating_sub(height).saturating_sub(reader.scroll);
+        let reveal = reader.reveal || (c.mode == Mode::Insert && reader.follow);
+        if let Some(range) = p.pick.as_ref().filter(|_| reveal) {
+            let edge = usize::from(self.off > 0);
+            let top = range.start.saturating_sub(edge);
+            let foot = (range.end + edge).min(total);
+            start = if foot - top > height {
+                p.marked.map_or(top, |r| {
+                    r.saturating_sub(height / 3).clamp(top, foot - height)
+                })
+            } else {
+                start.clamp(foot.saturating_sub(height), top)
+            }
+            .min(total.saturating_sub(height));
+        }
+        let len = height.min(total);
+        let end = start + len;
+        let scroll = total - end;
+        let top = area.bottom() as usize - len;
+        let origin = area.x as usize + self.off + self.gutter;
+        let mut targets = Targets::default();
+        for (body, links) in p.links {
+            targets
+                .links
+                .extend(links.into_iter().filter_map(|mut link| {
+                    let row = body + link.row;
+                    if !(start..end).contains(&row) {
+                        return None;
+                    }
+                    link.row = top + row - start;
+                    link.col += origin;
+                    Some(link)
+                }));
+        }
+        let mut viewed = Viewed::default();
+        let mut lines = Vec::with_capacity(len);
+        for (y, r) in p.rows.into_iter().skip(start).take(len).enumerate() {
+            if let Some((range, join)) = r.copy {
+                let x = if r.message.is_some() {
+                    origin
+                } else {
+                    area.x.into()
+                };
+                targets.cuts.push(Cut {
+                    row: top + y,
+                    from: x + range.start,
+                    to: x + range.end,
+                    join,
+                });
+            }
+            if c.shown {
+                viewed.ids.extend(r.message);
+            }
+            targets.ids.push(r.pick);
+            lines.push(r.line);
+        }
+        screen.render_widget(
+            Paragraph::new(lines),
+            Rect {
+                y: top as u16,
+                height: len as u16,
+                ..area
+            },
+        );
+        let newest = self.talk.history.messages.last();
+        viewed.end = scroll == 0
+            && c.status().is_some()
+            && newest.is_some_and(|m| viewed.ids.contains(&m.id));
+        if let Some(m) =
+            newest.filter(|m| scroll == 0 && self.off > 0 && Some(m.id) == reader.picked())
+        {
+            targets.ids.push((!m.notice).then_some(m.id)); // clickable outline in the reserved gap
+        }
+        targets.area = Rect {
+            y: top as u16,
+            height: targets.ids.len() as u16,
+            ..area
+        };
+        // Revealing the first message may leave its date rule above the viewport. Still load the next page.
+        let first = self
+            .talk
+            .history
+            .messages
+            .first()
+            .is_some_and(|m| Some(m.id) == reader.picked());
+        let near_top = start == 0 || first && p.pick.is_some_and(|span| start <= span.start);
+        TalkFrame {
+            targets,
+            viewed,
+            scroll,
+            text_width: self.text,
+            need_older: scroll > 0 && near_top,
+        }
+    }
+}
+
+fn span_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| width(&s.content)).sum()
 }
 
 fn column(width: usize) -> (usize, usize) {
@@ -2177,8 +2192,8 @@ mod tests {
         let Part::Talk(t) = &a.part else {
             panic!("not a talk pane")
         };
-        let rows = t.body(&a.common, 60);
-        let mut rows = rows.iter();
+        let page = Layout::new(t, &a.common, 60).page();
+        let mut rows = page.rows.iter().map(|r| &r.line);
         rows.find(|r| text(r).contains("─ new ─"))?;
         text(rows.nth(1)?)
             .split_whitespace()

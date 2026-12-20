@@ -7,14 +7,14 @@
 use super::agents::{self, Agents, HitRows};
 use super::choices::Setting;
 use super::command::{complete, parse};
-use super::copy::{self, Cut, Selection};
+use super::copy::{self, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
 use super::name_popup::invalid_seat_name_hint;
 use super::profile::{self, Profile};
 use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
-use super::talk::{self, MessageRows, Talk};
+use super::talk::{self, Talk, Targets};
 use super::text::{clean, fit, now_ms, width, wrap};
 use super::tmux::TalkRequest;
 use super::trace::{self, Trace};
@@ -388,13 +388,10 @@ pub struct App {
     pub ran: Option<Ran>,
     /// Agents under the rows of the last frame, when the list was drawn.
     agent_hits: Option<HitRows>,
-    message_rows: MessageRows,
+    talk_targets: Targets,
     draft_area: Rect,
     talk_press: Option<TalkPress>,
-    /// The web links in the frame drawn last.
-    links: Vec<Link>,
-    /// What of the frame drawn last is text to copy, and its cells.
-    cuts: Vec<Cut>,
+    /// The copyable cells of the frame drawn last.
     screen: Vec<copy::Row>,
     /// The drag under way, or the one just copied, shown until the next key or click.
     selection: Option<Selection>,
@@ -451,11 +448,9 @@ impl App {
             runs: 0,
             ran: None,
             agent_hits: None,
-            message_rows: MessageRows::default(),
+            talk_targets: Targets::default(),
             draft_area: Rect::default(),
             talk_press: None,
-            links: Vec::new(),
-            cuts: Vec::new(),
             screen: Vec::new(),
             selection: None,
             count: None,
@@ -1518,7 +1513,7 @@ impl App {
         if self.draft_area.contains(at) {
             return Some(TalkHit::Draft);
         }
-        self.message_rows.at(at).map(TalkHit::Message)
+        self.talk_targets.at(at).map(TalkHit::Message)
     }
 
     /// Press and release on the same target click it; drags still copy text, and the wheel scrolls.
@@ -1645,7 +1640,7 @@ impl App {
 
     /// The web links in the frame drawn last, by its rows and columns.
     pub fn links(&self) -> &[Link] {
-        &self.links
+        &self.talk_targets.links
     }
 
     pub fn up(&mut self) -> Vec<Effect> {
@@ -2497,7 +2492,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width as usize;
     let now = now_ms();
-    let (mut below, input_cursor) = match &app.part {
+    let (mut below, input_cursor) = match &mut app.part {
         Part::Talk(t) => t.below(&app.common, width, area.height as usize, now),
         _ => (Vec::new(), None),
     };
@@ -2508,10 +2503,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.common.height = body.height as usize;
     // An overlay covers the part's body and its mouse targets.
     app.agent_hits = None;
-    app.message_rows = MessageRows::default();
+    app.talk_targets = Targets::default();
     app.draft_area = Rect::default();
-    app.links.clear();
-    app.cuts.clear();
     let inner = inset(body);
     let uncovered = !overlay(app, frame, inner);
     let mut more_below = 0;
@@ -2519,7 +2512,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         match &mut app.part {
             Part::Agents(list) => app.agent_hits = Some(list.draw(&app.common, frame, body, now)),
             Part::Talk(t) => {
-                (app.links, app.cuts, app.message_rows) = t.draw(&app.common, frame, body);
+                app.talk_targets = t.draw(&app.common, frame, body);
                 if !body.is_empty() {
                     more_below = t.scroll();
                 }
@@ -2562,7 +2555,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         }
     }
     // What a drag can copy is what this frame shows; the selection is lit on top of it.
-    app.screen = copy::snapshot(frame.buffer_mut(), &app.cuts);
+    app.screen = copy::snapshot(frame.buffer_mut(), &app.talk_targets.cuts);
     if let Some(selection) = &app.selection {
         copy::paint(frame.buffer_mut(), &app.screen, selection);
     }

@@ -106,6 +106,23 @@ impl Letter {
             .filter(|(n, _)| self.text.contains(&picture::label(*n)))
     }
 
+    /// Show all the picture labels when they fit; otherwise just the count.
+    fn caption(&self, room: usize) -> Option<String> {
+        let labels: Vec<_> = self
+            .attached()
+            .map(|(n, p)| picture::words(*n, p.media_type, p.bytes))
+            .collect();
+        if labels.is_empty() {
+            return None;
+        }
+        let all = labels.join(" · ");
+        Some(if width(&all) <= room {
+            all
+        } else {
+            format!("{} pictures", labels.len())
+        })
+    }
+
     fn images(&self) -> Result<Vec<SendImage>, String> {
         let mut bytes = 0u64;
         let mut images = Vec::new();
@@ -201,6 +218,21 @@ impl Composer {
             text.push_str(glyph);
         }
         self.emoji = Pick::default();
+    }
+
+    fn offer(&self, text: &str, c: &Common) -> Option<Offer> {
+        emoji::offer(text, self.cursor(text)?, c.mode == Mode::Insert)
+    }
+
+    /// A bare Enter belongs to the editor before it belongs to delivery.
+    fn accept_enter(&mut self, c: &mut Common, text: &mut String) -> bool {
+        if let Some(offer) = self.offer(text, c) {
+            self.emoji(text, offer.erase, self.emoji.at(&offer).1.glyph);
+        } else if !self.continue_line(text) {
+            return false;
+        }
+        self.report(c);
+        true
     }
 
     fn continue_line(&mut self, text: &mut String) -> bool {
@@ -1266,17 +1298,12 @@ impl Talk {
     }
 
     fn submit(&mut self, c: &mut Common, how: Submit) -> Vec<Effect> {
-        if how == Submit::Enter {
-            if self.take_emoji(c) {
-                return Vec::new();
-            }
-            if c.agent()
-                .and_then(|id| self.drafts.get_mut(id))
-                .is_some_and(|d| self.composer.continue_line(&mut d.letter.text))
-            {
-                self.composer.report(c);
-                return Vec::new();
-            }
+        if how == Submit::Enter
+            && c.agent()
+                .and_then(|a| self.drafts.get_mut(a))
+                .is_some_and(|d| self.composer.accept_enter(c, &mut d.letter.text))
+        {
+            return Vec::new();
         }
         if let Some(setting) = self.take_command(c) {
             return choose(c, setting);
@@ -1414,7 +1441,7 @@ impl Talk {
 
     fn emoji_offer(&self, c: &Common) -> Option<Offer> {
         let text = &self.drafts.get(c.agent()?)?.letter.text;
-        emoji::offer(text, self.composer.cursor(text)?, c.mode == Mode::Insert)
+        self.composer.offer(text, c)
     }
 
     pub(super) fn offers_emoji(&self, c: &Common) -> bool {
@@ -1438,23 +1465,6 @@ impl Talk {
         };
         self.composer.emoji.step(&offer, back);
         true
-    }
-
-    fn take_emoji(&mut self, c: &mut Common) -> bool {
-        let Some(offer) = self.emoji_offer(c) else {
-            return false;
-        };
-        let (_, item) = self.composer.emoji.at(&offer);
-        self.put_emoji(c, offer.erase, item.glyph);
-        true
-    }
-
-    fn put_emoji(&mut self, c: &mut Common, erase: usize, glyph: &str) {
-        let Some(draft) = c.agent().and_then(|agent| self.drafts.get_mut(agent)) else {
-            return;
-        };
-        self.composer.emoji(&mut draft.letter.text, erase, glyph);
-        self.composer.report(c);
     }
 
     /// A key typed into the draft for the agent shown.
@@ -1515,13 +1525,10 @@ impl Talk {
     ) -> (Vec<Vec<Line<'static>>>, Option<Position>) {
         let (off, col) = column(width_);
         let replying = c.mode == Mode::Insert && self.picked().is_some();
-        let mut status: Vec<_> = indicator(c, col, now, replying)
-            .into_iter()
-            .map(|mut row| {
-                row.spans.insert(0, Span::raw(" ".repeat(off)));
-                row
-            })
-            .collect();
+        let mut status = indicator(c, col, now, replying);
+        for row in &mut status {
+            row.spans.insert(0, Span::raw(" ".repeat(off)));
+        }
         let max = (height / 3).clamp(1, INPUT_ROWS);
         let (input, cursor, top) = self.input(c, width_, max);
         self.composer.top = top;
@@ -1594,49 +1601,50 @@ impl Talk {
         }
     }
 
-    /// Writing or dictating: the wrapped draft and a green border, with a cursor only when writing.
-    /// Inactive: a dim preview or hint.
-    fn input(&self, c: &Common, width_: usize, max: usize) -> (Lines, Option<Position>, usize) {
-        let mut box_top = self.composer.top;
-        let (off, col) = column(width_);
-        let pad = " ".repeat(off);
+    fn input(&self, c: &Common, pane_width: usize, max: usize) -> (Lines, Option<Position>, usize) {
+        let (off, col) = column(pane_width);
         let boxed = col >= 5;
         let inner = if boxed { col - 4 } else { col };
         let agent = c.agent().unwrap_or("nobody");
         let d = self.drafts.get(agent);
-        let draft = d.map_or("", |d| d.letter.text.as_str());
+        let text = d.map_or("", |d| d.letter.text.as_str());
         let writing = c.mode == Mode::Insert;
-        let dictating =
-            matches!(c.mode, Mode::Dictate { .. }) && d.is_some_and(|d| d.speech.is_some());
-        let (border, text_style) = if writing || dictating {
+        let live = writing
+            || matches!(c.mode, Mode::Dictate { .. }) && d.is_some_and(|d| d.speech.is_some());
+        let (border, ink) = if live {
             (GREEN, Style::new())
         } else {
             (DIM, DIM)
         };
-        let max = max.max(1);
-        let one = |text: &str| vec![Span::styled(fit(text, inner), text_style)];
-        let (texts, caret) = if writing && inner > 0 && self.composer.editor.on {
-            let (rows, at, top) = self.composer.vim_rows(draft, inner, max);
-            box_top = top;
-            (rows, Some(at))
-        } else if writing || dictating {
-            let mut rows = wrap(draft, inner);
-            // A full last row has no cell for the cursor; give it the next row when writing.
-            if writing && inner > 0 && rows.last().is_some_and(|row| width(row) >= inner) {
-                rows.push(String::new());
+        let (mut rows, caret, top) = if writing && self.composer.editor.on && inner > 0 {
+            self.composer.vim_rows(text, inner, max)
+        } else if live {
+            let mut wrapped = wrap(text, inner);
+            // A full last row has no cell for a writing cursor; speech has no cursor to make room for.
+            if writing && inner > 0 && wrapped.last().is_some_and(|s| width(s) >= inner) {
+                wrapped.push(String::new());
             }
-            let skip = rows.len().saturating_sub(max);
-            let rows: Vec<_> = rows.into_iter().skip(skip).map(|text| one(&text)).collect();
-            let caret = writing
-                .then(|| Some((rows.last()?.first()?.width(), rows.len() - 1)))
-                .flatten();
-            (rows, caret)
+            let skip = wrapped.len().saturating_sub(max);
+            let rows: Lines = wrapped
+                .into_iter()
+                .skip(skip)
+                .map(|s| Line::raw(fit(&s, inner)))
+                .collect();
+            let caret = rows
+                .last()
+                .filter(|_| writing)
+                .map(|r| (r.width(), rows.len() - 1));
+            (rows, caret, self.composer.top)
         } else {
-            let hint = match draft.trim() {
+            let hint = match text.trim() {
                 "" => format!("i to write to {agent}"),
-                kept => kept.replace('\n', " ⏎ "),
+                s => s.replace('\n', " ⏎ "),
             };
-            (vec![one(&hint)], None)
+            (
+                vec![Line::from(Span::styled(fit(&hint, inner), ink))],
+                None,
+                self.composer.top,
+            )
         };
         let cursor = caret.filter(|_| inner > 0).map(|(x, y)| {
             let x = if boxed {
@@ -1646,136 +1654,101 @@ impl Talk {
             };
             Position::new(x as u16, (y + usize::from(boxed)) as u16)
         });
-        if !boxed {
-            return (texts.into_iter().map(Line::from).collect(), cursor, box_top);
-        }
-        let edge = |left, right, label: Option<String>| {
-            let mut spans = vec![Span::raw(pad.clone())];
-            let (gap, fill) = if let Some(label) = label.filter(|_| col >= 16) {
-                let label = fit(&label, col - 6);
-                let fill = col - 5 - width(&label);
-                spans.extend([
-                    Span::styled(format!("{left}─ "), border),
-                    Span::styled(label, text_style),
-                ]);
-                (" ", fill)
-            } else {
-                spans.push(Span::styled(format!("{left}"), border));
-                ("", col - 2)
+        if boxed {
+            let pad = Span::raw(" ".repeat(off));
+            let edge = |ends: (char, char), label: Option<String>| {
+                let (left, right) = ends;
+                let mut spans = vec![pad.clone(), Span::styled(left.to_string(), border)];
+                if let Some(label) = label.filter(|_| col >= 16) {
+                    spans.extend([
+                        Span::styled("─ ", border),
+                        Span::styled(fit(&label, col - 6), ink),
+                        Span::styled(" ", border),
+                    ]);
+                }
+                let fill = off + col - 1 - span_width(&spans);
+                spans.push(Span::styled(format!("{}{right}", "─".repeat(fill)), border));
+                Line::from(spans)
             };
-            spans.push(Span::styled(
-                format!("{gap}{}{right}", "─".repeat(fill)),
-                border,
-            ));
-            Line::from(spans)
-        };
-        let answer = self
-            .picked()
-            .filter(|_| writing && col >= 16)
-            .and_then(|id| self.history.get(id))
-            .map(|m| {
-                self.editing(c).map_or_else(
-                    || format!("reply to {}", preview(m)),
-                    |id| format!("editing {id}"),
-                )
-            });
-        let mut rows = vec![edge('╭', '╮', answer)];
-        for mut text in texts {
-            let used = text.iter().map(|span| width(&span.content)).sum();
-            let fill = " ".repeat(inner.saturating_sub(used));
-            text.splice(..0, [Span::raw(pad.clone()), Span::styled("│ ", border)]);
-            text.push(Span::styled(format!("{fill} │"), border));
-            rows.push(Line::from(text));
-        }
-        // Show all the picture labels when they fit; otherwise say how many.
-        let pictures: Vec<_> = d
-            .into_iter()
-            .flat_map(|d| d.letter.attached())
-            .map(|(n, p)| picture::words(*n, p.media_type, p.bytes))
-            .collect();
-        let label = (!pictures.is_empty() && col >= 16).then(|| {
-            let all = pictures.join(" · ");
-            if width(&all) <= col - 6 {
-                all
-            } else {
-                format!("{} pictures", pictures.len())
+            for row in &mut rows {
+                let fill = " ".repeat(inner.saturating_sub(span_width(&row.spans)));
+                row.spans
+                    .splice(..0, [pad.clone(), Span::styled("│ ", border)]);
+                row.spans.push(Span::styled(format!("{fill} │"), border));
             }
-        });
-        rows.push(edge('╰', '╯', label));
-        (rows, cursor, box_top)
+            let title = self
+                .picked()
+                .filter(|_| writing)
+                .and_then(|id| self.history.get(id))
+                .map(|m| match self.editing(c) {
+                    Some(id) => format!("editing {id}"),
+                    None => format!("reply to {}", preview(m)),
+                });
+            let pictures = d.and_then(|d| d.letter.caption(col.saturating_sub(6)));
+            rows.insert(0, edge(('╭', '╮'), title));
+            rows.push(edge(('╰', '╯'), pictures));
+        }
+        (rows, cursor, top)
     }
 }
 
 impl Composer {
-    /// Wrap Vim's buffer while retaining the source byte offsets needed for its cursor and selection.
+    /// A Vim row retains its source bytes: selection and cursor refer to those bytes, not display columns.
     fn vim_rows(
         &self,
         draft: &str,
-        inner: usize,
+        cols: usize,
         max: usize,
-    ) -> (Vec<Vec<Span<'static>>>, (usize, usize), usize) {
+    ) -> (Lines, Option<(usize, usize)>, usize) {
         let known = self.editor.holds(draft);
         let (line, byte) = if known {
             self.editor.at
         } else {
             end_cursor(draft)
         };
-        let mut wrapped: Vec<_> = draft
-            .split('\n')
-            .enumerate()
-            .flat_map(|(r, text)| {
-                wrap_ranges(text, inner)
-                    .into_iter()
-                    .filter_map(move |(start, end)| Some((r, start, text.get(start..end)?)))
-            })
-            .collect();
-        let row = wrapped
-            .partition_point(|(r, start, _)| (*r, *start) <= (line, byte))
-            .saturating_sub(1);
+        let mut wrapped = Vec::new();
         let mut caret = (0, 0);
-        if let Some(&(r, start, segment)) = wrapped.get(row).filter(|(r, _, _)| *r == line) {
-            let len = segment.floor_char_boundary(byte.saturating_sub(start).min(segment.len()));
-            let before = clean(segment.get(..len).unwrap_or_default());
-            let x = Span::raw(before).width();
-            let at_line_end =
-                wrapped.get(row + 1).is_none_or(|&(next, _, _)| next != r) && len == segment.len();
-            // A full line needs its own empty cursor row in insert/replace, not on Vim's keys.
-            caret = if x >= inner && at_line_end && self.editor.writing() {
-                wrapped.insert(row + 1, (line, byte, ""));
-                (0, row + 1)
-            } else {
-                (x, row)
-            };
+        for (r, source) in draft.split('\n').enumerate() {
+            for (start, end) in wrap_ranges(source, cols) {
+                let Some(segment) = source.get(start..end) else {
+                    continue;
+                };
+                if r == line && start <= byte {
+                    let pos = segment.floor_char_boundary((byte - start).min(segment.len()));
+                    let before = clean(segment.get(..pos).unwrap_or_default());
+                    caret = (Span::raw(before).width(), wrapped.len());
+                }
+                wrapped.push((r, start, segment));
+            }
+            // Only insert/replace asks for an extra empty cursor cell after a full line.
+            if r == line && byte >= source.len() && caret.0 >= cols && self.editor.writing() {
+                caret = (0, wrapped.len());
+                wrapped.push((r, source.len(), ""));
+            }
         }
         let top = self.top.clamp(
             (caret.1 + 1).saturating_sub(max),
             caret.1.min(wrapped.len().saturating_sub(max)),
         );
-        let reversed = Style::new().add_modifier(Modifier::REVERSED);
         let rows = wrapped
             .into_iter()
             .skip(top)
             .take(max)
             .map(|(line, from, text)| {
-                styled_chars(text.char_indices().map(|(offset, ch)| {
-                    let style = if known && self.editor.selected(line, from + offset) {
-                        reversed
-                    } else {
-                        Style::new()
-                    };
-                    let ch = shown(ch);
-                    (
-                        if width(ch.encode_utf8(&mut [0; 4])) > inner {
-                            '…'
-                        } else {
-                            ch
-                        },
-                        style,
-                    )
-                }))
+                Line::from(styled_chars(text.char_indices().map(|(at, ch)| {
+                    let mut ch = shown(ch);
+                    if width(ch.encode_utf8(&mut [0; 4])) > cols {
+                        ch = '…';
+                    }
+                    let mut style = Style::new();
+                    if known && self.editor.selected(line, from + at) {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
+                    (ch, style)
+                })))
             })
             .collect();
-        (rows, (caret.0, caret.1 - top), top)
+        (rows, Some((caret.0, caret.1 - top)), top)
     }
 }
 

@@ -234,60 +234,52 @@ fn search_needle(query: &str) -> String {
     clean(query).chars().flat_map(fold_char).collect()
 }
 
-/// Joins laid-out markdown `rows` using their `kept` joins into lowercased shown text. When `origin` is `Some`,
-/// records each output character's `(row, char_idx)` in `rows` (or `None` for join separators) for marking.
+/// Search what can be copied, not the markdown source. Report the origin of each folded character;
+/// separators between rows can match but have no cell to reverse.
 fn shown_text(
     rows: &[Vec<Span<'static>>],
     kept: &[markdown::Kept],
-    mut origin: Option<&mut Vec<Option<(usize, usize)>>>,
+    mut origin: impl FnMut(usize, usize, usize),
 ) -> String {
-    let mut haystack = String::new();
-    for (r, (row, kept_info)) in rows.iter().zip(kept).enumerate() {
+    let mut text = String::new();
+    for (r, (spans, cut)) in rows.iter().zip(kept).enumerate() {
         if r > 0 {
-            match kept_info {
-                Some((_, Join::Space)) => {
-                    haystack.push(' ');
-                    if let Some(o) = origin.as_deref_mut() {
-                        o.push(None);
-                    }
-                }
-                Some((_, Join::Tight)) => {}
-                Some((_, Join::Line)) | None => {
-                    haystack.push('\n');
-                    if let Some(o) = origin.as_deref_mut() {
-                        o.push(None);
-                    }
-                }
+            match cut {
+                Some((_, Join::Space)) => text.push(' '),
+                Some((_, Join::Tight)) => (),
+                _ => text.push('\n'),
             }
         }
-        let Some((skip, _)) = *kept_info else {
-            continue;
-        };
-        let mut col = 0usize;
-        let mut char_idx = 0usize;
-        for span in row {
-            for ch in span.content.chars() {
-                let w = width(ch.encode_utf8(&mut [0; 4]));
-                let src = (col >= skip).then_some((r, char_idx));
-                col += w;
-                char_idx += 1;
-                if src.is_some() {
-                    for lower in fold_char(ch) {
-                        haystack.push(lower);
-                        if let Some(o) = origin.as_deref_mut() {
-                            o.push(src);
-                        }
-                    }
+        let Some((skip, _)) = cut else { continue };
+        let mut col = 0;
+        for (i, ch) in spans
+            .iter()
+            .flat_map(|span| span.content.chars())
+            .enumerate()
+        {
+            if col >= *skip {
+                for folded in fold_char(ch) {
+                    origin(text.len(), r, i);
+                    text.push(folded);
                 }
             }
+            col += width(ch.encode_utf8(&mut [0; 4]));
         }
     }
-    haystack
+    text
 }
 
-/// Marks every occurrence of `query` (case-insensitive plain text) inside a picked message's laid-out body rows
-/// with reverse video, preserving each span's existing style and layout. Returns the 0-based row of the first
-/// marked match, or `None` if `query` does not appear in the message's shown text at this width.
+fn styled_chars(chars: impl Iterator<Item = (char, Style)>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (ch, style) in chars {
+        match spans.last_mut() {
+            Some(span) if span.style == style => span.content.to_mut().push(ch),
+            _ => spans.push(Span::styled(ch.to_string(), style)),
+        }
+    }
+    spans
+}
+
 fn mark_matches(
     rows: &mut [Vec<Span<'static>>],
     kept: &[markdown::Kept],
@@ -297,275 +289,340 @@ fn mark_matches(
     if needle.is_empty() {
         return None;
     }
-    let mut origin: Vec<Option<(usize, usize)>> = Vec::new();
-    let haystack = shown_text(rows, kept, Some(&mut origin));
-    let mut ranges = haystack
-        .match_indices(&needle)
-        .map(|(start, found)| (start, start + found.len()))
-        .peekable();
-    ranges.peek()?;
-    let mut marks: HashSet<(usize, usize)> = HashSet::new();
-    let mut first_row: Option<usize> = None;
-    for ((byte_at, _), src) in haystack.char_indices().zip(origin) {
-        while ranges.peek().is_some_and(|&(_, end)| byte_at >= end) {
-            ranges.next();
-        }
-        if ranges
-            .peek()
-            .is_some_and(|&(start, end)| byte_at >= start && byte_at < end)
-        {
-            if let Some((r, c)) = src {
-                marks.insert((r, c));
-                first_row = Some(first_row.map_or(r, |prev| prev.min(r)));
-            }
-        }
+    let mut origins = Vec::new();
+    let text = shown_text(rows, kept, |byte, r, c| origins.push((byte, r, c)));
+    let mut marks = HashSet::new();
+    for (start, found) in text.match_indices(&needle) {
+        let first = origins.partition_point(|&(byte, _, _)| byte < start);
+        marks.extend(
+            origins
+                .iter()
+                .skip(first)
+                .take_while(|&&(byte, _, _)| byte < start + found.len())
+                .map(|&(_, r, c)| (r, c)),
+        );
     }
+    let first = marks.iter().map(|(r, _)| *r).min()?;
     for (r, row) in rows.iter_mut().enumerate() {
-        let mut char_idx = 0usize;
-        let mut prev_rev = false;
-        let mut out = Vec::with_capacity(row.len());
-        for span in std::mem::take(row) {
-            let base = span.style;
-            let mut buf = String::new();
-            let mut rev = false;
-            for ch in span.content.chars() {
-                let zero_width = width(ch.encode_utf8(&mut [0; 4])) == 0;
-                let want = if zero_width && char_idx > 0 {
-                    prev_rev
-                } else {
-                    marks.contains(&(r, char_idx))
-                };
-                prev_rev = want;
-                char_idx += 1;
-                if !buf.is_empty() && want != rev {
-                    let style = if rev {
-                        base.add_modifier(Modifier::REVERSED)
-                    } else {
-                        base
-                    };
-                    out.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                rev = want;
-                buf.push(ch);
-            }
-            if !buf.is_empty() {
-                let style = if rev {
-                    base.add_modifier(Modifier::REVERSED)
-                } else {
-                    base
-                };
-                out.push(Span::styled(buf, style));
-            }
-        }
-        *row = out;
+        let mut index = 0;
+        let mut marked = false;
+        *row = std::mem::take(row)
+            .into_iter()
+            .flat_map(|span| {
+                styled_chars(span.content.chars().map(|ch| {
+                    // A zero-width mark goes with its preceding character, even across a span boundary.
+                    if index == 0 || width(ch.encode_utf8(&mut [0; 4])) > 0 {
+                        marked = marks.contains(&(r, index));
+                    }
+                    index += 1;
+                    (
+                        ch,
+                        if marked {
+                            span.style.add_modifier(Modifier::REVERSED)
+                        } else {
+                            span.style
+                        },
+                    )
+                }))
+            })
+            .collect();
     }
-    first_row
+    Some(first)
 }
 
-/// In-flight larger history reload for `self.last()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Reload {
-    /// True until `Update::Reset(Stream::History(id, self.last()))` arrives, so late messages from the old stream
-    /// cannot close this batch early.
-    awaiting_reset: bool,
-    /// Number of the oldest kept message when this reload was requested.
-    oldest: u64,
-    /// True once a kept message in this reloaded batch arrived with `number < oldest`.
-    brought_older: bool,
+/// A suspended older search belongs to the batch that can resume it, never to an idle conversation.
+#[derive(Debug, Default)]
+enum Paging {
+    #[default]
+    Open,
+    AtStart,
+    Loading {
+        oldest: u64,
+        reset: bool,
+        older: bool,
+        then: Option<SearchStep>,
+    },
 }
 
-/// An older search step waiting for an in-flight history reload to finish.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Looking {
-    /// Step strictly older than this message number (`u64::MAX` when nothing was picked).
+#[derive(Clone, Copy, Debug)]
+struct SearchStep {
     before: u64,
-    /// Remaining older steps to take once the reload closes.
     remaining: usize,
 }
 
 #[derive(Debug, Default)]
+struct Conversation {
+    messages: Vec<Message>,
+    limit: usize,
+    received: usize,
+    paging: Paging,
+}
+
+impl Conversation {
+    fn last(&self) -> usize {
+        self.limit.max(PAGE)
+    }
+
+    fn index(&self, id: MessageId) -> Option<usize> {
+        self.messages.binary_search_by_key(&id, |m| m.id).ok()
+    }
+
+    fn get(&self, id: MessageId) -> Option<&Message> {
+        self.messages.get(self.index(id)?)
+    }
+
+    fn request(&mut self, next: usize, then: Option<SearchStep>) -> bool {
+        let Some(first) = self.messages.first() else {
+            return false;
+        };
+        // A full window, including withdrawals and duplicates, is never proof of the start.
+        if matches!(self.paging, Paging::Loading { .. })
+            || next <= self.last()
+            || (matches!(self.paging, Paging::AtStart) && self.received < self.last())
+        {
+            return false;
+        }
+        self.limit = next;
+        self.paging = Paging::Loading {
+            oldest: first.number(),
+            reset: false,
+            older: false,
+            then,
+        };
+        true
+    }
+
+    fn reset(&mut self, last: usize) {
+        self.received = 0;
+        if last == PAGE {
+            // The stream starts over; the requested window still belongs to this agent.
+            *self = Self {
+                limit: self.limit,
+                ..Self::default()
+            };
+        } else if last == self.last() {
+            if let Paging::Loading { reset, .. } = &mut self.paging {
+                *reset = true;
+            }
+        }
+    }
+
+    /// Withdrawals and edits evict the old id even if it arrived out of order.
+    fn receive(&mut self, m: Message) -> (Option<MessageId>, Option<SearchStep>) {
+        let number = m.number();
+        let newest = self.messages.last().map(Message::number);
+        let keep = !m.withdrawn
+            && !self
+                .messages
+                .iter()
+                .any(|old| old.id == m.id || old.edits == Some(m.id));
+        let evicted = if m.withdrawn {
+            Some(m.id)
+        } else if keep {
+            m.edits
+        } else {
+            None
+        };
+        self.received = self.received.saturating_add(1);
+        if let Some(i) = evicted.and_then(|id| self.index(id)) {
+            self.messages.remove(i);
+        }
+        if keep {
+            let at = self.messages.partition_point(|old| old.number() < number);
+            self.messages.insert(at, m);
+        }
+        // Late rows from the old stream cannot acknowledge or close the new batch.
+        if let Paging::Loading {
+            oldest,
+            reset: true,
+            older,
+            then,
+        } = &mut self.paging
+        {
+            *older |= keep && number < *oldest;
+            if newest.is_none_or(|n| number >= n) {
+                let resume = then.take();
+                self.paging = if !*older && newest == Some(number) {
+                    Paging::AtStart
+                } else {
+                    Paging::Open
+                };
+                return (evicted, resume);
+            }
+        }
+        (evicted, None)
+    }
+}
+
+/// The message being edited *is* the selection; it cannot move until released.
+#[derive(Debug, Default)]
+enum Target {
+    #[default]
+    None,
+    Picked(MessageId),
+    Edit(String, MessageId),
+}
+
+#[derive(Debug, Default)]
+struct Reader {
+    target: Target,
+    scroll: usize, // rows above the newest
+    reveal: bool,  // a one-shot reveal needs the next layout's wrapped position
+    follow: bool,  // keep a reply in sight while its box grows, until he scrolls
+    query: Option<String>,
+}
+
+impl Reader {
+    fn picked(&self) -> Option<MessageId> {
+        match self.target {
+            Target::None => None,
+            Target::Picked(id) | Target::Edit(_, id) => Some(id),
+        }
+    }
+
+    fn select(&mut self, id: Option<MessageId>) {
+        if !matches!(self.target, Target::Edit(..)) {
+            self.target = id.map_or(Target::None, Target::Picked);
+            self.reveal = id.is_some();
+            if id.is_none() {
+                self.follow = false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    watching: Option<(MessageId, u64)>,
+    sent: Option<MessageId>,
+    mark: UnreadMark,
+}
+
+impl Seen {
+    fn tick(
+        &mut self,
+        c: &Common,
+        now: u64,
+        at_end: bool,
+        drawn_end: Option<MessageId>,
+    ) -> Vec<Effect> {
+        let watching = at_end && c.shown && !c.mode.covers_body() && c.lost.is_none();
+        let status = c.status();
+        if let Some(a) = status {
+            self.mark.observe(a.unseen, watching);
+        }
+        // A reply doesn't interrupt watching, but its two seconds start only once drawn.
+        let Some((a, id)) = status.zip(drawn_end).filter(|_| watching) else {
+            self.watching = None;
+            return Vec::new();
+        };
+        match self.watching {
+            Some((old, since)) if old == id => {
+                if a.unseen > 0
+                    && self.sent != Some(id)
+                    && now.saturating_sub(since) >= SEEN_AFTER_MS
+                {
+                    if let UnreadMark::Live(anchor) = &mut self.mark {
+                        *anchor = Some(UnreadAnchor {
+                            count: a.unseen,
+                            end: id,
+                        });
+                    }
+                    self.sent = Some(id);
+                    return vec![Effect::Seen(a.id.clone(), id.to_string())];
+                }
+            }
+            _ => self.watching = Some((id, now)),
+        }
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Viewed {
+    ids: HashSet<MessageId>,
+    end: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct Talk {
-    pub messages: Vec<Message>,
-    pub drafts: HashMap<String, String>,
-    speech: Option<SpeechDraft>,
-    /// The pictures pasted into each agent's draft, under the number of their `[Image #N]` label. One goes with
-    /// the message while its label is still in the text.
+    history: Conversation,
+    reader: Reader,
+    seen: Seen,
+    viewed: Viewed,
+    // Pane width outlives the conversation; a search before the next draw still uses it.
+    drawn_width: usize,
+    drafts: HashMap<String, String>,
     pictures: HashMap<String, Vec<(u32, Picture)>>,
     pending: HashMap<String, PendingDraft>,
-    /// Rows scrolled up from the newest.
-    pub scroll: usize,
-    newest_shown: Option<(MessageId, u64)>,
-    seen_sent: Option<MessageId>,
-    unread_mark: UnreadMark,
-    /// The last draw was at the end. Incoming messages don't break this until the view moves.
-    end_drawn: bool,
-    /// Latest messages requested from `Stream::History`; `0` means one [`PAGE`].
-    limit: usize,
-    /// Messages received since the last `Stream::History` reset (withdrawn and duplicate rows included);
-    /// read by `may_have_earlier()` so a full window (`>= self.last()`) is never treated as the start.
-    stream_received: usize,
-    /// True once a completed reload brought no older kept message and closed at the newest kept one.
-    start_reached: bool,
-    /// In-flight larger history request waiting for its backlog to complete.
-    reload: Option<Reload>,
-    /// The messages with a row on screen at the last draw, for picking the first message.
-    drawn: HashSet<MessageId>,
-    picked: Option<MessageId>,
-    /// The message of his own being edited, and the agent it is to: the draft in the box replaces it when sent.
-    /// It stays picked until the edit is sent or dropped.
-    editing: Option<(String, MessageId)>,
-    /// Reveal the selection at the next draw, once its wrapped position is known.
-    reveal_pick: bool,
-    /// Active conversation search text, or none. Matches are found live against `messages`.
-    search: Option<String>,
-    /// Older search step waiting on an in-flight reload.
-    looking: Option<Looking>,
-    /// Body text width (`text_w`) at the last draw, or `0` if not drawn yet. Belongs to the pane, so an agent
-    /// switch does not reset it.
-    drawn_width: usize,
-    /// Keep the answered message in view as the box grows, until the user scrolls the conversation.
-    follow_reply: bool,
+    speech: Option<SpeechDraft>,
     editor: Box<Editor>,
     emoji_pick: Pick,
-    /// First wrapped draft row visible at the last draw.
     box_top: Cell<usize>,
 }
 
 impl Talk {
-    /// The part now shows another agent: what it held for the last one goes (its draft stays).
     pub fn switched(&mut self) {
-        self.messages.clear();
-        self.scroll = 0;
-        self.newest_shown = None;
-        self.seen_sent = None;
-        self.unread_mark = UnreadMark::Off;
-        self.end_drawn = false;
-        self.limit = 0;
-        self.stream_received = 0;
-        self.start_reached = false;
-        self.reload = None;
-        self.drawn.clear();
         self.let_go();
+        self.history = Conversation::default();
+        self.reader = Reader::default();
+        self.seen = Seen::default();
+        self.viewed = Viewed::default();
         self.editor.forget_draft();
         self.emoji_pick = Pick::default();
         self.box_top.set(0);
     }
 
-    /// How many of the conversation's latest messages the pane asks for.
     pub fn last(&self) -> usize {
-        self.limit.max(PAGE)
+        self.history.last()
+    }
+    pub fn scroll(&self) -> usize {
+        self.reader.scroll
     }
 
-    /// The conversation's updates for the agent shown; others are dropped.
     pub fn update(&mut self, c: &mut Common, update: Update) {
         match update {
-            // A first page starts over; a longer one brings the earlier messages, each put in its place.
             Update::Reset(Stream::History(id, last)) if c.agent() == Some(&id) => {
-                self.stream_received = 0;
+                self.history.reset(last);
                 if last == PAGE {
-                    self.messages.clear();
-                    self.drawn.clear();
-                    self.end_drawn = false;
-                    self.newest_shown = None;
-                    self.start_reached = false;
-                    self.reload = None;
-                    self.looking = None;
-                } else if last == self.last() {
-                    if let Some(reload) = &mut self.reload {
-                        reload.awaiting_reset = false;
-                    }
+                    self.viewed = Viewed::default();
+                    self.seen.watching = None;
                 }
             }
-            // Asked again once shown two seconds more; the part's last line says why (see App::update).
             Update::NotSeen(id, up_to, _) if c.agent() == Some(&id) => {
-                if self.seen_sent.is_some() && self.seen_sent == up_to.parse().ok() {
-                    self.seen_sent = None;
-                    self.newest_shown = None;
+                if self.seen.sent.is_some() && self.seen.sent == up_to.parse().ok() {
+                    self.seen.sent = None;
+                    self.seen.watching = None;
                 }
             }
-            // A message is shown once, and not at all when another has replaced it (an edit): history says
-            // so of the old one, and one that came before its edit goes when the new one arrives.
             Update::Message(id, m) if c.agent() == Some(&id) => {
-                let number = m.number();
-                let newest = self.messages.last().map(Message::number);
-                let closes = self
-                    .reload
-                    .as_ref()
-                    .is_some_and(|r| !r.awaiting_reset && newest.is_none_or(|n| number >= n));
-                self.stream_received = self.stream_received.saturating_add(1);
-                if m.withdrawn {
-                    self.evict(m.id);
-                } else if !self
-                    .messages
-                    .iter()
-                    .any(|old| old.id == m.id || old.edits == Some(m.id))
-                {
-                    if let Some(reload) = &mut self.reload {
-                        if !reload.awaiting_reset && number < reload.oldest {
-                            reload.brought_older = true;
-                        }
-                    }
-                    if let Some(replaced) = m.edits {
-                        self.evict(replaced);
-                    }
-                    let at = self.messages.partition_point(|old| old.number() < number);
-                    self.messages.insert(at, m);
+                let (evicted, resume) = self.history.receive(m);
+                if evicted.is_some() && evicted == self.picked() {
+                    self.reader.select(None);
                 }
-                if closes {
-                    if let Some(reload) = self.reload.take() {
-                        self.start_reached = !reload.brought_older && newest == Some(number);
-                    }
-                    if let Some(looking) = self.looking.take() {
-                        self.step_search(c, false, looking.before, looking.remaining);
-                    }
+                if let Some(step) = resume {
+                    self.step_search(c, false, step);
                 }
             }
             _ => {}
         }
     }
 
-    /// Seeing the end for two seconds clears the count, whether or not the older unread messages fit.
     pub fn tick(&mut self, c: &Common, now: u64) -> Vec<Effect> {
-        let covered = c.mode.covers_body();
-        let watching =
-            c.shown && !covered && c.lost.is_none() && self.scroll == 0 && self.end_drawn;
-        let status = c.status();
-        if let Some(status) = status {
-            self.unread_mark.observe(status.unseen, watching);
-        }
-        // A reply doesn't interrupt watching, but its own two seconds don't start until we draw it.
-        let Some((status, newest)) = status
-            .zip(self.messages.last())
-            .filter(|(_, m)| watching && self.drawn.contains(&m.id))
-        else {
-            self.newest_shown = None;
-            return Vec::new();
-        };
-        match self.newest_shown {
-            Some((id, since)) if id == newest.id => {
-                if now.saturating_sub(since) >= SEEN_AFTER_MS
-                    && status.unseen > 0
-                    && self.seen_sent != Some(id)
-                {
-                    if let UnreadMark::Live(anchor) = &mut self.unread_mark {
-                        *anchor = Some(UnreadAnchor {
-                            count: status.unseen,
-                            end: id,
-                        });
-                    }
-                    self.seen_sent = Some(id);
-                    return vec![Effect::Seen(status.id.clone(), id.to_string())];
-                }
-            }
-            _ => self.newest_shown = Some((newest.id, now)),
-        }
-        Vec::new()
+        let end = self
+            .history
+            .messages
+            .last()
+            .map(|m| m.id)
+            .filter(|id| self.viewed.ids.contains(id));
+        self.seen
+            .tick(c, now, self.reader.scroll == 0 && self.viewed.end, end)
     }
 
     /// i or Enter: start writing to the agent shown.
     pub fn write(&mut self, c: &mut Common) {
         if c.agent().is_some() {
-            self.deselect();
+            self.reader.select(None);
             self.enter_box(c, true);
         } else {
             c.say("no agent selected");
@@ -573,8 +630,8 @@ impl Talk {
     }
 
     pub fn reply(&mut self, c: &mut Common) {
-        if self.picked.is_some() && c.agent().is_some() {
-            self.follow_reply = true;
+        if self.picked().is_some() && c.agent().is_some() {
+            self.reader.follow = true;
             self.enter_box(c, true);
         } else {
             c.say("j k pick a message, then r replies to it");
@@ -590,7 +647,7 @@ impl Talk {
         if self.editing(c).is_some() {
             return self.enter_box(c, true);
         }
-        let Some(m) = self.picked.and_then(|id| self.message(id)) else {
+        let Some(m) = self.picked().and_then(|id| self.history.get(id)) else {
             return c.say("j k pick a message, then e edits it");
         };
         let id = m.id;
@@ -620,16 +677,16 @@ impl Talk {
         let last = text.split('\n').next_back().unwrap_or("");
         self.editor.at = (text.split('\n').count() - 1, last.len());
         self.drafts.insert(agent.clone(), text);
-        self.editing = Some((agent, id));
-        self.follow_reply = true;
+        self.reader.target = Target::Edit(agent, id);
+        self.reader.follow = true;
         self.enter_box(c, true);
     }
 
     /// The picked message can be edited: his own, not yet taken by the agent, and without pictures. Not while a
     /// send to the agent is in flight (see `edit`).
     pub fn can_edit(&self, c: &Common) -> bool {
-        self.picked
-            .and_then(|id| self.message(id))
+        self.picked()
+            .and_then(|id| self.history.get(id))
             .is_some_and(|m| {
                 !matches!(m.from, Address::Agent(_))
                     && m.firing.is_none()
@@ -639,19 +696,16 @@ impl Talk {
             && !c.agent().is_some_and(|agent| self.send_pending(agent))
     }
 
-    /// The message being edited, in the conversation shown.
     pub fn editing(&self, c: &Common) -> Option<MessageId> {
-        let (agent, id) = self.editing.as_ref()?;
-        (c.agent() == Some(agent)).then_some(*id)
+        match &self.reader.target {
+            Target::Edit(agent, id) if c.agent() == Some(agent) => Some(*id),
+            _ => None,
+        }
     }
 
-    /// Esc, or another agent shown: lets go of the picked message, ends any search, and drops an edit with what the
-    /// box held of it.
+    /// Esc drops the edit, but not a speech preview already displayed over its text.
     pub fn let_go(&mut self) {
-        self.search = None;
-        self.looking = None;
-        if let Some((agent, _)) = self.editing.take() {
-            // Dropping the edit target on a switch does not take already displayed speech with it.
+        if let Target::Edit(agent, _) = std::mem::take(&mut self.reader.target) {
             if !self
                 .speech
                 .as_ref()
@@ -662,13 +716,17 @@ impl Talk {
             self.editor.forget_draft();
             self.box_top.set(0);
         }
-        self.deselect();
+        self.reader = Reader {
+            scroll: self.reader.scroll,
+            ..Reader::default()
+        };
+        self.stop_looking();
     }
 
     fn enter_box(&mut self, c: &mut Common, writing: bool) {
         let Some(agent) = c.agent() else { return };
-        self.search = None;
-        self.looking = None;
+        self.reader.query = None;
+        self.stop_looking();
         self.editor.activate();
         self.editor
             .enter(self.drafts.entry(agent.to_owned()).or_default(), writing);
@@ -688,8 +746,8 @@ impl Talk {
     }
 
     pub fn begin_dictation(&mut self, agent: String) {
-        self.search = None;
-        self.looking = None;
+        self.reader.query = None;
+        self.stop_looking();
         self.speech = Some(SpeechDraft {
             base: self.drafts.get(&agent).cloned(),
             agent,
@@ -732,7 +790,7 @@ impl Talk {
         self.drafts
             .insert(speech.agent.clone(), speech.with_words(words));
         if c.status().is_some_and(|status| status.id == speech.agent) {
-            self.deselect();
+            self.reader.select(None);
             self.editor.forget_draft();
             if self.editor.activate() {
                 self.enter_box(c, false);
@@ -750,14 +808,16 @@ impl Talk {
 
     /// j from the newest message or no selection hands the keys to the Vim box if available.
     pub fn down_into_box(&mut self, c: &mut Common) -> bool {
-        if c.agent().is_none() || (self.picked.is_some() && self.picked != self.newest_pickable()) {
+        if c.agent().is_none()
+            || (self.picked().is_some() && self.picked() != self.newest_pickable())
+        {
             return false;
         }
         if !self.editor.activate() {
             self.report_editor(c);
             return false;
         }
-        self.deselect();
+        self.reader.select(None);
         self.enter_box(c, false);
         true
     }
@@ -776,187 +836,153 @@ impl Talk {
     }
 
     fn newest_pickable(&self) -> Option<MessageId> {
-        self.messages.iter().rfind(|m| !m.notice).map(|m| m.id)
+        self.history
+            .messages
+            .iter()
+            .rfind(|m| !m.notice)
+            .map(|m| m.id)
     }
 
     pub fn picked(&self) -> Option<MessageId> {
-        self.picked
+        self.reader.picked()
     }
-
     pub fn search(&self) -> Option<&str> {
-        self.search.as_deref()
+        self.reader.query.as_deref()
     }
-
     pub fn searching_earlier(&self) -> bool {
-        self.looking.is_some()
+        matches!(self.history.paging, Paging::Loading { then: Some(_), .. })
     }
-
     pub fn stop_looking(&mut self) {
-        self.looking = None;
-    }
-
-    pub fn connection_lost(&mut self) {
-        self.looking = None;
-    }
-
-    fn may_have_earlier(&self) -> bool {
-        !self.messages.is_empty() && !(self.start_reached && self.stream_received < self.last())
-    }
-
-    fn evict(&mut self, id: MessageId) {
-        self.messages.retain(|old| old.id != id);
-        if self.picked == Some(id) && self.editing.is_none() {
-            self.deselect();
+        if let Paging::Loading { then, .. } = &mut self.history.paging {
+            *then = None;
         }
     }
 
-    fn request_more(&mut self, next: usize) -> bool {
-        if self.reload.is_some() || !self.may_have_earlier() || next <= self.last() {
-            return false;
+    pub fn search_for(&mut self, c: &mut Common, query: String) {
+        if !matches!(self.reader.target, Target::Edit(..)) {
+            self.reader.query = Some(query);
+            self.search_step(c, false, 1);
         }
-        let Some(oldest) = self.messages.first().map(Message::number) else {
-            return false;
-        };
-        self.limit = next;
-        self.reload = Some(Reload {
-            awaiting_reset: true,
-            oldest,
-            brought_older: false,
-        });
-        true
     }
 
-    /// Starts (or replaces) the active search and jumps to the nearest older match.
-    pub fn search_for(&mut self, c: &mut Common, text: String) {
-        if self.editing.is_some() {
-            return;
-        }
-        self.search = Some(text);
-        self.search_step(c, false, 1);
-    }
-
-    /// Moves the pick to the next older (`newer == false`) or newer (`newer == true`) match against the live
-    /// messages, repeating `times` times. When looking older runs past what is loaded, doubles the history window
-    /// until a match is found or the start of the conversation is loaded.
     pub fn search_step(&mut self, c: &mut Common, newer: bool, times: usize) {
         let before = self
-            .picked
-            .and_then(|id| self.message(id))
+            .picked()
+            .and_then(|id| self.history.get(id))
             .map_or(u64::MAX, Message::number);
-        self.step_search(c, newer, before, times.max(1));
+        self.step_search(
+            c,
+            newer,
+            SearchStep {
+                before,
+                remaining: times.max(1),
+            },
+        );
     }
 
-    fn step_search(&mut self, c: &mut Common, newer: bool, mut before: u64, mut remaining: usize) {
-        if self.editing.is_some() {
-            return;
-        }
-        self.looking = None;
-        let Some(query) = self.search.clone() else {
+    fn step_search(&mut self, c: &mut Common, newer: bool, mut step: SearchStep) {
+        let Some(query) = &self.reader.query else {
             return;
         };
-        let needle = search_needle(&query);
+        let needle = search_needle(query);
         if needle.is_empty() {
             return;
         }
-        if self.reload.is_some() {
-            if !newer {
-                self.looking = Some(Looking { before, remaining });
-            }
+        if let Paging::Loading { then, .. } = &mut self.history.paging {
+            *then = (!newer).then_some(step);
             return;
         }
-        let drawn_width = self.drawn_width;
-        let has_match = |body: &str, max: usize| {
-            let (rows, _, kept) = markdown::rows_cut(body, max);
-            shown_text(&rows, &kept, None).contains(&needle)
-        };
-        let matches = |m: &Message| {
-            if m.notice {
-                return false;
-            }
-            (drawn_width > 0 && drawn_width != SEARCH_WIDTH && has_match(&m.body, drawn_width))
-                || has_match(&m.body, SEARCH_WIDTH)
-        };
-        while remaining > 0 {
-            let found = if newer {
-                (before < u64::MAX)
-                    .then(|| {
-                        self.messages
-                            .iter()
-                            .find(|m| m.number() > before && matches(m))
+        // The screen width can hide a table or formula; the wide layout also counts as shown text.
+        let matches = |m: &&Message| {
+            !m.notice
+                && [self.drawn_width, SEARCH_WIDTH]
+                    .into_iter()
+                    .filter(|w| *w != 0)
+                    .any(|w| {
+                        let (rows, _, kept) = markdown::rows_cut(&m.body, w);
+                        shown_text(&rows, &kept, |_, _, _| {}).contains(&needle)
                     })
-                    .flatten()
+        };
+        let messages = &self.history.messages;
+        let mut candidates = messages.iter();
+        let before = step.before;
+        let hits = std::iter::from_fn(|| {
+            if newer {
+                candidates.next()
             } else {
-                self.messages
-                    .iter()
-                    .rfind(|m| m.number() < before && matches(m))
-            };
-            match found {
-                Some(m) => {
-                    let id = m.id;
-                    let number = m.number();
-                    self.picked = Some(id);
-                    self.reveal_pick = true;
-                    self.follow_reply = false;
-                    before = number;
-                    remaining -= 1;
-                }
-                None => {
-                    if !newer && self.request_more(self.last().saturating_mul(2)) {
-                        self.looking = Some(Looking { before, remaining });
-                        return;
-                    }
-                    let msg = if newer {
-                        "no newer match".to_owned()
-                    } else if before == u64::MAX {
-                        format!("no match for '{query}'")
-                    } else {
-                        "no older match".to_owned()
-                    };
-                    c.say(msg);
-                    return;
-                }
+                candidates.next_back()
             }
+        })
+        .filter(|m| {
+            if newer {
+                m.number() > before
+            } else {
+                m.number() < before
+            }
+        })
+        .filter(matches);
+        for m in hits.take(step.remaining) {
+            self.reader.select(Some(m.id));
+            self.reader.follow = false;
+            step.before = m.number();
+            step.remaining -= 1;
         }
+        if step.remaining == 0
+            || (!newer
+                && self
+                    .history
+                    .request(self.last().saturating_mul(2), Some(step)))
+        {
+            return;
+        }
+        c.say(if newer {
+            "no newer match".into()
+        } else if step.before == u64::MAX {
+            format!(
+                "no match for '{}'",
+                self.reader.query.as_deref().unwrap_or_default()
+            )
+        } else {
+            "no older match".into()
+        });
     }
 
-    /// The picked message as it was written, to copy whole.
     pub fn picked_text(&self) -> Option<String> {
-        Some(self.message(self.picked?)?.body.clone())
+        Some(self.history.get(self.picked()?)?.body.clone())
     }
 
     /// The first press picks the lowest visible message. Subsequent presses step to the next one, skipping notices.
     pub fn pick(&mut self, by: isize) {
-        if self.editing.is_some() {
-            return;
-        }
         let pickable = |m: &Message| !m.notice;
-        let current = self.picked.and_then(|id| self.message_index(id));
+        let current = self.picked().and_then(|id| self.history.index(id));
         let next = match current {
             None => self
+                .history
                 .messages
                 .iter()
-                .rfind(|m| pickable(m) && self.drawn.contains(&m.id)),
-            Some(i) if by < 0 => self.messages.iter().take(i).rfind(|m| pickable(m)),
-            Some(i) => self.messages.iter().skip(i + 1).find(|m| pickable(m)),
+                .rfind(|m| pickable(m) && self.viewed.ids.contains(&m.id)),
+            Some(i) if by < 0 => self.history.messages.iter().take(i).rfind(|m| pickable(m)),
+            Some(i) => self
+                .history
+                .messages
+                .iter()
+                .skip(i + 1)
+                .find(|m| pickable(m)),
         };
-        self.picked = next.map(|m| m.id).or(self.picked);
-        self.reveal_pick = self.picked.is_some();
+        self.reader.select(next.map(|m| m.id).or(self.picked()));
     }
 
     /// A click outside the composer leaves it without changing the draft, then picks the clicked message.
     pub(super) fn pick_at(&mut self, c: &mut Common, id: MessageId) {
-        self.looking = None;
-        if !self.message(id).is_some_and(|m| !m.notice) {
+        self.stop_looking();
+        if !self.history.get(id).is_some_and(|m| !m.notice) {
             return;
         }
         if c.mode == Mode::Insert {
             self.leave_box(c);
         }
         // An edit stays tied to its message, just as it does on Esc then k.
-        if self.editing.is_none() {
-            self.picked = Some(id);
-            self.reveal_pick = true;
-        }
+        self.reader.select(Some(id));
     }
 
     /// Close the composer from any Vim mode, leaving this agent's draft as it is.
@@ -967,31 +993,21 @@ impl Talk {
         }
         c.mode = Mode::Normal;
         self.emoji_pick = Pick::default();
-        self.follow_reply = false;
-    }
-
-    pub fn deselect(&mut self) {
-        // The message being edited stays picked until its edit is sent or dropped (`let_go`).
-        if self.editing.is_some() {
-            return;
-        }
-        self.picked = None;
-        self.reveal_pick = false;
-        self.follow_reply = false;
+        self.reader.follow = false;
     }
 
     /// Down (`by` > 0) moves toward the newest.
     pub fn scroll_by(&mut self, by: isize) -> Vec<Effect> {
-        self.reveal_pick = false;
-        self.follow_reply = false;
+        self.reader.reveal = false;
+        self.reader.follow = false;
         if by == isize::MAX {
-            self.deselect();
+            self.reader.select(None);
         }
-        self.scroll = match by {
+        self.reader.scroll = match by {
             isize::MIN => usize::MAX / 2,
             isize::MAX => 0,
-            by if by > 0 => self.scroll.saturating_sub(by as usize),
-            by => self.scroll.saturating_add(by.unsigned_abs()),
+            by if by > 0 => self.reader.scroll.saturating_sub(by as usize),
+            by => self.reader.scroll.saturating_add(by.unsigned_abs()),
         };
         Vec::new()
     }
@@ -1039,7 +1055,7 @@ impl Talk {
         self.editor.forget_draft();
         self.emoji_pick = Pick::default();
         self.box_top.set(0);
-        self.follow_reply = false;
+        self.reader.follow = false;
         c.mode = Mode::Normal;
         self.report_editor(c);
         Some(setting)
@@ -1086,8 +1102,8 @@ impl Talk {
         let edits = self.editing(c);
         if edits.is_some_and(|id| !untaken(c).contains(&id)) {
             // The agent took it meanwhile: what the box holds is an ordinary draft from here on.
-            self.editing = None;
-            self.deselect();
+            self.reader.target = Target::None;
+            self.reader.select(None);
             c.say("the agent has seen that message; Enter sends this as a new one");
             return Vec::new();
         }
@@ -1105,7 +1121,7 @@ impl Talk {
                 images: Vec::new(),
                 files: Vec::new(),
             },
-            None => send_params(c, &agent, body.to_owned(), hold, self.picked),
+            None => send_params(c, &agent, body.to_owned(), hold, self.picked()),
         };
         params.images = attached
             .into_iter()
@@ -1121,11 +1137,11 @@ impl Talk {
         let pictures = self.pictures.remove(&agent).unwrap_or_default();
         // The edit and the reply target go with the text: the box is not editing or answering anything from
         // here on. An edit's message is only let go: a refused edit does not come back picked.
-        let reply_to = self.picked.filter(|_| edits.is_none());
+        let reply_to = self.picked().filter(|_| edits.is_none());
         if edits.is_some() {
-            self.editing = None;
+            self.reader.target = Target::None;
         }
-        self.deselect();
+        self.reader.select(None);
         // The box is empty at once, for Vim too: the next key starts a new draft.
         self.editor.forget_draft();
         self.emoji_pick = Pick::default();
@@ -1167,7 +1183,9 @@ impl Talk {
             }
             if shown {
                 self.editor.forget_draft();
-                self.picked = self.picked.or(pending.reply_to);
+                if self.picked().is_none() {
+                    self.reader.target = pending.reply_to.map_or(Target::None, Target::Picked);
+                }
             }
             return pending.edits.is_some();
         }
@@ -1175,12 +1193,12 @@ impl Talk {
             let _ = std::fs::remove_file(picture.path);
         }
         if shown {
-            self.unread_mark = if c.status().is_some_and(|s| s.unseen > 0) {
+            self.seen.mark = if c.status().is_some_and(|s| s.unseen > 0) {
                 UnreadMark::Dismissed
             } else {
                 UnreadMark::Off
             };
-            self.scroll = 0;
+            self.reader.scroll = 0;
         }
         false
     }
@@ -1324,10 +1342,11 @@ impl Talk {
             if let Some(told) = self.editor.keys(draft, &keys) {
                 if !told.is_empty() {
                     c.mode = Mode::Normal;
-                    self.follow_reply = false;
+                    self.reader.follow = false;
                     if told.iter().any(|what| what == "up") {
-                        self.picked = self.picked.or_else(|| self.newest_pickable());
-                        self.reveal_pick = self.picked.is_some();
+                        self.reader
+                            .select(self.picked().or_else(|| self.newest_pickable()));
+                        self.reader.reveal = self.picked().is_some();
                     }
                 }
                 return;
@@ -1372,8 +1391,8 @@ impl Talk {
         frame: &mut Frame,
         area: Rect,
     ) -> (Vec<Link>, Vec<Cut>, MessageRows) {
-        self.drawn.clear();
-        self.end_drawn = false;
+        self.viewed.ids.clear();
+        self.viewed.end = false;
         if area.is_empty() {
             return (Vec::new(), Vec::new(), MessageRows::default());
         }
@@ -1388,13 +1407,14 @@ impl Talk {
         self.drawn_width = text_w;
         let total = rows.len();
         let height = area.height as usize;
-        let picked = self.picked.and_then(|id| self.message_index(id));
-        if std::mem::take(&mut self.reveal_pick) || (c.mode == Mode::Insert && self.follow_reply) {
+        let picked = self.picked().and_then(|id| self.history.index(id));
+        if std::mem::take(&mut self.reader.reveal) || (c.mode == Mode::Insert && self.reader.follow)
+        {
             if let Some((first, last)) = picked.and_then(|i| spans.get(i)).copied() {
                 let border = usize::from(margin(area.width as usize) > 0);
                 let top = first.saturating_sub(border);
                 let foot = (last + border).min(total);
-                let end = total - self.scroll.min(total.saturating_sub(height));
+                let end = total - self.reader.scroll.min(total.saturating_sub(height));
                 let start = end.saturating_sub(height);
                 let start = if foot - top > height {
                     match match_row {
@@ -1409,11 +1429,11 @@ impl Talk {
                 } else {
                     start.max(foot.saturating_sub(height))
                 };
-                self.scroll = total.saturating_sub(start + height);
+                self.reader.scroll = total.saturating_sub(start + height);
             }
         }
-        self.scroll = bottom(frame, area, rows, self.scroll);
-        let end = total.saturating_sub(self.scroll);
+        self.reader.scroll = bottom(frame, area, rows, self.reader.scroll);
+        let end = total.saturating_sub(self.reader.scroll);
         let start = end.saturating_sub(area.height as usize);
         // The rows sit at the bottom of the area when they do not fill it.
         let top = area.y as usize + height - (end - start);
@@ -1439,9 +1459,9 @@ impl Talk {
         let outlined = self.outlined(area.width as usize);
         let hits_end = end + usize::from(self.outline_in_gap(area.width as usize));
         let mut ids = vec![None; hits_end - start];
-        for (m, &(from, to)) in self.messages.iter().zip(&spans) {
+        for (m, &(from, to)) in self.history.messages.iter().zip(&spans) {
             if c.shown && from < end && to > start {
-                self.drawn.insert(m.id);
+                self.viewed.ids.insert(m.id);
             }
             if !m.notice {
                 let edge = usize::from(outlined == Some(m.id));
@@ -1454,12 +1474,13 @@ impl Talk {
                 }
             }
         }
-        self.end_drawn = self.scroll == 0
+        self.viewed.end = self.reader.scroll == 0
             && c.status().is_some()
             && self
+                .history
                 .messages
                 .last()
-                .is_some_and(|m| self.drawn.contains(&m.id));
+                .is_some_and(|m| self.viewed.ids.contains(&m.id));
         let hits = MessageRows {
             area: Rect {
                 y: top as u16,
@@ -1471,9 +1492,9 @@ impl Talk {
         // The first picked block's top can be just below the date rule; still load earlier messages there.
         let at_first_pick =
             picked == Some(0) && spans.first().is_some_and(|(first, _)| start <= *first);
-        if (start == 0 || at_first_pick) && self.scroll > 0 {
+        if (start == 0 || at_first_pick) && self.reader.scroll > 0 {
             let next = self.last().saturating_add(PAGE);
-            self.request_more(next);
+            self.history.request(next, None);
         }
         (links, cuts, hits)
     }
@@ -1487,7 +1508,7 @@ impl Talk {
         now: u64,
     ) -> (Vec<Vec<Line<'static>>>, Option<Position>) {
         let (off, col) = column(width_);
-        let replying = c.mode == Mode::Insert && self.picked.is_some();
+        let replying = c.mode == Mode::Insert && self.picked().is_some();
         let mut status: Vec<_> = indicator(c, col, now, replying)
             .into_iter()
             .map(|mut row| {
@@ -1550,12 +1571,13 @@ impl Talk {
     }
 
     fn outlined(&self, width: usize) -> Option<MessageId> {
-        self.picked.filter(|_| margin(width) > 0)
+        self.picked().filter(|_| margin(width) > 0)
     }
 
     fn outline_in_gap(&self, width: usize) -> bool {
-        self.outlined(width)
-            .is_some_and(|id| self.scroll == 0 && self.messages.last().is_some_and(|m| m.id == id))
+        self.outlined(width).is_some_and(|id| {
+            self.reader.scroll == 0 && self.history.messages.last().is_some_and(|m| m.id == id)
+        })
     }
 
     /// Close a highlighted newest message in the reserved gap below the conversation.
@@ -1607,7 +1629,7 @@ impl Talk {
                 text_w,
             };
         };
-        if self.messages.is_empty() {
+        if self.history.messages.is_empty() {
             let row = aside(
                 fit(&format!("Nothing between you and {agent} yet."), text_w),
                 DIM,
@@ -1643,10 +1665,10 @@ impl Talk {
             Line::styled(format!("{pad}{}", fit(&rule, col)), style)
         };
         let unseen = c.status().map_or(0, |s| s.unseen);
-        let first_unread = self.unread_mark.first(&self.messages, agent, unseen);
+        let first_unread = self.seen.mark.first(&self.history.messages, agent, unseen);
         let mut shown_day = None;
         let mut above = None;
-        for m in &self.messages {
+        for m in &self.history.messages {
             let when = local_time(m.at);
             // Compare full local dates, even though the displayed label doesn't show the year.
             let day = when
@@ -1695,7 +1717,7 @@ impl Talk {
                 (None, true) => GREEN,
                 (None, false) => BLUE,
             };
-            let narrow_pick = self.picked == Some(m.id) && off == 0;
+            let narrow_pick = self.picked() == Some(m.id) && off == 0;
             let bar = if gutter == 0 {
                 ""
             } else if narrow_pick {
@@ -1712,7 +1734,7 @@ impl Talk {
             };
             // The line this answers, unless that is the message right above (notices aside).
             if let Some(id) = m.reply_to.filter(|r| Some(*r) != above) {
-                let quote = self.message(id).map_or_else(
+                let quote = self.history.get(id).map_or_else(
                     || format!("╭ re {id}"),
                     |message| format!("╭ {}", preview(message)),
                 );
@@ -1779,8 +1801,8 @@ impl Talk {
             rows.push(Line::from(head));
             let body_start = rows.len();
             let (mut text, found, kept) = markdown::rows_cut(&m.body, text_w);
-            if self.picked == Some(m.id) {
-                if let Some(query) = self.search.as_deref() {
+            if self.picked() == Some(m.id) {
+                if let Some(query) = self.reader.query.as_deref() {
                     if let Some(rel) = mark_matches(&mut text, &kept, query) {
                         match_row = Some(body_start + rel);
                     }
@@ -1818,7 +1840,7 @@ impl Talk {
         // Reuse gap rows and margin columns for the outline; no message moves when it is highlighted.
         if let Some(&(first, last)) = self
             .outlined(width_)
-            .and_then(|id| self.message_index(id))
+            .and_then(|id| self.history.index(id))
             .and_then(|i| spans.get(i))
         {
             if let Some(row) = first.checked_sub(1).and_then(|i| rows.get_mut(i)) {
@@ -1850,14 +1872,6 @@ impl Talk {
             match_row,
             text_w,
         }
-    }
-
-    fn message_index(&self, id: MessageId) -> Option<usize> {
-        self.messages.binary_search_by_key(&id, |m| m.id).ok()
-    }
-
-    fn message(&self, id: MessageId) -> Option<&Message> {
-        self.message_index(id).and_then(|i| self.messages.get(i))
     }
 
     /// Writing or dictating: the wrapped draft and a green border, with a cursor only when writing.
@@ -1927,9 +1941,9 @@ impl Talk {
             ])
         };
         let answered = self
-            .picked
+            .picked()
             .filter(|_| writing && col >= 16)
-            .and_then(|id| self.message(id));
+            .and_then(|id| self.history.get(id));
         let top = if let Some(message) = answered {
             let label = match self.editing(c) {
                 Some(id) => format!("editing {id}"),
@@ -2200,7 +2214,7 @@ mod tests {
         let Part::Talk(t) = &a.part else {
             panic!("not a talk pane")
         };
-        t.scroll
+        t.reader.scroll
     }
 
     impl App {

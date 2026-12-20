@@ -556,7 +556,7 @@ impl App {
             Update::Lost(why) => {
                 self.common.lost = Some(why);
                 if let Part::Talk(t) = &mut self.part {
-                    t.connection_lost();
+                    t.stop_looking();
                 }
             }
             Update::Said(said) => self.common.said = Some(said),
@@ -2521,7 +2521,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             Part::Talk(t) => {
                 (app.links, app.cuts, app.message_rows) = t.draw(&app.common, frame, body);
                 if !body.is_empty() {
-                    more_below = t.scroll;
+                    more_below = t.scroll();
                 }
                 if let Some(gap) = below
                     .first_mut()

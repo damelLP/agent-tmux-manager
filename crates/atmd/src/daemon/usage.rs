@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod probe;
 
-use super::{harness_kind, seat, Caller, Daemon};
+use super::{harness_kind, seat, Daemon};
 use crate::seats::SeatStore;
 use atm_claude_adapter::subscription;
 use atm_core::{harness::Harness, paths::Paths, seat::SeatConfig};
@@ -160,8 +160,8 @@ pub(super) fn full_model_reset(
     )
 }
 
-pub(super) fn list(daemon: &Daemon, caller: &Caller) -> Result<Vec<UsageRow>, WireError> {
-    caller.manager("subscription usage")?;
+/// Install-wide usage. The dispatchers must check the caller's authority before calling this.
+pub(super) fn report(daemon: &Daemon) -> Result<Vec<UsageRow>, WireError> {
     let config = daemon.config();
     let home = &config.host_home;
     let seats = SeatStore::new(config.paths.clone());

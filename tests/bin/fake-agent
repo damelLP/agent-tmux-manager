@@ -54,13 +54,13 @@ def run_command(command, text):
     log("ran", f"{command} -> {done.returncode}: {stdout}")
 
 
-def wait_gate(name, stop):
+def wait_gate(name, stop, *, expires=True):
     """Tell the test we are here, then wait for it to release us, or an interrupt."""
     with open(f"{name}.entered", "w", encoding="utf-8"):
         pass
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 30 if expires else None
     while not os.path.exists(f"{name}.release"):
-        if stop.wait(0.01) or time.monotonic() >= deadline:
+        if stop.wait(0.01) or (deadline is not None and time.monotonic() >= deadline):
             return False
     return True
 
@@ -273,7 +273,7 @@ class Fake:
         end = next((i for i, line in enumerate(lines) if line.startswith("[check ")), len(lines))
         script = lines[end - 1].removeprefix("> ")
         log("script", script)
-        if script.partition(" ")[0] not in ("work", "gate", "run", "deaf", "think", "say", "fail", "die", "tool", "slow", "later", "settle", "lagging", "refuse", "mute", "keep", "drop"):
+        if script.partition(" ")[0] not in ("work", "gate", "hold", "run", "deaf", "think", "say", "fail", "die", "tool", "slow", "later", "settle", "lagging", "refuse", "mute", "keep", "drop"):
             script = "say echo: " + script
         while script:
             step, separator, rest = script.partition(" ; ")
@@ -320,7 +320,7 @@ class Fake:
                 tool_result(self.pi, self.tools, name, f"{name} {label}: result {self.tools}", False)
                 script = rest
                 continue
-            if verb in ("run", "work", "gate", "think", "deaf"):
+            if verb in ("run", "work", "gate", "hold", "think", "deaf"):
                 self.deaf = verb == "deaf"
                 self.changed.release()
                 try:
@@ -328,8 +328,9 @@ class Fake:
                         run_command(arg, text)
                     elif verb == "work":
                         self.stop.wait(int(arg) / 1000)
-                    elif verb == "gate" or (verb == "deaf" and not arg.isdecimal()):
-                        if not wait_gate(arg, self.stop) and not self.stop.is_set():
+                    elif verb in ("gate", "hold") or (verb in ("deaf", "think") and not arg.isdecimal()):
+                        # `hold` is a gate with no expiry; the test controls teardown.
+                        if not wait_gate(arg, self.stop, expires=verb != "hold") and not self.stop.is_set():
                             raise FailedTurn(f"gate {arg} was not released")
                     else:
                         time.sleep(int(arg) / 1000)

@@ -7,15 +7,16 @@
 use super::agents::{self, Agents, HitRows};
 use super::choices::Setting;
 use super::command::{complete, parse};
-use super::copy::{self, Cut, Selection};
+use super::copy::{self, Selection};
 use super::feed::{Shown, Stream, Update};
 use super::links::Link;
 use super::name_popup::invalid_seat_name_hint;
 use super::profile::{self, Profile};
 use super::seat_create::{Proposal, Source};
 use super::seat_edit::Outcome;
-use super::talk::{self, MessageRows, Talk};
+use super::talk::{self, Action, Submit, Talk, Targets};
 use super::text::{clean, fit, now_ms, width, wrap};
+use super::tmux::TalkRequest;
 use super::trace::{self, Trace};
 use super::usage::Usage;
 use atm_core::id::{MessageId, SeatName};
@@ -75,6 +76,7 @@ pub enum Mode {
     Normal,
     Insert,
     Jump(String),
+    Search(String),
     RenameSection {
         head: String,
         text: String,
@@ -87,9 +89,10 @@ pub enum Mode {
     },
     LoadSeat(u64),
     ConfirmSeat(Box<Proposal>),
-    CreatingSeat,
+    /// Quick chat keeps the keys; named creation has no text.
+    CreatingSeat(Option<String>),
     /// The start was accepted; wait for the new name in the live status before selecting it.
-    FinishingSeat(SeatName),
+    FinishingSeat(SeatName, Option<String>),
     /// A picker (a seat's model or effort, or its skills and MCP servers) is being read or is open in its
     /// popup; its result ends this.
     Choosing,
@@ -121,15 +124,16 @@ impl Mode {
             | Self::ConfirmSeat(..)
             | Self::Output
             | Self::NamingSeat(..)
-            | Self::CreatingSeat
+            | Self::CreatingSeat(_)
             | Self::Choosing => true,
             Self::Normal
             | Self::Insert
             | Self::Jump(_)
+            | Self::Search(_)
             | Self::RenameSection { .. }
             | Self::NameSeat { .. }
             | Self::LoadSeat(_)
-            | Self::FinishingSeat(_)
+            | Self::FinishingSeat(..)
             | Self::Command(_)
             | Self::ConfirmStop(_)
             | Self::Dictate { .. } => false,
@@ -175,6 +179,8 @@ pub enum Effect {
     ChooseSkills(SeatName),
     LoadSeat(u64, SeatName, Box<Source>),
     CreateSeat(Box<Proposal>, bool),
+    CreateQuickSeat,
+    GoQuickTalk,
     BriefNewSeat(SeatName),
     ReadUsage,
     /// Send the snapshot for this agent's draft (even if the recipient is inferred from a reply).
@@ -382,13 +388,10 @@ pub struct App {
     pub ran: Option<Ran>,
     /// Agents under the rows of the last frame, when the list was drawn.
     agent_hits: Option<HitRows>,
-    message_rows: MessageRows,
+    talk_targets: Targets,
     draft_area: Rect,
     talk_press: Option<TalkPress>,
-    /// The web links in the frame drawn last.
-    links: Vec<Link>,
-    /// What of the frame drawn last is text to copy, and its cells.
-    cuts: Vec<Cut>,
+    /// The copyable cells of the frame drawn last.
     screen: Vec<copy::Row>,
     /// The drag under way, or the one just copied, shown until the next key or click.
     selection: Option<Selection>,
@@ -445,11 +448,9 @@ impl App {
             runs: 0,
             ran: None,
             agent_hits: None,
-            message_rows: MessageRows::default(),
+            talk_targets: Targets::default(),
             draft_area: Rect::default(),
             talk_press: None,
-            links: Vec::new(),
-            cuts: Vec::new(),
             screen: Vec::new(),
             selection: None,
             count: None,
@@ -505,6 +506,9 @@ impl App {
     /// last action said, which was about that one.
     pub fn switched(&mut self) {
         self.common.said = self.common.at_start.take().map(Err);
+        if matches!(self.common.mode, Mode::Search(_)) {
+            self.common.mode = Mode::Normal;
+        }
         self.clear_dictation_notice();
         self.unselect();
         match &mut self.part {
@@ -544,7 +548,10 @@ impl App {
                     }
                 }
             }
-            Update::Lost(why) => self.common.lost = Some(why),
+            Update::Lost(why) => {
+                self.common.lost = Some(why);
+                self.converse(Action::StopLooking);
+            }
             Update::Said(said) => self.common.said = Some(said),
             Update::Usage(answer) => self.usage = Usage::Answered(answer),
             Update::SeatEdited(name, result) => {
@@ -585,9 +592,12 @@ impl App {
                 }
             }
             Update::SeatCreated(result) => {
-                self.common.mode = Mode::Normal;
+                let kept = match std::mem::replace(&mut self.common.mode, Mode::Normal) {
+                    Mode::CreatingSeat(kept) => kept,
+                    _ => None,
+                };
                 match result {
-                    Ok(Some(name)) => self.common.mode = Mode::FinishingSeat(name),
+                    Ok(Some(name)) => self.common.mode = Mode::FinishingSeat(name, kept),
                     Ok(None) => self.common.said = Some(Ok("creation cancelled".into())),
                     Err(why) => self.common.say(why),
                 }
@@ -652,7 +662,7 @@ impl App {
             Update::NotSeen(id, up_to, why) => {
                 self.common.said = Some(Err(why.clone()));
                 if let Part::Talk(t) = &mut self.part {
-                    t.update(&self.common, Update::NotSeen(id, up_to, why));
+                    t.update(&mut self.common, Update::NotSeen(id, up_to, why));
                 }
             }
             Update::Output(run, line, err) => {
@@ -683,7 +693,7 @@ impl App {
             // The rest is a part's own.
             update => match &mut self.part {
                 Part::Agents(_) => {}
-                Part::Talk(t) => t.update(&self.common, update),
+                Part::Talk(t) => t.update(&mut self.common, update),
                 Part::Trace(t) => t.update(&self.common, update),
                 Part::Profile(p) => p.update(update),
             },
@@ -708,7 +718,7 @@ impl App {
         if self.held_space_left(now) == Some(0) {
             effects.extend(self.keep_dictation());
         }
-        if let Mode::FinishingSeat(name) = &self.common.mode {
+        if let Mode::FinishingSeat(name, None) = &self.common.mode {
             if self.common.agents.iter().any(|a| a.id == name.as_str()) {
                 effects.push(Effect::BriefNewSeat(name.clone()));
                 self.common.mode = Mode::Normal;
@@ -799,6 +809,28 @@ impl App {
         }
     }
 
+    pub fn searching(&self) -> bool {
+        matches!(&self.part, Part::Talk(t) if t.search().is_some())
+    }
+
+    pub(super) fn converse(&mut self, action: Action<'_>) -> Vec<Effect> {
+        match &mut self.part {
+            Part::Talk(talk) => talk.act(&mut self.common, action),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn search_conversation(&mut self, text: Option<String>) -> Vec<Effect> {
+        self.converse(Action::Search(text))
+    }
+
+    pub fn search_next(&mut self, newer: bool) -> Vec<Effect> {
+        self.converse(Action::Find {
+            newer,
+            times: self.count.unwrap_or(1),
+        })
+    }
+
     /// Ends the selected agent's turn.
     pub fn interrupt(&mut self) -> Vec<Effect> {
         match self.common.agent() {
@@ -855,17 +887,95 @@ impl App {
         vec![Effect::RenameSection { head, text }]
     }
 
+    fn can_create_seat(&mut self) -> bool {
+        if self.common.in_tmux {
+            return true;
+        }
+        if self.kind() != Kind::Talk {
+            self.common.say("creation needs a Talk pane");
+            return false;
+        }
+        if self.common.pinned.is_some() {
+            self.common.say("run Talk without an id to create an agent");
+            return false;
+        }
+        true
+    }
+
+    pub fn quick_chat(&mut self) -> Vec<Effect> {
+        if !self.can_create_seat() {
+            return Vec::new();
+        }
+        if self.kind() != Kind::Talk || self.common.pinned.is_some() {
+            return vec![Effect::GoQuickTalk];
+        }
+        self.common.mode = Mode::CreatingSeat(Some(String::new()));
+        vec![Effect::CreateQuickSeat]
+    }
+
+    pub fn talk_request(&mut self, request: TalkRequest) -> Vec<Effect> {
+        if self.kind() != Kind::Talk {
+            return Vec::new();
+        }
+        match self.common.mode {
+            Mode::CreatingSeat(_) | Mode::FinishingSeat(..) | Mode::Dictate { .. } => {
+                return Vec::new();
+            }
+            _ if request == TalkRequest::Insert => {
+                return if self.common.agent().is_some() {
+                    self.write()
+                } else {
+                    Vec::new()
+                };
+            }
+            _ if self.common.pinned.is_some() => return Vec::new(),
+            Mode::Choosing | Mode::NamingSeat(..) => return Vec::new(),
+            Mode::Output if self.ran.as_ref().is_some_and(|r| r.ended.is_none()) => {
+                return Vec::new();
+            }
+            Mode::Insert => {
+                self.converse(Action::LeaveBox);
+            }
+            Mode::Normal => (),
+            _ => {
+                self.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
+        }
+        self.clear_mouse_key_state();
+        self.show_update = false;
+        self.quick_chat()
+    }
+
+    /// The runner settles a ready quick chat before handling any more input.
+    pub fn take_ready_quick(&mut self) -> Option<(SeatName, String)> {
+        let Mode::FinishingSeat(name, Some(_)) = &self.common.mode else {
+            return None;
+        };
+        if !self.common.agents.iter().any(|a| a.id == name.as_str()) {
+            return None;
+        }
+        match std::mem::replace(&mut self.common.mode, Mode::Normal) {
+            Mode::FinishingSeat(name, Some(text)) => Some((name, text)),
+            _ => None,
+        }
+    }
+
+    /// After following the new focus, only this seat can receive the draft.
+    pub fn brief_quick(&mut self, name: &SeatName, text: &str) {
+        if self.common.agent() != Some(name.as_str()) {
+            self.common.said = Some(Ok(format!("started {name}")));
+            return;
+        }
+        self.write();
+        if !text.is_empty() {
+            self.paste(text);
+        }
+    }
+
     /// Ask what to name an agent in this section, or a new section head.
     pub fn new_seat(&mut self, new_section: bool) -> Vec<Effect> {
-        if !self.common.in_tmux {
-            if self.kind() != Kind::Talk {
-                self.common.say("creation needs a Talk pane");
-                return Vec::new();
-            }
-            if self.common.pinned.is_some() {
-                self.common.say("run Talk without an id to create an agent");
-                return Vec::new();
-            }
+        if !self.can_create_seat() {
+            return Vec::new();
         }
         let Some(selected) = self.common.status().cloned() else {
             self.common.say("select an agent to copy defaults from");
@@ -958,7 +1068,7 @@ impl App {
             self.common.say("the seat editor needs tmux");
             return Vec::new();
         }
-        self.common.mode = Mode::CreatingSeat;
+        self.common.mode = Mode::CreatingSeat(None);
         vec![Effect::CreateSeat(proposal, edit)]
     }
 
@@ -1052,9 +1162,7 @@ impl App {
             self.common.say("no agent selected");
             return Vec::new();
         };
-        if let Part::Talk(t) = &mut self.part {
-            t.begin_dictation(agent);
-        }
+        self.converse(Action::StartSpeech(agent));
         self.dictations += 1;
         self.common.mode = Mode::Dictate {
             id: self.dictations,
@@ -1085,9 +1193,7 @@ impl App {
         };
         self.common.mode = Mode::Normal;
         self.common.said = None;
-        if let Part::Talk(t) = &mut self.part {
-            t.cancel_dictation();
-        }
+        self.converse(Action::DropSpeech);
         vec![Effect::DropDictation(id)]
     }
 
@@ -1098,10 +1204,7 @@ impl App {
     /// Writes to the agent: here in a talk part, else in the window's talk pane.
     pub fn write(&mut self) -> Vec<Effect> {
         match &mut self.part {
-            Part::Talk(t) => {
-                t.write(&mut self.common);
-                Vec::new()
-            }
+            Part::Talk(_) => self.converse(Action::Write),
             _ if self.common.in_tmux => vec![Effect::GoTalk { insert: true }],
             _ => {
                 self.common.say("write in a talk part: atm chat talk ID");
@@ -1110,37 +1213,12 @@ impl App {
         }
     }
 
-    /// Starts a reply to the message selected in Talk.
-    /// The picked message's text goes into the box, to replace the message when sent.
-    pub fn edit(&mut self) -> Vec<Effect> {
-        if let Part::Talk(t) = &mut self.part {
-            t.edit(&mut self.common);
-        }
-        Vec::new()
-    }
-
-    pub fn reply(&mut self) -> Vec<Effect> {
-        if let Part::Talk(t) = &mut self.part {
-            t.reply(&mut self.common);
-        }
-        Vec::new()
-    }
-
-    /// Plain Enter takes an offered emoji or continues the line after a backslash; otherwise send.
     pub fn send(&mut self, plain_enter: bool) -> Vec<Effect> {
-        if let (true, Part::Talk(t)) = (plain_enter, &mut self.part) {
-            if t.take_emoji(&mut self.common) || t.continue_line(&mut self.common) {
-                return Vec::new();
-            }
-        }
-        self.send_draft(false)
-    }
-
-    pub(super) fn step_emoji(&mut self, back: bool) -> bool {
-        match &mut self.part {
-            Part::Talk(t) => t.step_emoji(&self.common, back),
-            _ => false,
-        }
+        self.converse(Action::Submit(if plain_enter {
+            Submit::Enter
+        } else {
+            Submit::Send
+        }))
     }
 
     /// Compare either side of an input action only when the pick could need resetting.
@@ -1158,39 +1236,7 @@ impl App {
 
     /// Sends the draft as a plain message, held until the agent's turn ends.
     pub fn send_held(&mut self) -> Vec<Effect> {
-        self.send_draft(true)
-    }
-
-    fn send_draft(&mut self, hold: bool) -> Vec<Effect> {
-        let Part::Talk(t) = &mut self.part else {
-            self.common.mode = Mode::Normal;
-            self.common.say("write in a talk part: atm chat talk ID");
-            return Vec::new();
-        };
-        match t.take_command(&mut self.common) {
-            Some(setting) => self.choose(setting),
-            None => t.send(&mut self.common, hold),
-        }
-    }
-
-    /// Opens the picker of the shown agent's model or effort; the pick is saved to its seat.
-    fn choose(&mut self, setting: Setting) -> Vec<Effect> {
-        let c = &mut self.common;
-        let Some(seat) = c.agent().and_then(|id| id.parse().ok()) else {
-            c.say("no agent selected");
-            return Vec::new();
-        };
-        if !c.in_tmux {
-            c.say(format!("/{} needs tmux", setting.field()));
-            return Vec::new();
-        }
-        let harness = c.status().map(|agent| agent.harness.clone());
-        c.mode = Mode::Choosing;
-        vec![Effect::Choose {
-            seat,
-            setting,
-            harness,
-        }]
+        self.converse(Action::Submit(Submit::Hold))
     }
 
     // About the window: carried out by asking tmux.
@@ -1278,17 +1324,11 @@ impl App {
 
     /// j/k select messages; j past the last selection enters the Vim box when available.
     pub fn step_message(&mut self, by: isize) -> Vec<Effect> {
-        let times = self.times();
-        if let Part::Talk(t) = &mut self.part {
-            for _ in 0..times {
-                if by > 0 && t.down_into_box(&mut self.common) {
-                    break;
-                }
-                t.pick(by);
-            }
-            Vec::new()
+        let steps = by * self.times();
+        if self.kind() == Kind::Talk {
+            self.converse(Action::Pick(steps))
         } else {
-            self.move_by(by * times)
+            self.move_by(steps)
         }
     }
 
@@ -1302,14 +1342,6 @@ impl App {
             && self
                 .vim_mode()
                 .is_none_or(|mode| mode.starts_with(['i', 'R']))
-    }
-
-    /// Ctrl-V while writing, or a paste that brings no text: the clipboard may hold a picture for the draft.
-    pub fn picture(&mut self) -> Vec<Effect> {
-        match &self.part {
-            Part::Talk(t) => t.picture(&self.common),
-            _ => Vec::new(),
-        }
     }
 
     pub fn mouse(&mut self, event: MouseEvent) -> Vec<Effect> {
@@ -1385,7 +1417,7 @@ impl App {
         if self.draft_area.contains(at) {
             return Some(TalkHit::Draft);
         }
-        self.message_rows.at(at).map(TalkHit::Message)
+        self.talk_targets.at(at).map(TalkHit::Message)
     }
 
     /// Press and release on the same target click it; drags still copy text, and the wheel scrolls.
@@ -1434,9 +1466,7 @@ impl App {
                         TalkHit::Draft if self.common.mode == Mode::Normal => return self.write(),
                         TalkHit::Message(id) => {
                             let writing = self.common.mode == Mode::Insert;
-                            if let Part::Talk(t) = &mut self.part {
-                                t.pick_at(&mut self.common, id);
-                            }
+                            self.converse(Action::Select(id));
                             // Like k after Esc, don't bring a notice from before the draft back.
                             if writing && self.common.mode == Mode::Normal {
                                 self.clear_mouse_key_state();
@@ -1476,21 +1506,6 @@ impl App {
         self.selection = None;
     }
 
-    /// y: the picked message, as it was written, goes to the clipboard.
-    pub fn copy_message(&mut self) -> Vec<Effect> {
-        let text = match &self.part {
-            Part::Talk(t) => t.picked_text(),
-            _ => None,
-        };
-        match text {
-            Some(text) => vec![Effect::Copy(text)],
-            None => {
-                self.common.say("j k pick a message, then y copies it");
-                Vec::new()
-            }
-        }
-    }
-
     /// The embedded editor's mode, only while its box owns the keys.
     pub fn vim_mode(&self) -> Option<&str> {
         if self.common.mode != Mode::Insert {
@@ -1512,7 +1527,7 @@ impl App {
 
     /// The web links in the frame drawn last, by its rows and columns.
     pub fn links(&self) -> &[Link] {
-        &self.links
+        &self.talk_targets.links
     }
 
     pub fn up(&mut self) -> Vec<Effect> {
@@ -1567,7 +1582,7 @@ impl App {
             }
             _ => match &mut self.part {
                 Part::Agents(list) => list.scroll_by(&self.common, by),
-                Part::Talk(t) => t.scroll_by(by),
+                Part::Talk(_) => self.converse(Action::Scroll(by)),
                 Part::Trace(t) => t.scroll_by(&self.common, by),
                 Part::Profile(p) => {
                     p.scroll_by(by);
@@ -1637,10 +1652,7 @@ impl App {
     /// Clears the last row's notice and any picked message.
     pub fn dismiss(&mut self) -> Vec<Effect> {
         self.common.said = None;
-        if let Part::Talk(t) = &mut self.part {
-            t.let_go();
-        }
-        Vec::new()
+        self.converse(Action::Dismiss)
     }
 
     /// Back to normal mode: stops writing, drops what is typed on the last row, closes an overlay. Closing a
@@ -1669,7 +1681,7 @@ impl App {
     /// A key typed into a jump or name prompt.
     pub fn type_prompt(&mut self, key: KeyEvent) {
         let (text, section) = match &mut self.common.mode {
-            Mode::Jump(text) => (text, false),
+            Mode::Jump(text) | Mode::Search(text) => (text, false),
             Mode::RenameSection { text, .. } => (text, true),
             Mode::NameSeat { text, invalid, .. } => {
                 *invalid = false;
@@ -1722,14 +1734,6 @@ impl App {
             _ => {}
         }
         self.common.mode = Mode::Command(text);
-    }
-
-    /// A key typed into the draft, while writing.
-    pub fn type_draft(&mut self, key: KeyEvent) {
-        match &mut self.part {
-            Part::Talk(t) => t.type_key(&mut self.common, key),
-            _ => self.common.mode = Mode::Normal,
-        }
     }
 
     // ---- what the actions share ----
@@ -1791,7 +1795,13 @@ impl App {
     /// Insert text pasted in one go: into a prompt, or the draft being written. The terminal's own paste key
     /// brings no text when the clipboard holds a picture: in the box, that asks for the picture.
     pub fn paste(&mut self, text: &str) -> Vec<Effect> {
-        if let Mode::Command(line) = &mut self.common.mode {
+        if let Mode::CreatingSeat(Some(kept)) | Mode::FinishingSeat(_, Some(kept)) =
+            &mut self.common.mode
+        {
+            kept.push_str(text);
+            return Vec::new();
+        }
+        if let Mode::Command(line) | Mode::Search(line) = &mut self.common.mode {
             line.push_str(&text.replace(['\n', '\r'], " "));
             return Vec::new();
         }
@@ -1810,14 +1820,9 @@ impl App {
             return Vec::new();
         }
         if text.is_empty() {
-            return self.picture();
+            return self.converse(Action::Picture);
         }
-        self.track_emoji(|app| {
-            if let Part::Talk(t) = &mut app.part {
-                t.paste(&mut app.common, text);
-            }
-        });
-        Vec::new()
+        self.track_emoji(|app| app.converse(Action::Paste(text)))
     }
 }
 
@@ -1870,15 +1875,30 @@ impl App {
             }
             (kind, None) => (kind.name().to_owned(), BOLD, String::new(), Some(how)),
         };
-        // `─ name rest ───── right ─`: in a narrow pane the right goes first, then the rest is cut short.
+        // `─ name rest ───── right ─`: normally the right goes first; talk gives up its summary first.
+        const MIN_RULE: usize = 3;
         let tail = right
             .map(|r| format!(" {r} ─"))
-            .filter(|t| width_ >= 2 + width(&name) + 4 + width(t));
+            .filter(|t| width_ >= 3 + width(&name) + MIN_RULE + width(t));
         let tail_w = tail.as_deref().map_or(0, width);
         let room = width_.saturating_sub(3 + tail_w);
         let name = fit(&name, room);
-        let rest = fit(&rest, room - width(&name));
-        let fill = room - width(&name) - width(&rest);
+        let rest_room = room - width(&name);
+        let rest = match self.kind() {
+            Kind::Talk => {
+                const SEP: &str = " · ";
+                let summary_room = rest_room.saturating_sub(width(SEP) + MIN_RULE);
+                let summary = c.status().map_or("", |s| s.summary.trim());
+                // Do not start a summary without room for the follow marker and more than an ellipsis.
+                if tail.is_some() && summary_room >= 2 && !summary.is_empty() {
+                    format!("{SEP}{}", fit(summary, summary_room))
+                } else {
+                    String::new()
+                }
+            }
+            _ => fit(&rest, rest_room),
+        };
+        let fill = rest_room - width(&rest);
         let mut spans = vec![
             Span::styled("─ ", DIM),
             Span::styled(name, name_style),
@@ -1930,19 +1950,50 @@ impl App {
             }
         }
         let (tag, rest, style) = match &c.mode {
+            Mode::CreatingSeat(Some(text)) | Mode::FinishingSeat(_, Some(text))
+                if !text.is_empty() =>
+            {
+                let label = fit("CREATE  ", width_.saturating_sub(1));
+                let text = prompt(
+                    "",
+                    &text.replace('\r', " "),
+                    width_.saturating_sub(width(&label)),
+                );
+                let cursor = (width(&label) + text.width()) as u16;
+                return (
+                    Line::from(vec![Span::styled(label, BOLD), text]),
+                    Some(cursor),
+                );
+            }
             Mode::Command(text) => {
                 let prompt = prompt(":", text, width_);
                 let cursor = prompt.width() as u16;
                 return (Line::from(prompt), Some(cursor));
             }
             Mode::Jump(text) => {
-                let prompt = prompt("/", text, width_);
-                let cursor = prompt.width();
+                let label = fit("agent: ", width_.saturating_sub(1));
+                let label_width = width(&label);
+                let typed = prompt("", text, width_.saturating_sub(label_width));
+                let cursor = label_width + typed.width();
                 let hit = c.jump_match(text).unwrap_or_else(|| "no match".into());
                 let hint = fit(&format!("   → {hit}"), width_.saturating_sub(cursor));
                 return (
-                    Line::from(vec![prompt, Span::styled(hint, DIM)]),
+                    Line::from(vec![
+                        Span::styled(label, DIM),
+                        typed,
+                        Span::styled(hint, DIM),
+                    ]),
                     Some(cursor as u16),
+                );
+            }
+            Mode::Search(text) => {
+                let label = fit("search: ", width_.saturating_sub(1));
+                let label_width = width(&label);
+                let text = prompt("", text, width_.saturating_sub(label_width));
+                let cursor = (label_width + text.width()) as u16;
+                return (
+                    Line::from(vec![Span::styled(label, DIM), text]),
+                    Some(cursor),
                 );
             }
             Mode::RenameSection { head, text } => {
@@ -1994,7 +2045,7 @@ impl App {
                 };
                 ("CREATE".into(), hints.into(), DIM)
             }
-            Mode::CreatingSeat => (
+            Mode::CreatingSeat(_) => (
                 "CREATE".to_owned(),
                 "creating and starting…".to_owned(),
                 DIM,
@@ -2006,7 +2057,7 @@ impl App {
                 };
                 ("CHOOSE".to_owned(), hints.to_owned(), DIM)
             }
-            Mode::FinishingSeat(_) => (
+            Mode::FinishingSeat(..) => (
                 "CREATE".to_owned(),
                 "waiting for agent · Esc closes".to_owned(),
                 DIM,
@@ -2119,18 +2170,42 @@ impl App {
                 Some(Err(text)) => ("NORMAL".to_owned(), text.clone(), RED),
                 None => {
                     let keys = match &self.part {
-                        Part::Talk(t) => match (t.editing(c), t.picked()) {
-                            (Some(id), _) => {
-                                format!("editing {id} · i back to the box · Esc drops the edit")
+                        Part::Talk(t) => {
+                            if t.searching_earlier() {
+                                "searching older…".to_owned()
+                            } else if let Some(query) = t.search() {
+                                let room = width_.saturating_sub(width("NORMAL") + 2);
+                                let full = format!("/{query} · n older · N newer · Esc ends");
+                                if width(&clean(&full).replace('\n', " ")) <= room {
+                                    full
+                                } else {
+                                    let suffix = " · n N · Esc";
+                                    let text = fit(query, room.saturating_sub(1 + width(suffix)));
+                                    format!("/{text}{suffix}")
+                                }
+                            } else {
+                                let keys = match (t.editing(c), t.picked()) {
+                                    (Some(id), _) => {
+                                        format!(
+                                            "editing {id} · i back to the box · Esc drops the edit"
+                                        )
+                                    }
+                                    (None, Some(_)) if t.can_edit(c) => {
+                                        "r reply · e edit · y copy · j k another · Esc lets go"
+                                            .to_owned()
+                                    }
+                                    (None, Some(_)) => {
+                                        "r reply · y copy · j k another · Esc lets go".to_owned()
+                                    }
+                                    (None, None) => "j k pick a message · ? keys".to_owned(),
+                                };
+                                if more_below > 0 {
+                                    format!("more below · G newest · {keys}")
+                                } else {
+                                    keys
+                                }
                             }
-                            (None, Some(_)) if t.can_edit(c) => {
-                                "r reply · e edit · y copy · j k another · Esc lets go".to_owned()
-                            }
-                            (None, Some(_)) => {
-                                "r reply · y copy · j k another · Esc lets go".to_owned()
-                            }
-                            (None, None) => "j k pick a message · ? keys".to_owned(),
-                        },
+                        }
                         Part::Profile(_) => {
                             let hints = "j k · p hide · ? keys";
                             if more_below > 0 {
@@ -2165,12 +2240,26 @@ impl App {
 
     /// The keys: the part's own moving keys first, then the shared ones, then the talk part's writing keys.
     pub fn help_body(&self, width_: usize) -> Vec<Line<'static>> {
-        let shared: &[(&str, &str)] = &[
+        let next = match self.part {
+            Part::Talk(_) => {
+                "older / newer match; with no search, next / previous agent that needs you"
+            }
+            _ => "next / previous agent that needs you",
+        };
+        let find: &[(&str, &str)] = match self.part {
+            Part::Talk(_) => &[
+                ("/", "search this conversation"),
+                ("f", "jump to an agent by name"),
+            ],
+            _ => &[("f /", "jump to an agent by name")],
+        };
+        let before: &[(&str, &str)] = &[
             ("J K", "previous / next agent"),
-            ("n N", "next / previous agent that needs you"),
+            ("n N", next),
             ("#", "next section of the agents list"),
             ("3j", "a number before a moving key repeats it"),
-            ("/", "jump to an agent by name"),
+        ];
+        let after: &[(&str, &str)] = &[
             (":", "an atm command, as :send % \"text\"; % is this agent"),
             ("s", "interrupt the agent's turn"),
             ("i", "write to the agent"),
@@ -2179,6 +2268,7 @@ impl App {
             ("v", "second talk pane, pinned"),
             ("=", "default layout back"),
             ("o O", "new agent in this section / new section"),
+            ("C", "start a quick chat"),
             ("w", "open a pane of your own: atm-chat-NAME on PATH"),
             (":q", "quit this pane (or :quit)"),
             (":qa", "quit chat in this window (or :qall)"),
@@ -2191,7 +2281,9 @@ impl App {
         };
         first
             .iter()
-            .chain(shared)
+            .chain(before)
+            .chain(find)
+            .chain(after)
             .chain(last)
             .flat_map(|&(k, what)| {
                 let rows = wrap(what, width_.saturating_sub(11).max(8));
@@ -2271,7 +2363,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width as usize;
     let now = now_ms();
-    let (mut below, input_cursor) = match &app.part {
+    let (mut below, input_cursor) = match &mut app.part {
         Part::Talk(t) => t.below(&app.common, width, area.height as usize, now),
         _ => (Vec::new(), None),
     };
@@ -2282,10 +2374,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.common.height = body.height as usize;
     // An overlay covers the part's body and its mouse targets.
     app.agent_hits = None;
-    app.message_rows = MessageRows::default();
+    app.talk_targets = Targets::default();
     app.draft_area = Rect::default();
-    app.links.clear();
-    app.cuts.clear();
     let inner = inset(body);
     let uncovered = !overlay(app, frame, inner);
     let mut more_below = 0;
@@ -2293,7 +2383,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         match &mut app.part {
             Part::Agents(list) => app.agent_hits = Some(list.draw(&app.common, frame, body, now)),
             Part::Talk(t) => {
-                (app.links, app.cuts, app.message_rows) = t.draw(&app.common, frame, body);
+                app.talk_targets = t.draw(&app.common, frame, body);
+                if !body.is_empty() {
+                    more_below = t.scroll();
+                }
                 if let Some(gap) = below
                     .first_mut()
                     .and_then(|rows| rows.first_mut())
@@ -2333,7 +2426,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         }
     }
     // What a drag can copy is what this frame shows; the selection is lit on top of it.
-    app.screen = copy::snapshot(frame.buffer_mut(), &app.cuts);
+    app.screen = copy::snapshot(frame.buffer_mut(), &app.talk_targets.cuts);
     if let Some(selection) = &app.selection {
         copy::paint(frame.buffer_mut(), &app.screen, selection);
     }
@@ -2444,7 +2537,7 @@ fn rows_of(area: Rect, top: u16, bottom_rows: &[u16]) -> (Rect, Rect, Vec<Rect>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::fixtures::{app, key, status, text, working};
+    use crate::chat::fixtures::{alt, app, key, message, status, text, working};
     use ratatui::{backend::TestBackend, Terminal};
 
     const LEFT: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
@@ -2463,6 +2556,171 @@ mod tests {
             .unwrap()
             .draw(|frame| draw(a, frame))
             .unwrap();
+    }
+
+    fn talk_footer_row(a: &mut App, cols: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(cols, 15)).unwrap();
+        term.draw(|frame| draw(a, frame)).unwrap();
+        let row: String = (0..cols)
+            .map(|x| term.backend().buffer()[(x, 14)].symbol())
+            .collect();
+        row.trim().into()
+    }
+
+    fn talk_with_history(body: &str) -> App {
+        let mut a = app(Kind::Talk);
+        a.update(Update::Message(
+            "chief".into(),
+            message("m1", "chief", "@me", body),
+        ));
+        a
+    }
+
+    #[test]
+    fn talk_more_below_tracks_the_drawn_scroll() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        let newest = "NORMAL  j k pick a message · ? keys";
+        let up = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let down = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+        a.key(up);
+        assert_eq!(
+            talk_footer_row(&mut a, 99),
+            "NORMAL  more below · G newest · j k pick a message · ? keys"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 40),
+            "NORMAL  more below · G newest · j k…"
+        );
+        a.key(down);
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+        a.key(up);
+        assert!(talk_footer_row(&mut a, 99).contains("more below"));
+        a.key(key(KeyCode::Char('G')));
+        assert_eq!(talk_footer_row(&mut a, 99), newest);
+
+        let mut short = talk_with_history("only one report");
+        talk_footer_row(&mut short, 99);
+        short.key(up);
+        assert_eq!(talk_footer_row(&mut short, 99), newest);
+    }
+
+    #[test]
+    fn talk_more_below_fits_with_picked_keys_but_yields_to_notices() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        talk_footer_row(&mut a, 99);
+        a.key(key(KeyCode::Char('k')));
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            talk_footer_row(&mut a, 99),
+            "NORMAL  more below · G newest · r reply · y copy · j k another · Esc lets go"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 75),
+            "NORMAL  more below · G newest · r reply · y copy · j k another · Esc l…"
+        );
+        assert_eq!(
+            talk_footer_row(&mut a, 40),
+            "NORMAL  more below · G newest · r r…"
+        );
+        for said in [Ok("copied m1".into()), Err("could not copy m1".into())] {
+            let notice = match &said {
+                Ok(notice) | Err(notice) => notice,
+            };
+            let expected = format!("NORMAL  {notice}");
+            a.common.said = Some(said);
+            assert_eq!(talk_footer_row(&mut a, 40), expected);
+        }
+        a.common.said = None;
+        a.common.mode = Mode::Insert;
+        let insert = talk_footer_row(&mut a, 99);
+        assert!(insert.starts_with("INSERT  Enter replies to m1"));
+        assert!(!insert.contains("more below"));
+    }
+
+    fn set_summary(a: &mut App, summary: &str) {
+        let id = a.common.agent().unwrap().to_owned();
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == id)
+            .unwrap()
+            .summary = summary.into();
+    }
+
+    #[test]
+    fn talk_title_shows_a_dim_summary_only_when_nonblank() {
+        let mut a = app(Kind::Talk);
+        let without = a.title(60);
+        set_summary(&mut a, "Runs the project and the other leads");
+        let title = a.title(60);
+        assert_eq!(
+            text(&title),
+            "─ chief · Runs the project and the other leads ─── follows ─"
+        );
+        assert!(title
+            .spans
+            .iter()
+            .any(|s| s.content.starts_with(" · Runs") && s.style == DIM));
+        for blank in ["", "  \t\n  "] {
+            set_summary(&mut a, blank);
+            assert_eq!(a.title(60), without);
+        }
+    }
+
+    #[test]
+    fn talk_title_cuts_the_summary_before_the_follow_marker_or_name() {
+        let mut a = app(Kind::Talk);
+        set_summary(&mut a, "Runs the project and the other leads");
+        for (cols, expected) in [
+            (34, "─ chief · Runs the … ─── follows ─"),
+            (33, "─ chief · Runs the… ─── follows ─"),
+            (21, "─ chief ─── follows ─"),
+            (20, "─ chief ────────────"),
+            (7, "─ chi… "),
+        ] {
+            assert_eq!(text(&a.title(cols)), expected, "{cols} columns");
+        }
+        a.common.pinned = Some("chief".into());
+        assert_eq!(text(&a.title(20)), "─ chief ─── pinned ─");
+    }
+
+    #[test]
+    fn talk_title_sanitizes_and_clips_long_wide_summaries() {
+        let mut a = app(Kind::Talk);
+        a.common.pinned = Some("chief".into());
+        set_summary(
+            &mut a,
+            &format!("東京\ncheck\tpaths\x1b {}", "界".repeat(1_000)),
+        );
+        let title = text(&a.title(49));
+        assert_eq!(title, "─ chief · 東京 check paths� 界界界… ──── pinned ─");
+        assert_eq!(width(&title), 49);
+    }
+
+    #[test]
+    fn talk_more_below_keeps_the_pending_edit_hint() {
+        let mut a = talk_with_history(&"batch report\n".repeat(30));
+        a.update(Update::Message(
+            "chief".into(),
+            message("m42", "@me", "chief", "a follow-up"),
+        ));
+        a.common
+            .agents
+            .iter_mut()
+            .find(|s| s.id == "chief")
+            .unwrap()
+            .untaken
+            .push("m42".into());
+        talk_footer_row(&mut a, 84);
+        for keypress in [KeyCode::Char('k'), KeyCode::Char('e'), KeyCode::Esc] {
+            a.key(key(keypress));
+        }
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            talk_footer_row(&mut a, 84),
+            "NORMAL  more below · G newest · editing m42 · i back to the box · Esc drops the…"
+        );
     }
 
     #[test]
@@ -2986,7 +3244,7 @@ mod tests {
                 [Effect::Quit],
                 "{kind:?}"
             );
-            a.key(key(KeyCode::Char('/')));
+            a.key(key(KeyCode::Char('f')));
             for c in "rev".chars() {
                 a.key(key(KeyCode::Char(c)));
             }
@@ -2995,6 +3253,17 @@ mod tests {
                 [Effect::Focus("reviewer".into())],
                 "{kind:?}"
             );
+            if kind != Kind::Talk {
+                a.key(key(KeyCode::Char('/')));
+                for c in "rev".chars() {
+                    a.key(key(KeyCode::Char(c)));
+                }
+                assert_eq!(
+                    a.key(key(KeyCode::Enter)),
+                    [Effect::Focus("reviewer".into())],
+                    "{kind:?}"
+                );
+            }
         }
     }
 
@@ -3066,11 +3335,17 @@ mod tests {
             assert_eq!(a.key(key(KeyCode::Char('n'))), expected);
             assert_eq!(a.common.said, notice);
         }
-        a.key(key(KeyCode::Char('/')));
+        a.key(key(KeyCode::Char('f')));
         for c in ['n', 'N'] {
             assert!(a.key(key(KeyCode::Char(c))).is_empty());
         }
         assert_eq!(a.common.mode, Mode::Jump("nN".into()));
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char('/')));
+        for c in ['n', 'N'] {
+            assert!(a.key(key(KeyCode::Char(c))).is_empty());
+        }
+        assert_eq!(a.common.mode, Mode::Search("nN".into()));
     }
 
     #[test]
@@ -3455,6 +3730,7 @@ mod tests {
         let proposal = Box::new(Proposal {
             name: "new-agent".parse().unwrap(),
             config: Default::default(),
+            responsibilities: String::new(),
             section_title: None,
             start_dir: "/work".into(),
         });
@@ -3471,7 +3747,9 @@ mod tests {
         for (c, edit) in [(KeyCode::Enter, false), (KeyCode::Char('e'), true)] {
             a.common.mode = Mode::ConfirmSeat(proposal.clone());
             assert_eq!(a.key(key(c)), [Effect::CreateSeat(proposal.clone(), edit)]);
-            assert_eq!(a.common.mode, Mode::CreatingSeat);
+            assert!(a.key(key(KeyCode::Char('C'))).is_empty());
+            assert!(a.paste("ignored in named creation").is_empty());
+            assert_eq!(a.common.mode, Mode::CreatingSeat(None));
             assert!(a.key(key(KeyCode::Enter)).is_empty(), "submit only once");
             a.update(Update::SeatCreated(Ok(None)));
             assert_eq!(a.common.mode, Mode::Normal);
@@ -3480,7 +3758,7 @@ mod tests {
                 "editor cancellation leaves focus alone"
             );
         }
-        a.common.mode = Mode::CreatingSeat;
+        a.common.mode = Mode::CreatingSeat(None);
         a.update(Update::SeatCreated(Ok(Some(proposal.name.clone()))));
         assert!(
             a.tick(0).is_empty(),
@@ -3489,6 +3767,305 @@ mod tests {
         a.common.agents.push(status("new-agent", Work::Idle));
         assert_eq!(a.tick(0), [Effect::BriefNewSeat(proposal.name.clone())]);
         assert!(a.tick(0).is_empty());
+    }
+
+    #[test]
+    fn only_following_talk_starts_a_quick_chat() {
+        for (kind, pin) in [
+            (Kind::Agents, None),
+            (Kind::Trace, None),
+            (Kind::Profile, None),
+            (Kind::Talk, Some("chief".into())),
+        ] {
+            let mut a = App::new(kind, pin, true);
+            assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::GoQuickTalk]);
+            assert_eq!(a.common.mode, Mode::Normal);
+        }
+        for in_tmux in [false, true] {
+            let mut a = App::new(Kind::Talk, None, in_tmux);
+            assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+            assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
+        }
+    }
+
+    #[test]
+    fn quick_chat_keeps_only_plain_text_backspace_and_paste() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        for finishing in [false, true] {
+            let mut a = app(Kind::Talk);
+            a.common.mode = if finishing {
+                Mode::FinishingSeat(name.clone(), Some(String::new()))
+            } else {
+                Mode::CreatingSeat(Some(String::new()))
+            };
+            assert!(a.key(key(KeyCode::Backspace)).is_empty()); // Empty is a no-op.
+            assert!(a
+                .key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT))
+                .is_empty());
+            assert!(a.key(key(KeyCode::Char('界'))).is_empty());
+            assert!(a.key(key(KeyCode::Backspace)).is_empty());
+            assert!(a.paste("a\nb").is_empty());
+            for ignored in [
+                key(KeyCode::Enter),
+                key(KeyCode::Left),
+                key(KeyCode::Tab),
+                key(KeyCode::F(1)),
+                alt(KeyCode::Char('w')),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            ] {
+                assert!(a.key(ignored).is_empty(), "{ignored:?}");
+            }
+            let kept = Some("Ca\nb".into());
+            let want = if finishing {
+                Mode::FinishingSeat(name.clone(), kept)
+            } else {
+                Mode::CreatingSeat(kept)
+            };
+            assert_eq!(a.common.mode, want);
+        }
+    }
+
+    #[test]
+    fn quick_chat_esc_only_leaves_after_creation_is_accepted() {
+        let mut a = app(Kind::Talk);
+        let name: SeatName = "quick-1".parse().unwrap();
+        a.common.mode = Mode::CreatingSeat(Some("kept".into()));
+        assert!(a.key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(a.common.mode, Mode::CreatingSeat(Some("kept".into())));
+        a.update(Update::SeatCreated(Ok(Some(name.clone()))));
+        assert_eq!(
+            a.common.mode,
+            Mode::FinishingSeat(name, Some("kept".into()))
+        );
+        assert!(a.key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        a.common.agents.push(status("quick-1", Work::Idle));
+        assert_eq!(a.take_ready_quick(), None);
+        assert!(a.tick(0).is_empty());
+    }
+
+    #[test]
+    fn quick_chat_footer_keeps_the_tail_and_reserves_its_cursor() {
+        let mut a = app(Kind::Talk);
+        let name: SeatName = "quick-1".parse().unwrap();
+        for (mode, hint) in [
+            (
+                Mode::CreatingSeat(Some(String::new())),
+                "creating and starting…",
+            ),
+            (
+                Mode::FinishingSeat(name.clone(), Some(String::new())),
+                "waiting for agent · Esc closes",
+            ),
+        ] {
+            a.common.mode = mode;
+            assert_eq!(text(&a.footer(40).0), format!("CREATE  {hint}"));
+        }
+        for mode in [
+            Mode::CreatingSeat(Some("wide界 before\nafter".into())),
+            Mode::FinishingSeat(name, Some("wide界 before\nafter".into())),
+        ] {
+            a.common.mode = mode;
+            let (line, cursor) = a.footer(16);
+            assert_eq!(text(&line), "CREATE  e after");
+            assert_eq!(cursor, Some(15));
+        }
+    }
+
+    #[test]
+    fn quick_chat_waits_for_its_own_status_then_opens_its_draft() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        for draft in ["first\nsecond", ""] {
+            let mut a = app(Kind::Talk);
+            a.common.mode = Mode::FinishingSeat(name.clone(), Some(draft.into()));
+            assert_eq!(a.take_ready_quick(), None);
+            a.common.agents.push(status("quick-1", Work::Idle));
+            let (ready, kept) = a.take_ready_quick().unwrap();
+            assert_eq!((&ready, kept.as_str()), (&name, draft));
+            assert_eq!(a.take_ready_quick(), None);
+            a.common.focus = Some(ready.to_string());
+            a.brief_quick(&ready, &kept);
+            assert_eq!(a.common.mode, Mode::Insert);
+            assert_eq!(a.common.agent(), Some("quick-1"));
+            if !draft.is_empty() {
+                assert!(
+                    matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "quick-1" && params.body == draft)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quick_chat_never_types_into_a_different_agents_draft() {
+        let name: SeatName = "quick-1".parse().unwrap();
+        let mut a = app(Kind::Talk);
+        a.write();
+        a.paste("chief's draft");
+        a.leave();
+        a.common.pinned = Some("chief".into());
+        a.common.focus = Some(name.to_string());
+        a.brief_quick(&name, "only for the new agent");
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(a.common.said, Some(Ok("started quick-1".into())));
+        a.write();
+        assert!(
+            matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "chief" && params.body == "chief's draft")
+        );
+    }
+
+    #[test]
+    fn quick_request_closes_modes_that_can_leave_and_preserves_the_draft() {
+        let proposal = Box::new(Proposal {
+            name: "another".parse().unwrap(),
+            config: Default::default(),
+            responsibilities: String::new(),
+            section_title: None,
+            start_dir: ".".into(),
+        });
+        let mut a = app(Kind::Talk);
+        a.write();
+        a.paste("old draft");
+        for mode in [
+            Mode::Normal,
+            Mode::Insert,
+            Mode::Help,
+            Mode::Usage,
+            Mode::Jump("chi".into()),
+            Mode::Command("status".into()),
+            Mode::RenameSection {
+                head: "chief".into(),
+                text: "title".into(),
+            },
+            Mode::NameSeat {
+                source: Box::new(Source {
+                    selected: status("chief", Work::Idle),
+                    section: None,
+                    new_section: false,
+                }),
+                text: "another".into(),
+                invalid: false,
+            },
+            Mode::LoadSeat(1),
+            Mode::ConfirmSeat(proposal),
+            Mode::ConfirmStop(vec!["chief".into()]),
+            Mode::Pick(vec!["diff".into()], 0),
+            Mode::Output,
+        ] {
+            a.common.mode = mode.clone();
+            a.ran = (mode == Mode::Output).then(|| Ran {
+                run: 1,
+                line: "status".into(),
+                output: Vec::new(),
+                ended: Some(Ok(())),
+                started: None,
+                scroll: 0,
+            });
+            assert_eq!(
+                a.talk_request(TalkRequest::Quick),
+                [Effect::CreateQuickSeat],
+                "{mode:?}"
+            );
+            assert_eq!(
+                a.common.mode,
+                Mode::CreatingSeat(Some(String::new())),
+                "{mode:?}"
+            );
+            assert!(a.ran.is_none(), "finished output closes as with Esc");
+        }
+        a.write();
+        assert!(
+            matches!(a.send(false).as_slice(), [Effect::Send(to, params)] if to == "chief" && params.body == "old draft")
+        );
+    }
+
+    #[test]
+    fn quick_request_does_not_stop_or_restart_busy_modes() {
+        let mut a = app(Kind::Talk);
+        let source = Box::new(Source {
+            selected: status("chief", Work::Idle),
+            section: None,
+            new_section: false,
+        });
+        for mode in [
+            Mode::Output,
+            Mode::Choosing,
+            Mode::NamingSeat(1, source),
+            Mode::Dictate {
+                id: 7,
+                recording: None,
+            },
+            Mode::Dictate {
+                id: 8,
+                recording: Some(Recording {
+                    since: 0,
+                    held: false,
+                }),
+            },
+            Mode::CreatingSeat(None),
+            Mode::CreatingSeat(Some("mine".into())),
+            Mode::FinishingSeat("quick-1".parse().unwrap(), Some("mine".into())),
+        ] {
+            a.common.mode = mode.clone();
+            a.ran = (mode == Mode::Output).then(|| Ran {
+                run: 1,
+                line: "status".into(),
+                output: Vec::new(),
+                ended: None,
+                started: None,
+                scroll: 0,
+            });
+            assert!(a.talk_request(TalkRequest::Quick).is_empty(), "{mode:?}");
+            assert_eq!(a.common.mode, mode);
+        }
+    }
+
+    #[test]
+    fn an_insert_request_cannot_take_over_a_creating_part_after_a_click() {
+        let mut a = app(Kind::Talk);
+        assert!(a.talk_request(TalkRequest::Insert).is_empty());
+        assert_eq!(
+            a.common.mode,
+            Mode::Insert,
+            "ordinary requests still open the box"
+        );
+        for mode in [
+            Mode::CreatingSeat(Some("mine".into())),
+            Mode::FinishingSeat("quick-1".parse().unwrap(), Some("mine".into())),
+        ] {
+            a.common.mode = mode.clone();
+            a.common.focus = Some("reviewer".into());
+            assert!(a.talk_request(TalkRequest::Insert).is_empty());
+            assert_eq!(a.common.mode, mode);
+            assert_eq!(a.common.agent(), Some("reviewer"));
+        }
+    }
+
+    #[test]
+    fn quick_chat_uses_the_same_standalone_rules_as_o() {
+        for (kind, pin, reason) in [
+            (Kind::Agents, None, "creation needs a Talk pane"),
+            (Kind::Trace, None, "creation needs a Talk pane"),
+            (Kind::Profile, None, "creation needs a Talk pane"),
+            (
+                Kind::Talk,
+                Some("chief".into()),
+                "run Talk without an id to create an agent",
+            ),
+        ] {
+            let mut a = App::new(kind, pin, false);
+            assert!(a.key(key(KeyCode::Char('C'))).is_empty());
+            assert_eq!(a.common.mode, Mode::Normal);
+            assert_eq!(a.common.said, Some(Err(reason.into())));
+        }
+        let mut a = App::new(Kind::Talk, None, false);
+        assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+        a.paste("drop on refusal");
+        a.update(Update::SeatCreated(Err("seat refused".into())));
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert_eq!(text(&a.footer(31).0), "NORMAL  seat refused");
+        assert_eq!(a.key(key(KeyCode::Char('C'))), [Effect::CreateQuickSeat]);
+        assert_eq!(a.common.mode, Mode::CreatingSeat(Some(String::new())));
     }
 
     #[test]
@@ -3583,6 +4160,15 @@ mod tests {
             [Effect::Focus("reviewer".into())]
         );
         assert_eq!(a.common.mode, Mode::Normal);
+        assert!(a.search_conversation(None).is_empty());
+        assert_eq!(a.common.mode, Mode::Search(String::new()));
+        assert!(a.search_conversation(Some("hello".into())).is_empty());
+        assert_eq!(a.common.mode, Mode::Normal);
+        assert!(a.searching());
+        assert!(a.search_next(false).is_empty());
+        assert!(a.search_next(true).is_empty());
+        assert!(a.dismiss().is_empty());
+        assert!(!a.searching());
         assert_eq!(a.interrupt(), [Effect::Interrupt("chief".into())]);
         assert!(a.write().is_empty());
         assert_eq!(a.common.mode, Mode::Insert);

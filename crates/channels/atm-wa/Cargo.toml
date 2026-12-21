@@ -8,12 +8,14 @@ publish = false
 anyhow = "1"
 async-channel = "2"
 clap = { version = "4", features = ["derive"] }
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 opus = "0.4" # Already built by whatsapp-rust/voip; decode speech-server Ogg/Opus.
 qrcode = { version = "=0.15.0", default-features = false }
 # Match the SDK lock: rtc-dtls 0.21.1 cannot import rcgen 0.14.11's default P-384 key.
 rcgen = { version = "=0.14.10", default-features = false }
+ring = "0.17"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

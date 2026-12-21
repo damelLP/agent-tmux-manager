@@ -24,20 +24,29 @@ pub fn start(
     title: String,
     tx: Sender<Update>,
 ) -> io::Result<()> {
+    let folder = super::scratch::folder().map_err(io::Error::other)?;
     std::thread::Builder::new()
         .name("seat name popup".into())
         .spawn(move || {
-            let _ = tx.send(Update::SeatNamed(request, open(&tmux, &launch, &title)));
+            let _ = tx.send(Update::SeatNamed(
+                request,
+                open(folder, &tmux, &launch, &title),
+            ));
         })
         .map(drop)
 }
 
-fn open(tmux: &Tmux, launch: &Launch, title: &str) -> Result<Option<SeatName>, String> {
+fn open(
+    folder: &Path,
+    tmux: &Tmux,
+    launch: &Launch,
+    title: &str,
+) -> Result<Option<SeatName>, String> {
     let scratch_error = |e: io::Error| format!("cannot use name result file: {e}");
     let private = tempfile::Builder::new()
         .prefix("atm-seat-name-")
         .permissions(Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(folder)
         .map_err(scratch_error)?;
     let mut result = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o600))

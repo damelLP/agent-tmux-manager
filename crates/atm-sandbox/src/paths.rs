@@ -3,13 +3,17 @@
 use crate::SandboxError;
 use atm_core::paths::{expand_tilde, Paths};
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_SYMLINK_HOPS: usize = 16;
 
-/// Host folders a login folder may never be, sit inside, or contain.
+/// Toolchain directories the box already gets read-only at their named paths.
+pub(crate) const TOOL_TREES: [&str; 2] = [".rustup", ".nvm"];
+
+/// Host folders a mount may never be, sit inside, or contain.
 const SENSITIVE: [&str; 16] = [
     ".ssh",
     ".gnupg",
@@ -28,6 +32,19 @@ const SENSITIVE: [&str; 16] = [
     ".config/chromium",
     ".config/google-chrome",
 ];
+
+/// The small credential trees in `SENSITIVE` whose nested links we check as well.
+const NESTED_SENSITIVE: [&str; 8] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gh",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".local/share/keyrings",
+];
+const MAX_SENSITIVE_ENTRIES: usize = 512;
 
 /// Where harness logins live by default (under home), with atm's shared box logins: sign-ins, transcripts, and for
 /// Freehand a local server's token. A box gets the one it runs on through its login mount and no other, so no other
@@ -61,7 +78,8 @@ enum Mountable {
 /// Expands `~`, canonicalizes an existing directory and refuses forbidden roots for a grant.
 ///
 /// Refuses `/`, any folder that is or holds `host_home`, any folder that is, holds or sits under atm state or
-/// config, any `<host_home>/.*` dot path, `/var/tmp` and anything under it, and `/tmp` and anything under it.
+/// config, any `<host_home>/.*` dot path, any folder overlapping a sensitive folder (including its resolved target),
+/// and `/var/tmp` and `/tmp` including their subpaths. It also checks shallow symlink targets in small credential trees.
 ///
 /// **Test exception:** when `host_home` itself lives strictly inside `/tmp` (e.g. `tempfile::tempdir()`
 /// test harnesses), subpaths strictly under `/tmp` that pass the other checks are allowed so temporary test
@@ -72,11 +90,22 @@ pub fn check_grant_dir(
     paths: &Paths,
 ) -> Result<PathBuf, SandboxError> {
     let dir = existing_dir(&expand_tilde(raw, host_home))?;
-    if let Some(why) = forbidden_root(&dir, host_home, &paths.root, Mountable::Grant) {
-        return Err(forbidden(&dir, why));
-    }
-    check_config_dir(&dir, paths)?;
+    check_grant_location(&dir, host_home, paths)?;
     Ok(dir)
+}
+
+/// Checks the forbidden roots for an already canonical grant path. The path need
+/// not exist; callers must resolve existing symlinks and normalize the path first.
+/// This is not enough to mount a directory: use [`check_grant_dir`] for that.
+pub fn check_grant_location(
+    canonical: &Path,
+    host_home: &Path,
+    paths: &Paths,
+) -> Result<(), SandboxError> {
+    if let Some(why) = forbidden_root(canonical, host_home, &paths.root, Mountable::Grant) {
+        return Err(forbidden(canonical, why));
+    }
+    check_config_dir(canonical, paths)
 }
 
 /// Expands `~`, canonicalizes an existing directory and refuses it as a login folder (`auth_dir`): it must be absolute
@@ -249,26 +278,62 @@ fn forbidden_root(
         }
     }
 
-    match usage {
-        Mountable::Grant => {
-            let rel = canonical.strip_prefix(&canonical_home).ok()?;
-            match rel.components().next() {
-                Some(Component::Normal(first)) if first.as_bytes().starts_with(b".") => {
-                    Some("dot-directories inside home cannot be mounted".into())
-                }
-                _ => None,
+    if usage == Mountable::Grant
+        && canonical.strip_prefix(&canonical_home).is_ok_and(|rel| {
+            matches!(rel.components().next(), Some(Component::Normal(first)) if first.as_bytes().starts_with(b"."))
+        })
+    {
+        return Some("dot-directories inside home cannot be mounted".into());
+    }
+
+    let sensitive = SENSITIVE.iter().find(|name| {
+        let path = canonical_home.join(name);
+        overlaps(canonical, &path)
+            || overlaps(canonical, &host_home.join(name))
+            || fs::canonicalize(path).is_ok_and(|target| {
+                // A launch through a relocated tool tree also needs its package at the real path.
+                // Do not exempt grants, logins, or a package that would expose the tree's parent.
+                let tool_package = usage == Mountable::Package
+                    && TOOL_TREES.contains(name)
+                    && canonical.starts_with(&target)
+                    && target.is_dir();
+                (overlaps(canonical, &target) && !tool_package)
+                    || (NESTED_SENSITIVE.contains(name)
+                        && overlaps_nested_target(canonical, &target))
+            })
+    })?;
+    Some(format!("sensitive folder ~/{sensitive}"))
+}
+
+/// Inspect at most two levels, direct entries first. Follow links to check their targets, not to
+/// walk them. Missing or unreadable entries are best-effort so they do not block unrelated mounts.
+fn overlaps_nested_target(canonical: &Path, root: &Path) -> bool {
+    let mut dirs = VecDeque::from([(root.to_path_buf(), true)]);
+    let mut remaining = MAX_SENSITIVE_ENTRIES;
+    while let Some((dir, descend)) = dirs.pop_front() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(remaining) {
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink()
+                && fs::canonicalize(entry.path()).is_ok_and(|target| overlaps(canonical, &target))
+            {
+                return true;
+            }
+            if descend && kind.is_dir() {
+                dirs.push_back((entry.path(), false));
             }
         }
-        Mountable::Login | Mountable::DefaultChoicesLogin | Mountable::Package => {
-            let sensitive = SENSITIVE.iter().find(|name| {
-                [host_home, &canonical_home].iter().any(|home| {
-                    let s = home.join(name);
-                    overlaps(canonical, &s)
-                })
-            })?;
-            Some(format!("sensitive folder ~/{sensitive}"))
+        if remaining == 0 {
+            break;
         }
     }
+    false
 }
 
 fn missing_dir(path: &Path, why: impl ToString) -> SandboxError {
@@ -332,6 +397,15 @@ impl LinkChain {
 /// `~/.local/bin/pi -> .../node_modules/.../cli.js` ran with its own path and could not find its modules; `--symlink`
 /// creates the missing folders above the link.
 pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
+    inspect_link_chain(path, |_, _| ())
+}
+
+/// Like `link_chain`, but also visits each path before following a potential link, with
+/// the still-unresolved suffix. The suffix matters when a directory link will disappear.
+pub(crate) fn inspect_link_chain(
+    path: &Path,
+    mut visit: impl FnMut(&Path, &VecDeque<OsString>),
+) -> Result<LinkChain, SandboxError> {
     let mut hops = Vec::new();
     let mut folder_hops = Vec::new();
     let mut next: VecDeque<_> = path
@@ -352,6 +426,7 @@ pub(crate) fn link_chain(path: &Path) -> Result<LinkChain, SandboxError> {
             }
             _ => {
                 target.push(&part);
+                visit(&target, &next);
                 let meta = fs::symlink_metadata(&target).map_err(|e| missing_bin(path, e))?;
                 if meta.file_type().is_symlink() {
                     if hops.len() + folder_hops.len() >= MAX_SYMLINK_HOPS {
@@ -652,6 +727,152 @@ mod tests {
                     .contains(&format!("sensitive folder ~/{name}")),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn mount_checks_refuse_resolved_sensitive_locations() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join("dotfiles/ssh");
+        let child = ssh.join("keys");
+        let unrelated = home.join("project");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
+
+        let choices = |dir| {
+            check_choices_login_dir(
+                crate::HarnessKind::Claude,
+                &home,
+                ChoicesLoginRoot::RecordedDefault(dir),
+                &paths,
+            )
+        };
+        for dir in [ssh.parent().unwrap(), &ssh, &child] {
+            for err in [
+                check_login_dir(dir, &home, &paths).unwrap_err(),
+                choices(dir).unwrap_err(),
+                check_package_dir(dir, &home, &paths, None, &[]).unwrap_err(),
+                // Both ro and rw grants use the same path check.
+                check_grant_dir(dir, &home, &paths).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("sensitive folder ~/.ssh"), "{err}");
+            }
+        }
+        assert!(check_login_dir(&unrelated, &home, &paths).is_ok());
+        assert!(choices(&unrelated).is_ok());
+        assert!(check_package_dir(&unrelated, &home, &paths, None, &[]).is_ok());
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn grant_refuses_the_folder_holding_a_key_linked_from_ssh() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let keys = home.join("secrets/keys");
+        let sibling = home.join("secrets/keys-backup");
+        let unrelated = home.join("project");
+        for dir in [&ssh, &keys, &sibling, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(keys.join("fixture-key"), b"not a real key").unwrap();
+        symlink("../secrets/keys/fixture-key", ssh.join("id_ed25519")).unwrap();
+
+        for dir in [&keys, keys.parent().unwrap()] {
+            let err = check_grant_dir(dir, &home, &paths).unwrap_err();
+            assert!(
+                matches!(err, SandboxError::ForbiddenPath { ref why, .. }
+                if why == "sensitive folder ~/.ssh"),
+                "{err}"
+            );
+        }
+        assert!(check_grant_dir(&sibling, &home, &paths).is_ok());
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn mount_checks_refuse_directory_link_two_levels_inside_relocated_aws() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let profiles = home.join("dotfiles/aws/profiles");
+        let vault = home.join("data/vault");
+        let child = vault.join("child");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        symlink("dotfiles/aws", home.join(".aws")).unwrap();
+        symlink("../../../data/vault", profiles.join("team")).unwrap();
+
+        for dir in [vault.parent().unwrap(), &vault, &child] {
+            for err in [
+                check_grant_dir(dir, &home, &paths).unwrap_err(),
+                check_login_dir(dir, &home, &paths).unwrap_err(),
+                check_package_dir(dir, &home, &paths, None, &[]).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("sensitive folder ~/.aws"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_sensitive_scan_skips_deep_links_linked_subtrees_and_large_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let deep = ssh.join("profiles/team");
+        let linked = home.join("linked-dir");
+        let cargo = home.join(".cargo");
+        let unrelated = home.join("project");
+        for dir in [&deep, &linked, &cargo, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&unrelated, deep.join("deep-link")).unwrap();
+        symlink(&linked, ssh.join("linked-subtree")).unwrap();
+        symlink(&unrelated, linked.join("link-inside-target")).unwrap();
+        symlink(&unrelated, cargo.join("link-in-excluded-root")).unwrap();
+        symlink(unrelated.join("missing"), ssh.join("broken-link")).unwrap();
+
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn nested_sensitive_scan_uses_its_entry_budget_on_direct_entries_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        let ssh = home.join(".ssh");
+        let subdir = ssh.join("profiles");
+        let unrelated = home.join("project");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        symlink(&unrelated, subdir.join("nested-link")).unwrap();
+        for i in 0..MAX_SENSITIVE_ENTRIES - 1 {
+            fs::write(ssh.join(format!("entry-{i}")), []).unwrap();
+        }
+
+        assert!(check_grant_dir(&unrelated, &home, &paths).is_ok());
+    }
+
+    #[test]
+    fn only_packages_inside_relocated_tool_trees_are_allowed() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let home = temp.path().join("home");
+        let paths = Paths::at(temp.path().join("state"));
+        for name in TOOL_TREES {
+            let tools = home.join("tools");
+            let target = tools.join(name.trim_start_matches('.'));
+            let package = target.join("package");
+            fs::create_dir_all(&package).unwrap();
+            symlink(&target, home.join(name)).unwrap();
+            assert!(check_package_dir(&package, &home, &paths, None, &[]).is_ok());
+            assert!(check_package_dir(&tools, &home, &paths, None, &[]).is_err());
+            assert!(check_login_dir(&package, &home, &paths).is_err());
+            assert!(check_grant_dir(&package, &home, &paths).is_err());
         }
     }
 

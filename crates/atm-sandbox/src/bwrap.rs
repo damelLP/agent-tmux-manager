@@ -11,14 +11,14 @@
 //! Captured: bubblewrap 0.13.1, 2026-12-02 — `--bind-fd` / `--ro-bind-fd` mount an `O_PATH | O_NOFOLLOW` descriptor's
 //! object after its path was renamed away and replaced, and `bwrap` closes those descriptors before it runs the box.
 
-use crate::git::{backing_git_dirs, protect_git};
+use crate::git::{backing_git_dirs, protect_git, worktree_siblings};
 use crate::grants::{validate_env, validate_git_identity};
 use crate::harness::{
     boxed_login, default_auth_dir, default_auth_path, mount_login, prepare_harness, SHARED_PI_LOGIN,
 };
 use crate::paths::{
-    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, interpreter_dir,
-    link_chain, overlaps, package_dir, venv_root, LinkChain,
+    check_grant_dir, check_interpreter_dir, check_login_dir, check_package_dir, inspect_link_chain,
+    interpreter_dir, link_chain, overlaps, package_dir, venv_root, LinkChain, TOOL_TREES,
 };
 use crate::{
     CheckSpec, EffectiveGrants, HarnessKind, PreparedSandbox, SandboxConfig, SandboxError,
@@ -33,6 +33,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
+mod channel;
+pub(crate) use channel::{check_channel_folder_location, prepare_channel};
+
+const SYSTEM_RUN: &str = "/run";
 /// Where the scratch folder appears inside the box.
 const BOX_SCRATCH: &str = "/var/tmp";
 const SCRATCH_DIRS: [&str; 3] = ["tmp", "cargo-home/registry", "cargo-home/git"];
@@ -46,9 +50,12 @@ pub(crate) struct BoxSpec<'a> {
     bwrap_program: &'a Path,
     host_home: &'a Path,
     paths: &'a Paths,
+    atm_bin: &'a Path,
     dir: &'a Path,
     config: &'a SandboxConfig,
     run: Run<'a>,
+    /// Generated settings for a read-only preflight. Never set for an actual launch.
+    preview_runtime: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,9 +70,11 @@ impl<'a> From<&'a SandboxSpec> for BoxSpec<'a> {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
             paths: &spec.paths,
+            atm_bin: &spec.atm_bin,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Agent(spec),
+            preview_runtime: None,
         }
     }
 }
@@ -76,11 +85,21 @@ impl<'a> From<&'a CheckSpec> for BoxSpec<'a> {
             bwrap_program: &spec.bwrap_program,
             host_home: &spec.host_home,
             paths: &spec.paths,
+            atm_bin: &spec.atm_bin,
             dir: &spec.dir,
             config: &spec.config,
             run: Run::Check(spec),
+            preview_runtime: None,
         }
     }
+}
+
+pub(crate) fn preflight(spec: &SandboxSpec, preview_runtime: &Path) -> Result<(), SandboxError> {
+    let mut spec = BoxSpec::from(spec);
+    spec.preview_runtime = Some(preview_runtime);
+    let checked = resolve(&spec, |error| error)?;
+    check_state_mounts(&spec, &checked)?;
+    checked_login(&spec, &checked.grants).map(drop)
 }
 
 impl BoxSpec<'_> {
@@ -129,12 +148,13 @@ pub(crate) struct Checked {
 
 /// Validates and canonicalizes everything the box is given, and works out its grants, writing nothing: a start that
 /// [`crate::check_subgrant`] refuses leaves no placeholder in any host folder.
-pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
+pub(crate) fn resolve(
+    spec: &BoxSpec<'_>,
+    login_error: impl Fn(SandboxError) -> SandboxError,
+) -> Result<Checked, SandboxError> {
     let home = spec.host_home;
-    let state = spec.paths.root.as_path();
-
-    // Both boxes get only the validated seat configuration. Harness-generated variables and
-    // reserved atm variables are added separately to agent boxes below.
+    // Both boxes get the validated seat configuration and daemon-set ATM_CORE_HOME.
+    // Harness-generated variables are added separately to agent boxes below.
     validate_env(&spec.config.env)?;
     let identity = spec
         .config
@@ -198,13 +218,14 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
             why: "not an existing file".into(),
         });
     }
-    let logins = crate::login_list(spec.config, home, spec.paths)?;
+    let logins = crate::login_list(spec.config, home, spec.paths).map_err(&login_error)?;
     let auth_override = spec
         .config
         .auth_dir
         .as_deref()
         .map(|raw| check_login_dir(raw, home, spec.paths))
-        .transpose()?;
+        .transpose()
+        .map_err(login_error)?;
     let mut hidden_logins = logins.clone().unwrap_or_default();
     let custom_auth_dir = match spec.run {
         Run::Agent(agent) => {
@@ -283,7 +304,12 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
     for path in rw.iter().chain(&git_rw) {
         push_unique(&mut writable, path.clone());
     }
-    let mut files = FileMounts::new(home, agent_state.as_deref().unwrap_or(state), spec.paths);
+    let state = check
+        .as_ref()
+        .map(|check| check.state.as_path())
+        .or(agent_state.as_deref())
+        .unwrap_or(&spec.paths.root);
+    let mut files = FileMounts::new(home, state, spec.paths);
     // A grant preview may not have a default login on disk yet. Preparing a real box must find the same login.
     let active_login = agent.and_then(|agent| {
         custom_auth_dir
@@ -323,6 +349,18 @@ pub(crate) fn resolve(spec: &BoxSpec<'_>) -> Result<Checked, SandboxError> {
                     .cloned(),
             ),
         );
+    }
+    if check.is_some() {
+        files.writable.clone_from(&writable);
+        files.mutable_logins.clone_from(&hidden_logins);
+    }
+    spec.check_diagnostic(atm_file(spec.atm_bin, &mut files), |_| {
+        "the daemon's atm executable is not usable"
+    })?;
+    if check.is_some() {
+        // Do not change the check's existing host config mounts.
+        files.writable.clear();
+        files.mutable_logins.clear();
     }
     let wrapper_program = agent
         .map(|agent| agent_files(agent, &mut files))
@@ -414,25 +452,27 @@ fn add_host_configs(files: &mut FileMounts<'_>) -> Result<(), SandboxError> {
     Ok(())
 }
 
+fn atm_file(path: &Path, files: &mut FileMounts<'_>) -> Result<(), SandboxError> {
+    // `atm` is mounted alone, never as a package. It must be a regular file outside `<state>`.
+    let chain = link_chain(path)?;
+    if !fs::symlink_metadata(&chain.target).is_ok_and(|meta| meta.is_file())
+        || files
+            .launch_paths(path, &chain)
+            .any(|hop| hop.starts_with(files.state))
+    {
+        return Err(SandboxError::ForbiddenPath {
+            path: path.to_path_buf(),
+            why: "atm must be a regular file outside the state folder".into(),
+        });
+    }
+    files.add_chain(path, chain, false)
+}
+
 fn agent_files(
     spec: &SandboxSpec,
     files: &mut FileMounts<'_>,
 ) -> Result<Option<PathBuf>, SandboxError> {
-    // `atm` is mounted alone, never as a package. It must be a regular file outside `<state>`:
-    // a link to a folder would show that whole folder.
-    let atm = link_chain(&spec.atm_bin)?;
     let state = files.state;
-    if !fs::metadata(&atm.target).is_ok_and(|meta| meta.is_file())
-        || spec.atm_bin.starts_with(state)
-        || atm.target.starts_with(state)
-        || atm.link_paths().any(|link| link.starts_with(state))
-    {
-        return Err(SandboxError::ForbiddenPath {
-            path: spec.atm_bin.clone(),
-            why: "atm must be a regular file outside the state folder".into(),
-        });
-    }
-    files.add(&spec.atm_bin, false)?;
     if spec.harness_bin != spec.atm_bin {
         files.add(&spec.harness_bin, true)?;
     }
@@ -471,14 +511,9 @@ fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, Sandb
             "overlaps the box's required filesystem",
         ));
     }
-    let paths = Paths::at(&state);
-    if !fs::canonicalize(&agent.state_run).is_ok_and(|run| run == paths.run() && run.is_dir()) {
-        return Err(SandboxError::AgentState(
-            "run folder must be a real directory inside state",
-        ));
-    }
-    // The listener can have a shorter configured alias that the box cannot use.
-    if SocketAddr::from_pathname(paths.socket()).is_err() {
+    validate_state_run(&state, &agent.state_run)?;
+    // Agents need the CLI. The listener can have a shorter configured alias unavailable in the box.
+    if SocketAddr::from_pathname(Paths::at(&state).socket()).is_err() {
         return Err(SandboxError::AgentState(
             "socket path is too long inside the box",
         ));
@@ -486,10 +521,23 @@ fn agent_state(spec: &BoxSpec<'_>, agent: &SandboxSpec) -> Result<PathBuf, Sandb
     Ok(state)
 }
 
+fn validate_state_run(state: &Path, run: &Path) -> Result<(), SandboxError> {
+    if !fs::canonicalize(run).is_ok_and(|run| run == Paths::at(state).run() && run.is_dir()) {
+        return Err(SandboxError::AgentState(
+            "run folder must be a real directory inside state",
+        ));
+    }
+    Ok(())
+}
+
 fn check_mounts(spec: &BoxSpec<'_>, check: &CheckSpec) -> Result<CheckMounts, SandboxError> {
     let paths = spec.paths;
     let state = spec.check_diagnostic(canonical_state(spec), |_| {
         "the daemon's state folder is inaccessible"
+    })?;
+    // A check can run without calling atm, even when a short state alias was needed to listen.
+    spec.check_diagnostic(validate_state_run(&state, &paths.run()), |_| {
+        "the daemon's socket folder is not usable"
     })?;
     let notes = spec.check_diagnostic(
         check_seat_path(spec, &paths.seat_notes(&check.seat), true),
@@ -549,6 +597,18 @@ fn check_seat_path(
         path: path.to_path_buf(),
         why: format!("seat mount {why}"),
     };
+    if !writable
+        && spec
+            .preview_runtime
+            .is_some_and(|root| path.starts_with(root))
+    {
+        // This source was generated by the daemon for this check, not supplied by a seat.
+        // Validate it without projecting a mount from scratch into any real launch.
+        return match fs::canonicalize(path) {
+            Ok(real) if real == path => Ok(real),
+            _ => Err(refuse("is not a real path in preflight scratch".into())),
+        };
+    }
     let state = canonical_state(spec)?;
     let in_state = |p: &'_ Path| -> Option<PathBuf> {
         let rel = p
@@ -588,6 +648,59 @@ fn check_seat_path(
     Ok(canonical)
 }
 
+/// Shared by real setup and the preflight that does not create any mounts.
+fn check_state_mounts(spec: &BoxSpec<'_>, checked: &Checked) -> Result<(), SandboxError> {
+    let Some(state) = &checked.agent_state else {
+        return Ok(());
+    };
+    if canonical_state(spec)? != *state {
+        return Err(SandboxError::AgentState("changed during setup"));
+    }
+    if checked
+        .grants
+        .hidden_logins
+        .iter()
+        .any(|login| overlaps(state, login))
+    {
+        return Err(SandboxError::AgentState("overlaps a hidden login"));
+    }
+    if checked
+        .seat_overlays
+        .iter()
+        .any(|(_, dst)| overlaps(state, dst))
+    {
+        return Err(SandboxError::AgentState(
+            "overlaps a seat overlay destination",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_login(
+    spec: &BoxSpec<'_>,
+    grants: &EffectiveGrants,
+) -> Result<Option<PathBuf>, SandboxError> {
+    let Run::Agent(agent) = spec.run else {
+        return Ok(None);
+    };
+    let login = mount_login(
+        agent.harness,
+        spec.host_home,
+        spec.config
+            .auth_dir
+            .as_deref()
+            .or_else(|| spec.config.logins.as_ref()?.first().map(PathBuf::as_path)),
+        spec.paths,
+    )?;
+    if Some(login.as_path()) != grants.active_login.as_deref() {
+        return Err(SandboxError::ForbiddenPath {
+            path: login,
+            why: "auth_dir changed while the start was being checked".into(),
+        });
+    }
+    Ok(Some(login))
+}
+
 /// Makes the placeholders and the scratch folder for what [`resolve`] checked, opens a descriptor on every grant, lock
 /// and pin, and builds the `bwrap` command line. Refuses a start whose folders changed since they were checked.
 pub(crate) fn prepare(
@@ -596,6 +709,7 @@ pub(crate) fn prepare(
 ) -> Result<PreparedSandbox, SandboxError> {
     let home = spec.host_home;
     let state = &spec.paths.root;
+    check_state_mounts(spec, &checked)?;
     let agent = match spec.run {
         Run::Agent(agent) => Some(agent),
         Run::Check(_) => None,
@@ -620,26 +734,11 @@ pub(crate) fn prepare(
         why: format!("{what} changed while the start was being checked"),
     };
 
-    if let Some(state) = &agent_state {
-        if canonical_state(spec)? != *state {
-            return Err(SandboxError::AgentState("changed during setup"));
-        }
-        if grants
-            .hidden_logins
-            .iter()
-            .any(|login| overlaps(state, login))
-        {
-            return Err(SandboxError::AgentState("overlaps a hidden login"));
-        }
-        if seat_overlays.iter().any(|(_, dst)| overlaps(state, dst)) {
-            return Err(SandboxError::AgentState(
-                "overlaps a seat overlay destination",
-            ));
-        }
-    }
-
     // 2. Git: lock hooks and config of every writable repo; mount backing worktree git dirs writable.
     let mut git_locks = Vec::new();
+    let mut git_worktree_dirs = Vec::new();
+    let mut git_worktrees_rw = Vec::new();
+    let mut main_worktrees = None;
     let check_logins = if check.is_some() {
         &grants.hidden_logins[..]
     } else {
@@ -656,23 +755,41 @@ pub(crate) fn prepare(
         for lock in git.ro_locks {
             push_unique(&mut git_locks, (lock.clone(), lock));
         }
+        if writable == &dir && git.worktree_rw.is_none() {
+            // A main checkout has to create and remove worktrees from inside its box.
+            main_worktrees = git.worktree_dirs.first().cloned();
+        }
+        for worktrees in git.worktree_dirs {
+            push_unique(&mut git_worktree_dirs, worktrees);
+        }
+        if let Some(worktree) = git.worktree_rw {
+            push_unique(&mut git_worktrees_rw, worktree);
+        }
+    }
+    let mut git_worktrees_ro = Vec::new();
+    let mut git_sibling_binds = Vec::new();
+    for root in git_worktree_dirs {
+        // Seal only containers we need for a linked checkout. A standalone Git dir (including
+        // submodules) may have no container at all; if it does, Git can remove it when empty.
+        if Some(&root) != main_worktrees.as_ref()
+            && git_worktrees_rw
+                .iter()
+                .any(|entry| entry.parent() == Some(root.as_path()))
+        {
+            git_worktrees_ro.push(root);
+        } else {
+            git_sibling_binds.extend(
+                spec.check_diagnostic(worktree_siblings(&root, &git_worktrees_rw), |_| {
+                    "a writable folder's Git metadata could not be protected"
+                })?,
+            );
+        }
     }
 
     // 3. Harness login mount.
     let harness = agent
-        .map(|agent| {
-            let login = mount_login(
-                agent.harness,
-                home,
-                spec.config
-                    .auth_dir
-                    .as_deref()
-                    .or_else(|| spec.config.logins.as_ref()?.first().map(PathBuf::as_path)),
-                spec.paths,
-            )?;
-            if Some(login.as_path()) != grants.active_login.as_deref() {
-                return Err(changed(&login, "auth_dir"));
-            }
+        .zip(checked_login(spec, &grants)?)
+        .map(|(agent, login)| {
             prepare_harness(
                 agent.harness,
                 home,
@@ -712,7 +829,7 @@ pub(crate) fn prepare(
         Mount::same(Kind::Dev, "/dev"),
         Mount::same(Kind::Proc, "/proc"),
         Mount::same(Kind::Tmpfs, "/tmp"),
-        Mount::same(Kind::Tmpfs, "/run"),
+        Mount::same(Kind::Tmpfs, SYSTEM_RUN),
         Mount::same(Kind::Tmpfs, home),
     ];
     let hidden_roots = agent_state
@@ -771,9 +888,8 @@ pub(crate) fn prepare(
             .map(|path| Mount::same(Kind::RoBindFd, path)),
     );
 
-    // Every writable mount, then the harness's private folders, then every read-only lock and a seat's masks, so no
-    // writable grant can cover a lock; then the harness's writable-again folders on top of its locks, and the last
-    // locks inside those.
+    // Every writable mount (including reopens inside read-only Git worktrees/), then the harness's private folders,
+    // then every file lock and a seat's masks; finally the harness's own reopens and the last locks inside those.
     let mut writable: Vec<(PathBuf, PathBuf)> = harness
         .as_ref()
         .map_or_else(Vec::new, |h| h.rw_binds.clone());
@@ -781,6 +897,7 @@ pub(crate) fn prepare(
         .chain(&rw)
         .chain(&git_rw)
         .chain(&seat_rw)
+        .chain(&git_worktrees_rw)
     {
         push_unique(&mut writable, (path.clone(), path.clone()));
     }
@@ -829,10 +946,34 @@ pub(crate) fn prepare(
     let binds = |list: Vec<(PathBuf, PathBuf)>, kind| {
         list.into_iter().map(move |(s, d)| Mount::new(kind, s, d))
     };
-    mounts.extend(binds(
-        pinned_shallowest_first(writable, &[&locks[..], &hidden[..]].concat()),
-        Kind::BindFd,
-    ));
+    let worktree_locks: Vec<_> = git_worktrees_ro
+        .iter()
+        .chain(&git_sibling_binds)
+        .map(|path| (path.clone(), path.clone()))
+        .collect();
+    let writable =
+        pinned_shallowest_first(writable, &[&locks[..], &hidden, &worktree_locks].concat());
+    // A broad writable grant (or its intermediate pins) must not restore sibling metadata.
+    // Only a validated linked checkout can reopen its entry beneath a read-only worktrees/.
+    let outside_siblings = |path: &Path| {
+        !git_sibling_binds
+            .iter()
+            .any(|entry| path.starts_with(entry))
+            && git_worktrees_ro.iter().all(|root| {
+                !path.starts_with(root)
+                    || git_worktrees_rw.iter().any(|entry| {
+                        entry.parent() == Some(root.as_path()) && path.starts_with(entry)
+                    })
+            })
+    };
+    let mut layers: Vec<_> = writable
+        .into_iter()
+        .filter(|(src, dst)| outside_siblings(src) && outside_siblings(dst))
+        .map(|(src, dst)| Mount::new(Kind::BindFd, src, dst))
+        .chain(binds(worktree_locks, Kind::RoBindFd))
+        .collect();
+    layers.sort_by_key(|mount| mount.dst.components().count());
+    mounts.extend(layers);
     mounts.extend(
         harness
             .iter()
@@ -863,13 +1004,14 @@ pub(crate) fn prepare(
         mounts.extend(binds(reopened, Kind::BindFd));
         mounts.extend(binds(h.ro_last.clone(), Kind::RoBindFd));
     }
-    if let Some(check) = check {
+    if let Some(check) = &check {
         // The read-only root bind exposes external state. Cover the canonical tree even if the
-        // configured path is an alias, then put only this seat's two writable folders back.
+        // configured path is an alias, then restore the run folder and the seat's two mounts.
         mounts.push(Mount::same(Kind::Tmpfs, &check.state));
-        mounts.push(Mount::same(Kind::BindFd, check.notes));
-        mounts.push(Mount::same(Kind::BindFd, check.skills));
-        mounts.push(Mount::same(Kind::RemountRo, check.state));
+        mounts.push(Mount::same(Kind::RoBindFd, check.state.join("run")));
+        mounts.push(Mount::same(Kind::BindFd, &check.notes));
+        mounts.push(Mount::same(Kind::BindFd, &check.skills));
+        mounts.push(Mount::same(Kind::RemountRo, &check.state));
     }
 
     // 6. The command line.
@@ -894,6 +1036,11 @@ pub(crate) fn prepare(
         .collect();
     let mut fds = Vec::new();
     let mut pinned = HashMap::new();
+    let resolver_masks = std::iter::once(home)
+        .chain(agent_state.as_deref())
+        .chain(check.iter().map(|check| check.state.as_path()))
+        .chain(masks.iter().map(PathBuf::as_path))
+        .chain(["/tmp", BOX_SCRATCH, "/dev", "/proc", "/sys"].map(Path::new));
     for mount in &mounts {
         spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
             if mount.dst == Path::new(BOX_SCRATCH) {
@@ -902,13 +1049,24 @@ pub(crate) fn prepare(
                 "a required mount could not be prepared for the check"
             }
         })?;
+        if mount.kind == Kind::Tmpfs && mount.dst == Path::new(SYSTEM_RUN) {
+            let _ = a.restore_resolver(
+                resolver_masks.clone(),
+                mounts.iter().chain(&tail_mounts),
+                &mut fds,
+            );
+        }
     }
     for mount in &tail_mounts {
         spec.check_diagnostic(a.mount(mount, &mut fds, &mut pinned), |_| {
             "a required mount could not be prepared for the check"
         })?;
     }
-    let watch_paths = collect_watch_paths(mounts.iter().chain(&tail_mounts));
+    let watch_paths = collect_watch_paths(
+        mounts.iter().chain(&tail_mounts),
+        &git_sibling_binds,
+        &git_worktrees_rw,
+    );
     let mut watch_locks = Vec::with_capacity(watch_paths.len());
     for (path, box_path) in watch_paths {
         let (dev, ino) = match pinned.get(&path) {
@@ -941,11 +1099,21 @@ pub(crate) fn prepare(
     a.path("--chdir", &dir)?;
     a.flags(&["--clearenv"]);
     a.env("HOME", arg(home)?);
-    a.env("PATH", search_path(home, agent)?);
+    a.env(
+        "PATH",
+        search_path(
+            home,
+            spec.atm_bin,
+            agent.map(|agent| agent.harness_bin.as_path()),
+        )?,
+    );
     a.env("TMPDIR", format!("{BOX_SCRATCH}/tmp"));
     a.env("CARGO_HOME", format!("{BOX_SCRATCH}/cargo-home"));
     a.env("RUSTUP_HOME", arg(&home.join(".rustup"))?);
-    if let Some(state) = &agent_state {
+    if let Some(state) = agent_state
+        .as_ref()
+        .or_else(|| check.as_ref().map(|check| &check.state))
+    {
         a.env("ATM_CORE_HOME", arg(state)?);
     }
     a.env("LANG", host_var("LANG").unwrap_or_else(|| "C.UTF-8".into()));
@@ -1027,6 +1195,34 @@ fn add_trace_env(a: &mut Args, spec: &SandboxSpec, harness_env: &[(String, Strin
     }
 }
 
+/// Keep the root bind's visible link hops. At the first path the /run tmpfs hides, put
+/// the final file itself, even when /run normally supplies another file or directory link.
+fn resolver_mount<'a>(masks: impl Iterator<Item = &'a Path> + Clone) -> Option<(PathBuf, PathBuf)> {
+    let run = Path::new(SYSTEM_RUN);
+    let mut entry = None;
+    let mut missing_hop = false;
+    let chain = inspect_link_chain(Path::new("/etc/resolv.conf"), |at, suffix| {
+        if entry.is_none() {
+            if at == run {
+                entry = Some(suffix.clone());
+            } else if masks.clone().any(|root| at.starts_with(root)) {
+                missing_hop = true;
+            }
+        }
+    })
+    .ok()?;
+    let suffix = entry?;
+    // A parent step after entry may depend on directories that the tmpfs hides.
+    if missing_hop || suffix.is_empty() || suffix.iter().any(|part| part == "..") {
+        return None;
+    }
+    let dst = run.join(suffix.iter().collect::<PathBuf>());
+    let masked = masks
+        .into_iter()
+        .any(|root| overlaps(root, &chain.target) || overlaps(root, &dst));
+    (!masked).then_some((chain.target, dst))
+}
+
 /// Opens `path`, a checked canonical mount source, as an `O_PATH` descriptor, refusing it unless the object opened is
 /// no link and still sits at `path` (a parent swapped for a link would put it elsewhere). From here on the box gets
 /// that object, whatever is renamed or linked in at `path`. The descriptor is close-on-exec and never 0, 1 or 2, which
@@ -1073,15 +1269,21 @@ fn pin(path: &Path) -> Result<OwnedFd, SandboxError> {
 /// - Under a host read-only bind (`Kind::RoBindFd`, such as agy's `~/.gemini/config/` or a `ro` grant holding a
 ///   hidden login): every hiding or overlaying child mount (`Tmpfs`, `SizedTmpfs`, `RoBindData`, or a `RoBindFd`
 ///   whose source differs from the host path, such as `/dev/null` or a seat MCP overlay), because a host rename
-///   there detaches the mask/overlay and exposes the owner's hidden file.
+///   there detaches the mask/overlay and exposes the owner's hidden file. Also watch a writable reopen beneath a
+///   read-only bind when it is an active entry beneath Git's read-only `worktrees/`.
 ///
 /// `box_mount_point` is `Some(dst)` only when `dst` is itself a protected mount point in the final mount table
 /// (`RoBindFd`, `Tmpfs`, `SizedTmpfs`, or `RoBindData`), and `None` for watched intermediate directories (such as
 /// `<repo>/.git` or `~/.claude/bin`). On `IN_Q_OVERFLOW`, `atm-launcher` verifies only `Some(dst)` entries against
 /// `/proc/<child_pid>/mountinfo` (moving an intermediate directory moves its leaf mounts, so checking the real mounts
 /// catches folder moves without false-killing intact boxes).
+///
+/// Sibling directory binds are not watched: the box sees metadata replacements live through the
+/// read-only directory, and Git may remove the entire sibling from the host.
 fn collect_watch_paths<'a>(
     mounts: impl IntoIterator<Item = &'a Mount>,
+    git_sibling_binds: &[PathBuf],
+    git_worktrees_rw: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut active: Vec<(Kind, PathBuf, PathBuf)> = Vec::new();
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1093,7 +1295,10 @@ fn collect_watch_paths<'a>(
             mount.kind,
             Kind::RoBindFd | Kind::Tmpfs | Kind::SizedTmpfs(_) | Kind::RoBindData(_)
         );
-        if is_protected {
+        let git_sibling = mount.kind == Kind::RoBindFd
+            && mount.src == mount.dst
+            && git_sibling_binds.contains(&mount.dst);
+        if is_protected && !git_sibling {
             let mut cursor = mount.dst.clone();
             let mut is_leaf = true;
             while let Some((kind, root_src, root_dst)) = active
@@ -1108,8 +1313,11 @@ fn collect_watch_paths<'a>(
                 let host_parent_watched = match kind {
                     Kind::BindFd => true,
                     Kind::RoBindFd => {
-                        is_leaf
-                            && (!matches!(mount.kind, Kind::RoBindFd) || mount.src != target_host)
+                        if is_leaf {
+                            !matches!(mount.kind, Kind::RoBindFd) || mount.src != target_host
+                        } else {
+                            git_worktrees_rw.contains(&cursor)
+                        }
                     }
                     _ => false,
                 };
@@ -1228,13 +1436,15 @@ fn pinned_shallowest_first(
 
 /// `<atm_bin dir>:<harness_bin dir>:<newest nvm node bin>:/usr/local/bin:/usr/bin:/bin`. `<atm_bin dir>` may be
 /// `~/.cargo/bin`, where the box has only `atm`, rustup's proxies and, when a proxy links to it, `rustup`.
-fn search_path(home: &Path, agent: Option<&SandboxSpec>) -> Result<String, SandboxError> {
+fn search_path(
+    home: &Path,
+    atm_bin: &Path,
+    harness_bin: Option<&Path>,
+) -> Result<String, SandboxError> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    if let Some(spec) = agent {
-        for bin in [&spec.atm_bin, &spec.harness_bin] {
-            if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
-                push_unique(&mut entries, parent.to_path_buf());
-            }
+    for bin in std::iter::once(atm_bin).chain(harness_bin) {
+        if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique(&mut entries, parent.to_path_buf());
         }
     }
     if let Some(node_bin) = newest_nvm_node_bin(home) {
@@ -1273,7 +1483,7 @@ fn newest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
 
 /// Toolchain folders the box gets whole and read-only.
 fn tool_trees(home: &Path) -> Vec<PathBuf> {
-    [".rustup", ".nvm"]
+    TOOL_TREES
         .into_iter()
         .map(|tool| home.join(tool))
         .filter(|path| path.is_dir())
@@ -1322,7 +1532,15 @@ impl<'a> FileMounts<'a> {
     /// Adds `path`; `binary` mounts the package folder of what it leads to, which must not be a forbidden folder, and
     /// otherwise only that file.
     fn add(&mut self, path: &Path, binary: bool) -> Result<(), SandboxError> {
-        let chain = link_chain(path)?;
+        self.add_chain(path, link_chain(path)?, binary)
+    }
+
+    fn add_chain(
+        &mut self,
+        path: &Path,
+        chain: LinkChain,
+        binary: bool,
+    ) -> Result<(), SandboxError> {
         if binary {
             self.check_launch_state(path, &chain)?;
         }
@@ -1574,34 +1792,65 @@ impl Args {
         if let Kind::SizedTmpfs(bytes) = mount.kind {
             self.0.extend(["--size".to_owned(), bytes.to_string()]);
         }
-        self.0.push(mount.kind.flag().to_owned());
-        match mount.kind {
-            Kind::Bind | Kind::RoBind | Kind::Symlink => self.0.push(arg(&mount.src)?),
-            Kind::BindFd | Kind::RoBindFd => {
-                // One descriptor per mount: `bwrap` closes each once it has used it.
-                let (fd, id) = pin_with_id(&mount.src)?;
-                if let Some(&prev) = pinned.get(&mount.src) {
-                    if prev != id {
-                        return Err(SandboxError::ForbiddenPath {
-                            path: mount.src.clone(),
-                            why: "changed while mounts were being prepared".into(),
-                        });
-                    }
-                } else {
-                    pinned.insert(mount.src.clone(), id);
+        if matches!(mount.kind, Kind::BindFd | Kind::RoBindFd) {
+            // One descriptor per mount: `bwrap` closes each once it has used it.
+            let (fd, id) = pin_with_id(&mount.src)?;
+            if let Some(&prev) = pinned.get(&mount.src) {
+                if prev != id {
+                    return Err(SandboxError::ForbiddenPath {
+                        path: mount.src.clone(),
+                        why: "changed while mounts were being prepared".into(),
+                    });
                 }
-                self.0.push(fd.as_raw_fd().to_string());
-                fds.push(fd);
+            } else {
+                pinned.insert(mount.src.clone(), id);
             }
-            Kind::RoBindData(_) => {}
-            Kind::Tmpfs
-            | Kind::SizedTmpfs(_)
-            | Kind::Dir
-            | Kind::RemountRo
-            | Kind::Dev
-            | Kind::Proc => {}
+            self.bind_fd(mount.kind, &mount.dst, &fd)?;
+            fds.push(fd);
+            return Ok(());
+        }
+        self.0.push(mount.kind.flag().to_owned());
+        if matches!(mount.kind, Kind::Bind | Kind::RoBind | Kind::Symlink) {
+            self.0.push(arg(&mount.src)?);
         }
         self.0.push(arg(&mount.dst)?);
+        Ok(())
+    }
+
+    /// Best effort: an absent, unusable or concurrently replaced resolver must not fail a start.
+    /// Only this file is bound, never its siblings. A host rename leaves running boxes on the
+    /// pinned inode, so there is no resolver watch or change to lock monitoring.
+    fn restore_resolver<'a>(
+        &mut self,
+        masks: impl Iterator<Item = &'a Path> + Clone,
+        mounts: impl Iterator<Item = &'a Mount>,
+        fds: &mut Vec<OwnedFd>,
+    ) -> Option<()> {
+        let (src, dst) = resolver_mount(masks)?;
+        let run = Path::new(SYSTEM_RUN);
+        // A tool, grant or seat mount under /run takes precedence over the optional file.
+        if mounts.into_iter().any(|mount| {
+            mount.dst != run && mount.dst.starts_with(run) && overlaps(&mount.dst, &dst)
+        }) {
+            return None;
+        }
+        let (fd, _) = pin_with_id(&src).ok()?;
+        let file = fs::File::from(fd);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let fd = OwnedFd::from(file);
+        self.bind_fd(Kind::RoBindFd, &dst, &fd).ok()?;
+        fds.push(fd);
+        Some(())
+    }
+
+    fn bind_fd(&mut self, kind: Kind, dst: &Path, fd: &OwnedFd) -> Result<(), SandboxError> {
+        self.0.extend([
+            kind.flag().to_owned(),
+            fd.as_raw_fd().to_string(),
+            arg(dst)?,
+        ]);
         Ok(())
     }
 

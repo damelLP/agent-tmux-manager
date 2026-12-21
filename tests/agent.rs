@@ -199,7 +199,7 @@ fn a_blocker_is_slipped_into_a_running_turn() {
     let handle = b.spawn(&x, true);
     let (first, slip) = b.slip_into_held_turn(&handle);
     b.reply(&first, "side\ndone");
-    b.reply(&slip, "side");
+    assert!(b.ctx.store.answered_by(&slip.id, &slip.to));
     handle.halt();
 }
 
@@ -265,7 +265,7 @@ fn quiet_holds_a_blocker_until_the_timeout() {
     });
     assert!(sent.elapsed() >= timeout - Duration::from_millis(1));
     b.reply(&first, "side\ndone");
-    b.reply(&slip, "side");
+    assert!(b.ctx.store.answered_by(&slip.id, &slip.to));
     handle.halt();
 }
 

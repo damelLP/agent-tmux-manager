@@ -57,8 +57,14 @@ pub mod code {
     pub const NOT_FOUND: &str = "not_found";
     pub const CONFLICT: &str = "conflict";
     pub const REFUSED: &str = "refused";
+    pub const FILE_NOT_NAMED: &str = "file_not_named";
+    pub const FILE_OUTSIDE_FOLDERS: &str = "file_outside_folders";
+    /// `status` is refused because the caller is a scheduled check. The CLI can use `list` instead.
+    pub const CHECK_STATUS_REFUSED: &str = "check_status_refused";
     /// A paired install's sealed reply when its owner has switched the link off.
     pub const PEER_OFF: &str = "off";
+    /// The door could not check the caller; nothing was stored.
+    pub const CALLER_CHECK_FAILED: &str = "caller_check_failed";
     pub const ALREADY_TAKEN: &str = "already_taken";
     pub const TIMEOUT: &str = "timeout";
     pub const INTERNAL: &str = "internal";
@@ -136,6 +142,22 @@ pub struct VersionResult {
     /// The full commit id the build named. Absent when the build named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+}
+
+/// Local messaging health. Only aggregates leave the daemon, never incident details.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    pub zone: String,
+    pub days: Vec<HealthDay>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HealthDay {
+    /// Civil date (YYYY-MM-DD) in the report's zone.
+    pub date: String,
+    pub double_answers: usize,
+    pub held_deliveries: usize,
+    pub unnoticed_stops: usize,
 }
 
 /// Parameters of `update.install`: the owner has `atmd` install one commit of main.
@@ -258,15 +280,24 @@ pub struct ChannelEntry {
     pub last_line: Option<String>,
 }
 
+/// An optional restriction on a channel's ATM requests.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChannelScope {
+    SpeaksForOwner,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ChannelView {
     #[serde(flatten)]
     pub entry: ChannelEntry,
     pub command: PathBuf,
     pub args: Vec<String>,
-    /// The listed people a scoped channel may speak as. `None`: the channel acts as the owner.
+    /// The listed people a scoped channel may speak as. With neither this nor `scope`, it acts as the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Vec<ValidId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ChannelScope>,
     pub log: PathBuf,
     pub tail: Vec<String>,
 }
@@ -565,6 +596,9 @@ pub struct SendParams {
     /// Pictures to go with the message. From a person only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SendImage>,
+    /// Absolute paths of other attachments. Use `send.attach`, never `send`, so old daemons fail closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl SendParams {
@@ -665,7 +699,8 @@ pub enum HistoryImageLine {
     Chunk(String),
 }
 
-/// Parameters of `history.file`: a stored message and the exact absolute path in its `[file]` line.
+/// Parameters of `history.file`: a stored message and the path in its `[file]` line.
+/// `~/` may be spelled out as the daemon's host home.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HistoryFileParams {
     pub id: MessageId,
@@ -712,6 +747,9 @@ pub struct PeerSwitchResult {
 
 /// The fixed `peer.list` reason for a sealed off reply from the other install.
 pub const PEER_OFF_THERE: &str = "it has switched this link off";
+
+/// The fixed `peer.list` reason when the other install could not accept the caller's tailnet login.
+pub const PEER_LOGIN_THERE: &str = "check tailnet login and peer log";
 
 /// The result of `peer.list`: this daemon's own door, and what each paired daemon the caller may see said.
 /// With no `[federation]` in the daemon's settings, both are empty.
@@ -769,6 +807,8 @@ pub enum PeerHold {
     AtPeer,
     Unsupported,
     LocalFailure,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The current view of a paired daemon. `since` is when it was first found so, in milliseconds since the
@@ -790,6 +830,8 @@ pub enum PeerState {
     },
     /// It is in the settings and is not asked, and to the door it is nobody: its key file cannot be used.
     Off { reason: String },
+    #[serde(other)]
+    Unknown,
 }
 
 /// A running agent of a paired daemon.
@@ -1036,8 +1078,15 @@ pub enum MeResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         schedules: Vec<ScheduleView>,
     },
-    /// A channel with a `people` line: its name and the listed people it may speak as.
-    Channel { name: ValidId, people: Vec<ValidId> },
+    /// A boxed scheduled command, not the seat's agent run.
+    Check { seat: SeatName },
+    /// A restricted channel, not a person: its name and the people it may speak for.
+    Channel {
+        name: ValidId,
+        people: Vec<ValidId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<ValidId>,
+    },
 }
 
 /// The latest context measurement reported by the harness.
@@ -1516,6 +1565,7 @@ mod tests {
         );
 
         let m = Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: "m3".parse().unwrap(),
@@ -1531,6 +1581,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 5,
             sent_at: None,
         };

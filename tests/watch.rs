@@ -12,7 +12,8 @@ use support::agent_id;
 
 use atm_cli::client::CallError;
 use atm_core::{address::Address, message::Message, procid::ProcId, registry::Record};
-use atm_protocol::code;
+use atm_protocol::{code, HealthReport};
+use atmd::launcher::LockKillReport;
 use atmd::procid::{kill_session, Held, ProcIdExt, Sweep};
 use atmd::registry::Registry;
 use serde_json::json;
@@ -124,6 +125,96 @@ fn agent_that_exits_leaves_registry() {
         },
     );
     assert!(record.output.exists());
+}
+
+#[test]
+fn messaging_health_counts_a_crash_but_not_a_deliberate_stop_or_noticed_lock_kill() {
+    let sb = Sandbox::scripted();
+    let atmd = sb.atmd(&[]);
+    let crashed = start_seat(&sb, "crashed", "claude", Some("chief"));
+    start_seat(&sb, "stopped", "claude", None);
+    atm(&sb, &["stop", "stopped"]);
+    kill_launcher(&crashed);
+    wait_stopped(&sb, "crashed");
+    let noticed = start_seat(&sb, "noticed", "claude", Some("chief"));
+    let report = LockKillReport {
+        launcher: noticed.launcher,
+        path: None,
+        reason: "fixture".into(),
+    };
+    fs::write(
+        sb.paths.lock_kill(&noticed.id),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    kill_launcher(&noticed);
+    wait_stopped(&sb, "noticed");
+    let log = fs::read_to_string(sb.paths.log()).unwrap();
+    assert!(log.lines().any(|line| {
+        let m: Message = serde_json::from_str(line).unwrap();
+        m.to == Address::Agent("chief".into())
+            && m.notice
+            && m.from == Address::Agent("noticed".into())
+    }));
+    let stops = || {
+        let health: HealthReport =
+            serde_json::from_value(sb.call("health", json!(null)).unwrap()).unwrap();
+        health
+            .days
+            .iter()
+            .map(|day| day.unnoticed_stops)
+            .sum::<usize>()
+    };
+    assert_eq!(stops(), 1);
+    drop(atmd);
+    let _reloaded = sb.atmd(&[]);
+    assert_eq!(stops(), 1);
+    let out = sb.atm(&["health"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("Messaging health (UTC)\n"));
+    assert_eq!(text.lines().count(), 10);
+    assert_eq!(
+        text.lines().last(),
+        Some("Silent hangs with no pending delivery are not counted.")
+    );
+    assert!(!text.contains("crashed"));
+}
+
+#[test]
+fn messaging_health_refuses_an_ordinary_seat_on_the_wire() {
+    let sb = Sandbox::scripted();
+    let _atmd = sb.atmd(&[]);
+    start_seat(&sb, "worker", "claude", None);
+    sb.call(
+        "seat.new",
+        json!({"name": "chief", "harness": "claude", "manage": true, "dir": sb.dir.path()}),
+    )
+    .unwrap();
+    atm(&sb, &["start", "--seat", "chief"]);
+    for name in ["worker", "chief"] {
+        atm(
+            &sb,
+            &[
+                "send",
+                name,
+                "--wait",
+                r#"run "$ATM" health 2>&1 ; say tried"#,
+            ],
+        );
+    }
+    let ran = sb.logged("ran");
+    let [denied, permitted] = ran.as_slice() else {
+        panic!("expected two calls: {ran:?}")
+    };
+    assert!(
+        denied.contains(" -> 1: ") && denied.contains("only the owner or a manage seat"),
+        "{denied}"
+    );
+    assert!(
+        permitted.contains(" -> 0: Messaging health (UTC)"),
+        "{permitted}"
+    );
 }
 
 #[test]
@@ -314,8 +405,8 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
 
     let mut restarted = sb.atmd(&[]);
     let expected = [
-        "Could not start worker again after atmd restarted: no such folder:",
-        "Could not start invalid again after atmd restarted: invalid seat config: cannot read seat.toml",
+        "Could not start worker again after atmd restarted: ask the owner to check the atmd log",
+        "Could not start invalid again after atmd restarted: ask the owner to check the atmd log",
     ];
     until(
         "the restored lead to get both failure notices",
@@ -324,8 +415,7 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
             let stored = notices(&sb, "z-lead");
             let delivered = sb.logged("text");
             expected.iter().all(|s| {
-                stored.iter().any(|m| m.body.starts_with(s))
-                    && delivered.iter().any(|line| line.contains(s))
+                stored.iter().any(|m| m.body == *s) && delivered.iter().any(|line| line.contains(s))
             })
         },
     );
@@ -339,14 +429,18 @@ fn failed_boot_restart_leaves_the_seat_stopped_and_notifies_its_restored_lead() 
     let lead_started = stderr
         .find("atmd: started z-lead again after restart")
         .unwrap();
-    assert!(expected
+    let logged = [
+        "Could not start worker again after atmd restarted: no such folder:",
+        "Could not start invalid again after atmd restarted: invalid seat config: cannot read seat.toml",
+    ];
+    assert!(logged
         .iter()
         .all(|reason| stderr.find(reason).unwrap() < lead_started));
     assert!(!stderr.contains("not-a-boolean"));
     assert!(notices(&sb, "z-lead")
         .iter()
         .all(|m| !m.body.contains("not-a-boolean")));
-    for reason in expected
+    for reason in logged
         .into_iter()
         .chain(["Could not start deleted again after atmd restarted: seat 'deleted' not found"])
     {

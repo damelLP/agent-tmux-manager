@@ -5,12 +5,14 @@ pub use auth::Caller;
 pub mod agent;
 mod channel;
 mod file;
+mod health;
 mod isolation;
 #[doc(hidden)]
 pub mod peer;
 mod people;
 #[doc(hidden)]
 pub use channel::{channel_child, CHILD_ARG};
+pub(crate) use channel::{update_channels, UpdateChannel};
 pub mod read;
 mod restart;
 mod rollover;
@@ -239,7 +241,7 @@ pub fn run(
     }
 
     let socket = paths.socket();
-    let isolation = isolation::Isolation::at_startup(&mut paths)?;
+    let isolation = isolation::Isolation::at_startup(&mut paths, &bwrap_exe)?;
     let exe = std::env::current_exe()?;
     let daemon = Arc::new(Daemon::open(DaemonConfig {
         paths,
@@ -278,6 +280,35 @@ pub fn run(
     stopped?;
     removed?;
     Ok(())
+}
+
+/// The staged daemon's check-only entry point. It reads live settings, but does not open the daemon,
+/// take its lock or touch its socket. Generated launch settings go in private scratch outside state.
+#[doc(hidden)]
+pub fn check_seats(
+    mut paths: Paths,
+    state: PathBuf,
+    bwrap_exe: PathBuf,
+    host_home: PathBuf,
+    atm_exe: PathBuf,
+    limits: Limits,
+) -> io::Result<crate::update::SeatPreflight> {
+    if !state.is_absolute() || !atm_exe.is_absolute() {
+        return Err(io::Error::other(
+            "state and installed atm must be absolute paths",
+        ));
+    }
+    paths.root = fs::canonicalize(state)?;
+    let isolation = isolation::read(&paths)?;
+    start::check_seats(&DaemonConfig {
+        paths,
+        bwrap_exe,
+        host_home,
+        atm_exe,
+        isolation,
+        limits,
+        launcher_exe: PathBuf::new(),
+    })
 }
 
 fn raise_nofile_limit() -> io::Result<()> {
@@ -353,6 +384,16 @@ fn handle(daemon: &Arc<Daemon>, stream: UnixStream, accepted: who::Accepted) -> 
     }
 }
 
+fn check_files(method: &str, params: &SendParams) -> Result<(), WireError> {
+    match (method == "send.attach", params.files.is_empty()) {
+        (true, true) => Err(invalid_params(
+            "send.attach requires a non-empty files list",
+        )),
+        (false, false) => Err(invalid_params("use send.attach for file attachments")),
+        _ => Ok(()),
+    }
+}
+
 fn dispatch(
     daemon: &Arc<Daemon>,
     request: Request,
@@ -367,9 +408,15 @@ fn dispatch(
     // `via`: how a caller with the owner's login came, which only the requests that update atm ask.
     let (caller, via) = match caller {
         Ok(who::Who::Local(caller, via)) => (caller, via),
-        // A scoped channel never reaches the table below: it has its own.
+        // Restricted channels never reach the table below: they have their own.
         Ok(who::Who::Channel(channel)) => {
             return channel::dispatch(daemon, &channel, &method, params, &mut out);
+        }
+        Ok(who::Who::Voice(channel, owner)) => {
+            return channel::dispatch_voice(daemon, &channel, owner, &method, params, &mut out);
+        }
+        Ok(who::Who::Check(check)) => {
+            return dispatch_check(daemon, check, &method, params, &mut out);
         }
         Err(error) => return out.error(error),
     };
@@ -401,7 +448,12 @@ fn dispatch(
         "update.report" => to_value(update::report(daemon, &caller, &via)),
         "update.candidate" => to_value(update::candidate(daemon, &caller, &via)),
         "update.status" => to_value(update::status(daemon, &caller, &via)),
-        "usage" => to_value(usage::list(daemon, &caller)),
+        "usage" => to_value(
+            caller
+                .manager("subscription usage")
+                .and_then(|_| usage::report(daemon)),
+        ),
+        "health" => to_value(health::report(daemon, &caller)),
         "peer.list" => to_value(peer::list(daemon, &caller)),
         "peer.off" | "peer.on" => {
             to_value(peer::switch(daemon, &caller, params, method == "peer.off"))
@@ -414,14 +466,19 @@ fn dispatch(
         "trace.step" => invoke(params, |p| view::step_body(daemon, &caller, p)),
         "interrupt" => invoke(params, |p| view::interrupt(daemon, &caller, p)),
         "seen" => invoke(params, |p| view::seen(daemon, &caller.address(), p)),
-        "send" | "send.as" | "send.fyi" => {
+        "send" | "send.as" | "send.fyi" | "send.attach" => {
             let Some(fields) = params.as_object() else {
                 return out.error(invalid_params("Send parameters must be an object"));
             };
             // SendParams treats an absent field like []. Check presence before decoding so agents
             // are refused even when they explicitly send an empty array.
-            if matches!(caller, Caller::Agent(..)) && fields.contains_key("images") {
-                return out.error(invalid_params("Only people can send images"));
+            if matches!(caller, Caller::Agent(..)) {
+                if method == "send.attach" || fields.contains_key("files") {
+                    return out.error(refused("only people can send file attachments"));
+                }
+                if fields.contains_key("images") {
+                    return out.error(invalid_params("Only people can send images"));
+                }
             }
             return with_params(params, &mut out, |p: SendParams, out| {
                 if method == "send.as" && p.as_.is_none() {
@@ -429,6 +486,9 @@ fn dispatch(
                 }
                 if method == "send.fyi" && !p.fyi {
                     return out.error(invalid_params("give --fyi"));
+                }
+                if let Err(error) = check_files(&method, &p) {
+                    return out.error(error);
                 }
                 route::send(daemon, &caller, p, out)
             });
@@ -463,16 +523,44 @@ fn dispatch(
                 view::status(daemon, &caller, &via, p, out)
             })
         }
-        "list" => {
-            return with_params(object(params), &mut out, |p, out| {
-                read::list(daemon, caller.address(), p, out)
-            })
-        }
+        "list" => invoke(object(params), |p| Ok(read::list(daemon, p))),
         _ => Err(WireError::new(code::UNKNOWN_METHOD, "unknown method")),
     };
     match result {
         Ok(value) => out.write(Body::Result(value)),
         Err(error) => out.error(error),
+    }
+}
+
+/// A check has no agent or owner authority. New local methods are denied here by default.
+fn dispatch_check(
+    daemon: &Daemon,
+    caller: schedule_check::CheckCaller,
+    method: &str,
+    params: Value,
+    out: &mut Reply<'_>,
+) -> io::Result<()> {
+    const RESTRICTED: &str = "a schedule check may only use atm me, list, and usage";
+    match method {
+        "me" => out.result(&atm_protocol::MeResult::Check { seat: caller.seat }),
+        "list" => with_params(object(params), out, |p, out| {
+            out.result(&read::list(daemon, p))
+        }),
+        "usage" if caller.can_read_usage => match usage::report(daemon) {
+            Ok(report) => out.result(&report),
+            Err(error) => {
+                eprintln!(
+                    "atmd: cannot read usage for check of {}: {}",
+                    caller.seat, error.message
+                );
+                out.error(internal("cannot read subscription usage"))
+            }
+        },
+        "usage" => out.error(refused(
+            "only a manage seat's check can read subscription usage",
+        )),
+        "status" => out.error(WireError::new(code::CHECK_STATUS_REFUSED, RESTRICTED)),
+        _ => out.error(refused(RESTRICTED)),
     }
 }
 
@@ -533,7 +621,10 @@ fn sandbox_error(error: SandboxError) -> WireError {
         | SandboxError::ReservedEnv(_) => code::INVALID_PARAMS,
         SandboxError::ForbiddenPath { .. }
         | SandboxError::AgentState(_)
-        | SandboxError::Escalation(_) => code::REFUSED,
+        | SandboxError::Escalation(_)
+        | SandboxError::ReadGrantEscalation(_)
+        | SandboxError::WriteGrantEscalation(_)
+        | SandboxError::SeatLoginPreview(_) => code::REFUSED,
         SandboxError::Io { .. } | SandboxError::CheckSetup { .. } => code::INTERNAL,
     };
     WireError::new(code, error.to_string())
@@ -545,6 +636,16 @@ fn internal(error: impl ToString) -> WireError {
 
 fn refused(message: impl Into<String>) -> WireError {
     WireError::new(code::REFUSED, message)
+}
+
+/// Synthetic sender for daemon notices, not an agent or seat that a caller can create.
+const DAEMON_SENDER: &str = "atmd";
+
+fn check_new_agent_name(name: &str) -> Result<(), WireError> {
+    if name == DAEMON_SENDER {
+        return Err(refused(format!("'{name}' is reserved for daemon notices")));
+    }
+    Ok(())
 }
 
 fn not_found(message: impl Into<String>) -> WireError {

@@ -14,7 +14,7 @@ pub struct Message {
     pub body: String,
     /// The id of an earlier message this one answers or follows up.
     pub reply_to: Option<MessageId>,
-    /// Other originals settled by the same stop notice; `reply_to` is still its conversation anchor.
+    /// Other originals settled by the same answer or notice; `reply_to` is still its conversation anchor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_answers: Vec<MessageId>,
     /// The earlier message this one replaces without delivering it.
@@ -34,18 +34,25 @@ pub struct Message {
     #[serde(default)]
     pub final_text: bool,
     /// Written by atmd when a schedule came due: `from` is who set the schedule and `to` the seat it wakes. Its
-    /// turn's answer and every notice about it go to the schedule's `for`, never to `from`.
+    /// turn's answer and notices about it are addressed to the schedule's `for`, not the setter. If `for`
+    /// is the seat itself, those messages stay in history and aren't delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firing: Option<Firing>,
     /// The pictures sent with it, each under the number of its `[Image #N]` label in the body. Only a person's
     /// message has any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// Other attachments, in the order of their `[file]` lines appended by atmd.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Attachment>,
     /// When the store received it, in milliseconds since the Unix epoch.
     pub at: u64,
     /// When the sender says it was sent, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
+    /// The local channel that relayed this message, stamped by atmd rather than supplied by the sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_channel: Option<ValidId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
 }
@@ -97,6 +104,14 @@ pub struct Image {
     pub bytes: u64,
 }
 
+/// Metadata for a local attachment kept in the message store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub media_type: String,
+    pub bytes: u64,
+}
+
 /// What kind of picture a file is, from its first bytes: one of the four kinds a message may carry, or `None`.
 /// A file's name and what a clipboard calls it are not believed.
 pub fn image_type(first: &[u8]) -> Option<&'static str> {
@@ -118,7 +133,7 @@ pub fn image_type(first: &[u8]) -> Option<&'static str> {
 pub struct Firing {
     /// `s3`: the schedule's id.
     pub schedule: crate::id::ScheduleId,
-    /// Who the schedule is for: its turn's answer and notices go here.
+    /// Who the schedule is for: its turn's answer and notices are addressed here (history only for itself).
     #[serde(rename = "for")]
     pub for_: Address,
     /// The occasion, in milliseconds since the Unix epoch.
@@ -192,6 +207,14 @@ impl Message {
     /// so nothing bounces between two agents by accident.
     pub fn wants_answer(&self) -> bool {
         !self.fyi && !self.notice && !self.final_text && !self.withdrawn
+    }
+
+    /// A self-schedule's final text and notices are stored in the seat's history without a recipient.
+    /// They use the seat's address for history, but must never be offered to the seat.
+    pub fn history_only(&self) -> bool {
+        (self.final_text || self.notice)
+            && matches!(self.to, Address::Agent(_))
+            && self.from == self.to
     }
 
     /// Delivered as a blocker: its sender typed --blocker, or it answers a message whose sender did. `blocker`
@@ -301,8 +324,10 @@ mod tests {
             notice: false,
             final_text: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 1,
             sent_at: None,
+            via_channel: None,
             origin: None,
         }
     }

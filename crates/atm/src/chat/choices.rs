@@ -94,6 +94,7 @@ pub fn start(
     harness: Option<String>,
     tx: Sender<Update>,
 ) -> io::Result<()> {
+    let folder = super::scratch::folder().map_err(io::Error::other)?;
     std::thread::Builder::new()
         .name("seat choices".into())
         .spawn(move || {
@@ -102,7 +103,7 @@ pub fn start(
                 setting,
                 harness.as_deref(),
                 |method, params| client::call(&socket, method, params, CALL_WAIT),
-                |title, rows| popup(&tmux, &launch, title, rows, size(title, rows)),
+                |title, rows| popup(folder, &tmux, &launch, title, rows, size(title, rows)),
             );
             let _ = tx.send(Update::SeatChosen(result));
         })
@@ -181,13 +182,14 @@ pub(super) fn refused(seat: &SeatName, e: CallError) -> String {
 
 /// Shows what is `offered` in a tmux popup of `size` cells. None when he closed the popup with no answer.
 pub(super) fn popup<T: Serialize + ?Sized>(
+    folder: &Path,
     tmux: &Tmux,
     launch: &Launch,
     title: &str,
     offered: &T,
     size: (u16, u16),
 ) -> Result<Option<String>, String> {
-    in_file(offered, |file| {
+    in_file(folder, offered, |file| {
         let command = launch.command(&["chat", "choose", file]);
         tmux.popup(title, &command, Some(size))
     })
@@ -199,6 +201,7 @@ pub(super) fn popup<T: Serialize + ?Sized>(
 /// The answer is read through the descriptor the offer was written with, whatever the path names by then; it
 /// names rows that were offered, so one longer than the offer is none.
 fn in_file<T: Serialize + ?Sized>(
+    folder: &Path,
     offered: &T,
     show: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Option<String>, String> {
@@ -206,7 +209,7 @@ fn in_file<T: Serialize + ?Sized>(
     let private = tempfile::Builder::new()
         .prefix("atm-seat-choices-")
         .permissions(Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(folder)
         .map_err(scratch)?;
     let mut file = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o600))
@@ -832,8 +835,9 @@ mod tests {
 
     #[test]
     fn the_rows_go_out_and_the_answer_comes_back_in_one_private_file() {
+        let dir = tempfile::tempdir().unwrap();
         let rows = of_kind(ChoiceKind::Model);
-        let answer = in_file(&rows, |path| {
+        let answer = in_file(dir.path(), &rows, |path| {
             let file = Path::new(path);
             assert!(file.is_absolute());
             let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -843,27 +847,35 @@ mod tests {
         // The name alone: nothing of the longer rows is left behind it.
         assert_eq!(answer, Ok(Some("claude-fable-5-2".into())));
         let no_client = "no tmux client for popup".to_owned();
-        assert_eq!(in_file(&rows, |_| Err(no_client.clone())), Err(no_client));
+        assert_eq!(
+            in_file(dir.path(), &rows, |_| Err(no_client.clone())),
+            Err(no_client)
+        );
     }
 
     #[test]
     fn a_closed_popup_answers_with_nothing_and_a_program_that_failed_gave_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
         let rows = of_kind(ChoiceKind::Model);
         // Esc or q: the program empties the file and ends well.
-        assert_eq!(in_file(&rows, program("")), Ok(None));
+        assert_eq!(in_file(dir.path(), &rows, program("")), Ok(None));
         // It could not be run, or could not start its terminal or read its rows: it ended badly.
-        assert_eq!(in_file(&rows, |_| Ok(false)), Err(NO_ANSWER.into()));
+        assert_eq!(
+            in_file(dir.path(), &rows, |_| Ok(false)),
+            Err(NO_ANSWER.into())
+        );
     }
 
     #[test]
     fn the_answer_is_read_from_the_file_the_rows_went_to_and_is_no_longer_than_they_were() {
+        let dir = tempfile::tempdir().unwrap();
         let rows = of_kind(ChoiceKind::Model);
         let offered = serde_json::to_string(&rows).unwrap();
         // The path names a link to another file by now: what is read is still the file the rows were written
         // to. It holds the rows, which name no row.
         let elsewhere = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(elsewhere.path(), "claude-spark-5-1").unwrap();
-        let answer = in_file(&rows, |path| {
+        let answer = in_file(dir.path(), &rows, |path| {
             std::fs::remove_file(path).unwrap();
             std::os::unix::fs::symlink(elsewhere.path(), path).unwrap();
             Ok(true)
@@ -871,13 +883,13 @@ mod tests {
         assert_eq!(answer, Ok(Some(offered.clone())));
         // An answer is one row's name: more than was offered, or no text, is no answer.
         for bad in [vec![b'x'; offered.len() + 1], vec![0xff, 0xfe]] {
-            let answer = in_file(&rows, |path| {
+            let answer = in_file(dir.path(), &rows, |path| {
                 std::fs::write(path, &bad).unwrap();
                 Ok(true)
             });
             assert_eq!(answer, Err(NO_ANSWER.into()));
         }
-        let answer = in_file(&rows, |path| {
+        let answer = in_file(dir.path(), &rows, |path| {
             std::fs::write(path, "y".repeat(offered.len())).unwrap();
             Ok(true)
         });

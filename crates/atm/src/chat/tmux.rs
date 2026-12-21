@@ -3,7 +3,7 @@
 //!
 //! What a part keeps in tmux: the window option `@atm-focus` (the selected agent, shared by the parts that follow
 //! it), and on its own pane `@atm-part` (agents, talk, trace or profile), `@atm-pin` (the agent it is pinned to) and
-//! `@atm-insert` (set by the agents part to send the talk part into insert mode) and `@atm-notice` (what a layout
+//! `@atm-insert` (ask Talk to open the box or start a quick chat) and `@atm-notice` (what a layout
 //! action left for the part to say, as the keyboard went to it). A pane atm made itself carries
 //! `@atm-made`, the process atm started in it: only such a pane, still running that process, is ever killed. A part
 //! started by hand, or in a pane respawned since, is asked to end with `@atm-quit` instead, so its pane, and the
@@ -19,13 +19,19 @@ pub struct Tmux {
     pub pane: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TalkRequest {
+    Insert,
+    Quick,
+}
+
 /// What a part reads from tmux on each poll.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Poll {
     pub focus: Option<String>,
     /// Its window is the active window of an attached session.
     pub shown: bool,
-    pub insert: bool,
+    pub talk: Option<TalkRequest>,
     /// A layout action asked this part to end.
     pub quit: bool,
     /// What a layout action left for this part to say.
@@ -91,7 +97,11 @@ fn parse_poll(text: &str) -> Option<Poll> {
     let focus = fields.next().filter(|f| !f.is_empty()).map(str::to_owned);
     let active = fields.next() == Some("1");
     let attached = fields.next().is_some_and(|n| n != "0" && !n.is_empty());
-    let insert = fields.next() == Some("1");
+    let talk = match fields.next() {
+        Some("1") => Some(TalkRequest::Insert),
+        Some("quick") => Some(TalkRequest::Quick),
+        _ => None,
+    };
     // With another pane of the window zoomed, this one is not on screen.
     let zoomed = fields.next() == Some("1");
     let this_active = fields.next() == Some("1");
@@ -100,7 +110,7 @@ fn parse_poll(text: &str) -> Option<Poll> {
     Some(Poll {
         focus,
         shown: active && attached && (!zoomed || this_active),
-        insert,
+        talk,
         quit,
         notice,
     })
@@ -263,7 +273,7 @@ impl Launch {
 /// another process (`respawn-pane`) keeps the mark, which no longer names its process. A pane that cannot be
 /// marked is killed here: `Tmux::close` kills only a marked one.
 fn made(pane: String) -> Result<String, String> {
-    marked(
+    marked_split(
         pane,
         |pane| {
             let pid = run(&["display-message", "-p", "-t", pane, "#{pane_pid}"])?;
@@ -271,6 +281,23 @@ fn made(pane: String) -> Result<String, String> {
         },
         |pane| run(&["kill-pane", "-t", pane]).map(drop),
     )
+}
+
+/// Accepts only a pane id from `split-window` before issuing any command that targets it.
+fn marked_split(
+    pane: String,
+    mark: impl FnOnce(&str) -> Result<(), String>,
+    close: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    if !pane
+        .strip_prefix('%')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "tmux split-window returned an invalid pane id: {pane:?}"
+        ));
+    }
+    marked(pane, mark, close)
 }
 
 /// `pane`, just opened, once `mark` has marked it. One that cannot be marked is closed again: without atm's own
@@ -296,9 +323,14 @@ fn atm_made(mark: &str, pid: &str) -> bool {
     !mark.is_empty() && mark == pid
 }
 
+#[cfg(test)]
+pub(super) mod test_server;
+
 fn output(args: &[impl AsRef<OsStr>]) -> Result<Output, String> {
-    Command::new("tmux")
-        .args(args)
+    let mut tmux = Command::new("tmux");
+    #[cfg(test)]
+    test_server::bind(&mut tmux)?;
+    tmux.args(args)
         .output()
         .map_err(|e| format!("cannot run tmux: {e}"))
 }
@@ -382,13 +414,14 @@ impl Tmux {
             "@atm-pin",
             "@atm-pid",
             "@atm-quit",
+            "@atm-insert",
             "@atm-notice",
         ] {
             let _ = run(&["set-option", "-p", "-u", "-t", &self.pane, option]);
         }
     }
 
-    pub fn clear_insert(&self) -> Result<(), String> {
+    pub fn clear_talk_request(&self) -> Result<(), String> {
         run(&["set-option", "-p", "-u", "-t", &self.pane, "@atm-insert"]).map(drop)
     }
 
@@ -592,6 +625,24 @@ impl Tmux {
         run(&["set-option", "-p", "-t", pane, "@atm-insert", "1"]).map(drop)
     }
 
+    /// Queue with selection so a failed select leaves no quick-chat request, and a successful one puts the
+    /// request in place before the receiving pane can poll for it.
+    pub fn select_quick_talk(&self, pane: &str) -> Result<(), String> {
+        run(&[
+            "select-pane",
+            "-t",
+            pane,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@atm-insert",
+            "quick",
+        ])
+        .map(drop)
+    }
+
     /// A layout action needs the real pane sizes, not the temporary size of a zoomed pane.
     pub fn unzoom(&self) -> Result<(), String> {
         let zoomed = run(&[
@@ -639,6 +690,15 @@ impl Tmux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_refuses_to_run_without_a_private_test_server() {
+        let t = Tmux { pane: "%0".into() };
+        assert_eq!(
+            t.panes(),
+            Err("no private tmux server set for this test".into())
+        );
+    }
 
     fn pane(id: &str, part: &str, pin: &str) -> Pane {
         Pane {
@@ -777,7 +837,40 @@ mod tests {
         // Nothing else is read differently for it.
         let poll = parse_poll(&format!("chief\t1\t1\t1\t0\t1\t1\t{why}")).unwrap();
         assert_eq!(poll.focus.as_deref(), Some("chief"));
-        assert!(poll.shown && poll.insert && poll.quit);
+        assert!(poll.shown && poll.quit);
+        assert_eq!(poll.talk, Some(TalkRequest::Insert));
+        let quick = parse_poll("chief\t1\t1\tquick\t0\t1").unwrap();
+        assert_eq!(quick.talk, Some(TalkRequest::Quick));
+    }
+
+    #[test]
+    fn split_output_that_is_not_a_pane_id_is_never_targeted() {
+        for printed in ["", "1", "%", "%1 x", "%1\n%2", "%１"] {
+            let mut marked = false;
+            let mut closed = false;
+            let result = marked_split(
+                printed.into(),
+                |_| {
+                    marked = true;
+                    Err("mark failed".into())
+                },
+                |_| {
+                    closed = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (result, marked, closed),
+                (
+                    Err(format!(
+                        "tmux split-window returned an invalid pane id: {printed:?}"
+                    )),
+                    false,
+                    false,
+                ),
+                "printed {printed:?}"
+            );
+        }
     }
 
     #[test]

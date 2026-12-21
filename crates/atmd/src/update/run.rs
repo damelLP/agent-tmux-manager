@@ -7,29 +7,32 @@
 //! nothing), the commit must be main or behind it there, and it is written out from there into a folder no box
 //! can write. Every later step reads only that folder.
 //!
-//! The steps that run the commit's code (its checks, its build, its `atm --version`) see a cleared environment:
+//! The build steps, the tests and `atm --version` see a cleared environment:
 //! a path, a temporary folder, where cargo and rustup keep their files, and a home folder of the updater's own
 //! that holds nothing. So no variable of a live atm, no tmux or git variable and no session bus reaches the
 //! tests, and a test that forgot to name its state folder finds an empty one, never the owner's. tmux's socket
 //! folder and the runtime folder are the updater's own too: a tmux started with no socket named is a new server
-//! there, not the owner's.
+//! there, not the owner's. The staged daemon's one-shot seat check additionally receives only the service's
+//! home and settings lookup context, so it checks the live seat definitions without starting a daemon.
 //!
 //! No step can hold the lock for good: the steps before the swap have one time limit in all, and each call of
 //! systemd after it has its own. A command still running at its limit is killed with all it started, and the
 //! update ends as any failed one does.
 //!
-//! The updater holds no key or token, and none can reach a step: no agent socket or token variable survives
-//! the cleared environment, and the empty home has no ssh keys, no git credentials and no netrc. One step uses
-//! the network: `cargo fetch --locked` downloads the crates the lock file names from the public registry, as a
-//! build by hand does, so a commit that adds a dependency still installs. Every step after it, the commit's
-//! tests among them, runs with cargo told to stay offline.
+//! No agent socket or token variable survives the cleared environment, and the empty build home has no ssh
+//! keys, git credentials or netrc. `cargo fetch --locked` downloads dependencies named by the main and bridge
+//! lockfiles; other Cargo steps are offline. This is not a sandbox: only build commits the owner trusts.
 
 use super::mirror::{self, Mirror};
-use super::{ended_by, Job, Layout, Outcome, State, SERVICE};
+use super::{
+    bridges, ended_by, ChannelOutcome, Job, Layout, Outcome, SeatPreflight, State, CHECK_ENV,
+    CHECK_SEATS_ARG, CHECK_SEATS_REPORT, SERVICE,
+};
+use atm_core::paths::Paths;
 use atm_protocol::{Body, Request, Response, VersionResult};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -49,7 +52,19 @@ const KEPT: usize = 5;
 pub(super) const ASK_WAIT: Duration = Duration::from_secs(10);
 
 /// A step's failure, in words for the outcome.
-type Step<T = ()> = Result<T, String>;
+pub(super) type Step<T = ()> = Result<T, String>;
+
+struct Binary {
+    staged: PathBuf,
+    live: PathBuf,
+    /// No previous executable: rollback removes the new one.
+    before: Option<PathBuf>,
+}
+
+struct Prepared {
+    kept: PathBuf,
+    binaries: Vec<Binary>,
+}
 
 /// The programs the updater runs, found once on its path before anything is changed.
 pub(super) struct Tools {
@@ -82,6 +97,8 @@ pub(super) struct Health {
 
 pub(super) struct Updater {
     pub job: Job,
+    pub paths: Paths,
+    pub host_home: PathBuf,
     pub layout: Layout,
     /// The folder of the live binaries.
     pub install: PathBuf,
@@ -110,14 +127,17 @@ impl Updater {
         self.log.until = Instant::now() + self.prepare_within;
         let (state, reason) = match self.prepare(&mut outcome) {
             Err(reason) => (State::NotInstalled, Some(reason)),
-            Ok(kept) => match self.switch(&mut outcome) {
-                Ok(()) => (State::Live, None),
-                Err(reason) => {
-                    self.log.say(&format!("failed: {reason}"));
-                    let back = self.put_back(&mut outcome, &kept);
-                    (State::RolledBack, Some(format!("{reason}; {back}")))
+            Ok(prepared) => {
+                let mut placed = Vec::new();
+                match self.switch(&mut outcome, &prepared.binaries, &mut placed) {
+                    Ok(()) => (State::Live, None),
+                    Err(reason) => {
+                        self.log.say(&format!("failed: {reason}"));
+                        let back = self.put_back(&mut outcome, &prepared.kept, &placed);
+                        (State::RolledBack, Some(format!("{reason}; {back}")))
+                    }
                 }
-            },
+            }
         };
         outcome.state = state;
         outcome.reason = reason;
@@ -125,8 +145,8 @@ impl Updater {
     }
 
     /// Everything before a live binary is touched: the commit written out, checked and built, and the live
-    /// binaries kept. Returns the folder they are kept in.
-    fn prepare(&mut self, outcome: &mut Outcome) -> Step<PathBuf> {
+    /// binaries kept.
+    fn prepare(&mut self, outcome: &mut Outcome) -> Step<Prepared> {
         self.step(outcome, "snapshot");
         // Nothing an earlier run's code left behind is there for this one.
         for own in [
@@ -141,8 +161,26 @@ impl Updater {
         let src = self.layout.src();
         outcome.version = Some(manifest_version(&src)?);
 
+        self.step(outcome, "channel settings");
+        let config =
+            crate::daemon::update_channels(&self.paths, &self.host_home).map_err(|error| {
+                self.log.say(&format!("channel settings: {error}"));
+                "cannot read channel settings (see the update log)".to_owned()
+            })?;
+        outcome.channels = Some(ChannelOutcome {
+            rebuilt: Vec::new(),
+            not_rebuilt: config.iter().map(|channel| channel.name.clone()).collect(),
+        });
+        let bridges = bridges::plan(&self.paths, &src, &self.install, config)?;
+
         self.step(outcome, "fetch");
-        self.fetch()?;
+        self.fetch("cargo fetch", &src)?;
+        for bridge in &bridges {
+            self.fetch(
+                &format!("cargo fetch for channel '{}'", bridge.name),
+                &bridge.source,
+            )?;
+        }
 
         self.step(outcome, "checks");
         self.cargo_step("cargo fmt", &["fmt", "--all", "--check"], None)?;
@@ -207,26 +245,138 @@ impl Updater {
             ));
         }
 
+        let mut bridge_bins = Vec::new();
+        for bridge in &bridges {
+            self.step(outcome, "build channels");
+            let root = stage.join("channels").join(bridge.name.as_str());
+            let mut cargo = self.sealed(&self.tools.cargo, &bridge.source);
+            cargo
+                .args(["install", "--locked", "--offline", "--path", ".", "--root"])
+                .arg(&root)
+                .env("ATM_BUILD_COMMIT", &commit);
+            self.log.run(
+                &format!("cargo install for channel '{}'", bridge.name),
+                cargo,
+            )?;
+            bridge_bins.push(bridges::artifact(&root, &bridge.name)?);
+            if let Some(channels) = &mut outcome.channels {
+                channels.not_rebuilt.retain(|name| name != &bridge.name);
+                channels.rebuilt.push(bridge.name.clone());
+            }
+        }
+
+        self.step(outcome, "seat preflight");
+        self.check_seats(&staged, outcome)?;
+
         self.step(outcome, "keep");
-        let kept = self.layout.kept(&self.job.commit);
-        private_dir(&kept)?;
+        bridges::check_saved_grants(&self.paths, &self.host_home, &bridges)?;
+        let kept = self.layout.kept(&self.job.commit)?;
+        let mut binaries = Vec::new();
         for name in BINARIES {
             let live = self.install.join(name);
-            fs::copy(&live, kept.join(name))
-                .map_err(|e| format!("cannot keep {}: {e}", live.display()))?;
+            let before = kept.join(name);
+            keep_binary(&live, &before, false)?;
+            binaries.push(Binary {
+                staged: staged.join(name),
+                live,
+                before: Some(before),
+            });
+        }
+        if !bridges.is_empty() {
+            let kept_bridges = kept.join("channels");
+            private_dir(&kept_bridges)?;
+            let mut map = std::collections::BTreeMap::new();
+            for (bridge, staged) in bridges.into_iter().zip(bridge_bins) {
+                let folder = kept_bridges.join(bridge.name.as_str());
+                private_dir(&folder)?;
+                let before = keep_binary(&bridge.live, &folder.join("binary"), true)?;
+                map.insert(bridge.live.clone(), before.clone());
+                binaries.push(Binary {
+                    staged,
+                    live: bridge.live,
+                    before,
+                });
+            }
+            // `null` means the command did not exist and would be removed by rollback.
+            let map = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+            crate::fs_atomic::write_private(&kept_bridges.join("destinations.json"), &map)
+                .map_err(|e| format!("cannot record kept bridge binaries: {e}"))?;
         }
         self.log
             .say(&format!("kept the live binaries in {}", kept.display()));
         self.prune_kept(&kept);
-        Ok(kept)
+        Ok(Prepared { kept, binaries })
+    }
+
+    fn check_seats(&mut self, staged: &Path, outcome: &mut Outcome) -> Step {
+        let tmp = super::check_tmp(&self.job.state).map_err(|e| e.to_string())?;
+        let mut check = self.sealed(&staged.join("atmd"), &tmp);
+        check.env(CHECK_SEATS_REPORT, "2").envs(
+            CHECK_ENV
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|v| (key, v))),
+        );
+        // Validate the installed path the daemon will mount, not the staged copy inside state.
+        check
+            .arg(CHECK_SEATS_ARG)
+            .arg(&self.job.state)
+            .arg(self.install.join("atm"));
+        let scratch = || tempfile::tempfile_in(&tmp).map_err(|e| e.to_string());
+        let mut report = scratch()?;
+        let mut diagnostics = scratch()?;
+        let streams = report
+            .try_clone()
+            .and_then(|stdout| Ok((stdout, diagnostics.try_clone()?)));
+        let checked = self.log.run_redirected("seat preflight", check, streams);
+        // The updater logs diagnostics, not the staged daemon: it holds no writable state fd.
+        let _ = diagnostics
+            .rewind()
+            .and_then(|()| io::copy(&mut diagnostics, &mut self.log.file));
+        checked?;
+        report.rewind().map_err(|e| e.to_string())?;
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Reply {
+            WithWarnings(SeatPreflight),
+            Legacy(Vec<String>),
+        }
+        let report = match serde_json::from_reader(report)
+            .map_err(|_| "the new atmd did not return a seat preflight report".to_owned())?
+        {
+            Reply::WithWarnings(report) => report,
+            // A selected older commit can know check-only mode but not the opt-in yet.
+            Reply::Legacy(blocking) => SeatPreflight {
+                blocking,
+                warnings: Vec::new(),
+            },
+        };
+        outcome.seat_warnings = report.warnings;
+        for warning in &outcome.seat_warnings {
+            self.log.say(&format!("stopped seat warning: {warning}"));
+        }
+        if report.blocking.is_empty() {
+            Ok(())
+        } else {
+            let reason = format!("seat preflight refused:\n{}", report.blocking.join("\n"));
+            self.log.say(&reason);
+            Err(reason)
+        }
     }
 
     /// The new binaries in, the daemon restarted, and the daemon saying it is the commit.
-    fn switch(&mut self, outcome: &mut Outcome) -> Step {
+    fn switch<'a>(
+        &mut self,
+        outcome: &mut Outcome,
+        binaries: &'a [Binary],
+        placed: &mut Vec<&'a Binary>,
+    ) -> Step {
         self.step(outcome, "swap");
         outcome.swapped = true;
         self.save(outcome);
-        self.place(&self.layout.stage().join("bin"))?;
+        for binary in binaries {
+            replace_binary(&binary.staged, &binary.live)?;
+            placed.push(binary);
+        }
         self.step(outcome, "restart");
         self.restart()?;
         self.step(outcome, "health");
@@ -237,11 +387,29 @@ impl Updater {
 
     /// The kept binaries back in and, if the daemon was restarted onto the new ones, restarted again. Returns
     /// what to say of it.
-    fn put_back(&mut self, outcome: &mut Outcome, kept: &Path) -> String {
+    fn put_back(&mut self, outcome: &mut Outcome, kept: &Path, placed: &[&Binary]) -> String {
         // A swap that failed half-way never reached the restart: the daemon still runs what it ran.
         let restarted = outcome.step != "swap";
         self.step(outcome, "rollback");
-        let back = self.place(kept).and_then(|()| {
+        let errors: Vec<_> = placed
+            .iter()
+            .rev()
+            .filter_map(|binary| {
+                let result = if let Some(before) = &binary.before {
+                    replace_binary(before, &binary.live)
+                } else {
+                    fs::remove_file(&binary.live)
+                        .map_err(|e| format!("cannot remove {}: {e}", binary.live.display()))
+                };
+                result.err()
+            })
+            .collect();
+        let restored = if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        };
+        let back = restored.and_then(|()| {
             if restarted {
                 self.restart()?;
             }
@@ -252,11 +420,17 @@ impl Updater {
                 outcome.swapped = false;
                 "the kept binaries are back and atmd answers".to_owned()
             }
-            Err(why) => format!(
-                "THE ROLLBACK FAILED ({why}): copy the binaries in {} to {} and restart atmd",
-                kept.display(),
-                self.install.display()
-            ),
+            Err(why) => {
+                let channels = if kept.join("channels").is_dir() {
+                    "; restore bridge commands per channels/destinations.json"
+                } else {
+                    ""
+                };
+                format!(
+                    "THE ROLLBACK FAILED ({why}): copy the binaries in {} to {}{channels} and restart atmd",
+                    kept.display(), self.install.display()
+                )
+            }
         }
     }
 
@@ -340,11 +514,11 @@ impl Updater {
     }
 
     /// The one step that may use the network: every crate the lock file names, into cargo's cache.
-    fn fetch(&mut self) -> Step {
-        let mut cargo = self.sealed(&self.tools.cargo, &self.layout.src());
+    fn fetch(&mut self, step: &str, source: &Path) -> Step {
+        let mut cargo = self.sealed(&self.tools.cargo, source);
         cargo.env_remove("CARGO_NET_OFFLINE");
         cargo.args(["fetch", "--locked"]);
-        self.log.run("cargo fetch", cargo)
+        self.log.run(step, cargo)
     }
 
     /// One cargo step in the written-out commit, offline. `stamp`: the commit the build is to carry.
@@ -374,23 +548,6 @@ impl Updater {
             .env("CARGO_TARGET_DIR", self.layout.target())
             .env("CARGO_NET_OFFLINE", "true");
         command
-    }
-
-    /// Replaces each live binary by the one of that name in `from`, by rename: a running one keeps its file.
-    fn place(&mut self, from: &Path) -> Step {
-        for name in BINARIES {
-            let live = self.install.join(name);
-            let next = self.install.join(format!(".{name}.update"));
-            fs::copy(from.join(name), &next)
-                .and_then(|_| fs::rename(&next, &live))
-                .map_err(|e| format!("cannot replace {}: {e}", live.display()))?;
-        }
-        self.log.say(&format!(
-            "binaries from {} are in {}",
-            from.display(),
-            self.install.display()
-        ));
-        Ok(())
     }
 
     fn restart(&mut self) -> Step {
@@ -468,7 +625,9 @@ pub(super) fn finish(layout: &Layout, log: &mut Log, outcome: &Outcome) {
         Some(reason) => format!("{}: {reason}", outcome.state.words()),
         None => outcome.state.words().to_owned(),
     });
-    log.say("channel bridges such as atm-wa are not updated");
+    if let Some(summary) = outcome.channels.as_ref().and_then(ChannelOutcome::summary) {
+        log.say(&summary);
+    }
     if let Err(error) = outcome.save(layout) {
         log.say(&format!("cannot write the outcome: {error}"));
     }
@@ -477,6 +636,45 @@ pub(super) fn finish(layout: &Layout, log: &mut Log, outcome: &Outcome) {
         Ok(Body::Error(error)) => log.say(&format!("not reported: {}", error.message)),
         Err(error) => log.say(&format!("not reported: {error}")),
     }
+}
+
+/// Keep the current image before any rename. Only bridge commands may start out absent.
+fn keep_binary(live: &Path, before: &Path, optional: bool) -> Step<Option<PathBuf>> {
+    let bad = |e| format!("cannot keep {}: {e}", live.display());
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    if optional {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut input = match options.open(live) {
+        Ok(file) => file,
+        Err(error) if optional && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(bad(error)),
+    };
+    copy_binary(&mut input, before).map_err(bad)?;
+    Ok(Some(before.to_path_buf()))
+}
+
+/// A running executable keeps its old inode. Use a unique sibling so no existing `.update`
+/// stub, hard link or symlink can redirect a write, and a cross-filesystem install still works.
+fn replace_binary(from: &Path, live: &Path) -> Step {
+    let result = File::open(from).and_then(|mut input| copy_binary(&mut input, live));
+    result.map_err(|e| format!("cannot replace {}: {e}", live.display()))
+}
+
+fn copy_binary(input: &mut File, dest: &Path) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::other("no destination folder"))?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut next = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(input, &mut next)?;
+    next.as_file().set_permissions(meta.permissions())?;
+    next.persist(dest)?;
+    Ok(())
 }
 
 /// The version of the commit: its workspace's, as its manifest says.
@@ -578,12 +776,23 @@ impl Log {
     }
 
     /// Runs `command` with all it prints going to the log. `Err`: that it failed, in words.
-    fn run(&mut self, name: &str, mut command: Command) -> Step {
+    fn run(&mut self, name: &str, command: Command) -> Step {
+        let streams = self
+            .file
+            .try_clone()
+            .and_then(|stdout| Ok((stdout, self.file.try_clone()?)));
+        self.run_redirected(name, command, streams)
+    }
+
+    fn run_redirected(
+        &mut self,
+        name: &str,
+        mut command: Command,
+        streams: io::Result<(File, File)>,
+    ) -> Step {
         self.say(&format!("run: {command:?}"));
-        let out = |file: &File| file.try_clone().map(Stdio::from);
         let until = self.until;
-        let status = out(&self.file)
-            .and_then(|stdout| Ok((stdout, out(&self.file)?)))
+        let status = streams
             .and_then(|(stdout, stderr)| {
                 command
                     .stdin(Stdio::null())
@@ -652,6 +861,18 @@ mod tests {
     /// "installs" three scripts that carry the stamp and the `marker` file of the source they were built in.
     const CARGO: &str = r#"#!/bin/sh
 ctl=$(dirname "$0")
+if [ -f bridge-source ]; then
+    echo "$PWD: $*" >> "$ctl/bridge-cargo.log"
+    env | sort > "$ctl/bridge-env.$1"
+    [ -f Cargo.lock ] || exit 1
+    if [ "$1" = install ]; then
+        for root; do :; done
+        mkdir -p "$root/bin"
+        printf '#!/bin/sh\necho "bridge %s from %s"\n' "$ATM_BUILD_COMMIT" "$(cat bridge-source)" > "$root/bin/artifact"
+        chmod +x "$root/bin/artifact"
+    fi
+    exit 0
+fi
 echo "$*" >> "$ctl/cargo.log"
 env | sort > "$ctl/env.$1"
 if [ -e "$ctl/fail.$1" ]; then cat "$ctl/fail.$1"; exit 1; fi
@@ -660,11 +881,20 @@ if [ "$1" = install ]; then
     for root; do :; done
     mkdir -p "$root/bin"
     for name in atm atmd atm-launcher; do
-        printf '#!/bin/sh\necho "%s 9.9.9 (%s) built from %s"\n' \
-            "$name" "$ATM_BUILD_COMMIT" "$(cat marker)" > "$root/bin/$name"
+        {
+            echo '#!/bin/sh'
+            if [ "$name" = atmd ]; then
+                printf '%s\n' 'if [ "$1" = --check-seats ]; then' \
+                    '    [ "$ATM_SEAT_PREFLIGHT_REPORT" = 2 ] || exit 2' \
+                    "    if [ -f '$ctl/seat-report' ]; then cat '$ctl/seat-report'; else echo '{\"blocking\":[],\"warnings\":[]}'; fi" \
+                    '    exit 0' 'fi'
+            fi
+            printf 'echo "%s 9.9.9 (%s) built from %s"\n' \
+                "$name" "$ATM_BUILD_COMMIT" "$(cat marker)"
+        } > "$root/bin/$name"
         chmod +x "$root/bin/$name"
     done
-    if [ -e "$ctl/unreadable" ]; then chmod 000 "$root/bin/atmd"; fi
+    if [ -e "$ctl/unreadable" ]; then chmod 000 "$root/bin/atm-launcher"; fi
 fi
 "#;
 
@@ -675,6 +905,14 @@ ctl=$(dirname "$0")
 echo "$*" >> "$ctl/systemctl.log"
 case "$*" in
 *restart*)
+    if [ -e "$ctl/../bridges/manual" ]; then
+        if [ -e "$ctl/../bridges/managed" ]; then
+            tail -n 1 "$ctl/../bridges/managed" >> "$ctl/bridge-at-restart"
+        else
+            echo '(absent)' >> "$ctl/bridge-at-restart"
+        fi
+        tail -n 1 "$ctl/../bridges/manual" >> "$ctl/bridge-at-restart"
+    fi
     [ -e "$ctl/fail.restart" ] && exit 1
     if [ -e "$ctl/impostor" ] && grep -q 9.9.9 "$ctl/../install/atmd"; then
         echo "some other atmd" > "$ctl/running"
@@ -731,8 +969,19 @@ esac
                 "[workspace.package]\nversion = \"9.9.9\"\n",
             )
             .unwrap();
+            let bridge = checkout.join("crates/channels/relay");
+            fs::create_dir_all(&bridge).unwrap();
+            fs::write(
+                bridge.join("Cargo.toml"),
+                "[package]\nname = 'relay'\nversion = '0.1.0'\n",
+            )
+            .unwrap();
+            fs::write(bridge.join("Cargo.lock"), "version = 4\n").unwrap();
+            // One committed link out of the checkout: it must not be used as a build source.
+            std::os::unix::fs::symlink(at("tools"), bridge.with_file_name("escape")).unwrap();
             let commit = |marker: &str| {
                 fs::write(checkout.join("marker"), marker).unwrap();
+                fs::write(bridge.join("bridge-source"), marker).unwrap();
                 git(&["add", "."]);
                 git(&["commit", "--quiet", "-m", marker]);
                 git(&["rev-parse", "HEAD"])
@@ -799,6 +1048,21 @@ esac
             fs::write(self.at("tools").join(name), text).unwrap();
         }
 
+        fn setup_bridges(&self, build: &str, existing: bool) {
+            fs::create_dir(self.at("bridges")).unwrap();
+            fs::write(self.at("bridges/manual"), "keep the manual bridge\n").unwrap();
+            if existing {
+                fs::write(self.at("bridges/managed"), "old managed bridge\n").unwrap();
+            }
+            let config = format!(
+                "[[channel]]\nname = 'managed'\ncommand = '{}'\nbuild = '{build}'\n\
+                 [[channel]]\nname = 'manual'\ncommand = '{}'\n",
+                self.at("bridges/managed").display(),
+                self.at("bridges/manual").display()
+            );
+            fs::write(self.at("state/config.toml"), config).unwrap();
+        }
+
         /// Runs the updater on `commit` to its end, as the updater process does.
         fn update(&self, commit: &str) -> Outcome {
             // The limit is for a step that hangs. Only the test of that has one.
@@ -819,6 +1083,8 @@ esac
             let path = std::env::var_os("PATH").unwrap();
             let git = Tools::find_one(&path, "git").unwrap();
             let mut updater = Updater {
+                paths: Paths::at(&job.state),
+                host_home: self.at("owner-home"),
                 job,
                 layout: layout.clone(),
                 install: self.at("install"),
@@ -967,13 +1233,284 @@ esac
             ]
         );
         assert_eq!(*rig.reports.lock().unwrap(), 1);
-        assert!(rig.log(commit).contains("atm-wa are not updated"));
+        assert!(outcome
+            .channels
+            .as_ref()
+            .is_some_and(|channels| channels.summary().is_none()));
         // Private to the owner: what is built cannot be changed by another login either.
         let mode = |path: &str| fs::metadata(rig.at(path)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("state/update"), 0o700);
         assert_eq!(mode("state/update/src"), 0o700);
         assert_eq!(mode("state/update/tmux"), 0o700);
         assert_eq!(mode("state/update/runtime"), 0o700);
+    }
+
+    #[test]
+    fn a_bridge_is_built_from_the_same_snapshot_and_installed_before_restart() {
+        let rig = Rig::new();
+        rig.setup_bridges("crates/channels/relay", true);
+        let [commit, _, _] = &rig.commits;
+        let outcome = rig.update(commit);
+        assert_eq!(outcome.state, State::Live, "{}", rig.log(commit));
+        assert_eq!(
+            outcome.channels.unwrap().summary().as_deref(),
+            Some("Channels rebuilt: managed; not rebuilt: manual")
+        );
+        let expected = format!("echo \"bridge {commit} from one\"");
+        assert_eq!(
+            rig.lines("bridge-at-restart"),
+            [expected.as_str(), "keep the manual bridge"]
+        );
+        assert!(fs::read_to_string(rig.at("bridges/managed"))
+            .unwrap()
+            .contains(&expected));
+        let kept = rig.kept().join("channels/managed/binary");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "old managed bridge\n");
+        let map: std::collections::BTreeMap<PathBuf, PathBuf> = serde_json::from_slice(
+            &fs::read(rig.kept().join("channels/destinations.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(map.get(&rig.at("bridges/managed")), Some(&kept));
+        assert_eq!(
+            fs::read_to_string(rig.at("bridges/manual")).unwrap(),
+            "keep the manual bridge\n"
+        );
+        let source = rig.at("state/update/src/crates/channels/relay");
+        let staged = rig.at("state/update/stage/channels/managed");
+        assert_eq!(
+            rig.lines("bridge-cargo.log"),
+            [
+                format!("{}: fetch --locked", source.display()),
+                format!(
+                    "{}: install --locked --offline --path . --root {}",
+                    source.display(),
+                    staged.display()
+                ),
+            ]
+        );
+        assert!(!seen(rig.lines("bridge-env.fetch")).contains(&"CARGO_NET_OFFLINE".to_owned()));
+        assert!(rig
+            .lines("bridge-env.install")
+            .contains(&"CARGO_NET_OFFLINE=true".to_owned()));
+    }
+
+    #[test]
+    fn bridge_rollback_restores_the_previous_command_or_removes_a_new_one() {
+        for existing in [true, false] {
+            let rig = Rig::new();
+            rig.setup_bridges("crates/channels/relay", existing);
+            rig.mark("impostor", "");
+            let [_, commit, _] = &rig.commits;
+            let outcome = rig.update(commit);
+            assert_eq!(outcome.state, State::RolledBack, "{}", rig.log(commit));
+            assert!(!outcome.swapped);
+            let restored = if existing {
+                "old managed bridge"
+            } else {
+                "(absent)"
+            };
+            assert_eq!(
+                rig.lines("bridge-at-restart"),
+                [
+                    format!("echo \"bridge {commit} from two\""),
+                    "keep the manual bridge".to_owned(),
+                    restored.to_owned(),
+                    "keep the manual bridge".to_owned(),
+                ]
+            );
+            if existing {
+                assert_eq!(
+                    fs::read_to_string(rig.at("bridges/managed")).unwrap(),
+                    "old managed bridge\n"
+                );
+            } else {
+                assert!(!rig.at("bridges/managed").exists());
+            }
+            assert_eq!(
+                fs::read_to_string(rig.at("bridges/manual")).unwrap(),
+                "keep the manual bridge\n"
+            );
+            rig.untouched();
+        }
+    }
+
+    #[test]
+    fn a_channel_cannot_build_via_a_link_out_of_the_fetched_snapshot() {
+        let rig = Rig::new();
+        rig.setup_bridges("crates/channels/escape", true);
+        let [commit, _, _] = &rig.commits;
+        let outcome = rig.update(commit);
+        assert_eq!(outcome.state, State::NotInstalled);
+        assert_eq!(outcome.reason.as_deref(), Some("channel 'managed': build crate must resolve below crates/channels/ in the fetched commit"));
+        assert!(rig.lines("cargo.log").is_empty());
+        assert!(rig.lines("systemctl.log").is_empty());
+        rig.untouched();
+    }
+
+    #[test]
+    fn a_managed_bridge_needs_a_real_file_or_vacant_path_in_a_protected_directory() {
+        for (kind, expected) in [
+            (
+                "parent-link",
+                "build command must not pass through a symlink",
+            ),
+            (
+                "writable",
+                "build command's parent must be a directory not writable by group or others",
+            ),
+            (
+                "directory",
+                "build command must be a regular file or not exist yet",
+            ),
+            (
+                "file-link",
+                "build command must be a regular file or not exist yet",
+            ),
+        ] {
+            let rig = Rig::new();
+            rig.setup_bridges("crates/channels/relay", true);
+            let parent = rig.at("bridges");
+            let live = rig.at("bridges/managed");
+            match kind {
+                "parent-link" => {
+                    let other = rig.at("other");
+                    fs::rename(&parent, &other).unwrap();
+                    std::os::unix::fs::symlink(other, parent).unwrap();
+                }
+                "writable" => {
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o770)).unwrap()
+                }
+                "directory" => {
+                    fs::remove_file(&live).unwrap();
+                    fs::create_dir(live).unwrap();
+                }
+                "file-link" => {
+                    fs::remove_file(&live).unwrap();
+                    std::os::unix::fs::symlink(rig.at("bridges/manual"), live).unwrap();
+                }
+                _ => panic!("unknown test case"),
+            }
+            let [commit, _, _] = &rig.commits;
+            let outcome = rig.update(commit);
+            assert_eq!(
+                outcome.state,
+                State::NotInstalled,
+                "{kind}: {}",
+                rig.log(commit)
+            );
+            assert_eq!(
+                outcome.reason.unwrap(),
+                format!("channel 'managed': {expected}")
+            );
+            assert!(rig.lines("cargo.log").is_empty());
+            assert!(rig.lines("systemctl.log").is_empty());
+            rig.untouched();
+        }
+    }
+
+    #[test]
+    fn a_managed_bridge_cannot_replace_an_unmanaged_command_or_be_writable_to_a_seat() {
+        let rig = Rig::new();
+        let [commit, _, _] = &rig.commits;
+        rig.setup_bridges("crates/channels/relay", true);
+        let config = rig.at("state/config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace("bridges/manual", "bridges/managed")).unwrap();
+        let shared = rig.update(commit);
+        assert_eq!(shared.state, State::NotInstalled);
+        assert!(shared
+            .reason
+            .unwrap()
+            .contains("shared with another installed binary"));
+        fs::write(&config, text).unwrap();
+        let seat = rig.at("state/seats/worker");
+        fs::create_dir_all(&seat).unwrap();
+        fs::create_dir(rig.at("owner-home")).unwrap();
+        std::os::unix::fs::symlink(rig.at("bridges"), rig.at("owner-home/alias")).unwrap();
+        for settings in [
+            "dir = '~/alias'\n".to_owned(),
+            format!(
+                "dir = '{}'\n[sandbox]\nrw = ['~/alias']\n",
+                rig.at(CHECKOUT).display()
+            ),
+        ] {
+            fs::write(seat.join("seat.toml"), settings).unwrap();
+            let writable = rig.update(commit);
+            assert_eq!(writable.state, State::NotInstalled);
+            assert_eq!(
+                writable.reason.as_deref(),
+                Some("channel 'managed': build command is in a seat's writable paths")
+            );
+        }
+        assert!(rig.lines("systemctl.log").is_empty());
+        assert_eq!(
+            fs::read_to_string(rig.at("bridges/managed")).unwrap(),
+            "old managed bridge\n"
+        );
+        rig.untouched();
+    }
+
+    #[test]
+    fn a_refusal_from_the_staged_daemon_prevents_any_swap_or_restart() {
+        let rig = Rig::new();
+        let [commit, _, _] = &rig.commits;
+        rig.mark("seat-report", r#"{"blocking":["alpha: the seat's working folder is not available","beta: seat config is unreadable"],"warnings":["done: the seat's working folder is not available"]}"#);
+        let outcome = rig.update(commit);
+        assert_eq!(outcome.state, State::NotInstalled);
+        assert_eq!(outcome.step, "seat preflight");
+        assert_eq!(outcome.reason.as_deref(), Some("seat preflight refused:\nalpha: the seat's working folder is not available\nbeta: seat config is unreadable"));
+        assert_eq!(
+            outcome.seat_warnings,
+            ["done: the seat's working folder is not available"]
+        );
+        assert!(!outcome.swapped);
+        rig.untouched();
+        assert!(rig.lines("systemctl.log").is_empty());
+        assert!(!rig.at("state/update/kept").exists());
+    }
+
+    #[test]
+    fn the_updater_accepts_a_legacy_staged_seat_report() {
+        for (report, expected) in [
+            ("[]", State::Live),
+            (r#"["worker: legacy refusal"]"#, State::NotInstalled),
+        ] {
+            let rig = Rig::new();
+            let [commit, _, _] = &rig.commits;
+            rig.mark("seat-report", report);
+            let outcome = rig.update(commit);
+            assert_eq!(outcome.state, expected, "{}", rig.log(commit));
+            assert!(outcome.seat_warnings.is_empty());
+            if expected == State::NotInstalled {
+                assert_eq!(
+                    outcome.reason.as_deref(),
+                    Some("seat preflight refused:\nworker: legacy refusal")
+                );
+                assert!(rig.lines("systemctl.log").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_seat_warnings_do_not_prevent_restart() {
+        let rig = Rig::new();
+        let [commit, _, _] = &rig.commits;
+        let warning = "done: the seat's working folder is not available";
+        rig.mark(
+            "seat-report",
+            &serde_json::json!({"blocking": [], "warnings": [warning]}).to_string(),
+        );
+        let outcome = rig.update(commit);
+        assert_eq!(outcome.state, State::Live, "{}", rig.log(commit));
+        assert_eq!(outcome.seat_warnings, [warning]);
+        assert!(outcome.reason.is_none());
+        assert!(rig
+            .lines("systemctl.log")
+            .iter()
+            .any(|line| line == "--user restart atmd.service"));
+        assert!(rig
+            .log(commit)
+            .contains(&format!("stopped seat warning: {warning}")));
     }
 
     #[test]
@@ -1180,7 +1717,7 @@ esac
             return;
         }
         let rig = Rig::new();
-        // The second of the three binaries cannot be read when it is to be put in, after the first went in.
+        // The launcher cannot be read during swap, after the preflight and the first two renames.
         rig.mark("unreadable", "");
         rig.mark("running", "old atmd\n");
         let [_, commit, _] = &rig.commits;
@@ -1227,6 +1764,8 @@ esac
         let [commit, _, _] = &rig.commits;
         let commit: Commit = commit.parse().unwrap();
         Updater {
+            paths: Paths::at(rig.at(state)),
+            host_home: rig.at("owner-home"),
             job: Job {
                 commit: commit.clone(),
                 state: rig.at(state),

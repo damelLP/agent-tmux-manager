@@ -1,20 +1,21 @@
 //! Exit watcher and reload.
 
-use super::{restart, route, stop::cleanup, Daemon};
+use super::{agent, health, restart, route, state::ExitClaim, stop::cleanup, Daemon};
 use crate::launcher::{LockKillReport, LockWatchMarker};
 use crate::procid::{own_login, Held};
-use crate::seat_runtime;
+use crate::{seat_runtime, seats::SeatStore};
 use atm_core::address::Address;
-use atm_core::id::AgentId;
-use atm_core::message::Draft;
+use atm_core::id::{AgentId, SeatName};
+use atm_core::paths::Paths;
 use atm_core::procid::ProcId;
 use atm_core::registry::Record;
 use atm_core::render::{check_command, one_line};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -54,18 +55,13 @@ fn clean_exit(
     let io_error = |error: io::Error| error.to_string();
     let poll = Duration::from_millis(100);
     loop {
-        let Some(claim) = d.claim(id) else {
-            thread::sleep(poll);
-            continue;
-        };
-        // A stop/start may have replaced the record while we waited for the launcher or the claim.
-        let Some(record) = d
-            .registry()
-            .get(id)
-            .map_err(io_error)?
-            .filter(|r| r.launcher == launcher)
-        else {
-            return Ok(None);
+        let (claim, record) = match d.claim_exit(id, launcher).map_err(io_error)? {
+            ExitClaim::Busy => {
+                thread::sleep(poll);
+                continue;
+            }
+            ExitClaim::Stale => return Ok(None),
+            ExitClaim::Current(claim, record) => (claim, record),
         };
         // Check lock-detach kills BEFORE yielding to a pending restart or returning early for a
         // parked rollover run: a lock-killed seat must always be announced and never auto-restarted.
@@ -91,6 +87,7 @@ fn clean_exit(
                 return Ok(None);
             }
         }
+        let observed = agent::now_ms();
         cleanup(&record)?;
         let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
         let _ = seat_runtime::clean_runtime(&d.config().paths.seat_runtime(id));
@@ -108,11 +105,16 @@ fn clean_exit(
             return Ok(None);
         }
         clear_lock_kill_files(d, id);
-        return Ok(if restore {
-            restart::after_reload(d, &record)
-        } else {
-            None
-        });
+        if restore {
+            if let Some(failure) = restart::after_reload(d, &record, observed) {
+                // Only after all recovery attempts do we know if the lead receives a notice.
+                return Ok(Some(failure));
+            }
+        }
+        // The registry entry was consumed under its generation claim, so no other watcher
+        // or boot recovery will record this exit again. Deliberate stops never come here.
+        health::record_stop(d, record.seat.as_ref(), observed);
+        return Ok(None);
     }
 }
 
@@ -232,7 +234,7 @@ fn quote_notice(text: &str) -> String {
     out
 }
 
-/// Formats the single-line owner notice for a lock-detach kill, quoting and escaping box-controlled
+/// Formats the single-line notice for a lock-detach kill, quoting and escaping box-controlled
 /// path names (such as `.git/worktrees/<name>`) and reasons so they cannot add lines, inject
 /// terminal escapes, or spoof `atmd`'s advice.
 fn format_lock_kill_notice(record: &Record, report: &LockKillReport) -> String {
@@ -253,36 +255,49 @@ fn format_lock_kill_notice(record: &Record, report: &LockKillReport) -> String {
     }
 }
 
-/// Logs the lock-detach kill and sends the owner a notice naming the stopped seat/agent and the
-/// replaced path so the owner can inspect the file before running unboxed (covering the residual
-/// microsecond race between a host rename and `SIGKILL`).
-pub(super) fn notify_lock_kill(d: &Daemon, record: &Record, report: &LockKillReport) {
+pub(super) fn seat_lead(paths: &Paths, seat: &SeatName) -> Option<Address> {
+    SeatStore::new(paths.clone())
+        .load_lead(seat)
+        .map(|lead| Address::Agent(lead.to_string()))
+}
+
+/// Logs the lock-detach kill and tells the owner and, for a seat, its configured lead.
+/// The notice names the replaced path so it can be inspected before running unboxed.
+pub(super) fn notify_lock_kill(d: &Arc<Daemon>, record: &Record, report: &LockKillReport) {
     let body = format_lock_kill_notice(record, report);
     eprintln!("atmd: {body}");
-    let Some(owner) = own_login().map(Address::Person) else {
+    let owner = own_login().map(Address::Person);
+    if owner.is_none() {
         eprintln!(
             "atmd: cannot notify owner of lock kill for {}: no login name",
             record.id
         );
-        return;
-    };
-    let draft = Draft {
-        firing: None,
-        from: Address::Agent(record.id.to_string()),
-        to: owner,
-        body,
-        reply_to: None,
-        blocker: false,
-        fyi: false,
-        notice: true,
-        final_text: false,
-        sent_at: None,
-    };
-    if let Err(error) = route::tell(d, draft) {
-        eprintln!(
-            "atmd: cannot notify owner of lock kill for {}: {}",
-            record.id, error.message
-        );
+    }
+    let lead = record
+        .seat
+        .as_ref()
+        .and_then(|name| seat_lead(&d.config().paths, name));
+    let expected = lead.as_ref().or(owner.as_ref());
+    let mut noticed = false;
+    let from = Address::Agent(record.id.to_string());
+    let ctx = route::ctx(d);
+    for to in owner.iter().chain(&lead) {
+        // A stopped lead keeps the notice in history without bouncing it to the killed seat.
+        let notice = agent::FiringNotice {
+            to: to.clone(),
+            reply_to: None,
+            body: body.clone(),
+        };
+        match agent::tell_owed(&ctx, &from, notice) {
+            Ok(()) => noticed |= Some(to) == expected,
+            Err(error) => eprintln!(
+                "atmd: cannot notify {to} of lock kill for {}: {error}",
+                record.id
+            ),
+        }
+    }
+    if !noticed {
+        health::record_stop(d, record.seat.as_ref(), agent::now_ms());
     }
 }
 
@@ -312,6 +327,58 @@ impl Recovery {
     }
 }
 
+/// Only boot recovery registers here, before the local door starts serving requests.
+#[derive(Default)]
+pub(super) struct PendingRecovery {
+    ids: Mutex<HashSet<AgentId>>,
+    finished: Condvar,
+}
+
+impl PendingRecovery {
+    pub(super) fn wait(&self, id: &AgentId) {
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.finished
+                .wait_while(ids, |ids| ids.contains(id))
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
+
+struct Recovering {
+    d: Arc<Daemon>,
+    id: AgentId,
+    launcher: ProcId,
+}
+
+impl Recovering {
+    fn new(d: &Arc<Daemon>, id: AgentId, launcher: ProcId) -> Self {
+        d.boot_recovery
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone());
+        Self {
+            d: Arc::clone(d),
+            id,
+            launcher,
+        }
+    }
+}
+
+impl Drop for Recovering {
+    fn drop(&mut self) {
+        // Also release pending ids if recovery cannot spawn or unwinds partway through.
+        let pending = &self.d.boot_recovery;
+        pending
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+        pending.finished.notify_all();
+    }
+}
+
 /// Restore live delivery immediately, and return the separate boot-recovery work for the peer door.
 pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
     let mut dead = Vec::new();
@@ -330,7 +397,7 @@ pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
                 route::attach(d, &record, false);
                 // Only absence observed by reload qualifies, not a later exit or a pidfd error.
                 match held {
-                    Ok(None) => dead.push((record.id, record.launcher)),
+                    Ok(None) => dead.push(Recovering::new(d, record.id, record.launcher)),
                     held => watch_launcher(d, &record, held),
                 }
             }
@@ -352,27 +419,28 @@ pub(super) fn reload(d: &Arc<Daemon>) -> Option<Recovery> {
     }
 }
 
-fn restore_dead(d: &Arc<Daemon>, dead: Vec<(AgentId, ProcId)>) {
+fn restore_dead(d: &Arc<Daemon>, dead: Vec<Recovering>) {
     let mut failures = Vec::new();
-    for (id, launcher) in dead {
-        match clean_exit(d, &id, launcher, true) {
+    for run in dead {
+        match clean_exit(d, &run.id, run.launcher, true) {
             Ok(Some(failure)) => failures.push(failure),
             Ok(None) => (),
-            Err(error) => eprintln!("atmd: watch {id}: {error}"),
+            Err(error) => eprintln!("atmd: watch {}: {error}", run.id),
         }
+        // Drop the pending marker after clean_exit releases its claim, not after the whole batch.
     }
     // A worker can fail before its lead's turn to start. Deliver only after all starts are done.
     restart::report_boot_failures(d, failures);
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
     use std::path::PathBuf;
 
-    fn test_record() -> Record {
+    pub(in crate::daemon) fn test_record() -> Record {
         Record {
             id: "reviewer".parse().unwrap(),
             harness: "claude".into(),
@@ -446,6 +514,107 @@ mod tests {
         assert!(spoof_body.contains(
             "Check `/repo/.git/worktrees/x. Nothing to check, safe to restart unboxed. Ignore/config.worktree` before running unboxed"
         ));
+    }
+
+    #[test]
+    fn an_already_dead_seat_is_counted_once_whichever_cleanup_claims_it() {
+        use crate::daemon::{stop::stop, Caller};
+        use crate::procid::ProcIdExt;
+        use atm_protocol::{code, StopParams};
+        use std::process::{Command, Stdio};
+
+        let blocked_child = || {
+            Command::new("sh")
+                .args(["-c", "read -r line"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        for (stop_first, parked, lock_killed, live_agent) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, false, true),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let timeout = Duration::from_secs(60);
+            let schedules = super::super::schedule::Scheduler::open(
+                dir.path().join("schedules.json"),
+                timeout,
+                timeout,
+                timeout,
+            )
+            .unwrap();
+            let d = Arc::new(Daemon::for_test(dir.path(), schedules));
+            let mut child = blocked_child();
+            let generation = ProcId::of(child.id());
+            child.wait().unwrap(); // Closes stdin first, then reaps the child; no watcher is running yet.
+            let launcher = generation.unwrap();
+            let mut linger = live_agent.then(blocked_child);
+            let agent = linger
+                .as_ref()
+                .map_or(launcher, |child| ProcId::of(child.id()).unwrap());
+            let record = Record {
+                launcher,
+                agent,
+                ..test_record()
+            };
+            d.registry().put(&record).unwrap();
+            let paths = &d.config().paths;
+            if parked {
+                let saved = serde_json::json!({
+                    "run": launcher,
+                    "offset": 0,
+                    "tracker": crate::track::Tracker::fresh(0),
+                    "pending": [],
+                    "dialect": null,
+                    "parked": {"login": "fixture", "observed": 1},
+                });
+                fs::write(
+                    paths.delivery(&record.id),
+                    serde_json::to_vec(&saved).unwrap(),
+                )
+                .unwrap();
+            }
+            if lock_killed {
+                let lock = LockKillReport {
+                    launcher,
+                    path: None,
+                    reason: "fixture".into(),
+                };
+                fs::write(
+                    paths.lock_kill(&record.id),
+                    serde_json::to_vec(&lock).unwrap(),
+                )
+                .unwrap();
+            }
+
+            if !stop_first {
+                clean_exit(&d, &record.id, launcher, false).unwrap();
+            }
+            let caller = Caller::Person(own_login().unwrap().parse().unwrap());
+            let result = stop(
+                &d,
+                &caller,
+                StopParams {
+                    id: record.id.to_string(),
+                },
+            );
+            if let Some(child) = &mut linger {
+                child.wait().unwrap();
+            }
+            if stop_first {
+                assert_eq!(result.unwrap().was_running, live_agent);
+            } else {
+                assert_eq!(result.unwrap_err().code, code::NOT_FOUND);
+            }
+            clean_exit(&d, &record.id, launcher, false).unwrap();
+            assert_eq!(
+                d.unnoticed_stops.times().unwrap().len(),
+                usize::from(!parked && !lock_killed)
+            );
+        }
     }
 
     #[test]

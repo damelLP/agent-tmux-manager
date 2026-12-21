@@ -105,6 +105,68 @@ fn atm_utc(e: &Env, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[test]
+fn file_send_fails_explicitly_on_an_old_daemon() {
+    let e = env();
+    std::fs::write(e.work.join("report.pdf"), b"%PDF-1.7").unwrap();
+    let daemon = serve_once(
+        &e.root,
+        json!({"id":"atm", "error":{
+            "code":"unknown_method", "message":"unknown method"
+        }}),
+    );
+    let got = atm_utc(&e, &["send", "--attach", "report.pdf", "reader", "hello"]);
+    let request = daemon.join().unwrap();
+    assert_eq!(request["method"], "send.attach");
+    assert_eq!(
+        request["params"]["files"],
+        json!([e.work.join("report.pdf")])
+    );
+    assert_eq!(got.status.code(), Some(1), "{got:?}");
+    assert!(got.stdout.is_empty());
+    assert_eq!(
+        got.stderr,
+        b"atm: this atmd does not support file attachments; update atmd\n"
+    );
+}
+
+#[test]
+fn send_help_explains_attachment_selection_and_limits() {
+    let e = env();
+    let got = atm_utc(&e, &["send", "--help"]);
+    assert!(got.status.success(), "{got:?}");
+    let out = String::from_utf8(got.stdout).unwrap();
+    let help = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("PNG, JPEG, GIF and WebP extensions select the picture path; without an extension, use the content signature."), "{out}");
+    assert!(
+        help.contains("Pictures are limited to 10 MiB each and 20 MiB together"),
+        "{out}"
+    );
+    assert!(help.contains("--attach-file <PATH> Always attach as a plain file, regardless of extension or content"), "{out}");
+}
+
+#[test]
+fn an_extensionless_gif_uses_the_existing_image_wire_format() {
+    let e = env();
+    std::fs::write(e.work.join("preview"), b"GIF89a").unwrap();
+    let daemon = serve_once(
+        &e.root,
+        json!({"id":"1", "result":{
+            "id":"m1", "to":"reader", "waiting":false
+        }}),
+    );
+    let got = atm_utc(&e, &["send", "--attach", "preview", "reader", "hello"]);
+    let request = daemon.join().unwrap();
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(request["method"], "send");
+    assert_eq!(
+        request["params"]["images"],
+        json!([{"number": 1, "path": e.work.join("preview")}])
+    );
+    assert_eq!(request["params"]["body"], "hello\n[Image #1]");
+    assert!(request["params"].get("files").is_none());
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -493,7 +555,7 @@ fn waiting_send_without_an_answer_says_so() {
     let out = atm(&e, &["send", "--wait", "reviewer", "hi"]);
     assert_eq!(
         text(&out.stdout),
-        "m17 sent to reviewer\nno answer yet to m17; the reply will arrive as a message\n"
+        "m17 sent to reviewer\nno answer yet to m17; any later reply will arrive as a message\n"
     );
     assert!(out.status.success());
     server.join().unwrap();
@@ -791,6 +853,59 @@ fn list_json_prints_a_line_per_remote_agent_and_per_peer_that_did_not_answer() {
     );
     assert_eq!(text(&out.stderr), "");
     server.join().unwrap();
+}
+
+#[test]
+fn list_keeps_other_peers_when_a_peer_state_or_delivery_hold_is_new() {
+    let peers = json!({"peers": [
+        {"name": "north", "state": "future_state", "extra": [1, 2],
+         "queue": {"waiting": 1, "held": {"kind": "at_peer"}}},
+        {"name": "east", "state": "answered", "agents": [],
+         "queue": {"waiting": 2, "held": {"kind": "future_hold", "extra": true}}},
+        {"name": "south", "state": "answered", "agents": [
+            {"id": "builder", "summary": "Builds the door"},
+        ]},
+    ]});
+    for args in [&["list"][..], &["list", "--json"]] {
+        let e = env();
+        let server = serve_each(
+            &e.root,
+            vec![vec![result(two_agents())], vec![result(peers.clone())]],
+        );
+        let out = atm_utc(&e, args);
+        server.join().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "");
+        let stdout = text(&out.stdout);
+        if args.contains(&"--json") {
+            let rows: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                &rows[2..],
+                &[
+                    json!({"peer": "north", "state": "unknown"}),
+                    json!({"peer": "north", "state": "queued",
+                           "queue": {"waiting": 1, "held": {"kind": "at_peer"}}}),
+                    json!({"peer": "east", "state": "queued",
+                           "queue": {"waiting": 2, "held": {"kind": "unknown"}}}),
+                    json!({"peer": "south", "id": "builder", "running": true,
+                           "summary": "Builds the door"}),
+                ],
+            );
+        } else {
+            assert_eq!(
+                stdout,
+                format!(
+                    "{}north: unknown state (update atm), 1 message waiting\n\
+                     east: 2 messages waiting: unknown delivery state (update atm)\n\
+                     builder@south  running  Builds the door\n",
+                    two_agent_rows()
+                )
+            );
+        }
+    }
 }
 
 #[test]
@@ -1799,6 +1914,7 @@ fn seat_rm_prints_removed() {
 #[test]
 fn history_json_line_format() {
     let minimal = Message {
+        via_channel: None,
         origin: None,
         id: "m17".parse().unwrap(),
         from: "@ada".parse().unwrap(),
@@ -1814,6 +1930,7 @@ fn history_json_line_format() {
         final_text: false,
         firing: None,
         images: vec![],
+        files: vec![],
         at: 5,
         sent_at: None,
     };
@@ -2010,6 +2127,44 @@ fn chat_name_runs_atm_chat_name_from_path() {
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("no program atm-chat-nothere on PATH"));
     server.join().unwrap();
+}
+
+#[test]
+fn chat_new_prints_a_refusal_and_exits_without_drawing() {
+    let e = env();
+    let server = serve_each(
+        &e.root,
+        vec![
+            vec![result(json!({"kind": "person", "address": "@ana"}))],
+            vec![result(json!({"agents": [{
+                "id": "quick-1", "harness": "claude", "work": {"state": "idle"}, "interrupt": true
+            }]}))],
+            vec![json!({"id": "1", "error": {"code": "not_found", "message": "no seat"}})],
+            vec![result(json!({"end": true}))],
+            vec![json!({"id": "1", "error": {"code": "refused", "message": "seat refused"}})],
+        ],
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_atm"))
+        .args(["chat", "new"])
+        .env_clear()
+        .env("HOME", &e.work)
+        .env("ATM_CORE_HOME", &e.root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stderr), "atm: seat refused\n");
+    assert!(out.stdout.is_empty());
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["me", "status", "seat.show", "history", "seat.new"],
+    );
+    assert_eq!(requests[2]["params"]["name"], "quick-2");
+    assert_eq!(requests[4]["params"]["name"], "quick-2");
+    assert!(!e.work.join("atm-quick/quick-2").exists());
 }
 
 #[test]

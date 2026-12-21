@@ -218,8 +218,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + WAIT;
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_with_limit(what, WAIT, done);
+}
+
+fn until_with_limit(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(20));
@@ -275,36 +279,117 @@ fn add_due_checks(d: &mut Desk, checks: &[(&str, &str)]) {
 }
 
 #[test]
-fn check_is_quiet_even_when_the_real_atm_cli_cannot_reach_atmd() {
+fn a_boxed_check_uses_the_real_atm_as_its_parked_seat_not_the_owner() {
+    // Stub every usage probe, not just the harness this seat would run.
+    let sb = Sandbox::new();
+    let daemon = Some(sb.atmd(REAL_CHECKS));
+    let d = Desk {
+        daemon,
+        sb,
+        env: REAL_CHECKS,
+    };
+    d.seat("checker");
+    d.atm(&["seat", "update", "checker", "--manage"]);
+    assert_eq!(d.atm(&["me"]).trim(), person());
+    assert!(!d.running("checker"));
+    let cmd = format!(
+        r#"set -eu
+        atm me > me.out
+        atm list --all > list.out
+        atm usage > usage.out
+        if atm send '{}' 'not from a check' > send.out 2> send.err; then exit 21; fi
+        grep -Fxq 'check of seat checker' me.out
+        grep -q '^checker .*stopped' list.out
+        grep -q '^HARNESS' usage.out
+        grep -q 'a schedule check may only use atm me, list, and usage' send.err
+        echo 'RPCs worked'"#,
+        person(),
+    );
+    d.atm(&[
+        "schedule", "add", "--in", "1s", "--say", "--check", &cmd, "checker", "checked",
+    ]);
+    let mut result = None;
+    until("boxed check result", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("checked"));
+        result.is_some()
+    });
+    assert_eq!(result.unwrap().body, "checked\n\nRPCs worked");
+    assert!(!d.running("checker"));
+    assert!(!d.stored().iter().any(|m| m.body == "not from a check"));
+}
+
+#[test]
+fn a_non_manage_check_does_not_get_the_owners_usage_access() {
     let d = Desk::with(REAL_CHECKS);
     d.seat("checker");
-    // Put the CLI in the granted fixture folder. The test must fail if the CLI runs successfully
-    // or merely fails to exec. The private daemon is running and answers from outside the box.
-    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
-    let cmd = format!(
-        "set -eu; if ATM_CORE_HOME='{}' ./bin/atm me >me.out 2>me.err; then exit 1; fi; \
-         grep -q 'atmd is not running (no daemon at' me.err; test ! -e '{}'; \
-         python3 -c 'import os; assert all(int(n) <= 2 or not os.path.lexists(\"/proc/self/fd/\" + n) for n in os.listdir(\"/proc/self/fd\"))'; \
-         touch checked",
-        d.sb.paths.root.display(),
-        d.sb.paths.socket().display()
-    );
     d.atm(&[
         "schedule",
         "add",
-        "--every",
+        "--in",
         "1s",
+        "--say",
         "--check",
-        &cmd,
+        "if atm usage > usage.out 2> usage.err; then exit 21; fi; cat usage.err",
         "checker",
-        "must not wake",
+        "usage restricted",
     ]);
-    until("quiet check", || status(&d, 0) == "quiet");
-    let list = d.atm(&["schedule", "list", "checker"]);
-    assert!(list.contains(" quiet  if `set -eu;"), "{list}");
-    assert!(d.sb.dir.path().join("checked").is_file());
+    let mut result = None;
+    until("usage refusal from check", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("usage restricted"));
+        result.is_some()
+    });
+    let body = result.unwrap().body;
+    assert!(
+        body.contains("only a manage seat's check can read subscription usage"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_plain_boxed_check_runs_when_the_state_socket_needs_a_short_alias() {
+    use std::os::unix::{fs::symlink, net::SocketAddr};
+
+    let sb = Sandbox::new();
+    let alias = &sb.paths.root;
+    let state = alias.with_file_name("long-state".repeat(15));
+    fs::create_dir(&state).unwrap();
+    symlink(&state, alias).unwrap();
+    assert!(SocketAddr::from_pathname(sb.paths.socket()).is_ok());
+    assert!(SocketAddr::from_pathname(Paths::at(state).socket()).is_err());
+    let daemon = Some(sb.atmd(REAL_CHECKS));
+    let d = Desk {
+        daemon,
+        sb,
+        env: REAL_CHECKS,
+    };
+    d.seat("checker");
+    d.atm(&[
+        "schedule",
+        "add",
+        "--in",
+        "1s",
+        "--say",
+        "--check",
+        "echo plain-check-ran",
+        "checker",
+        "short alias check",
+    ]);
+    let mut result = None;
+    until("check through a short state alias", || {
+        result = d
+            .stored()
+            .into_iter()
+            .find(|m| m.body.starts_with("short alias check"));
+        result.is_some()
+    });
+    assert_eq!(result.unwrap().body, "short alias check\n\nplain-check-ran");
     assert!(!d.running("checker"));
-    assert!(d.firings("s1").is_empty());
 }
 
 #[test]
@@ -315,9 +400,8 @@ fn another_daemons_check_box_is_not_the_person() {
     let mut b = Sandbox::new();
     b.paths = Paths::at(d.sb.dir.path().join("b"));
     let _b = b.atmd(&[]);
-    support::copy_executable(atm_exe(), &d.sb.dir.path().join("bin/atm"));
     let cmd = format!(
-        "ATM_CORE_HOME='{}' ./bin/atm me >who.tmp 2>&1; mv who.tmp who.out",
+        "ATM_CORE_HOME='{}' atm me >who.tmp 2>&1; mv who.tmp who.out",
         b.paths.root.display()
     );
     d.atm(&[
@@ -422,7 +506,7 @@ fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
     };
     git(&["init", "-q", "--template="]);
     git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
-    // Three read-only pins per entry, plus the mounts not related to worktrees.
+    // One directory bind per sibling, rather than separate descriptor pins for its files.
     for i in 0..659 {
         git(&[
             "worktree",
@@ -463,12 +547,14 @@ fn a_seat_with_many_git_worktrees_starts_and_runs_checks() {
         "1s",
         "--say",
         "--check",
-        "test -f repo/.git/worktrees/tree-658/config.worktree && echo checked",
+        "entry=repo/.git/worktrees/tree-658; test -f \"$entry/gitdir\" && \
+         ! touch \"$entry/config.worktree\" 2>/dev/null && echo checked",
         "checker",
         "worktree check",
     ]);
     let mut message = None;
-    until("worktree check result", || {
+    // Bound the wait for the real scheduled check independently of the fixture size.
+    until_with_limit("worktree check result", Duration::from_secs(180), || {
         message = d
             .stored()
             .into_iter()
@@ -954,6 +1040,203 @@ fn done_1_a_one_off_fires_on_time_and_its_answer_goes_to_its_person() {
         )),
         "{history}"
     );
+}
+
+#[test]
+fn a_no_reply_marker_completes_firings_without_sending_it_to_agents() {
+    let d = Desk::new();
+    let me = person();
+    d.seat("assistant");
+    d.seat("reader");
+    d.start("assistant");
+    d.start("reader");
+    d.atm(&[
+        "schedule",
+        "add",
+        "assistant",
+        "--for",
+        "reader",
+        "--in",
+        "1s",
+        "say (no reply)",
+    ]);
+    d.atm(&[
+        "schedule",
+        "add",
+        "assistant",
+        "--in",
+        "1s",
+        "say (no reply)",
+    ]);
+    d.atm(&[
+        "send",
+        "assistant",
+        "--wait",
+        r#"run "$ATM" schedule add --for assistant --in 1s "say (no reply)" ; say scheduled"#,
+    ]);
+    let person_reply = || d.firings("s2").first().and_then(|f| d.answers(&f.id).pop());
+    until("the marker firings complete once", || {
+        (1..=3).all(|n| d.firings(&format!("s{n}")).len() == 1)
+            && d.diary()["schedules"].as_array().is_some_and(Vec::is_empty)
+            && person_reply().is_some()
+    });
+    // The scheduler closes a firing before the worker routes its answer. A later turn is a delivery barrier.
+    d.atm(&["send", "assistant", "--wait", "say barrier"]);
+    for (id, to, reply_offered) in [
+        ("s1", "reader", true),
+        ("s2", me.as_str(), false),
+        ("s3", "assistant", false),
+    ] {
+        let firing = d.firings(id).remove(0);
+        let mark = firing.firing.as_ref().unwrap();
+        assert_eq!((mark.for_.to_string().as_str(), mark.attempt), (to, 1));
+        let prompts = d.prompts(&format!("[{}, schedule {id}", firing.id));
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert_eq!(
+            prompts[0].contains("End with just (no reply)"),
+            reply_offered,
+            "{prompts:?}"
+        );
+        if to != me {
+            assert!(d.answers(&firing.id).is_empty(), "{id} stored an answer");
+        }
+    }
+    let person_reply = person_reply().unwrap();
+    assert_eq!(person_reply.to.to_string(), me);
+    assert_eq!(person_reply.body, "(no reply)");
+    assert!(person_reply.final_text && !person_reply.notice);
+    assert!(d.stored().iter().all(|m| m.to.to_string() != "reader"));
+}
+
+#[test]
+fn a_self_schedule_wakes_once_and_keeps_its_answer_out_of_the_persons_turn() {
+    let mut d = Desk::new();
+    let me = person();
+    d.seat("assistant");
+    d.start("assistant");
+    let add = r#"run "$ATM" schedule add --for assistant --in 1s "say private result" && "$ATM" schedule list ; hold person-turn ; say person result"#;
+    d.atm(&["send", "assistant", add]);
+    d.entered("person-turn");
+    assert!(d
+        .ran(r#""$ATM" schedule add --for assistant"#)
+        .contains("s1  assistant  for assistant"));
+    let list = d.atm(&["schedule", "list", "assistant"]);
+    assert!(
+        list.starts_with("s1  assistant  for assistant  once "),
+        "{list}"
+    );
+    until("self-firing waiting on the person turn", || {
+        status(&d, 0) == "waiting"
+    });
+    assert!(d.told("assistant", &me).is_empty());
+    assert!(d.prompts("schedule s1 set by assistant").is_empty());
+
+    d.atm(&[
+        "send",
+        "assistant",
+        "--blocker",
+        "--no-wait",
+        "say addition",
+    ]);
+    until("same-person addition queued", || {
+        d.sb.logged("in").iter().any(|line| line == "user busy")
+    });
+    d.release("person-turn");
+    let firing = d.firings("s1").remove(0);
+    until("the self-firing's stored answer", || {
+        !d.answers(&firing.id).is_empty()
+    });
+
+    let stored = d.stored();
+    let person_message = stored.iter().find(|m| m.body == add).unwrap();
+    let addition = stored.iter().find(|m| m.body == "say addition").unwrap();
+    let person_answers = d.answers(&person_message.id);
+    assert_eq!(person_answers.len(), 1, "{stored:?}");
+    assert_eq!(person_answers[0].to.to_string(), me);
+    assert_eq!(person_answers[0].body, "addition\nperson result");
+    assert_eq!(person_answers[0].also_answers, [addition.id]);
+    let self_answers = d.answers(&firing.id);
+    assert_eq!(self_answers.len(), 1, "{stored:?}");
+    let answer = &self_answers[0];
+    assert_eq!(answer.from.to_string(), "assistant");
+    assert!(answer.history_only() && answer.final_text && !answer.notice);
+    assert_eq!(answer.body, "private result");
+    assert!(answer.also_answers.is_empty());
+    assert_eq!(stored.iter().filter(|m| m.to.to_string() == me).count(), 1);
+
+    let prompts = d.prompts("schedule s1 set by assistant");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0]
+        .contains("What you say at the end of this turn is sent to nobody; to tell someone"));
+    until("the seat is idle", || {
+        d.atm(&["status", "--json"]).contains("\"state\":\"idle\"")
+    });
+    // No higher-numbered message to the seat yet. Its history-only result is still ahead of the replay mark.
+    d.restart();
+    let after = d.atm(&["send", "assistant", "--wait", "say after restart"]);
+    assert!(after.contains("after restart"), "{after}");
+    assert_eq!(d.firings("s1").len(), 1);
+    assert_eq!(d.prompts("schedule s1 set by assistant").len(), 1);
+    assert!(d
+        .prompts(&format!("[{} from assistant", answer.id))
+        .is_empty());
+    assert_eq!(d.atm(&["schedule", "list", "assistant"]), "");
+}
+
+#[test]
+fn self_schedules_keep_check_and_repeat_rules_but_cannot_say() {
+    let mut d = Desk::with(REAL_CHECKS);
+    d.seat("checker");
+    d.start("checker");
+    d.atm(&[
+        "send",
+        "checker",
+        "--wait",
+        "run atm schedule add --for checker --in 1h --say nope 2> say.err ; say tried",
+    ]);
+    let error = fs::read_to_string(d.sb.dir.path().join("say.err")).unwrap();
+    assert!(
+        error.contains("--say cannot send to your own seat"),
+        "{error}"
+    );
+    assert_eq!(d.atm(&["schedule", "list", "checker"]), "");
+
+    let add = "run atm schedule add --for checker --cron '0 7 * * *' --check true 'say quiet' && \
+               atm schedule add --for checker --every 1h --check 'echo found' 'say checked' ; say set";
+    d.atm(&["send", "checker", "--wait", add]);
+    let list = d.atm(&["schedule", "list", "checker"]);
+    assert!(
+        list.contains("s1  checker  for checker") && list.contains("s2  checker  for checker"),
+        "{list}"
+    );
+    d.daemon = None;
+    let due = now_ms();
+    d.rewrite(|diary| {
+        for id in ["s1", "s2"] {
+            schedule(diary, id)["next"] = json!(due);
+        }
+    });
+    d.restart();
+    until("quiet check skipped and loud check answered", || {
+        status(&d, 0) == "quiet"
+            && d.firings("s2")
+                .first()
+                .is_some_and(|f| !d.answers(&f.id).is_empty())
+    });
+    assert!(d.firings("s1").is_empty());
+    let firing = d.firings("s2").remove(0);
+    assert_eq!(
+        firing.firing.unwrap().check.unwrap().result.stdout,
+        "found\n"
+    );
+    let answer = d.answers(&firing.id).remove(0);
+    assert_eq!(answer.body, "checked");
+    assert!(answer.history_only());
+    assert!(d.told("checker", &person()).is_empty());
+    for id in ["s1", "s2"] {
+        let next = schedule(&mut d.diary(), id)["next"].as_u64().unwrap();
+        assert!(next > due);
+    }
 }
 
 #[test]
@@ -2136,6 +2419,85 @@ fn review_3_a_seat_that_cannot_take_a_firing_uses_its_tries_and_its_person_is_to
     let starts = d.sb.logged("pid").len();
     // One fake started for `mute`, then one start of `brief` per try.
     assert_eq!(starts, 1 + 3, "{:?}", d.sb.logged("pid"));
+}
+
+#[test]
+fn a_failed_scheduled_start_keeps_paths_out_of_both_notices() {
+    let sb = Sandbox::scripted();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let daemon = sb.atmd_with(FAST, |cmd| {
+        cmd.stderr(log.reopen().unwrap());
+    });
+    let d = Desk {
+        daemon: Some(daemon),
+        sb,
+        env: FAST,
+    };
+    d.seat("lead");
+    d.atm(&["seat", "update", "lead", "--manage"]);
+    d.start("lead");
+    d.seat("worker");
+    let forbidden = d.sb.user_home().join(".ssh/schedule-grant");
+    fs::create_dir_all(&forbidden).unwrap();
+    fs::write(
+        d.sb.paths.seat_config(&"worker".parse().unwrap()),
+        format!(
+            "dir = '{}'\n[sandbox]\nro = ['{}']\n",
+            d.sb.dir.path().display(),
+            forbidden.display()
+        ),
+    )
+    .unwrap();
+    d.atm(&[
+        "schedule",
+        "add",
+        "worker",
+        "--for",
+        "lead",
+        "--in",
+        "1s",
+        "say agent",
+    ]);
+    d.atm(&["schedule", "add", "worker", "--in", "1s", "say owner"]);
+    let mut agent = None;
+    let mut owner = None;
+    until("both failed firing notices", || {
+        let stored = d.stored();
+        agent = stored
+            .iter()
+            .find(|m| m.notice && m.body.starts_with("s1 failed after 3 tries"))
+            .cloned();
+        owner = stored
+            .into_iter()
+            .find(|m| m.notice && m.body.starts_with("s2 failed after 3 tries"));
+        agent.is_some() && owner.is_some()
+    });
+    let agent = agent.unwrap();
+    let owner = owner.unwrap();
+    assert_eq!(agent.to.to_string(), "lead");
+    assert_eq!(owner.to.to_string(), person());
+    let reason = "worker could not be started; the owner can see why in atm schedule list";
+    for (notice, id, text) in [(agent, "s1", "say agent"), (owner, "s2", "say owner")] {
+        assert_eq!(
+            notice.body,
+            format!(r#"{id} failed after 3 tries ({reason}); worker did not do: "{text}""#)
+        );
+    }
+    let path = forbidden.to_str().unwrap();
+    let detail = format!("worker could not be started: forbidden mount path {path}:");
+    assert!(fs::read_to_string(log.path()).unwrap().contains(&detail));
+    assert_eq!(d.atm(&["schedule", "list"]).matches(&detail).count(), 2);
+
+    let command = r#""$ATM" schedule list worker"#;
+    d.atm(&[
+        "send",
+        "lead",
+        "--blocker",
+        &format!("run {command} ; say listed"),
+    ]);
+    let listed = d.ran(command);
+    assert!(listed.contains(reason), "{listed}");
+    assert!(!listed.contains(path), "{listed}");
 }
 
 #[test]

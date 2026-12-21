@@ -9,6 +9,7 @@ and its trace.
 Allow about five minutes on x86_64 Linux (Ubuntu or current Arch) if you already have a Claude subscription,
 not counting package upgrades or AppArmor setup. Commands with `sudo` need administrator access.
 Start in a host terminal as your normal user, not in a Flatpak terminal or a container.
+No Claude account? Do steps 1 and 2, then jump to [Quickstart without Claude](#quickstart-without-claude).
 
 1. **Install the dependencies.** On Ubuntu:
 
@@ -40,7 +41,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
 
 2. **Install ATM.** The installer should say it installed `atm`, `atmd` and `atm-launcher` in `~/.local/bin`.
    The `export` below handles its PATH warning. Ignore its `Start the daemon` hint until after you install
-   Claude Code; start `atmd` in step 4. For other install methods, see [Install](#install).
+   and sign in to your harness. For other install methods, see [Install](#install).
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install.sh | bash
@@ -81,6 +82,7 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
 
    The list is empty before you start an agent. As long as the command does not report an error, the daemon is
    ready. To keep finding the commands in new shells, add that `export` line to your shell startup file.
+   To keep `atmd` running after logout, see [Run atmd as a user service](#run-atmd-as-a-user-service).
 
 5. **Create and start a seat.** A seat saves the agent's settings; starting it makes the agent appear in
    `atm list`. Use a small folder under your home directory, not your home itself. With the default sandbox,
@@ -116,6 +118,69 @@ Start in a host terminal as your normal user, not in a Flatpak terminal or a con
   Flatpak terminal or a container. On Ubuntu, confirm the distro Bubblewrap package is current and see
   [Ubuntu namespace permission errors](#ubuntu-namespace-permission-errors).
 
+### Quickstart without Claude
+
+The default ATM install already supports these harnesses. Install and sign in to one **before** starting `atmd`:
+
+- **Antigravity CLI:** Follow [Google's CLI install steps](https://antigravity.google/docs/getting-started/#cli),
+  then run `agy login` and sign in with your Google account. Check with `agy login --status`.
+- **Pi:** [Install Pi](https://github.com/earendil-works/pi), run `pi`, and enter `/login`. Choose a provider you
+  have an account or API key for (for example, OpenAI Codex for a ChatGPT account), then exit Pi.
+- **Codex:** [Install Codex](https://developers.openai.com/codex/cli), run `codex login`, and sign in with
+  ChatGPT. Check with `codex login status`. ATM can start and stop Codex seats, but can't message them yet;
+  choose Antigravity or Pi to try `atm send` or `atm chat`.
+
+Start `atmd` as in step 4, with your chosen CLI on `PATH` instead of `claude`. In the second terminal:
+
+```sh
+mkdir -p "$HOME/atm-hello"
+atm seat new head --harness agy --dir "$HOME/atm-hello"
+atm start --seat head
+atm send --wait head 'Say hello in one sentence.'
+```
+
+For Pi, use `--harness pi`. For Codex, use `--harness codex` and skip `atm send`. The seat uses the
+harness's default model unless you pass `--model` (for Pi, see `pi --list-models` after login).
+To use chat instead of `atm send`, follow step 6 with `head` selected.
+
+## First run
+
+`atmd` is the background helper that starts agents and delivers messages. A seat is saved settings for an
+agent: its name, tools and working folder. By default each running agent is in a **box**. It can use its own
+folder and any folders you grant. It can also use its harness login and system tools, but the rest of your
+home folder is hidden.
+
+Try this in the terminal where you run `atm`, outside the box. Use `head` from the quickstart, or replace
+`head` with `hello` if you followed the Claude steps. You can also ask your setup agent to run these commands
+from outside the box.
+
+1. **Check what it can't see.** Ask the seat to run `ls ~/.ssh`. It should report that the folder isn't
+   visible. `atm send --wait` prints the reply; in `atm chat` you can type the same request instead.
+
+   ```sh
+   atm send --wait head 'Run ls ~/.ssh and tell me what happened.'
+   ```
+
+2. **Share a harmless folder.** Make a test folder outside the seat's working folder and grant read-only
+   access with `--ro`. When `atm list` shows the seat is idle, stop and start it again to apply the grant.
+
+   ```sh
+   mkdir -p "$HOME/atm-share"
+   printf 'hello from outside the box\n' > "$HOME/atm-share/note.txt"
+   atm seat update head --ro "$HOME/atm-share"
+   atm stop head
+   atm start --seat head
+   ```
+
+3. **Check what it can see now.** Ask the seat to read the note. It should report `hello from outside the box`.
+
+   ```sh
+   atm send --wait head 'Read ~/atm-share/note.txt and tell me what it says.'
+   ```
+
+When you're done, wait for the seat to be idle and run `atm stop head`. To remove its saved settings too,
+run `atm seat rm head`. This leaves the message history and your folders alone.
+
 ## Using atm chat
 
 A red number counts unseen messages from an agent and clears after two seconds at the end of its conversation;
@@ -131,8 +196,17 @@ name. `atm seat update NAME --section TEXT` does the same.
 In Normal mode, press `o` to create an agent in the selected agent's section, or `O` to create a new section.
 Name it in the small tmux popup (or in the footer if the popup can't open). Then press Enter to create and
 start with the shown defaults, `e` to edit them in a tmux popup (save to create and start), or Escape to cancel.
+In Normal mode, press `C` (or run `atm chat new` in a shell) to start a boxed quick chat with its message box open.
+What you type while the quick chat starts is kept in its message box, ready for you to send.
+The agent is named `quick-N` and gets its own `~/atm-quick/quick-N` folder. It can read system files such as
+`/etc` and `/var/log` and write only in that folder; it cannot see your home folder, running processes or services.
+Quitting `atm chat new` leaves the agent running. Stop it with `dd` in the agents list or `atm stop quick-N`
+from a shell.
 `w` opens the list of [panes of your own](#panes-of-your-own).
 Press `u` in the agents pane to see subscription usage by login; `r` refreshes it and any other key closes it.
+In the talk pane, press `/` to search the text as shown in the open conversation (case ignored), `n` and `N` to
+step to older and newer matches (loading earlier messages as needed), and Esc to end the search. Press `f` in any
+pane (or `/` outside talk) to jump to an agent by name.
 In the message box, type `:name`; Enter takes the picked emoji and Tab picks the next (plain emoji only).
 To write a name itself, put a backtick straight before its colon (`` `:tada:` ``).
 A draft that is only `/model` or `/effort` is not sent: Enter opens a tmux popup listing what the agent's seat
@@ -152,6 +226,22 @@ does not save while a `[!]` row is still ticked: untick it first.
 
 `atm help` lists the commands. `atm list` shows reported context token counts to people and managing agents,
 and `atm me` shows an agent its own count, window, and percentage.
+
+## Reading message files
+
+`atm history file MSG PATH [--out FILE]` reads raw bytes from a file named on an agent's `[file] PATH` line.
+Use the exact path, or spell out `~/` as the daemon's home. Without `--out`, the bytes go to stdout.
+Exit 3 means the message did not name that file; exit 4 means it is outside the sender's folders.
+
+## Sending files
+
+`atm send --attach PATH NAME "text"` attaches a file to a message for a local agent. PNG, JPEG, GIF and WebP
+extensions select the picture path (10 MiB each, 20 MiB together); a file without an extension is checked
+for a picture signature. `atm send --attach-file PATH NAME "text"` always copies the original as a plain
+file, even for large photos or documents named `.png`. Plain files have no size cap, and the message names
+where they were saved in the recipient's inbox. Repeat either option to attach more files. After `atm`
+reports the send, you can remove the originals. If atmd is too old to handle plain file attachments, the
+send fails.
 
 ## Sending without waking an agent
 
@@ -179,7 +269,7 @@ Listed people, pictures, files, edits and schedules do not cross installs. The o
 shows unseen peer messages and peer agents waiting for an answer, by their full remote names.
 Use `atm history reviewer@south` to read, and `atm seen reviewer@south m17` to mark how far you read.
 `atm list` reads each peer's last result without waiting for it: `atmd` waits 15 seconds between attempts,
-and shows “not asked yet” until the first result after starting `atmd` or running `atm peer on`.
+and shows "no answer yet" until the first result after starting `atmd` or running `atm peer on`.
 
 For Tailscale pairings, use tailnet addresses for `listen` and the peer's `address`. On Linux, check on
 both machines that [Tailscale's netfilter mode](https://tailscale.com/docs/reference/netfilter-modes) is `on`
@@ -248,17 +338,48 @@ reinstall from source with your chosen flags to keep a custom build.
 `nvim` 0.10 or newer is optional and gives the chat input box Vim keys; older versions (Ubuntu 24.04 ships
 0.9) leave the plain box.
 
-`atmd` refuses `atm` run inside a Bubblewrap box that none of its agents started, such as another daemon's
-scheduled check. A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of
-your own is such a box too: run `atm` from a terminal outside it.
+`atmd` refuses `atm` run inside an unrecognized Bubblewrap box, such as another daemon's scheduled check.
+A terminal or editor installed with Flatpak, Claude Code's own sandbox, or a `bwrap` wrapper of your own is such
+a box too: run `atm` from a terminal outside it.
 
-Git metadata locks can prevent `git worktree prune` and `git worktree remove` inside an agent's box. Run
-those commands from a host terminal; you don't need to stop a running box to prune stale entries.
+A box in the main checkout can add and remove worktrees it creates during the run. Existing siblings'
+Git metadata is read-only, so use a host terminal to remove or prune them. A boxed linked checkout
+also needs a host terminal to add worktrees. Sibling worktree changes don't stop a box. Replacing
+protected metadata shared by the repository or used by the box's own checkout still stops it.
 
 Linux 6.5 added `SO_PEERPIDFD`, which lets `atmd` identify the exact process that connected. On kernels
 without it, `atmd` warns once and takes a weaker hold when it accepts the connection. A PID reused between
 connect and that hold can still be mistaken for the original caller. In a time namespace with a nonzero
 boot-time offset, this fallback requires Linux 5.11 or newer.
+
+### Run atmd as a user service
+
+On a systemd Linux system, an optional user service keeps `atmd` running after logout and starts it at boot.
+Download the script and **preview first** as your normal user:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/damelLP/agent-tmux-manager/main/scripts/install-service.sh
+bash install-service.sh --dry-run
+```
+
+The preview shows the unit and the setup commands without changing anything. If `atmd` is running in a
+terminal, press Ctrl-C there before switching to the service. Then run:
+
+```sh
+bash install-service.sh
+atm list
+```
+
+If you installed ATM outside `~/.local/bin`, set `ATM_INSTALL_DIR` to its bin folder for both runs (for
+example, `ATM_INSTALL_DIR="$HOME/.cargo/bin"` for the default Cargo install). Run both from a shell that can
+find your harness on `PATH`. The service adds its folder along with ATM's bin folder and the usual system paths.
+If it can't find a newly installed harness later, preview again with `--dry-run --force`; apply with `--force`
+and restart with `systemctl --user restart atmd.service`.
+
+If enabling linger fails, an administrator may have to run `sudo loginctl enable-linger "$(id -un)"` so the
+service stays up outside login sessions. The script won't replace a different unit unless you pass `--force`.
+Review the preview with `--dry-run --force` before doing that. To stop the service and stop it starting at boot,
+run `systemctl --user disable --now atmd.service`.
 
 ### Ubuntu namespace permission errors
 
@@ -317,9 +438,9 @@ Don't turn off AppArmor or ATM sandboxing to get through setup.
 
 ## Updating from a checkout
 
-If you run `atmd` as a systemd user service named `atmd.service` and build it from a checkout, `atmd` can
-install one commit of that checkout's `main` for you and go back to the binaries it had if the new ones do not
-come up. Name the checkout in [`config.toml`](#chat-channels); no restart is needed:
+If you [run `atmd` as the `atmd.service` user service](#run-atmd-as-a-user-service) and build it from a
+checkout, `atmd` can install one commit of that checkout's `main` and roll back the binaries if the new ones
+fail to start. Name the checkout in [`config.toml`](#chat-channels); no restart is needed:
 
 ```toml
 [update]
@@ -347,11 +468,18 @@ The id must be all forty hex digits, and the commit must be `main` or an earlier
 commit is built, never whatever `main` has moved on to. `atmd` copies it out of the checkout into `update/` in
 its state folder and works only on that copy:
 
-1. `cargo fetch --locked`, the only step that uses the network;
+1. `cargo fetch --locked` for ATM and each bridge opted into rebuilding;
 2. `cargo fmt --all --check`, `cargo clippy` with warnings as errors, and the whole test suite;
-3. `cargo install` into a staging folder, rebuilding with the default features;
-4. the installed `atm`, `atmd` and `atm-launcher` are kept under `update/kept/`, and the new ones take their place;
-5. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
+3. `cargo install` into a staging folder, rebuilding ATM with the default features and any opted-in bridges
+   offline;
+4. the newly built `atmd` checks every saved seat using its settings, skills and MCP grants, sandbox paths,
+   and working folder. It checks a start from saved defaults, so the seat needs a `dir` in `seat.toml`.
+   The check neither starts nor stops seats, connects to no daemon socket, and leaves the state folder untouched.
+   Temporary login usage limits do not block the check. A refusal blocks only for a seat with an agent registry
+   record, including one awaiting recovery. Refusals of stopped seats without a record are warnings, even if
+   a schedule may start the seat later. Each refusal names the seat and the reason;
+5. the installed ATM and bridge binaries are kept under `update/kept/` before the new ones take their place;
+6. `systemctl --user restart atmd.service`, and the restarted daemon must say it is that commit.
 
 If a check or the build fails, nothing is replaced. If the restarted daemon does not come up as that commit, the
 kept binaries are put back and `atmd` is restarted again. You get one line, `atm 0.9.0 (0123456789ab) live`,
@@ -367,7 +495,9 @@ If the updater itself is killed after the new binaries took their place (the mac
 it at its limit of three hours), the new binaries stay where they are, live or not. The next `atmd` that starts
 tells you `update interrupted`, and those you named are told that the binaries that were live before are under
 `update/kept/`, in its newest folder; copy them back over the installed ones and restart `atmd` to return to
-them. The five newest of these folders are kept.
+them. If you also rebuild bridges, `channels/destinations.json` in that folder maps each bridge command to
+its previous binary (`null` means the command did not exist; remove the newly installed file). The five
+newest of these folders are kept.
 
 The checks and the build are not boxed. The commit's build scripts and tests run as you: they can read whatever
 you can read, your whole home included, and can open the network themselves. Update only to a commit you would
@@ -376,8 +506,8 @@ build and test by hand.
 The updater only sets their environment. It passes on nothing else of its own, so no key or token reaches them
 that way:
 
-- `cargo` itself is offline in every step but one: `cargo fetch --locked` downloads the crates the lock file
-  names from the public registry, as a build by hand does.
+- `cargo` itself is offline except during `cargo fetch --locked`, which downloads dependencies named in the
+  lockfiles, as a build by hand does.
 - `HOME` is a folder of the updater's own, emptied before each update. tmux's socket folder and the runtime
   folder are its own too, so a test that starts tmux without naming a socket does not reach your tmux server.
 - Cargo's and rustup's folders are your real ones (`CARGO_HOME` and `RUSTUP_HOME` if systemd's user environment
@@ -388,13 +518,32 @@ of `atmd`'s own, and read there. The fetch still runs git's serving side on the 
 own in place of the checkout's, and every `git` started for an update may use 4 GiB of memory and write files
 of 2 GiB at most: a checkout made to be heavy fails to be fetched instead of filling the machine.
 
-`git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. Channel bridges such as `atm-wa`
-are separate installs and are not updated. A state folder under `/tmp` or `/var/tmp` (a custom `ATM_CORE_HOME`)
-cannot update: the build happens inside it, and the test suite's boxes refuse folders there.
+`git`, `cargo` and `systemctl` are found on the `PATH` that `atmd` runs with. A state folder under `/tmp` or
+`/var/tmp` (a custom `ATM_CORE_HOME`) cannot update: the build happens inside it, and the test suite's boxes
+refuse folders there.
 
 `atm version` prints what `atm` and the running `atmd` were built from. A build that `atm update` made names its
 commit, `atm 0.9.0 (<commit>)`; to get the same from a build of your own, set `ATM_BUILD_COMMIT` to the full
 commit id when you run `cargo install`.
+
+### Rebuilding a channel bridge
+
+Add `build` to the bridge's `[[channel]]` table to include it in future updates. For example:
+
+```toml
+[[channel]]
+name = "whatsapp"
+command = "/absolute/path/to/private/bin/atm-wa"
+build = "crates/channels/atm-wa"
+```
+
+The directory must be below `crates/channels/` in the same fetched commit, with no `..` or links out of the
+checkout. It needs its own `Cargo.lock` and must install exactly one executable. The updater fetches that lockfile's
+dependencies and builds the bridge offline. It replaces the absolute `command` path before restarting `atmd`
+and rolls it back along with ATM if the update fails. Keep the command outside ATM state and where no seat can
+write it or its parent folders; a managed command cannot be a symlink or pass through one. Channels without
+`build` are left alone. The outcome lists which channels were rebuilt and which were not. `build` does not give
+a channel permission to request an update.
 
 ### The update button in `atm web`
 
@@ -438,6 +587,8 @@ cannot press it.
 
 Agents use Bubblewrap by default. A missing or broken `bwrap` fails the start; it never disables isolation.
 
+For grants, custom logins, and harness packages, ATM checks symlink targets in the first two levels of small credential folders like `~/.ssh` (up to 512 entries per folder); deeper links are not checked.
+
 ATM refuses to mount known login folders as harness packages. A non-default login set only in an interactive
 shell is not visible to an already-running daemon. Use an absolute path (or `~/…`) in a seat login setting,
 or set the harness's home variable in the environment that starts `atmd`.
@@ -459,12 +610,22 @@ read and write anything you can, including credentials and ATM's state. Read-onl
 and offline settings do not apply. Harnesses still use their usual ATM headless flags, including flags that
 bypass tool permission prompts. Start `atmd` from the environment you want the harnesses to inherit.
 
+If an unboxed agent runs `atm` through a tmux server you started, the daemon treats the command as yours.
+Its checks for agent callers do not apply: the command can pair browsers and manage seats as you.
+
 Agents use your normal harness setup: ATM does not select or roll over logins or inject seat skills or MCPs.
 Seat souls and notes paths still work where supported. This setting applies to new runs: if you switch to
 `none`, a boxed agent comes back unboxed the next time it starts or restarts. Stop existing agents before
 switching providers.
 
-Scheduled `--check` commands run unboxed too and need no `bwrap`:
+A boxed scheduled `--check` acts as a limited caller of its seat, even if the seat is stopped: it can use
+`atm me` and `atm list` (local entries only), plus `atm usage` if the seat has `manage` enabled. The daemon refuses
+all other requests from the check, including `atm status`, `atm peer list`, and `atm send`.
+
+No harness login is mounted in the check. To run `atm` in the box, the socket path must fit Linux's Unix socket
+pathname limit at the state folder's real path, not just through a shorter host alias.
+
+With `sandbox.provider = "none"`, scheduled `--check` commands run unboxed too and need no `bwrap`:
 
 - A check runs as you, with `atmd`'s environment and none of its seat's grants. An `atm` command in it acts as
   you, not as the seat.
@@ -473,6 +634,10 @@ Scheduled `--check` commands run unboxed too and need no `bwrap`:
   outlives that too.
 - A background job that keeps the check's output open holds the check until its 60-second timeout, which wakes
   the seat. Redirect background jobs (`>/dev/null 2>&1`).
+
+Bubblewrap boxes share the host's network unless the agent is offline. Every agent that is not offline can
+reach services on the host's `127.0.0.1`: do not rely on loopback alone to restrict access. Require the
+service's own authentication if agents should not have access.
 
 With Bubblewrap, ATM masks the state folder's real path, even if `ATM_CORE_HOME` points to it through a symlink.
 As with the home folder, another route to the same data (such as a bind mount or a btrfs/ZFS snapshot) can still be
@@ -531,6 +696,9 @@ read the next time the agent starts; this does not restart it. In Talk, `e` stil
 Try this on fictional seats with `scripts/chat-demo.sh`.
 
 ## Restarting a seat
+
+`atmd` is reserved for daemon notices. You can't create a seat or start a throwaway agent with that name.
+An existing `atmd` seat can still start and keeps its history, but `atm seat new` can't recreate it after removal.
 
 From a seat, run `atm restart` to start fresh after your current turn and its reply. The owner or a managing
 seat above yours in the lead tree can use `atm restart NAME`. An idle seat restarts without waiting for a turn.
@@ -609,6 +777,18 @@ per row, with reset times in Unix seconds. People and agents with `manage` may r
 each login's answer for a minute and asks the harness itself for usage, without opening credential files or
 starting a model turn.
 
+## Messaging health
+
+`atm health` shows today's counts and the previous six dates, using the owner's configured time zone (UTC by
+default). Only the owner and running seats with `manage` can read the report. It shows totals, not identities or
+message contents:
+
+- **Double answers:** person-authored messages that got a second answer, counted on the day of that answer.
+- **Held deliveries:** spells in which a seat had a wake waiting and did not take any input for 15 minutes. The
+  seat's lead (or the owner if it has no lead) gets one notice per spell.
+- **Unnoticed stops:** unexpected seat exits known to atmd for which it stored no notice to the lead (or to the
+  owner for a seat without a lead). This does not count deliberate stops and restarts or infer crashes from silence.
+
 ## Chat channels
 
 To have `atmd` keep a bridge running, edit `~/.config/atm-core/config.toml` (or
@@ -629,7 +809,8 @@ channel name can appear only once across them. The daemon ignores other top-leve
 when reading channels.
 
 Use an absolute executable path and list arguments separately. The bridge runs in the foreground as the
-owner, from the owner's home directory. `atmd` removes inherited `ATM_*` variables, then sets `ATM_CORE_HOME`
+owner, from the owner's home directory unless boxed (see below). For unboxed bridges, `atmd` removes inherited
+`ATM_*` variables, then sets `ATM_CORE_HOME`
 only if the daemon itself uses an override. The bridge's `atm` commands go to that daemon and act as the owner.
 
 To hold a bridge to certain people instead, add a `people` line with listed people (`atm person add`):
@@ -643,8 +824,54 @@ people = ["ada"]
 
 Such a bridge can only send as those people (`atm send --as @ada`), read their conversations and run
 `atm me`; `atmd` refuses it everything else. The owner's own name cannot be on the line. This stops a bridge's
-mistakes and text that steers it, not hostile code: the bridge still runs as your login, outside any box.
+mistakes and text that steers it, not hostile code: by default the bridge still runs as your login, outside any box.
 [How to write a channel](crates/channels/README.md) has the details.
+
+Set `scope = "speaks-for-owner"` in a `[[channel]]` table to let the bridge relay plain messages from you to
+local agents without managing ATM. An optional `people` list also allows it to relay for those listed guests,
+subject to their reach. Either kind of relay may use `atm send --attach` or `atm send --attach-file`. It can read and follow your
+conversations and theirs, use `atm history file` for files named there, run `atm me`, and read a seat's
+voice with `atm seat show`. Relayed messages keep their human sender and record the channel in
+`via_channel`. Everything else is refused; this scope cannot use `update = true`. Like `people` alone, it
+restricts ATM requests, not what code running unboxed as your login can do.
+
+```toml
+[[channel]]
+name = "phone"
+command = "/absolute/path/to/bridge"
+scope = "speaks-for-owner"
+people = ["ada"]
+```
+
+Names on a `people` line are bare, without the `@` that `atm send --as` takes.
+
+### Box a bridge
+
+Opt in with `box = true` and `folder` in the bridge's `[[channel]]` table. A boxed bridge must have a
+`scope = "speaks-for-owner"` or a `people` line; a bridge with full owner authority cannot be boxed.
+
+```toml
+[[channel]]
+name = "whatsapp"
+command = "/absolute/path/to/bin/atm-wa"
+args = ["run", "--config", "config.toml"]
+scope = "speaks-for-owner"
+box = true
+folder = "/absolute/path/to/whatsapp"
+```
+
+Create `folder` before starting the bridge. Use its canonical absolute path, not a symlink, the owner's
+home, ATM state, or a sensitive directory such as `~/.ssh`. If its folder is unavailable, only that bridge
+cannot start. The folder is the bridge's working directory and `HOME`, and the only host
+folder it can write to. It sees system programs and libraries, its own executable, the `atm` executable
+on the daemon's `PATH`, and ATM's `config.toml` read-only. Keep executables outside `folder`. The daemon
+socket is available; the bridge keeps its channel identity and request scope. `send --attach` and
+`--attach-file` can only attach regular files inside `folder`, without symlinks. The network is shared
+with the host, including access to localhost services; the box does not filter it.
+
+For `atm-wa`, put its own config and `state_dir` inside `folder`, and use `atm = "atm"` in its config.
+If you use `account_dir`, set it to a directory inside `folder`, such as `<folder>/account`. Stop the
+supervised bridge before running `atm-wa pair` by hand, unboxed, with the same config.
 
 ### Building a connector
 
@@ -741,7 +968,25 @@ device early. Pairing state lives in `$XDG_STATE_HOME/atm-web/` (default `~/.loc
 location must be inside your home directory, but outside ATM's state and agent mounts. If you set
 `XDG_STATE_HOME`, use the same value for `atmd` and your pairing shell.
 
-On Android, use the browser's install or add-to-home-screen option at the HTTPS address to open `atm` as an app.
+### Phone notifications
+
+While `atm web` is running, it can notify your phone of new messages that are still unread after a few
+seconds, even when the page is closed. Tap a notification to open that agent's conversation.
+
+- **iPhone or iPad:** At the HTTPS address, tap **Share → Add to Home Screen**. Open `atm` from the home
+  screen and pair it there.
+- **Android:** Open and pair the HTTPS page in a browser that supports push. You can also use the browser's
+  install or add-to-home-screen option to open `atm` as an app.
+
+On each device, tap the bell above the agents, tap **Turn on**, and allow notifications when asked.
+
+Your phone's push service (such as Apple or Google) receives the subscription address, the time and size
+of each push, and a signed token with a contact address. The body is encrypted for your phone and contains
+only the agent's name, never the message text. There is no separate account to set up. Set `push_contact`
+under `[web]` to a `mailto:` or `https:` contact if needed; the default is `mailto:atm@example.com`.
+A push service may refuse a contact it does not accept. `atm web unpair` removes every subscription.
+After pairing again (after `atm web unpair` or the 90-day expiry), tap **Turn on** in the bell sheet to
+restore notifications.
 
 ## People's time zones
 
@@ -793,6 +1038,7 @@ SSH connection.
 
 Any program named `atm-chat-NAME` on your `PATH` is a pane you can add to `atm chat`. Press `w` in any part,
 pick a name and press Enter: the program opens below the trace pane and the keyboard moves into it.
+If that named pane is already open in this window, `w` moves the keyboard there without opening another.
 `atm chat NAME` runs the same program in the pane you are in. The names of chat's own parts (`agents`, `talk`,
 `trace`, `profile`, `focus`) cannot be used.
 

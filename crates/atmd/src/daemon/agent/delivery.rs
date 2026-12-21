@@ -1,8 +1,8 @@
 //! Message storage, delivery and scheduler callbacks shared by workers and routing.
 use super::{load, Handle};
-use crate::{pulse::Pulse, store::Store, track::Facts};
+use crate::{incident::Incident, pulse::Pulse, store::Store, track::Facts};
 use atm_core::{
-    address::Address,
+    address::{Address, AddressKind},
     id::MessageId,
     limits::MAX_LINE,
     message::{Draft, Message},
@@ -176,14 +176,16 @@ impl Facts for Inbox<'_> {
     }
 }
 
-/// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. It goes
-/// to `id`'s sender, or for a firing to the schedule's `for`.
+/// Stores `me`'s answer to message `id`, once: a notice, or else the final text of the turn `id` started. One
+/// answer also settles any attached additions. It goes to `id`'s sender, or for a firing to the schedule's `for`.
+/// A successful no-reply marker to an agent is silent unless a blocking or waiting send still needs an answer.
 pub(in crate::daemon) fn respond(
     ctx: &Ctx,
     me: &Address,
     id: &MessageId,
     body: String,
     notice: bool,
+    also_answers: Vec<MessageId>,
 ) -> io::Result<()> {
     if let Some(m) = ctx.store.get(id).filter(|m| !m.withdrawn) {
         // Rule C: output can be replayed after a reply reached the store but before we saved the cursor.
@@ -191,18 +193,40 @@ pub(in crate::daemon) fn respond(
         // Finish the accepted turn even if its sender was removed mid-turn. The answer belongs in history;
         // the bridge, not atmd, decides whether it can still forward it.
         ctx.delivery.post(|| {
-            ctx.store.append_unless_answered(Draft {
-                firing: None,
-                from: me.clone(),
-                to: m.answer_to().clone(),
-                body,
-                reply_to: Some(m.id),
-                blocker: false,
-                fyi: false,
-                notice,
-                final_text: !notice,
-                sent_at: None,
-            })
+            let to = m.answer_to();
+            let (body, notice) =
+                if !notice && to.kind() == AddressKind::Agent && body.trim() == render::NO_REPLY {
+                    // The tracker groups only blockers from the starter's sender. Already answered additions
+                    // don't need a notice, and the store will omit them from the grouped answer.
+                    let owes_blocker =
+                        m.blocker || also_answers.iter().any(|id| !ctx.store.answered_by(id, me));
+                    let waiting = || {
+                        ctx.daemon
+                            .upgrade()
+                            .is_some_and(|d| d.router().has_waiter(ctx.store.original(m.id)))
+                    };
+                    if !owes_blocker && !waiting() {
+                        return Ok(None);
+                    }
+                    (render::no_answer(&me.to_string(), None), true)
+                } else {
+                    (body, notice)
+                };
+            ctx.store.append_answer(
+                Draft {
+                    firing: None,
+                    from: me.clone(),
+                    to: to.clone(),
+                    body,
+                    reply_to: Some(m.id),
+                    blocker: false,
+                    fyi: false,
+                    notice,
+                    final_text: !notice,
+                    sent_at: None,
+                },
+                also_answers,
+            )
         })?;
     }
     Ok(())
@@ -398,28 +422,41 @@ pub(in crate::daemon) fn tell_owed(
     me: &Address,
     notice: FiringNotice,
 ) -> io::Result<()> {
+    ctx.delivery
+        .post(|| ctx.store.append(notice_draft(me, notice)).map(Some))
+}
+
+pub(super) fn tell_incident(
+    ctx: &Ctx,
+    me: &Address,
+    notice: FiringNotice,
+    incident: Incident,
+) -> io::Result<()> {
     ctx.delivery.post(|| {
         ctx.store
-            .append(Draft {
-                from: me.clone(),
-                to: notice.to,
-                body: notice.body,
-                reply_to: notice.reply_to,
-                blocker: false,
-                fyi: false,
-                notice: true,
-                final_text: false,
-                firing: None,
-                sent_at: None,
-            })
-            .map(Some)
+            .append_incident_notice(notice_draft(me, notice), incident)
     })
+}
+
+fn notice_draft(me: &Address, notice: FiringNotice) -> Draft {
+    Draft {
+        from: me.clone(),
+        to: notice.to,
+        body: notice.body,
+        reply_to: notice.reply_to,
+        blocker: false,
+        fyi: false,
+        notice: true,
+        final_text: false,
+        firing: None,
+        sent_at: None,
+    }
 }
 
 /// Stores a notice about a firing from `me`, and hands it on: as the answer to the firing when it points at one.
 pub(in crate::daemon) fn tell(ctx: &Ctx, me: &Address, notice: FiringNotice) -> io::Result<()> {
     if let Some(id) = &notice.reply_to {
-        return respond(ctx, me, id, notice.body, true);
+        return respond(ctx, me, id, notice.body, true, Vec::new());
     }
     tell_owed(ctx, me, notice)
 }

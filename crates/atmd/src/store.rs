@@ -1,11 +1,15 @@
 //! The message store: one append-only file, `<root>/messages/log.jsonl`.
 
+use crate::attachments::{self, Staged};
 use crate::images::{self, Imported};
+use crate::incident::{Incident, Kind};
 use crate::pulse::Pulse;
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{MessageId, StoreId, ValidId};
+use atm_core::limits::{MAX_BODY, MAX_LINE};
 use atm_core::message::{Draft, Message, Origin};
 use atm_core::paths::Paths;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -31,8 +35,29 @@ struct State {
     /// Replacement IDs, in log order. Recovery can replay edits without cloning the whole log.
     edits: Vec<MessageId>,
     origins: Origins,
+    incidents: HashSet<Incident>,
     /// Fingerprint of the first complete log line; an empty store has no identity.
     identity: Option<StoreId>,
+}
+
+#[derive(Default)]
+struct AppendDetails<'a> {
+    files: Option<&'a Staged>,
+    edits: Option<MessageId>,
+    also_answers: Vec<MessageId>,
+    origin: Option<Origin>,
+    via_channel: Option<ValidId>,
+    incident: Option<Incident>,
+}
+
+/// A notice and its incident are committed by the same append. The extra field is local
+/// to disk: ordinary history replies and peer deliveries still serialize only `Message`.
+#[derive(Serialize, Deserialize)]
+struct LogLine<M> {
+    #[serde(flatten)]
+    message: M,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incident: Option<Incident>,
 }
 
 #[derive(Default)]
@@ -137,7 +162,13 @@ impl Store {
             .mode(0o600)
             .open(&path)?;
         log.set_permissions(Permissions::from_mode(0o600))?;
-        let (messages, good_len, origins, identity) = load(&log, &path)?;
+        let Loaded {
+            messages,
+            good_len,
+            origins,
+            incidents,
+            identity,
+        } = load(&log, &path)?;
         let edits = messages
             .iter()
             .filter(|m| m.edits.is_some())
@@ -154,6 +185,7 @@ impl Store {
                 messages,
                 edits,
                 origins,
+                incidents,
                 identity,
             }),
             images,
@@ -175,17 +207,25 @@ impl Store {
     }
 
     pub fn append(&self, draft: Draft) -> io::Result<Message> {
-        self.append_images(draft, &[])
+        self.append_attachments(draft, &[], None, None)
     }
 
-    pub(crate) fn append_images(&self, draft: Draft, images: &[Imported]) -> io::Result<Message> {
+    pub(crate) fn append_attachments(
+        &self,
+        draft: Draft,
+        images: &[Imported],
+        files: Option<&Staged>,
+        via_channel: Option<ValidId>,
+    ) -> io::Result<Message> {
         let message = self.append_locked(
             &mut self.state.lock().unwrap_or_else(PoisonError::into_inner),
             draft,
             images,
-            None,
-            Vec::new(),
-            None,
+            AppendDetails {
+                files,
+                via_channel,
+                ..AppendDetails::default()
+            },
         )?;
         self.changed.bump();
         Ok(message)
@@ -218,7 +258,15 @@ impl Store {
         {
             return Err(io::Error::other("peer message and origin disagree"));
         }
-        let message = self.append_locked(&mut state, draft, &[], None, Vec::new(), Some(origin))?;
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                origin: Some(origin),
+                ..AppendDetails::default()
+            },
+        )?;
         state.origins.record(&message);
         drop(state);
         self.changed.bump();
@@ -252,7 +300,15 @@ impl Store {
             firing: None,
             sent_at,
         };
-        let message = self.append_locked(&mut state, draft, &[], Some(id), Vec::new(), None)?;
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                edits: Some(id),
+                ..AppendDetails::default()
+            },
+        )?;
         if let Some(old) = state.messages.get_mut(index) {
             old.withdrawn = true;
         }
@@ -282,15 +338,61 @@ impl Store {
     }
 
     /// A waiting `send` stays registered under the original ID, even when its text was edited.
-    pub(crate) fn original(&self, mut id: MessageId) -> MessageId {
+    pub(crate) fn original(&self, id: MessageId) -> MessageId {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(old) = index(id)
-            .and_then(|i| state.messages.get(i))
-            .and_then(|m| m.edits)
+        original(&state.messages, id)
+    }
+
+    /// One timestamp per person-authored original with a second answer, in append order.
+    /// A thread link alone isn't an answer: the addresses must be the original pair, reversed.
+    pub(crate) fn second_answer_times(&self) -> Vec<u64> {
+        use std::collections::hash_map::Entry;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let messages = &state.messages;
+        let mut first = HashMap::new();
+        let mut second = Vec::new();
+        for answer in messages
+            .iter()
+            .filter(|m| !m.withdrawn && m.to.kind() == AddressKind::Person)
         {
-            id = old;
+            for linked in answer.answer_ids() {
+                let id = original(messages, *linked);
+                let Some(asked) = message_for(messages, id) else {
+                    continue;
+                };
+                if *linked >= answer.id
+                    || asked.from != answer.to
+                    || asked.to != answer.from
+                    || asked.firing.is_some()
+                    || asked.notice
+                    || asked.final_text
+                {
+                    continue;
+                }
+                match first.entry(id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(Some(answer.id));
+                    }
+                    // Multiple links to the same original in this record still make only one answer.
+                    Entry::Occupied(mut entry) if entry.get().is_some_and(|id| id != answer.id) => {
+                        entry.insert(None);
+                        second.push(answer.at);
+                    }
+                    _ => {}
+                }
+            }
         }
-        id
+        second
+    }
+
+    pub(crate) fn held_delivery_times(&self) -> Vec<u64> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .incidents
+            .iter()
+            .filter(|event| event.kind == Kind::HeldDelivery)
+            .map(|event| event.at)
+            .collect()
     }
 
     /// Appends an answer atmd writes itself (a final text or a notice) once per original message and sender,
@@ -299,11 +401,11 @@ impl Store {
         self.append_answer(draft, Vec::new())
     }
 
-    /// A stop notice records every unanswered ID in the same durable append.
+    /// A grouped answer records the anchor and any other unanswered IDs in the same durable append.
     pub(crate) fn append_answer(
         &self,
         draft: Draft,
-        also_answers: Vec<MessageId>,
+        mut also_answers: Vec<MessageId>,
     ) -> io::Result<Option<Message>> {
         let id = draft.reply_to.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -313,21 +415,57 @@ impl Store {
         })?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let include_explicit = !(draft.final_text && draft.to.kind() == AddressKind::Person);
-        let answered = if also_answers.is_empty() {
-            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
-                asked == id
-            })
-        } else {
-            // For a grouped notice, scan history once, not once per pending ID.
-            let ids: HashSet<_> = std::iter::once(id).chain(&also_answers).collect();
-            answered_by(&state.messages, &draft.from, include_explicit, |asked| {
-                ids.contains(asked)
-            })
-        };
-        if answered {
+        if answered_by(&state.messages, &draft.from, include_explicit, |asked| {
+            asked == id
+        }) {
             return Ok(None);
         }
-        let message = self.append_locked(&mut state, draft, &[], None, also_answers, None)?;
+        if !also_answers.is_empty() {
+            // A direct reply to an addition settles just that addition, not the anchor or the other IDs.
+            let mut pending: HashSet<_> = also_answers.iter().copied().collect();
+            for answer in state
+                .messages
+                .iter()
+                .filter(|m| !m.withdrawn && m.from == draft.from)
+            {
+                for id in answer.answer_ids() {
+                    pending.remove(id);
+                }
+            }
+            also_answers.retain(|id| pending.contains(id));
+        }
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                also_answers,
+                ..AppendDetails::default()
+            },
+        )?;
+        drop(state);
+        self.changed.bump();
+        Ok(Some(message))
+    }
+
+    pub(crate) fn append_incident_notice(
+        &self,
+        draft: Draft,
+        incident: Incident,
+    ) -> io::Result<Option<Message>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.incidents.contains(&incident) {
+            return Ok(None);
+        }
+        let message = self.append_locked(
+            &mut state,
+            draft,
+            &[],
+            AppendDetails {
+                incident: Some(incident),
+                ..AppendDetails::default()
+            },
+        )?;
         drop(state);
         self.changed.bump();
         Ok(Some(message))
@@ -338,9 +476,7 @@ impl Store {
         state: &mut State,
         draft: Draft,
         images: &[Imported],
-        edits: Option<MessageId>,
-        also_answers: Vec<MessageId>,
-        origin: Option<Origin>,
+        details: AppendDetails<'_>,
     ) -> io::Result<Message> {
         let good_len = state.good_len.ok_or_else(|| {
             io::Error::other("message log needs to be reopened after a failed append")
@@ -349,16 +485,35 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let at = u64::try_from(at.as_millis()).map_err(io::Error::other)?;
+        let id = MessageId::new(state.messages.len() as u64 + 1)
+            .ok_or_else(|| io::Error::other("message id exhausted"))?;
+        let mut body = draft.body;
+        let files = details
+            .files
+            .map_or(&[][..], |staged| staged.files.as_slice());
+        if !files.is_empty() {
+            body.push_str(&attachments::lines(
+                Path::new(atm_sandbox::BOX_IMAGES),
+                id,
+                files,
+            ));
+            if body.len() > MAX_BODY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "message with attachment lines is too long",
+                ));
+            }
+        }
         let message = Message {
-            id: MessageId::new(state.messages.len() as u64 + 1)
-                .ok_or_else(|| io::Error::other("message id exhausted"))?,
+            id,
             from: draft.from,
             to: draft.to,
-            body: draft.body,
+            body,
             images: images.iter().map(|image| image.info.clone()).collect(),
+            files: files.to_vec(),
             reply_to: draft.reply_to,
-            also_answers,
-            edits,
+            also_answers: details.also_answers,
+            edits: details.edits,
             withdrawn: false,
             blocker: draft.blocker,
             fyi: draft.fyi,
@@ -367,10 +522,22 @@ impl Store {
             firing: draft.firing,
             at,
             sent_at: draft.sent_at.map(|sent_at| sent_at.min(at)),
-            origin,
+            origin: details.origin,
+            via_channel: details.via_channel,
         };
-        let mut line = serde_json::to_vec(&message)?;
+        let entry = LogLine {
+            message: &message,
+            incident: details.incident,
+        };
+        let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
+        // Keep the encoded metadata within one history reply, with room for its envelope.
+        if details.files.is_some() && line.len() > MAX_LINE - 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoded message with attachments is too long",
+            ));
+        }
         let identity = state
             .messages
             .is_empty()
@@ -381,6 +548,12 @@ impl Store {
         if let Err(error) = images::save(&self.images, message.id, images) {
             images::discard(&self.images, message.id, images);
             return Err(error);
+        }
+        if let Some(staged) = details.files {
+            if let Err(error) = staged.publish(&self.images, id) {
+                images::discard(&self.images, id, images);
+                return Err(error);
+            }
         }
         if let Err(error) = state
             .log
@@ -395,13 +568,19 @@ impl Store {
             {
                 state.good_len = None;
             } else {
-                images::discard(&self.images, message.id, images);
+                images::discard(&self.images, id, images);
+                if details.files.is_some() {
+                    attachments::discard(&self.images, id);
+                }
             }
             return Err(error);
         }
         state.good_len = Some(good_len + line.len() as u64);
         if let Some(identity) = identity {
             state.identity = Some(identity);
+        }
+        if let Some(incident) = entry.incident {
+            state.incidents.insert(incident);
         }
         state.messages.push(message.clone());
         Ok(message)
@@ -439,6 +618,14 @@ impl Store {
             .messages
             .get(index)
             .is_some_and(|m| !m.fyi && !m.withdrawn)
+    }
+
+    /// A non-FYI wake still in delivery. Internal notices aren't themselves incidents:
+    /// a notice held at its recipient must not make a chain of further notices.
+    pub(crate) fn held_candidate(&self, id: MessageId) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = state.messages.get(index(id)?)?;
+        (!m.fyi && !m.withdrawn && !m.notice).then_some(m.firing.is_some())
     }
 
     /// A message from `who` answers or follows up `id`.
@@ -551,6 +738,17 @@ fn index(id: MessageId) -> Option<usize> {
     usize::try_from(id.number() - 1).ok()
 }
 
+fn message_for(messages: &[Message], id: MessageId) -> Option<&Message> {
+    messages.get(index(id)?)
+}
+
+fn original(messages: &[Message], mut id: MessageId) -> MessageId {
+    while let Some(old) = message_for(messages, id).and_then(|m| m.edits) {
+        id = old;
+    }
+    id
+}
+
 fn answered_by(
     messages: &[Message],
     who: &Address,
@@ -580,11 +778,20 @@ fn fingerprint(line: &[u8]) -> io::Result<StoreId> {
     StoreId::try_from(text).map_err(io::Error::other)
 }
 
-fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Option<StoreId>)> {
+struct Loaded {
+    messages: Vec<Message>,
+    good_len: u64,
+    origins: Origins,
+    incidents: HashSet<Incident>,
+    identity: Option<StoreId>,
+}
+
+fn load(log: &File, path: &Path) -> io::Result<Loaded> {
     let len = log.metadata()?.len();
     let mut reader = BufReader::new(log);
     let mut messages: Vec<Message> = Vec::new();
     let mut origins = Origins::default();
+    let mut incidents = HashSet::new();
     let mut identity = None;
     let mut good_len = 0;
     let mut line = Vec::new();
@@ -602,8 +809,9 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Opti
                 format!("{}: line {number}: {why}", path.display()),
             )
         };
-        let message = match serde_json::from_slice::<Message>(&line) {
-            Ok(message) => message,
+        let LogLine { message, incident } = match serde_json::from_slice::<LogLine<Message>>(&line)
+        {
+            Ok(entry) => entry,
             // A torn final JSON value may be trimmed. A complete value with a bad id is corruption.
             Err(error) if end == len && (error.is_syntax() || error.is_eof()) => break,
             Err(error) => return Err(bad_line(&error.to_string())),
@@ -631,10 +839,19 @@ fn load(log: &File, path: &Path) -> io::Result<(Vec<Message>, u64, Origins, Opti
             identity = Some(fingerprint(&line)?);
         }
         origins.record(&message);
+        if let Some(incident) = incident {
+            incidents.insert(incident);
+        }
         messages.push(message);
         good_len = end;
     }
-    Ok((messages, good_len, origins, identity))
+    Ok(Loaded {
+        messages,
+        good_len,
+        origins,
+        incidents,
+        identity,
+    })
 }
 
 #[cfg(test)]
@@ -663,6 +880,52 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn double_answers_count_once_per_person_original_including_grouped_and_edited_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let original = store.append(draft()).unwrap();
+        let revised = store
+            .append_edit(original.id, "edited".into(), None)
+            .unwrap();
+        let anchor = store.append(draft()).unwrap();
+        let answering = |about| Draft {
+            from: original.to.clone(),
+            to: original.from.clone(),
+            reply_to: Some(about),
+            ..draft()
+        };
+
+        // Two links to a single original in a grouped answer are not two answers.
+        store
+            .append_answer(answering(anchor.id), vec![original.id, revised.id])
+            .unwrap();
+        assert!(store.second_answer_times().is_empty());
+        store
+            .append(Draft {
+                from: Address::Agent("bystander".into()),
+                ..answering(revised.id)
+            })
+            .unwrap();
+        store
+            .append(Draft {
+                to: Address::Person("different".into()),
+                ..answering(original.id)
+            })
+            .unwrap();
+        assert!(store.second_answer_times().is_empty());
+
+        let second = store.append(answering(revised.id)).unwrap();
+        assert_eq!(store.second_answer_times(), [second.at]);
+        store.append(answering(original.id)).unwrap();
+        assert_eq!(store.second_answer_times(), [second.at]);
+        drop(store);
+        assert_eq!(
+            Store::open(tmp.path()).unwrap().second_answer_times(),
+            [second.at]
+        );
     }
 
     #[test]

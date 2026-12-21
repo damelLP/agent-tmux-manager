@@ -1,24 +1,21 @@
 //! Stream a file explicitly named in stored agent text, within the sender's current folder grants.
 
 use super::{internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
-use crate::{procid::Held, seats::SeatStore};
+use crate::{attachments::open_under, procid::Held, seats::SeatStore};
 use atm_core::{
     address::Address,
     id::{AgentId, SeatName},
     limits::MAX_LINE,
+    message::Message,
     paths::expand_tilde,
     sandbox::SandboxConfig,
 };
-use atm_protocol::{HistoryFileLine, HistoryFileParams, WireError};
+use atm_protocol::{code, HistoryFileLine, HistoryFileParams, WireError};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{
-    ffi::CString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    },
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -31,22 +28,39 @@ pub(super) fn history_file(
     if !matches!(caller, Caller::Person(_)) {
         return out.error(refused("only a person can read message files"));
     }
-    let Some(message) = d.store().get(&params.id) else {
+    visible_file(d, params, |_| true, out)
+}
+
+/// Authorize against the stored message before checking its sender, text or paths.
+pub(super) fn visible_file(
+    d: &Daemon,
+    params: HistoryFileParams,
+    visible: impl FnOnce(&Message) -> bool,
+    out: &mut Reply,
+) -> io::Result<()> {
+    let Some(message) = d.store().get(&params.id).filter(visible) else {
         return out.error(not_found(format!("no message {}", params.id)));
     };
     let Address::Agent(sender) = message.from else {
         return out.error(refused("only an agent message can name a file"));
     };
-    if !message
+    let home = &d.config().host_home;
+    let path = message_path(&params.path, home);
+    let named = message
         .body
         .lines()
-        .any(|line| line.strip_prefix("[file] ") == Some(params.path.as_str()))
-    {
-        return out.error(refused("the message does not name that file"));
-    }
-    let path = Path::new(&params.path);
+        .filter_map(|line| line.strip_prefix("[file] "))
+        .find(|line| message_path(line, home).as_os_str() == path.as_os_str());
+    let Some(named) = named else {
+        return out.error(WireError::new(
+            code::FILE_NOT_NAMED,
+            "not on that message's [file] line",
+        ));
+    };
     let Some(name) = path.file_name().and_then(|name| name.to_str()).filter(|_| {
         path.is_absolute()
+            && !named.ends_with('/')
+            && !named.ends_with("/.")
             && !params.path.ends_with('/')
             && !params.path.ends_with("/.")
             && !path.components().any(|part| part == Component::ParentDir)
@@ -67,15 +81,16 @@ pub(super) fn history_file(
         return out.error(internal("cannot resolve the atm state folder"));
     };
     if path.starts_with(state) || path.starts_with(&canonical_state) {
-        return out.error(refused(
-            "a message file cannot be inside the atm state folder",
-        ));
+        return out.error(outside_folders());
     }
     let roots = match sender_roots(d, &sender) {
         Ok(roots) => roots,
         Err(error) => return out.error(error),
     };
-    let Some((file, bytes)) = roots.iter().find_map(|root| open_under(root, path).ok()) else {
+    if !roots.iter().any(|root| path.starts_with(root)) {
+        return out.error(outside_folders());
+    }
+    let Some((file, bytes)) = roots.iter().find_map(|root| open_under(root, &path).ok()) else {
         return out.error(refused(
             "cannot open a regular file in the sender's folders without links",
         ));
@@ -85,6 +100,25 @@ pub(super) fn history_file(
         bytes,
     })?;
     stream(file, bytes, out)
+}
+
+// Only expand the leading `~/`, preserving the rest of the spelling for the exact match.
+fn message_path(name: &str, home: &Path) -> PathBuf {
+    match name.strip_prefix("~/").filter(|_| home.is_absolute()) {
+        Some(rest) => {
+            let mut path = home.as_os_str().to_os_string();
+            if !home.as_os_str().as_bytes().ends_with(b"/") {
+                path.push("/");
+            }
+            path.push(rest);
+            path.into()
+        }
+        None => PathBuf::from(name),
+    }
+}
+
+fn outside_folders() -> WireError {
+    WireError::new(code::FILE_OUTSIDE_FOLDERS, "outside the sender's folders")
 }
 
 fn sender_roots(d: &Daemon, sender: &AgentId) -> Result<Vec<PathBuf>, WireError> {
@@ -119,58 +153,6 @@ fn configured_roots(d: &Daemon, dir: Option<PathBuf>, grants: SandboxConfig) -> 
         .chain(grants.rw)
         .map(|root| expand_tilde(&root, home))
         .collect()
-}
-
-fn open_under(root: &Path, path: &Path) -> io::Result<(File, u64)> {
-    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-    if !root.is_absolute() {
-        return Err(io::Error::other("folder must be absolute"));
-    }
-    let folder = open_path(
-        libc::AT_FDCWD,
-        root,
-        libc::O_DIRECTORY,
-        libc::RESOLVE_NO_SYMLINKS,
-    )?;
-    let pinned = open_path(
-        folder.as_raw_fd(),
-        relative,
-        0,
-        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS,
-    )?;
-    let meta = pinned.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    // Open the checked inode, not the user-supplied path, which may now name a different file.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-    Ok((file, meta.len()))
-}
-
-fn open_path(dir: RawFd, path: &Path, flags: i32, resolve: u64) -> io::Result<File> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: open_how is the kernel's zero-initialized struct of u64 fields.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_PATH | libc::O_CLOEXEC | flags) as u64;
-    how.resolve = resolve;
-    // SAFETY: path is NUL-terminated and how is initialized with the size of the Linux ABI struct.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir,
-            path.as_ptr(),
-            &how,
-            std::mem::size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful openat2 returns a new descriptor that nothing else owns.
-    Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
 fn stream(file: File, bytes: u64, out: &mut Reply) -> io::Result<()> {

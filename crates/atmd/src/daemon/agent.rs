@@ -2,6 +2,7 @@
 
 mod delivery;
 mod handle;
+mod held;
 use delivery::Inbox;
 pub use delivery::{gone, Ctx, Delivery, FiringEnd, FiringNotice, Firings, NoFirings};
 pub(super) use delivery::{respond, tell, tell_owed};
@@ -14,7 +15,7 @@ use crate::track::{Action, Control, Tracker};
 mod turn_trace;
 use atm_core::address::Address;
 use atm_core::harness::{Commands, Dialect, Event, Setting, TurnUsage, UsageScope, WritePolicy};
-use atm_core::id::SeatName;
+use atm_core::id::{MessageId, SeatName};
 use atm_core::limits::TICK;
 use atm_core::message::Message;
 use atm_core::procid::ProcId;
@@ -97,6 +98,8 @@ struct Saved {
     /// harness to answer, and neither is made a second time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opening: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<held::Spell>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +146,8 @@ struct Worker {
     asked: Vec<Asked>,
     /// Explicit restart is an in-memory request, not a subscription rollover.
     restart: Option<Restart>,
+    delivery_refusal: Option<MessageId>,
+    held_retry_at: u64,
 }
 
 enum Restart {
@@ -227,6 +232,7 @@ impl Worker {
                     parked: None,
                     rollover_note: None,
                     opening: None,
+                    held: None,
                 }
             }
         };
@@ -234,10 +240,12 @@ impl Worker {
         if let Some(Saved {
             parked: Some(park),
             tracker,
+            held,
             ..
         }) = prior.filter(|_| carried)
         {
             state.tracker = tracker;
+            state.held = held;
             let login = login.as_deref().unwrap_or(Path::new("default")).display();
             state.rollover_note=Some(format!("New session after the subscription limit at {}: {} → {login}. Your handover note may be behind; check work already done before repeating it.",park.observed,park.login.display()));
         }
@@ -267,6 +275,8 @@ impl Worker {
             harness: record.harness.clone(),
             asked: Vec::new(),
             restart: None,
+            delivery_refusal: None,
+            held_retry_at: 0,
         };
         if resumed {
             worker.last_saved = serde_json::to_vec(&worker.state)?;
@@ -336,6 +346,9 @@ impl Worker {
                     self.dispatch(millis(now))?;
                 }
                 self.write_pending()?;
+            }
+            if !self.restart_ready() {
+                self.observe_delivery(now_ms())?;
             }
             first = match rx.recv_timeout(TICK) {
                 Ok(note) => Some(note),
@@ -497,11 +510,14 @@ impl Worker {
                 _ => None,
             })
             .collect();
-        for m in replay.iter().filter(|m| m.to == self.me) {
+        for m in &replay {
+            if m.to != self.me {
+                continue;
+            }
             if skipped.contains(&m.number()) {
                 self.state.tracker.skip(m.number());
             } else {
-                self.state.tracker.offer(m);
+                self.offer(m);
             }
         }
         for note in buffered {
@@ -512,13 +528,27 @@ impl Worker {
         Ok(halt)
     }
 
+    fn offer(&mut self, message: &Message) {
+        // A replacement stays in the same waiting slot, not a gap in delivery.
+        if message.edits.is_none() {
+            self.before_new_delivery();
+        }
+        self.state.tracker.offer(message);
+    }
+
     /// Callers act on `Halt` themselves; one reaching here is a bug in the loop.
     fn apply(&mut self, note: Note) -> io::Result<()> {
         match note {
-            Note::Offer(m) => self.state.tracker.offer(&m),
-            Note::Firing(m) => self.state.tracker.offer_firing(&m),
+            Note::Offer(m) => self.offer(&m),
+            Note::Firing(m) => {
+                self.before_new_delivery();
+                self.state.tracker.offer_firing(&m);
+            }
             Note::Skip(n) => self.state.tracker.skip(n),
-            Note::Restore(m) => self.state.tracker.restore(&m),
+            Note::Restore(m) => {
+                self.before_new_delivery();
+                self.state.tracker.restore(&m);
+            }
             Note::Edit { edit, reply } => {
                 self.read_output(false)?;
                 let _ = reply.send(self.edit(edit));
@@ -909,6 +939,15 @@ impl Worker {
             self.interrupt_answered(marker, error.as_deref());
             return Ok(());
         }
+        match &event {
+            Event::Taken { marker } if self.state.tracker.is_written(marker) => {
+                self.delivery_progress();
+            }
+            Event::Refused { marker, .. } => {
+                self.delivery_refusal = self.state.tracker.written_message(marker);
+            }
+            _ => {}
+        }
         let facts = Inbox {
             ctx: &self.ctx,
             me: &self.me,
@@ -985,7 +1024,7 @@ impl Worker {
                         if let Some(command) = self.ctx.command(&message) {
                             if let Some(why) = self.cannot_run(command) {
                                 self.state.tracker.forget(&marker);
-                                respond(&self.ctx, &self.me, &id, why, true)?;
+                                respond(&self.ctx, &self.me, &id, why, true, Vec::new())?;
                                 continue;
                             }
                             let line = self.dialect.line(&marker, command, false);
@@ -998,24 +1037,19 @@ impl Worker {
                                 self.state.tracker.return_unsent_fyis(&marker);
                                 self.track_event(Event::Refused {
                                     marker,
-                                    why: format!("could not make the images readable: {error}"),
+                                    why: format!(
+                                        "could not make the attachments readable: {error}"
+                                    ),
                                 })?;
                                 continue;
                             }
                         };
-                        if self.too_long(&line) {
-                            self.state.tracker.return_unsent_fyis(&marker);
-                            self.track_event(Event::Refused {
-                                marker,
-                                why: "line is too long for the agent's pipe".into(),
-                            })?;
-                            continue;
-                        }
                         self.state.pipe.enqueue(&mut *self.dialect, marker, line);
                     }
                 }
                 Action::Answer {
                     to,
+                    also_answers,
                     text,
                     error,
                     by,
@@ -1029,7 +1063,14 @@ impl Worker {
                         // A command that ends well with nothing to say (claude's `/clear`, `/compact`) is done: the
                         // turn's answer, not a notice, which a waiting sender would take for a failure.
                         if text.trim().is_empty() {
-                            respond(&self.ctx, &self.me, &to, format!("{command} done"), false)?;
+                            respond(
+                                &self.ctx,
+                                &self.me,
+                                &to,
+                                format!("{command} done"),
+                                false,
+                                also_answers,
+                            )?;
                             continue;
                         }
                     }
@@ -1052,7 +1093,7 @@ impl Worker {
                         None if notice => render::no_answer(&self.id, error.as_deref()),
                         None => text,
                     };
-                    respond(&self.ctx, &self.me, &to, body, notice)?;
+                    respond(&self.ctx, &self.me, &to, body, notice, also_answers)?;
                 }
                 Action::Drop { id, why } => {
                     // A firing the harness would not take: a failed try of its schedule, told only after the last.
@@ -1066,6 +1107,7 @@ impl Worker {
                         &id,
                         render::undeliverable(&self.id, &why),
                         true,
+                        Vec::new(),
                     )?;
                 }
             }
@@ -1100,20 +1142,18 @@ impl Worker {
         }
         let batched = !text.is_empty();
         text.push_str(&self.render_message(message, how, intro && !batched, brief.as_ref())?);
-        let line = self.dialect.line(marker, &text, how == How::Slip);
-        if batched && self.too_long(&line) {
+        let line = self.dialect.line(marker, &text, how.is_slip());
+        if batched
+            && self.dialect.write_policy() == WritePolicy::HoldUncertain
+            && self.state.pipe.fit_line(line.len()).is_err()
+        {
             // A bounded pipe must not let passive FYIs prevent an otherwise deliverable turn.
             self.state.tracker.return_unsent_fyis(marker);
             let text = self.render_message(message, how, intro, brief.as_ref())?;
-            Ok(self.dialect.line(marker, &text, false))
+            Ok(self.dialect.line(marker, &text, how.is_slip()))
         } else {
             Ok(line)
         }
-    }
-
-    fn too_long(&self, line: &str) -> bool {
-        self.dialect.write_policy() == WritePolicy::HoldUncertain
-            && self.state.pipe.too_long(line.len())
     }
 
     fn render_message(
@@ -1154,7 +1194,30 @@ impl Worker {
             .reply_to
             .as_ref()
             .and_then(|id| self.ctx.store.get(id));
+        let mut unboxed = None;
+        let mut files_unavailable = false;
+        if !message.files.is_empty() {
+            let exposed = if self.record.unboxed {
+                crate::attachments::unboxed_body(&self.ctx.paths, message).map(|body| {
+                    let mut local = message.clone();
+                    local.body = body;
+                    unboxed = Some(local);
+                })
+            } else {
+                crate::attachments::expose(&self.ctx.paths, &self.record.id, message)
+            };
+            if let Err(error) = exposed {
+                if !message.fyi {
+                    return Err(error);
+                }
+                files_unavailable = true;
+            }
+        }
+        let message = unboxed.as_ref().unwrap_or(message);
         let mut text = render::shown(message, about.as_ref(), how, intro, &view);
+        if files_unavailable {
+            text.push_str("\n> [FYI files unavailable]");
+        }
         if let Err(error) = crate::images::show(
             &self.ctx.paths,
             &self.record.id,
@@ -1401,6 +1464,15 @@ impl Worker {
                     .withdraw_unsent(&mut *self.dialect, |p| p.marker == marker);
                 self.state.tracker.withdraw_unsent(&marker);
                 self.trace.sync(&self.state.tracker, &self.ctx.store);
+                continue;
+            }
+            if let Some((marker, why)) = self.state.pipe.fit_front(&mut *self.dialect) {
+                eprintln!("{}: refusing input {marker}: {why}", self.id);
+                let id = self.state.tracker.written_message(&marker);
+                self.state.tracker.forget(&marker);
+                if let Some(id) = id {
+                    self.actions(vec![Action::Drop { id, why }])?;
+                }
                 continue;
             }
             let Some(attempt) = self.state.pipe.prepare_write(policy)? else {

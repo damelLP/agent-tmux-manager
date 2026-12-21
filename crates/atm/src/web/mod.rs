@@ -8,6 +8,7 @@ mod events;
 mod files;
 mod pairing;
 mod private;
+mod push;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -36,7 +37,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
+const CSP: &str = "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; frame-src 'self'";
 const SMALL: usize = 4096;
 const CALL: Duration = Duration::from_secs(10);
 /// atmd fetches from the checkout and reads the head with git before it answers, which has thirty seconds in
@@ -98,8 +99,19 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         stream_slots: transport::Slots::streams(),
         send_slots: transport::Slots::sends(),
     };
+    let daemon = app.daemon.clone();
+    let pairing = app.pairing.clone();
+    let follower = thread::Builder::new()
+        .name("web push follower".into())
+        .spawn(move || push::follow::run(&daemon, &pairing, &config.push_contact))
+        .map_err(|e| format!("start web push follower: {e}"))?;
     eprintln!("atm web: listening on http://127.0.0.1:{port}");
-    transport::serve(listener, move |request, slot| app.handle(request, slot))
+    let served = transport::serve(listener, move |request, slot| app.handle(request, slot));
+    STOP.store(true, Ordering::Relaxed);
+    follower
+        .join()
+        .map_err(|_| "web push follower stopped unexpectedly".to_owned())?;
+    served
 }
 
 fn install_signals() -> io::Result<()> {
@@ -173,9 +185,9 @@ impl App {
         let wanted = match path {
             _ if asset.is_some() => Method::Get,
             "/api/session" | "/api/status" | "/api/usage" => Method::Get,
-            "/api/update" | "/api/update/status" => Method::Get,
+            "/api/update" | "/api/update/status" | "/api/push/key" => Method::Get,
             "/api/pair" | "/api/send" | "/api/stop" | "/api/seen" => Method::Post,
-            "/api/update/install" => Method::Post,
+            "/api/update/install" | "/api/push/subscribe" | "/api/push/unsubscribe" => Method::Post,
             _ if files::route(path).is_some() => Method::Get,
             _ if ["/api/history/", "/api/pictures/", "/api/trace/"]
                 .into_iter()
@@ -252,17 +264,50 @@ impl App {
             }
             return Ok(Reply::Body(json_response(200, report?)));
         }
+        if let "/api/push/key" | "/api/push/subscribe" | "/api/push/unsubscribe" = path {
+            self.owner_page(request, login, "only the owner can manage notifications")?;
+            let unpaired = || Fault(401, "device not paired".into());
+            let change = match path {
+                "/api/push/key" => {
+                    let key = self
+                        .pairing
+                        .push_key(cookie.as_deref())
+                        .map_err(|_| Fault::internal())?
+                        .ok_or_else(unpaired)?;
+                    return Ok(Reply::Body(json_response(200, push::public_key(&key))));
+                }
+                "/api/push/subscribe" => {
+                    let input: push::Subscription = json_body(request, SMALL)?;
+                    if push::origin(&input.endpoint).is_none() {
+                        return Err(Fault::bad(push::ADDRESS_REFUSED));
+                    }
+                    if input.keys.decode().is_none() {
+                        return Err(Fault::bad("invalid push subscription keys"));
+                    }
+                    pairing::PushChange::Subscribe(input)
+                }
+                _ => {
+                    #[derive(serde::Deserialize)]
+                    struct Unsubscribe {
+                        endpoint: String,
+                    }
+                    pairing::PushChange::Unsubscribe(
+                        json_body::<Unsubscribe>(request, SMALL)?.endpoint,
+                    )
+                }
+            };
+            if !self
+                .pairing
+                .update_push(cookie.as_deref(), change)
+                .map_err(|_| Fault::internal())?
+            {
+                return Err(unpaired());
+            }
+            return Ok(Reply::Body(json_response(200, true)));
+        }
         if let "/api/update" | "/api/update/status" | "/api/update/install" = path {
-            // As for traces: the site and the pairing admit a browser, the exact owner login allows this.
             // atmd then asks the same of this channel: its settings must mark it (`update = true`).
-            if !self.policy.is_owner(login) {
-                return Err(Fault(403, "only the owner can update atm".into()));
-            }
-            // A browser says where a request comes from: only this site's own page asks for these. One
-            // that says nothing is held to the checks above, and a POST to its origin, alone.
-            if header(request, "Sec-Fetch-Site")?.is_some_and(|site| site != "same-origin") {
-                return Err(Fault(403, "request is not from this site's page".into()));
-            }
+            self.owner_page(request, login, "only the owner can update atm")?;
             let answer = match path {
                 // atmd fetches main of the owner's checkout before it answers.
                 "/api/update" => self.daemon.action("update.candidate", json!({}), UPDATE),
@@ -358,6 +403,23 @@ impl App {
             _ => return Err(Fault(404, "not found".into())),
         };
         Ok(Reply::Body(json_response(200, value)))
+    }
+
+    fn owner_page(
+        &self,
+        request: &Request,
+        login: Option<&str>,
+        not_owner: &str,
+    ) -> Result<(), Fault> {
+        // Site admission and pairing are not owner permission. If a browser says where the
+        // request comes from, it must also say this site's own page. The POST origin is checked above.
+        if !self.policy.is_owner(login) {
+            return Err(Fault(403, not_owner.into()));
+        }
+        if header(request, "Sec-Fetch-Site")?.is_some_and(|site| site != "same-origin") {
+            return Err(Fault(403, "request is not from this site's page".into()));
+        }
+        Ok(())
     }
 
     fn trace(&self, path: &str, query: &str, cookie: Option<String>) -> Result<Reply, Fault> {

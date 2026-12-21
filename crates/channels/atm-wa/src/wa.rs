@@ -12,13 +12,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use jiff::tz::TimeZone;
+use jiff::{civil::Date, tz::TimeZone};
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
     task::{AbortHandle, JoinError, JoinHandle, JoinSet},
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, timeout},
 };
 use whatsapp_rust::{
     ConflictKind, Jid, PollVoteCiphertext, ProtocolTerminalReason, RunCompletionReason, Server,
@@ -26,21 +26,25 @@ use whatsapp_rust::{
     bot::Bot,
     client::Client,
     download::{DownloadLimits, Downloadable},
+    prelude::MessageBuilderExt,
     store::SqliteStore,
     types::events::{Event, EventHandler, EventInterest, EventKind, MessageBatch, Subscription},
-    waproto::whatsapp::message::AudioMessage,
+    waproto::whatsapp::{Message, message::AudioMessage},
 };
 
 use crate::{
     account, atm, attachment, call,
     config::{Config, LiveConfig, Route},
     echo::EchoBook,
-    ingress::{self, Inbound, RecentMessages},
+    ingress::{self, Inbound, RecentMessages, Sender},
     poll, state,
     voice::{self, TranscribeConfig},
 };
 
+mod unknown;
+
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const UNKNOWN_NOTICE_TIMEOUT: Duration = Duration::from_secs(8);
 const NEEDS_PAIRING_FILE: &str = "needs-pairing";
 const SESSION_FILES: [&str; 4] = [
     "session.db",
@@ -393,6 +397,7 @@ pub async fn run(
         "no session.db; run atm-wa pair first"
     );
     let _lock = lock_state_dir(&config.state_dir)?;
+    attachment::clear_stale_transfers(&config.state_dir)?;
     let marker = config.state_dir.join(NEEDS_PAIRING_FILE);
     if marker.try_exists().context("check needs-pairing marker")? {
         return Err(NeedsPairing.into());
@@ -460,6 +465,10 @@ pub async fn run(
                     route.clone(),
                     |route| live.route(&route.number).as_ref() == Some(route),
                     call::TurnServices {
+                        interaction: call::Interaction {
+                            barge_in: config.barge_in,
+                            call_filler: config.call_filler(),
+                        },
                         recognize: move |wav: Vec<u8>| {
                             let transcribe = transcribe.clone();
                             async move { voice::transcribe_call(transcribe.as_deref(), &wav).await }
@@ -503,6 +512,7 @@ pub async fn run(
             }
         }));
     }
+    let (unknown_tx, unknown_rx) = mpsc::unbounded_channel();
     eprintln!("atm-wa: starting");
     let mut driver = tokio::spawn(bot.run());
     let result = tokio::select! {
@@ -514,8 +524,9 @@ pub async fn run(
         },
         outcome = &mut driver => driver_ended(outcome),
         never = call::monitor(&mut calls), if config.calls => match never {},
-        result = forward_inbound(&live, &client, inbound, events, transcribe) => result,
+        result = forward_inbound(&live, &client, inbound, events, transcribe, unknown_tx) => result,
         result = forward_outbound(&live, &client, &call_replies, &echo, &polls) => result,
+        never = forward_unknown_notices(config, &client, unknown_rx) => match never {},
         () = account::watch(config.account_dir.as_deref(), &client, || check_linked_number(&client, &config.bot_number)) => {
             Err(anyhow::anyhow!("WhatsApp account watcher stopped"))
         }
@@ -564,6 +575,7 @@ async fn forward_inbound(
     mut inbound: InboundState,
     mut events: mpsc::UnboundedReceiver<ReceivedEvent>,
     transcribe: Option<&TranscribeConfig>,
+    unknown: mpsc::UnboundedSender<Sender<String>>,
 ) -> Result<()> {
     let config = live.startup();
     let timezone = TimeZone::system();
@@ -608,6 +620,11 @@ async fn forward_inbound(
                             poll.decrypt(client, ciphertext, voter).await
                         },
                     },
+                    |sender| {
+                        if !unknown.is_closed() {
+                            let _ = unknown.send(sender.to_owned());
+                        }
+                    },
                 )
                 .await?;
             }
@@ -636,10 +653,11 @@ async fn forward_batch(
         impl AsyncFn(&dyn Downloadable, File) -> Result<()>,
         impl AsyncFn(&poll::StoredPoll, PollVoteCiphertext<'_>, &Jid) -> Result<Vec<Vec<u8>>>,
     >,
+    mut unknown: impl FnMut(Sender<&str>),
 ) -> Result<()> {
     let config = live.startup();
     for item in batch {
-        let (number, body) =
+        let (sender, body) =
             match ingress::classify(&item.info, &item.message, media.transcribe.is_some()) {
                 Ok(candidate) => candidate,
                 Err(reason) => {
@@ -652,8 +670,16 @@ async fn forward_batch(
             eprintln!("atm-wa: ignored WhatsApp message: duplicate message id");
             continue;
         }
-        let Some(route) = live.route(number) else {
+        let mapped = match sender {
+            Sender::Number { number, .. } => live.route(number).map(|route| (number, route)),
+            Sender::Lid(_) => None,
+        };
+        let Some((number, route)) = mapped else {
             eprintln!("atm-wa: ignored WhatsApp message: sender not mapped");
+            // A vote for a poll cannot be attributed without a mapped thread.
+            if !matches!(body, Inbound::PollVote(_)) {
+                unknown(sender);
+            }
             continue;
         };
         // Process media before moving on to the next message to preserve arrival order.
@@ -667,16 +693,46 @@ async fn forward_batch(
                 };
                 Cow::Owned((media.render_voice)(settings, audio).await)
             }
-            Inbound::File(file) => Cow::Owned(
-                file.relay(
-                    &config.atm,
-                    &route.agent,
-                    id,
-                    attachment::local_date(item.info.timestamp, received_at, timezone),
-                    &media.download_file,
-                )
-                .await,
-            ),
+            Inbound::File(file) => {
+                let name = file.name(id);
+                let caption = file.caption();
+                let attempt = async {
+                    let stage = attachment::stage_dir(&config.state_dir)?;
+                    let path = stage.path().join(&name);
+                    file.download(&path, &media.download_file).await?;
+                    let sent_at = u64::try_from(item.info.timestamp.as_millis()).ok();
+                    let person = route.guest.then_some(route.address.as_str());
+                    inbound
+                        .echo
+                        .thread(&route)
+                        .record_send(atm::send_attachment(
+                            &config.atm,
+                            &route.agent,
+                            person,
+                            caption,
+                            sent_at,
+                            file.for_atm(&path),
+                        ))
+                        .await
+                }
+                .await;
+                match attempt {
+                    Ok(_) => {
+                        inbound.recent.record(id)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        // The agent gets the failure reason; logs don't expose file or SDK details.
+                        eprintln!("atm-wa: could not save WhatsApp file {}", id.escape_debug());
+                        let mut notice = format!("[file] {name} could not be saved: {error}");
+                        if !caption.is_empty() {
+                            notice.push('\n');
+                            notice.push_str(caption);
+                        }
+                        Cow::Owned(notice)
+                    }
+                }
+            }
             Inbound::PollVote(vote) => {
                 let thread = inbound.polls.thread(&route);
                 match thread
@@ -712,7 +768,7 @@ async fn forward_batch(
         )
         .await
         {
-            Ok(()) => inbound.recent.record(id)?,
+            Ok(_) => inbound.recent.record(id)?,
             Err(_) if is_file => eprintln!(
                 "atm-wa: could not send WhatsApp file notice {}",
                 id.escape_debug()
@@ -728,6 +784,71 @@ async fn forward_batch(
     Ok(())
 }
 
+// Runs alongside ingress so an offline or slow WhatsApp send cannot hold up
+// text, media or poll processing for mapped senders.
+async fn forward_unknown_notices(
+    config: &Config,
+    client: &Client,
+    mut queue: mpsc::UnboundedReceiver<Sender<String>>,
+) -> ! {
+    match unknown::Notices::open(&config.state_dir) {
+        Ok(notices) => {
+            let timezone = TimeZone::system();
+            while let Some(sender) = queue.recv().await {
+                // Like replies, keep the queued item across readiness timeouts.
+                // Don't spend its daily reservation before a send can be attempted.
+                while client.wait_for_session_ready(READY_TIMEOUT).await.is_err() {}
+                if let Err(error) = check_linked_number(client, &config.bot_number) {
+                    eprintln!("atm-wa: skipped unknown WhatsApp notice: {error}");
+                    continue;
+                }
+                let today = jiff::Timestamp::now()
+                    .to_zoned_datetime(timezone.clone())
+                    .date();
+                if let Err(error) = notify_unknown(
+                    &notices,
+                    sender,
+                    today,
+                    &config.owner,
+                    async |to, message| {
+                        timeout(UNKNOWN_NOTICE_TIMEOUT, send_whatsapp(client, to, message))
+                            .await
+                            .context("unknown WhatsApp notice timed out")?
+                    },
+                )
+                .await
+                {
+                    eprintln!("atm-wa: could not send unknown WhatsApp notice: {error:#}");
+                }
+            }
+        }
+        Err(error) => eprintln!("atm-wa: unknown WhatsApp notices disabled: {error:#}"),
+    }
+    drop(queue);
+    std::future::pending().await
+}
+
+async fn notify_unknown(
+    notices: &unknown::Notices,
+    sender: Sender<impl AsRef<str>>,
+    today: Date,
+    owner: &str,
+    send: impl AsyncFnOnce(Jid, Message) -> Result<()>,
+) -> Result<()> {
+    if let Some(text) = notices.reserve(sender, today)? {
+        send(Jid::pn(owner), Message::text(text)).await?;
+    }
+    Ok(())
+}
+
+async fn send_whatsapp(client: &Client, to: Jid, message: Message) -> Result<()> {
+    client
+        .send_message(to, message)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not send message to WhatsApp"))?;
+    Ok(())
+}
+
 async fn send_inbound(
     atm: &Path,
     echo: &EchoBook,
@@ -736,7 +857,7 @@ async fn send_inbound(
     sent: Timestamp,
     received: Timestamp,
     timezone: &TimeZone,
-) -> Result<()> {
+) -> Result<atm::MessageId> {
     // ATM only accepts unsigned epoch milliseconds. A timestamp before the
     // epoch has no wire representation; keep the legacy body in that case.
     let sent_at = u64::try_from(sent.as_millis()).ok();
@@ -748,7 +869,12 @@ async fn send_inbound(
         .await
 }
 
-async fn send_call_message(atm: &Path, echo: &EchoBook, route: &Route, text: &str) -> Result<()> {
+async fn send_call_message(
+    atm: &Path,
+    echo: &EchoBook,
+    route: &Route,
+    text: &str,
+) -> Result<atm::MessageId> {
     let now = whatsapp_rust::time::now_utc();
     send_inbound(atm, echo, route, text, now, now, &TimeZone::UTC).await
 }
@@ -945,13 +1071,12 @@ async fn forward_thread(
                     }
                 }
                 check_linked_number(client, &config.bot_number)?;
-                let id = reply.id;
                 // Don't advance past a failure: restart will replay from the cursor.
                 if !cursor.deliver(reply, async |reply| {
                     echo.deliver(call_replies, route, reply, async |reply| {
                         reply.send(
-                            id,
-                            || atm::seat_dir(&config.atm, &route.agent),
+                            &config.atm,
+                            &config.state_dir,
                             || async {
                                 // Attribution, playback and uploads can all take time.
                                 while client.wait_for_session_ready(READY_TIMEOUT).await.is_err() {}
@@ -964,11 +1089,7 @@ async fn forward_thread(
                             |file| file.upload(client),
                             |message| {
                                 let to = destination.clone();
-                                async move {
-                                    client.send_message(to, message).await
-                                        .map_err(|_| anyhow::anyhow!("could not send ATM reply to WhatsApp"))?;
-                                    Ok(())
-                                }
+                                async move { send_whatsapp(client, to, message).await }
                             },
                             |definition| polls.send(client, &destination, definition),
                         ).await
@@ -1007,6 +1128,220 @@ mod tests {
         _: &Jid,
     ) -> Result<Vec<Vec<u8>>> {
         panic!("unexpected poll vote")
+    }
+
+    #[tokio::test]
+    async fn unknown_sender_notices_are_private_and_once_per_local_day_across_restarts() {
+        use whatsapp_rust::types::{
+            events::{BatchOrigin, InboundMessage},
+            message::{MessageInfo, MessageSource},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(
+            &file,
+            r#"
+bot_number = "100"
+owner = "200"
+owner_address = "@owner"
+agent = "helper"
+state_dir = "state"
+atm = "./unused-atm"
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&file).unwrap();
+        state::create_state_dir(&config.state_dir).unwrap();
+        let live = LiveConfig::new(&config, &file);
+        let echo = Arc::new(EchoBook::new(config.state_dir.clone()));
+        let timestamp = Timestamp::from_secs(10).unwrap();
+        let item = |id: &str, source, is_status_stanza| {
+            InboundMessage::builder()
+                .info(Arc::new(MessageInfo {
+                    source,
+                    id: id.into(),
+                    timestamp,
+                    is_status_stanza,
+                    ..Default::default()
+                }))
+                .message(Arc::new(Message::text("private message text")))
+                .build()
+        };
+        let direct = |jid: Jid| MessageSource {
+            chat: jid.to_non_ad(),
+            sender: jid,
+            ..Default::default()
+        };
+        let pn = Jid::pn("15550123123");
+        let mut broadcast = direct(Jid::pn("15550123001"));
+        broadcast.broadcast_list_owner = Some(Jid::pn("15550123001"));
+        let mut alt = direct(Jid::lid("11123456789123"));
+        alt.sender_alt = Some(pn.clone());
+        let batch = MessageBatch::builder()
+            .origin(BatchOrigin::OfflineDrain)
+            .messages(Arc::new([
+                item("first", direct(pn.clone()), false),
+                item("same-number", direct(pn.with_device(2)), false),
+                item("same-number-via-lid", alt, false),
+                item(
+                    "same-number-bare-lid",
+                    direct(Jid::lid("11123456789123")),
+                    false,
+                ),
+                item("same-suffix", direct(Jid::pn("15550124123")), false),
+                item("lid-only", direct(Jid::lid("11123456789234")), false),
+                item("group", direct(Jid::group("12345")), false),
+                item("status", direct(Jid::pn("15550123002")), true),
+                item("newsletter", direct(Jid::newsletter("12345")), false),
+                item("broadcast-list", broadcast, false),
+                item(
+                    "broadcast-jid",
+                    direct("12345@broadcast".parse().unwrap()),
+                    false,
+                ),
+            ]))
+            .build();
+        let local = TimeZone::get("Asia/Kathmandu").unwrap();
+        let before: jiff::Timestamp = "2026-02-10T18:14:59Z".parse().unwrap();
+        let after: jiff::Timestamp = "2026-02-10T18:15:00Z".parse().unwrap();
+        let numbered = "A WhatsApp message from an unknown number ending 123 was ignored.";
+        let lid_only = "A WhatsApp message from an unknown sender was ignored.";
+        for (now, expected) in [
+            (before, &[numbered, numbered, lid_only][..]),
+            (before, &[][..]), // A restart doesn't forget today's notices.
+            (after, &[numbered, numbered, lid_only][..]),
+        ] {
+            let notices = unknown::Notices::open(&config.state_dir).unwrap();
+            let mut inbound = InboundState::load(&config.state_dir, echo.clone()).unwrap();
+            let mut pending = Vec::new();
+            forward_batch(
+                &live,
+                &mut inbound,
+                &batch,
+                timestamp,
+                &local,
+                InboundMedia {
+                    transcribe: None,
+                    render_voice: no_voice,
+                    download_file: no_file,
+                    decrypt_vote: no_vote,
+                },
+                |sender| pending.push(sender.to_owned()),
+            )
+            .await
+            .unwrap();
+            let mut sent = Vec::new();
+            for sender in pending {
+                notify_unknown(
+                    &notices,
+                    sender,
+                    now.to_zoned_datetime(local.clone()).date(),
+                    &config.owner,
+                    async |to, message| {
+                        assert_eq!(to, Jid::pn("200"));
+                        sent.push(message);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                sent,
+                expected
+                    .iter()
+                    .map(|text| Message::text(*text))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let records = fs::read_dir(config.state_dir.join("unknown-notices")).unwrap();
+        let mut dates = 0;
+        for record in records {
+            let record = record.unwrap();
+            let name = record.file_name().into_string().unwrap();
+            if name == "key" {
+                continue;
+            }
+            let contents = fs::read_to_string(record.path()).unwrap();
+            if let Some(alias) = name.strip_suffix(".alias") {
+                assert_eq!(hex::decode(alias).unwrap().len(), 32);
+                assert_eq!(hex::decode(contents).unwrap().len(), 32);
+            } else {
+                assert_eq!(hex::decode(name).unwrap().len(), 32);
+                assert_eq!(contents, "2026-02-11");
+                dates += 1;
+            }
+        }
+        assert_eq!(dates, 3);
+    }
+
+    #[tokio::test]
+    async fn offline_readiness_wait_does_not_spend_the_notice_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse_at(
+            &dir.path().join("config.toml"),
+            r#"
+bot_number = "100"
+owner = "200"
+owner_address = "@owner"
+agent = "helper"
+state_dir = "state"
+atm = "./unused-atm"
+"#,
+        )
+        .unwrap();
+        state::create_state_dir(&config.state_dir).unwrap();
+        let bot = open_bot(&config.state_dir.join("session.db"))
+            .await
+            .unwrap();
+        let client = bot.client(); // Never run the driver or connect.
+        let sender = Sender::Number {
+            number: "15550123123",
+            lid: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(sender.to_owned()).unwrap();
+        tokio::time::pause();
+        tokio::select! {
+            never = forward_unknown_notices(&config, &client, rx) => match never {},
+            () = tokio::time::sleep(READY_TIMEOUT * 2) => (),
+        }
+        let notices = unknown::Notices::open(&config.state_dir).unwrap();
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(TimeZone::system())
+            .date();
+        let mut sent = false;
+        notify_unknown(&notices, sender, today, &config.owner, async |_, _| {
+            sent = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(sent, "a readiness timeout cannot consume the first send");
+    }
+
+    #[tokio::test]
+    async fn unknown_notice_is_not_retried_after_an_uncertain_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = Date::new(2026, 2, 10).unwrap();
+        let sender = Sender::Number {
+            number: "15550123123",
+            lid: None,
+        };
+        let notices = unknown::Notices::open(dir.path()).unwrap();
+        let result = notify_unknown(&notices, sender, today, "200", async |_, _| {
+            bail!("uncertain send outcome")
+        })
+        .await;
+        assert!(result.is_err());
+
+        let restarted = unknown::Notices::open(dir.path()).unwrap();
+        notify_unknown(&restarted, sender, today, "200", async |_, _| {
+            panic!("must not retry an uncertain send")
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1093,6 +1428,7 @@ esac
         let batch = MessageBatch::builder()
             .origin(BatchOrigin::OfflineDrain)
             .messages(Arc::new([
+                item("unknown", "400", StanzaMessageType::Media, 14, ptt(5)),
                 item("voice", "300", StanzaMessageType::Media, 10, ptt(67)),
                 item(
                     "text",
@@ -1109,7 +1445,6 @@ esac
                     13,
                     Message::default().with_conversation("still flowing"),
                 ),
-                item("unknown", "400", StanzaMessageType::Media, 14, ptt(5)),
             ]))
             .build();
         let downloads = std::cell::Cell::new(0);
@@ -1125,6 +1460,8 @@ esac
             }
         };
         let echo = Arc::new(EchoBook::new(config.state_dir.clone()));
+        // Leave the notice queue undrained: mapped voice and text still finish.
+        let (notices, mut pending) = mpsc::unbounded_channel();
         for _ in 0..2 {
             let mut inbound = InboundState::load(&config.state_dir, echo.clone()).unwrap();
             forward_batch(
@@ -1146,9 +1483,13 @@ esac
                     download_file: no_file,
                     decrypt_vote: no_vote,
                 },
+                |sender| notices.send(sender.to_owned()).unwrap(),
             )
             .await
             .unwrap();
+            assert!(
+                matches!(pending.try_recv().unwrap(), Sender::Number { number, .. } if number == "400")
+            );
             assert!(inbound.recent.contains("voice"));
             assert!(inbound.recent.contains("failed-voice"));
             assert!(!inbound.recent.contains("unknown"));
@@ -1179,6 +1520,7 @@ send --sent-at 13000 -- helper\nstill flowing\n"
                 download_file: no_file,
                 decrypt_vote: no_vote,
             },
+            |_| panic!("disabled voice must not enqueue a notice"),
         )
         .await
         .unwrap();
@@ -1207,7 +1549,7 @@ send --sent-at 13000 -- helper\nstill flowing\n"
     }
 
     #[tokio::test]
-    async fn files_follow_route_and_echo_notices_even_when_saving_fails() {
+    async fn files_use_atm_attachments_and_echo_failure_notices() {
         use whatsapp_rust::{
             types::{
                 events::{BatchOrigin, InboundMessage},
@@ -1230,7 +1572,7 @@ bot_number = "100"
 owner = "200"
 owner_address = "@owner"
 agent = "helper"
-state_dir = "state"
+state_dir = "state-link"
 atm = "./fake-atm"
 [people]
 300 = "friend"
@@ -1240,26 +1582,61 @@ friend = "reviewer"
         )
         .unwrap();
         let config = Config::load(&config_file).unwrap();
-        state::create_state_dir(&config.state_dir).unwrap();
-        let seat = dir.path().join("workspace");
-        fs::create_dir(&seat).unwrap();
-        fs::write(
-            dir.path().join("seat.json"),
-            serde_json::json!({"dir": seat}).to_string(),
-        )
-        .unwrap();
+        // ATM rejects symlink components in attachment paths, even though
+        // the bridge's configured state directory can be reached via a link.
+        let real_state = dir.path().join("state");
+        state::create_state_dir(&real_state).unwrap();
+        std::os::unix::fs::symlink(&real_state, &config.state_dir).unwrap();
         fs::write(
             &config.atm,
             r#"#!/bin/sh
 set -eu
-case "$*" in
-    'seat show reviewer --json') exec cat "${0%/*}/seat.json" ;;
-    'seat show helper --json') printf '{"dir":null}\n'; exit 0 ;;
-    'send --as @friend --sent-at 86401000 -- reviewer') id=m101 ;;
-    'send --as @friend --sent-at 86402000 -- reviewer') id=m102 ;;
-    'send --as @friend --sent-at 86403000 -- reviewer') id=m103 ;;
-    'send --sent-at 86404000 -- helper') id=m104 ;;
-    'send --as @friend --sent-at 86406000 -- reviewer') id=m106 ;;
+base=$(cd "${0%/*}" && pwd -P)
+[ "$1" = send ]
+shift
+who=owner
+if [ "$1" = --as ]; then
+    [ "$2" = @friend ]
+    who=friend
+    shift 2
+fi
+[ "$1" = --sent-at ]
+stamp=$2
+shift 2
+name=none
+flag=none
+if [ "$1" = --attach ] || [ "$1" = --attach-file ]; then
+    flag=$1
+    file=$2
+    name=${file##*/}
+    case "$file" in
+        "$base"/state/transfer-*/"$name") ;;
+        *) exit 7 ;;
+    esac
+    [ "$(stat -c %a "${file%/*}")" = 700 ]
+    [ "$(stat -c %a "$file")" = 600 ]
+    size=$(stat -c %s "$file")
+    if [ "$size" -gt 10485760 ]; then
+        printf '%s: %s bytes\n' "$name" "$size" >> "${0%/*}/files"
+    else
+        printf '%s: %s\n' "$name" "$(cat "$file")" >> "${0%/*}/files"
+    fi
+    shift 2
+fi
+[ "$#" = 2 ]
+[ "$1" = -- ]
+case "$who:$stamp:$flag:$name:$2" in
+    'friend:86401000:--attach-file:Report_01.pdf:reviewer') id=m101 ;;
+    'friend:86402000:--attach:wa-image.jpg:reviewer') id=m102 ;;
+    'friend:86403000:none:none:reviewer') id=m103 ;;
+    'owner:86404000:--attach-file:without-caption.pdf:helper') id=m104 ;;
+    'friend:86405000:--attach:wa-oversized-photo.jpg:reviewer')
+        [ "$size" -gt 10485760 ]
+        printf '%s\n' 'atm: Image #1 is 12 MB; the limit is 10 MB' 'internal detail' >&2
+        exit 1 ;;
+    'friend:86405000:none:none:reviewer') id=m105 ;;
+    'friend:86406000:--attach-file:original.jpg:reviewer') id=m106 ;;
+    'friend:86408000:none:none:reviewer') id=m108 ;;
     *) exit 7 ;;
 esac
 { printf '%s\n' "$id"; cat; printf '\n'; } >> "${0%/*}/sent"
@@ -1285,10 +1662,10 @@ printf '%s sent\n' "$id"
                 .message(Arc::new(message))
                 .build()
         };
-        let doc = |length, name, caption| {
+        let doc = |length, mime, name, caption| {
             let mut message = Message::default();
             message.document_message = DocumentMessage::default()
-                .with_mimetype("application/pdf")
+                .with_mimetype(mime)
                 .with_file_length(length)
                 .with_file_name(name)
                 .with_caption(caption)
@@ -1296,46 +1673,87 @@ printf '%s sent\n' "$id"
             message
         };
         let mut wrapper = FutureProofMessage::default();
-        wrapper.message = doc(1000, "../Report 01.pdf", "document caption").into();
+        wrapper.message = doc(
+            1000,
+            "application/pdf",
+            "../Report 01.pdf",
+            "document caption",
+        )
+        .into();
         let mut document = Message::default();
         document.document_with_caption_message = wrapper.into();
-        let mut image = Message::default();
-        image.image_message = ImageMessage::default()
-            .with_mimetype("image/jpeg")
-            .with_file_length(2000)
-            .with_caption("image caption")
-            .into();
+        let photo = |length, caption| {
+            let mut image = Message::default();
+            image.image_message = ImageMessage::default()
+                .with_mimetype("image/jpeg")
+                .with_file_length(length)
+                .with_caption(caption)
+                .into();
+            image
+        };
+        const TOO_LARGE_FOR_ATM_IMAGE: u64 = 12 * 1024 * 1024;
         let batch = MessageBatch::builder()
             .origin(BatchOrigin::OfflineDrain)
             .messages(Arc::new([
                 item("document", "300", StanzaMessageType::Media, 1, document),
-                item("image", "300", StanzaMessageType::Media, 2, image),
+                item(
+                    "image",
+                    "300",
+                    StanzaMessageType::Media,
+                    2,
+                    photo(2000, "image caption"),
+                ),
                 item(
                     "partial",
                     "300",
                     StanzaMessageType::Media,
                     3,
-                    doc(3000, "failed.pdf", "still tell the agent"),
+                    doc(
+                        3000,
+                        "application/pdf",
+                        "failed.pdf",
+                        "still tell the agent",
+                    ),
                 ),
                 item(
-                    "no-folder",
+                    "no-caption",
                     "200",
                     StanzaMessageType::Media,
                     4,
-                    doc(4000, "no-folder.pdf", ""),
+                    doc(4000, "application/pdf", "without-caption.pdf", ""),
+                ),
+                item(
+                    "oversized-photo",
+                    "300",
+                    StanzaMessageType::Media,
+                    5,
+                    photo(TOO_LARGE_FOR_ATM_IMAGE, "photo caption"),
+                ),
+                item(
+                    "large-document",
+                    "300",
+                    StanzaMessageType::Media,
+                    6,
+                    // A JPEG sent as a document must bypass ATM's picture limit.
+                    doc(
+                        TOO_LARGE_FOR_ATM_IMAGE,
+                        "image/jpeg",
+                        "original.jpg",
+                        "document JPEG caption",
+                    ),
                 ),
                 item(
                     "unknown",
                     "400",
                     StanzaMessageType::Media,
-                    5,
-                    doc(5000, "discarded.pdf", ""),
+                    7,
+                    doc(6000, "application/pdf", "discarded.pdf", ""),
                 ),
                 item(
                     "text",
                     "300",
                     StanzaMessageType::Text,
-                    6,
+                    8,
                     Message::default().with_conversation("still flowing"),
                 ),
             ]))
@@ -1365,54 +1783,61 @@ printf '%s sent\n' "$id"
                                 file.write_all(b"partial")?;
                                 bail!("private SDK diagnostic");
                             }
-                            _ => panic!("unmapped sender or absent folder must not download"),
+                            Some(4000) => file.write_all(b"no caption")?,
+                            Some(TOO_LARGE_FOR_ATM_IMAGE) => {
+                                file.write_all(b"\xff\xd8\xff")?;
+                                file.set_len(TOO_LARGE_FOR_ATM_IMAGE)?;
+                            }
+                            _ => panic!("unmapped sender must not download"),
                         }
                         Ok(())
                     },
                     decrypt_vote: no_vote,
                 },
+                |_| {},
             )
             .await
             .unwrap();
-            for id in ["document", "image", "partial", "no-folder", "text"] {
+            for id in [
+                "document",
+                "image",
+                "partial",
+                "no-caption",
+                "oversized-photo",
+                "large-document",
+                "text",
+            ] {
                 assert!(inbound.recent.contains(id));
             }
             assert!(!inbound.recent.contains("unknown"));
         }
-        assert_eq!(downloads.get(), 3);
-        let inbox = seat.join("inbox");
-        let document_path = inbox.join("1970-01-02-Report_01.pdf");
-        let image_path = inbox.join("1970-01-02-wa-image.jpg");
-        assert_eq!(fs::read(&document_path).unwrap(), b"PDF");
-        assert_eq!(fs::read(&image_path).unwrap(), b"JPEG");
+        assert_eq!(downloads.get(), 6);
+        assert!(fs::read_dir(&config.state_dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("transfer-")
+        }));
         assert_eq!(
-            fs::read_dir(&inbox).unwrap().count(),
-            2,
-            "no partial or duplicate files"
+            fs::read_to_string(dir.path().join("files")).unwrap(),
+            "Report_01.pdf: PDF\nwa-image.jpg: JPEG\nwithout-caption.pdf: no caption\nwa-oversized-photo.jpg: 12582912 bytes\noriginal.jpg: 12582912 bytes\n"
         );
-        let path_in_notice = |path: &Path| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .and_then(|home| path.strip_prefix(home).ok())
-                .map_or_else(|| path.to_owned(), |tail| Path::new("~").join(tail))
-        };
         assert_eq!(
             fs::read_to_string(dir.path().join("sent")).unwrap(),
-            format!(
-                "\
-m101\n[file] Report_01.pdf (3 bytes, application/pdf) saved to {}\ndocument caption\n\
-m102\n[file] wa-image.jpg (4 bytes, image/jpeg) saved to {}\nimage caption\n\
+            "\
+m101\ndocument caption\n\
+m102\nimage caption\n\
 m103\n[file] failed.pdf could not be saved: WhatsApp download failed\nstill tell the agent\n\
-m104\n[file] no-folder.pdf could not be saved: seat has no folder\n\
-m106\nstill flowing\n",
-                path_in_notice(&document_path).display(),
-                path_in_notice(&image_path).display()
-            )
+m104\n\n\
+m105\n[file] wa-oversized-photo.jpg could not be saved: ATM attachment send failed: Image #1 is 12 MB; the limit is 10 MB\nphoto caption\n\
+m106\ndocument JPEG caption\n\
+m108\nstill flowing\n"
         );
 
         let echo = EchoBook::new(config.state_dir.clone());
         for (number, ids) in [
-            ("300", &["m101", "m102", "m103"][..]),
+            ("300", &["m101", "m102", "m103", "m105", "m106"][..]),
             ("200", &["m104"][..]),
         ] {
             let route = live.route(number).unwrap();
@@ -1652,6 +2077,7 @@ printf '%s sent\n' "$id"
                         poll.decrypt_test(ciphertext, voter)
                     },
                 },
+                |_| panic!("an unmapped poll vote must not enqueue a notice"),
             )
             .await
             .unwrap();
@@ -1801,6 +2227,7 @@ calls = true
                         download_file: no_file,
                         decrypt_vote: no_vote,
                     },
+                    |_| panic!("unexpected unmapped sender"),
                 ),
             )
             .await
@@ -2322,7 +2749,7 @@ esac
     }
 
     #[tokio::test]
-    async fn pair_and_run_refuse_a_locked_session() {
+    async fn only_the_session_lock_holder_cleans_abandoned_transfers() {
         let _guard = PROCESS_TEST_LOCK.lock().await;
         let parent = tempfile::tempdir().unwrap();
         let file = parent.path().join("config.toml");
@@ -2340,6 +2767,14 @@ atm = "atm"
         .unwrap();
         let config = Config::load(&file).unwrap();
         let (lock, db) = prepare_pair_db(&config.state_dir).unwrap();
+        let stale = attachment::stage_dir(&config.state_dir).unwrap().keep();
+        fs::write(stale.join("partial.bin"), "abandoned media").unwrap();
+        let other_dir = config.state_dir.join("keep");
+        fs::create_dir(&other_dir).unwrap();
+        let link = config.state_dir.join("transfer-link");
+        std::os::unix::fs::symlink(&other_dir, &link).unwrap();
+        let ordinary_file = config.state_dir.join("transfer-notes");
+        fs::write(&ordinary_file, "not a staging directory").unwrap();
         for result in [pair(&config).await, run(&config, &file, None).await] {
             assert!(
                 result
@@ -2349,9 +2784,17 @@ atm = "atm"
             );
         }
         assert!(db.exists());
+        assert!(stale.join("partial.bin").exists());
         drop(lock);
-        let lockfile = config.state_dir.join("session.lock");
-        assert!(lockfile.exists());
+
+        // The bridge reaps abandoned staging before needing any live session.
+        fs::remove_file(db).unwrap();
+        let error = run(&config, &file, None).await.unwrap_err();
+        assert!(error.to_string().contains("no session.db"));
+        assert!(!stale.exists());
+        assert!(other_dir.is_dir());
+        assert!(link.is_symlink());
+        assert!(ordinary_file.is_file());
         assert!(lock_state_dir(&config.state_dir).is_ok());
     }
 

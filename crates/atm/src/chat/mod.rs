@@ -37,7 +37,7 @@ pub use choices::run as choose;
 pub(crate) use links::address as bare_address;
 pub use name_popup::run as name_seat;
 pub use panes::{focus, run_named, BUILT_IN};
-pub use run::{layout, part, person_only};
+pub use run::{layout, new_chat, part, person_only};
 pub use text::{clock, elapsed, messages, now_ms, size};
 
 use atm_protocol::{PeerHold, StatusLine, Work};
@@ -67,6 +67,7 @@ pub fn status_line(status: &StatusLine) -> String {
             PeerHold::Unreachable { .. } => "unreachable".to_owned(),
             PeerHold::Unsupported => "does not take messages yet".to_owned(),
             PeerHold::LocalFailure => "delivery held by a local error".to_owned(),
+            PeerHold::Unknown => "unknown delivery state (update atm)".to_owned(),
         };
         line.push_str(&format!("  {peer}: {reason}"));
     }

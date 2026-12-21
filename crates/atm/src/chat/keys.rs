@@ -3,6 +3,7 @@
 //! Up, Down and Tab) are typing, not actions.
 
 use super::app::{App, Effect, Kind, Mode};
+use super::talk::Action;
 use super::text::now_ms;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -19,8 +20,28 @@ impl App {
     }
 
     fn key_effects(&mut self, key: KeyEvent, now: u64) -> Vec<Effect> {
+        self.converse(Action::StopLooking);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Mode::CreatingSeat(kept) | Mode::FinishingSeat(_, kept) = &mut self.common.mode {
+            if let (Some(text), false) = (kept, ctrl || alt) {
+                match key.code {
+                    KeyCode::Char(ch) => text.push(ch),
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    _ => (),
+                }
+            }
+            self.unselect();
+            return if matches!(self.common.mode, Mode::FinishingSeat(..))
+                && key.code == KeyCode::Esc
+            {
+                self.leave()
+            } else {
+                Vec::new()
+            };
+        }
         let space = key.code == KeyCode::Char(' ') && !ctrl && !alt;
         let recent_space = space && self.kind() == Kind::Talk && self.observe_space(now);
         // What the last action said lasts until the next key, which may say something of its own.
@@ -95,6 +116,15 @@ impl App {
                     Vec::new()
                 }
             },
+            Mode::Search(text) => match key.code {
+                KeyCode::Esc => self.leave(),
+                KeyCode::Enter if !ctrl && !alt => self.search_conversation(Some(text)),
+                _ if !ctrl && !alt => {
+                    self.type_prompt(key);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
             Mode::RenameSection { .. } => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Enter if !ctrl && !alt => self.confirm_section_name(),
@@ -121,9 +151,9 @@ impl App {
                 KeyCode::Char('e') if !ctrl && !alt => self.create_seat(true),
                 _ => self.leave(),
             },
-            Mode::FinishingSeat(_) if key.code == KeyCode::Esc => self.leave(),
-            // The picker's popup has the keys; one typed before it opened is not for the chat.
-            Mode::CreatingSeat | Mode::FinishingSeat(_) | Mode::Choosing => Vec::new(),
+            // Creation is handled above. The picker's popup has the keys; one typed before it opened
+            // is not for the chat.
+            Mode::CreatingSeat(_) | Mode::FinishingSeat(..) | Mode::Choosing => Vec::new(),
             Mode::Command(text) => match key.code {
                 KeyCode::Esc => self.leave(),
                 KeyCode::Char('c') if ctrl => self.leave(),
@@ -160,30 +190,26 @@ impl App {
             Mode::Insert => match key.code {
                 KeyCode::Enter if alt => self.send_held(),
                 KeyCode::Enter => self.send(key.modifiers.is_empty()),
-                KeyCode::Tab
-                    if !ctrl
-                        && !alt
-                        && self.step_emoji(key.modifiers.contains(KeyModifiers::SHIFT)) =>
-                {
-                    Vec::new()
-                }
-                KeyCode::BackTab if !ctrl && !alt && self.step_emoji(true) => Vec::new(),
-                KeyCode::Char(c @ ('n' | 'p')) if ctrl && !alt && self.step_emoji(c == 'p') => {
-                    Vec::new()
+                KeyCode::Tab if !ctrl && !alt => self.converse(Action::CycleEmoji(
+                    key,
+                    key.modifiers.contains(KeyModifiers::SHIFT),
+                )),
+                KeyCode::BackTab if !ctrl && !alt => self.converse(Action::CycleEmoji(key, true)),
+                KeyCode::Char(c @ ('n' | 'p')) if ctrl && !alt => {
+                    self.converse(Action::CycleEmoji(key, c == 'p'))
                 }
                 KeyCode::PageUp if self.vim_mode().is_some() => self.half_up(),
                 KeyCode::PageDown if self.vim_mode().is_some() => self.half_down(),
                 KeyCode::Char(':') if !ctrl && !alt && self.vim_idle() => self.command_line(None),
-                KeyCode::Char('/') if !ctrl && !alt && self.vim_idle() => self.agent_jump(None),
+                KeyCode::Char('/') if !ctrl && !alt && self.vim_idle() => {
+                    self.search_conversation(None)
+                }
                 KeyCode::Char('?') if !ctrl && !alt && self.vim_idle() => self.help(),
                 KeyCode::Char(' ') if space && self.vim_idle() => self.dictate(now, recent_space),
                 // The clipboard's picture, where the key would otherwise type nothing. On Vim's keys it stays
                 // Vim's (a block selection).
-                KeyCode::Char('v') if ctrl && self.writing_text() => self.picture(),
-                _ => {
-                    self.type_draft(key);
-                    Vec::new()
-                }
+                KeyCode::Char('v') if ctrl && self.writing_text() => self.converse(Action::Picture),
+                _ => self.converse(Action::Type(key)),
             },
             Mode::Normal => match key.code {
                 KeyCode::Char('c') if ctrl => self.quit(),
@@ -195,10 +221,14 @@ impl App {
                 // The reverse of j and k, as vim's n and N.
                 KeyCode::Char('J') => self.agent_prev(),
                 KeyCode::Char('K') => self.agent_next(),
+                KeyCode::Char('n') if !alt && self.searching() => self.search_next(false),
+                KeyCode::Char('N') if !alt && self.searching() => self.search_next(true),
                 KeyCode::Char('n') if !alt => self.agent_needing_you(false),
                 KeyCode::Char('N') if !alt => self.agent_needing_you(true),
                 KeyCode::Char('#') => self.section_next(),
+                KeyCode::Char('/') if self.kind() == Kind::Talk => self.search_conversation(None),
                 KeyCode::Char('/') => self.agent_jump(None),
+                KeyCode::Char('f') if !alt => self.agent_jump(None),
                 KeyCode::Char(':') => self.command_line(None),
                 KeyCode::Char(prefix @ ('c' | 'd')) if !alt => {
                     self.prefix = Some(prefix);
@@ -210,6 +240,7 @@ impl App {
                 KeyCode::Char('=') => self.layout_default(),
                 KeyCode::Char('o') if !alt => self.new_seat(false),
                 KeyCode::Char('O') if !alt => self.new_seat(true),
+                KeyCode::Char('C') if !alt => self.quick_chat(),
                 KeyCode::Char('w') if !alt => self.open_pane(None),
                 KeyCode::Char('v') => self.talk_second(),
                 KeyCode::Char('i') => self.write(),
@@ -217,8 +248,8 @@ impl App {
                 KeyCode::Char(' ') if space && self.kind() == Kind::Talk => {
                     self.dictate(now, recent_space)
                 }
-                KeyCode::Char('r') if self.kind() == Kind::Talk => self.reply(),
-                KeyCode::Char('e') if self.kind() == Kind::Talk => self.edit(),
+                KeyCode::Char('r') if self.kind() == Kind::Talk => self.converse(Action::Reply),
+                KeyCode::Char('e') if self.kind() == Kind::Talk => self.converse(Action::Edit),
                 KeyCode::Char('e')
                     if !alt && matches!(self.kind(), Kind::Agents | Kind::Profile) =>
                 {
@@ -229,7 +260,7 @@ impl App {
                 {
                     self.choose_skills()
                 }
-                KeyCode::Char('y') if self.kind() == Kind::Talk => self.copy_message(),
+                KeyCode::Char('y') if self.kind() == Kind::Talk => self.converse(Action::Copy),
                 KeyCode::Enter => match self.kind() {
                     Kind::Agents => self.go_talk(),
                     Kind::Talk => self.write(),

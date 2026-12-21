@@ -199,7 +199,7 @@ fn reference(line: &str) -> Option<Reference<'_>> {
     let path = line.strip_prefix("[file] ")?;
     let parsed = Path::new(path);
     let name = parsed.file_name()?.to_str()?;
-    if !parsed.is_absolute()
+    if !(parsed.is_absolute() || path.starts_with("~/"))
         || path.ends_with('/')
         || path.ends_with("/.")
         || parsed.components().any(|part| part == Component::ParentDir)
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn only_exact_lines_from_agents_make_file_buttons() {
-        let body = "Ordinary [file] /demo/inline.txt\n [file] /demo/indented.txt\n[file] ~/not-absolute\n[file] /demo/../parent.txt\n[file] /demo/dir/\n[file] /demo/dir/.\n> [file] /demo/quoted.txt\n\0\n```\nstill code\r\n[file] /demo/<file>\"&.HtM\r\nmore code\n```\n[file] /demo/chart.GIF";
+        let body = "Ordinary [file] /demo/inline.txt\n [file] /demo/indented.txt\n[file] ~user/not-absolute\n[file] /demo/../parent.txt\n[file] /demo/dir/\n[file] /demo/dir/.\n> [file] /demo/quoted.txt\n\0\n```\nstill code\r\n[file] /demo/<file>\"&.HtM\r\nmore code\n```\n[file] /demo/chart.GIF\n[file] ~/report.md";
         let mut message: Message = serde_json::from_value(json!({
             "id":"m1", "from":"writer", "to":"@reader", "body":body, "at":1,
             "blocker":false, "notice":false,
@@ -248,15 +248,16 @@ mod tests {
             json!([
                 {"path":"/demo/<file>\"&.HtM", "name":"<file>\"&.HtM", "kind":"preview"},
                 {"path":"/demo/chart.GIF", "name":"chart.GIF", "kind":"picture"},
+                {"path":"~/report.md", "name":"report.md", "kind":"document"},
             ])
         );
-        assert_eq!(html.matches("data-file-number=").count(), 2);
+        assert_eq!(html.matches("data-file-number=").count(), 3);
         assert!(!html.contains("<file>"));
         assert!(html.contains("<pre><code>more code</code></pre>"));
         for rejected in [
             "inline.txt",
             "indented.txt",
-            "~/not-absolute",
+            "~user/not-absolute",
             "../parent.txt",
             "dir/",
             "dir/.",

@@ -4,7 +4,7 @@ use atm_core::paths::Paths;
 use atm_protocol::MeResult;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 fn require_person(paths: &Paths) -> io::Result<()> {
@@ -22,6 +22,12 @@ fn require_person(paths: &Paths) -> io::Result<()> {
         MeResult::Agent { .. } | MeResult::Seat { .. } => {
             Err(io::Error::other("atm web must run outside an agent"))
         }
+        MeResult::Check { .. } => Err(io::Error::other(
+            "atm web must run outside a schedule check",
+        )),
+        MeResult::Channel { owner: Some(_), .. } => Err(io::Error::other(
+            "atm web must run as the owner, not a channel speaking for the owner",
+        )),
         MeResult::Channel { .. } => Err(io::Error::other(
             "atm web must run as the owner: as a channel, leave out its people line",
         )),
@@ -90,6 +96,22 @@ pub(super) fn file(path: &Path, create: bool) -> io::Result<File> {
         )));
     }
     Ok(file)
+}
+
+/// Atomically replace a private state file. Its caller holds the lock for this state.
+pub(super) fn replace(
+    root: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut pending = tempfile::NamedTempFile::new_in(root)?;
+    pending
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    write(pending.as_file_mut())?;
+    pending.as_file().sync_all()?;
+    pending.persist(root.join(name))?;
+    File::open(root)?.sync_all()
 }
 
 fn owned(metadata: &fs::Metadata, mode: u32) -> bool {

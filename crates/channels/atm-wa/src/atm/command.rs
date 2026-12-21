@@ -3,12 +3,12 @@
 use std::{
     io,
     path::Path,
-    process::{Output, Stdio},
+    process::{ExitStatus, Output, Stdio},
 };
 
 use tokio::process::{Child, Command};
 
-use super::Conversation;
+use super::{Conversation, MessageId, SendAttachment};
 
 #[derive(Clone, Copy)]
 pub(super) enum Call<'a> {
@@ -17,6 +17,12 @@ pub(super) enum Call<'a> {
         agent: &'a str,
         person: Option<&'a str>,
         sent_at: Option<u64>,
+        attach: Option<SendAttachment<'a>>,
+    },
+    HistoryFile {
+        id: MessageId,
+        path: &'a str,
+        out: &'a Path,
     },
     History {
         thread: Conversation<'a>,
@@ -40,6 +46,7 @@ impl Call<'_> {
                 agent,
                 person,
                 sent_at,
+                attach,
             } => {
                 command.arg("send");
                 if let Some(person) = person {
@@ -47,6 +54,15 @@ impl Call<'_> {
                 }
                 if let Some(sent_at) = sent_at {
                     command.arg("--sent-at").arg(sent_at.to_string());
+                }
+                match attach {
+                    Some(SendAttachment::File(file)) => {
+                        command.arg("--attach-file").arg(file);
+                    }
+                    Some(SendAttachment::Picture(file)) => {
+                        command.arg("--attach").arg(file);
+                    }
+                    None => (),
                 }
                 command
                     .args(["--", agent])
@@ -56,6 +72,17 @@ impl Call<'_> {
                     // Match Clap's plain diagnostic even if the owner forces color.
                     .env_remove("CLICOLOR_FORCE")
                     .env("NO_COLOR", "1");
+            }
+            Self::HistoryFile { id, path, out } => {
+                command
+                    .args(["history", "file"])
+                    .arg(id.to_string())
+                    .arg(path)
+                    .arg("--out")
+                    .arg(out)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
             }
             Self::History { thread, follow } => {
                 command.arg("history").stdin(Stdio::null());
@@ -104,32 +131,62 @@ impl Call<'_> {
     pub(super) async fn output(self, atm: &Path) -> io::Result<Output> {
         self.command(atm).output().await
     }
+
+    pub(super) async fn status(self, atm: &Path) -> io::Result<ExitStatus> {
+        self.command(atm).status().await
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
+
+    fn os_args(args: Vec<&str>) -> Vec<&OsStr> {
+        args.into_iter().map(OsStr::new).collect()
+    }
 
     impl Call<'_> {
         // Exhaustive on purpose: a new operation must be reviewed and pinned here.
         pub(super) fn assert_pinned_argv(self, command: &Command) {
             let timestamp;
+            let id_string;
             let expected = match self {
                 // Running bridge (both actor types, with and without the timestamp).
                 Self::Send {
                     agent,
                     person,
                     sent_at,
+                    attach,
                 } => {
                     timestamp = sent_at.map(|stamp| stamp.to_string());
-                    match (person, timestamp.as_deref()) {
-                        (None, None) => vec!["send", "--", agent],
-                        (Some(person), None) => vec!["send", "--as", person, "--", agent],
-                        (None, Some(stamp)) => vec!["send", "--sent-at", stamp, "--", agent],
+                    let prefix = match (person, timestamp.as_deref()) {
+                        (None, None) => vec!["send"],
+                        (Some(person), None) => vec!["send", "--as", person],
+                        (None, Some(stamp)) => vec!["send", "--sent-at", stamp],
                         (Some(person), Some(stamp)) => {
-                            vec!["send", "--as", person, "--sent-at", stamp, "--", agent]
+                            vec!["send", "--as", person, "--sent-at", stamp]
                         }
+                    };
+                    let mut expected = os_args(prefix);
+                    match attach {
+                        Some(SendAttachment::File(file)) => {
+                            expected.extend([OsStr::new("--attach-file"), file.as_os_str()])
+                        }
+                        Some(SendAttachment::Picture(file)) => {
+                            expected.extend([OsStr::new("--attach"), file.as_os_str()])
+                        }
+                        None => (),
                     }
+                    expected.extend(["--", agent].map(OsStr::new));
+                    expected
+                }
+                Self::HistoryFile { id, path, out } => {
+                    id_string = id.to_string();
+                    let mut expected = os_args(vec!["history", "file", &id_string, path, "--out"]);
+                    expected.push(out.as_os_str());
+                    expected
                 }
                 Self::History {
                     thread:
@@ -139,7 +196,7 @@ mod tests {
                             guest,
                         },
                     follow,
-                } => match (follow, guest) {
+                } => os_args(match (follow, guest) {
                     (false, false) => vec!["history", "--json", "--last", "1", "--", agent],
                     (false, true) => {
                         vec!["history", "--json", "--last", "1", "--", recipient, agent]
@@ -150,11 +207,13 @@ mod tests {
                     (true, true) => vec![
                         "history", "--follow", "--json", "--last", "50", "--", recipient, agent,
                     ],
-                },
-                Self::SeatShow(agent) => vec!["seat", "show", agent, "--json"],
+                }),
+                Self::SeatShow(agent) => os_args(vec!["seat", "show", agent, "--json"]),
                 // Additional invocations from the owner-invoked person CLI only.
-                Self::PersonAdd { name, agent } => vec!["person", "add", name, "--reach", agent],
-                Self::PersonRemove(name) => vec!["person", "remove", name],
+                Self::PersonAdd { name, agent } => {
+                    os_args(vec!["person", "add", name, "--reach", agent])
+                }
+                Self::PersonRemove(name) => os_args(vec!["person", "remove", name]),
             };
             assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), expected);
         }
@@ -166,14 +225,27 @@ mod tests {
         let agent = "helper";
         for person in [None, Some("@friend")] {
             for sent_at in [None, Some(123)] {
-                let _ = Call::Send {
-                    agent,
-                    person,
-                    sent_at,
+                for attach in [
+                    None,
+                    Some(SendAttachment::File(Path::new("/staging/report one.pdf"))),
+                    Some(SendAttachment::Picture(Path::new("/staging/photo.jpg"))),
+                ] {
+                    let _ = Call::Send {
+                        agent,
+                        person,
+                        sent_at,
+                        attach,
+                    }
+                    .command(atm);
                 }
-                .command(atm);
             }
         }
+        let _ = Call::HistoryFile {
+            id: MessageId::parse("m123").unwrap(),
+            path: "~/work/file one.pdf",
+            out: Path::new("/staging/download"),
+        }
+        .command(atm);
         for (guest, recipient) in [(false, "@owner"), (true, "@friend")] {
             let thread = Conversation {
                 agent,

@@ -1,17 +1,20 @@
 //! Channel config, output and process identity. Only the daemon holding the state lock writes these files.
 
 use crate::{
-    fs_atomic,
+    attachments::AttachmentRoot,
+    fs_atomic, launcher,
     procid::{self, Held},
 };
 use atm_core::{id::ValidId, paths::Paths, procid::ProcId};
+use atm_protocol::ChannelScope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,16 +31,21 @@ type Specs = BTreeMap<ValidId, Spec>;
 pub(super) struct Spec {
     name: ValidId,
     pub(super) command: PathBuf,
+    /// The standalone crate to rebuild on update, relative to the fetched checkout.
+    build: Option<PathBuf>,
     #[serde(default)]
     pub(super) args: Vec<String>,
-    /// The listed people this channel may speak as. With the line, the channel is held to them, even when the
-    /// list is empty; without it, the channel acts as the owner.
+    /// The listed guests this channel may speak as. Without it or a scope, the channel acts as the owner.
     #[serde(default)]
     pub(super) people: Option<Vec<ValidId>>,
+    pub(super) scope: Option<ChannelScope>,
     /// Whether this channel may have `atmd` update itself. Only for a channel that acts as the owner, and
     /// only when its settings say so: no other bridge can install anything.
     #[serde(default)]
     pub(super) update: bool,
+    #[serde(default, rename = "box")]
+    boxed: bool,
+    folder: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +70,8 @@ struct Record {
 pub(super) struct Files {
     pub(super) paths: Paths,
     home: PathBuf,
+    bwrap: PathBuf,
+    atm_exe: PathBuf,
     /// The owner's login, which no `people` line may name.
     owner: Option<String>,
 }
@@ -70,6 +80,7 @@ pub(super) struct Files {
 pub(super) struct Process {
     child: Child,
     held: Option<Held>,
+    pub(super) attachments: Option<AttachmentRoot>,
     /// Whether a failed pass over what a killed keeper left has been reported, so it is said once.
     reported: bool,
     /// When the next such pass may run, and how long the one after it then waits.
@@ -167,10 +178,12 @@ impl Process {
 }
 
 impl Files {
-    pub(super) fn new(paths: Paths, home: PathBuf) -> Self {
+    pub(super) fn new(paths: Paths, home: PathBuf, bwrap: PathBuf, atm_exe: PathBuf) -> Self {
         Self {
             paths,
             home,
+            bwrap,
+            atm_exe,
             owner: crate::procid::own_login(),
         }
     }
@@ -182,8 +195,8 @@ impl Files {
     pub(super) fn read_config(&self, config: &Path) -> io::Result<Specs> {
         let legacy = self.legacy_config_path();
         let owner = self.owner.as_deref();
-        let mut specs = read_specs(config, false, owner)?;
-        for (name, spec) in read_specs(&legacy, true, owner)? {
+        let mut specs = read_specs(config, false, owner, &self.paths, &self.home)?;
+        for (name, spec) in read_specs(&legacy, true, owner, &self.paths, &self.home)? {
             if specs.insert(name.clone(), spec).is_some() {
                 return Err(io::Error::other(format!(
                     "duplicate channel '{name}' in {} and {}",
@@ -373,10 +386,35 @@ impl Files {
         let log = self.log_open(name, OpenOptions::new().append(true))?;
         // The helper stays as the bridge's session keeper so it can drain children even after atmd dies.
         let mut command = Command::new("/proc/self/exe");
+        command.arg(CHILD_ARG);
+        let mut attachments = None;
+        let mut fds = Vec::new();
+        if spec.boxed {
+            let folder = spec
+                .folder
+                .as_deref()
+                .ok_or_else(|| io::Error::other("box = true requires folder"))?;
+            let prepared = atm_sandbox::prepare_channel(&atm_sandbox::ChannelSpec {
+                bwrap_program: &self.bwrap,
+                host_home: &self.home,
+                paths: &self.paths,
+                atm_bin: &self.atm_exe,
+                folder,
+                command: &spec.command,
+                args: &spec.args,
+            })
+            .map_err(io::Error::other)?;
+            attachments = Some(AttachmentRoot::new(folder.to_path_buf(), prepared.folder));
+            command.args(prepared.argv);
+            fds = prepared.fds;
+        } else {
+            command.arg(&spec.command).args(&spec.args);
+        }
+        if spec.boxed {
+            // The keeper passes the mount descriptors on to bwrap, which consumes them before exec.
+            launcher::inherit(&mut command, fds.iter().map(AsRawFd::as_raw_fd).collect());
+        }
         command
-            .arg(CHILD_ARG)
-            .arg(&spec.command)
-            .args(&spec.args)
             .current_dir(&self.home)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -397,10 +435,12 @@ impl Files {
         let mut process = Process {
             child: command.spawn()?,
             held: None,
+            attachments,
             reported: false,
             next_pass: None,
             pause: FIRST_PAUSE,
         };
+        drop(fds);
         drop(command);
         // If atmd dies between spawn and committing this record, recovery cannot find the keeper.
         // Keep the window small by recording it immediately after spawn.
@@ -427,7 +467,41 @@ impl Files {
     }
 }
 
-fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::Result<Specs> {
+#[derive(Debug)]
+pub(crate) struct UpdateChannel {
+    pub name: ValidId,
+    pub command: PathBuf,
+    pub build: Option<PathBuf>,
+}
+
+pub(crate) fn update_channels(paths: &Paths, home: &Path) -> io::Result<Vec<UpdateChannel>> {
+    Files::new(
+        paths.clone(),
+        home.to_path_buf(),
+        PathBuf::new(),
+        PathBuf::new(),
+    )
+    .read_config(&paths.config())
+    .map(|specs| {
+        specs
+            .into_iter()
+            .map(|(name, spec)| UpdateChannel {
+                name,
+                command: spec.command,
+                build: spec.build,
+            })
+            .collect()
+    })
+}
+
+fn read_specs(
+    path: &Path,
+    strict_top_level: bool,
+    owner: Option<&str>,
+    paths: &Paths,
+    home: &Path,
+) -> io::Result<Specs> {
+    let state = &paths.root;
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Specs::new()),
@@ -457,7 +531,60 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                 format!("{name}: command and args cannot contain NUL"),
             ));
         }
-        // A scoped channel is never the owner. One that should be leaves the line out.
+        if spec.boxed {
+            let folder = spec
+                .folder
+                .as_deref()
+                .ok_or_else(|| at(path, format!("{name}: box = true requires folder")))?;
+            atm_sandbox::check_channel_folder_location(folder, home, paths)
+                .map_err(|e| at(path, format!("{name}: {e}")))?;
+            if spec.scope.is_none() && spec.people.is_none() {
+                return Err(at(
+                    path,
+                    format!(
+                        "{name}: box = true requires scope = 'speaks-for-owner' or a people line"
+                    ),
+                ));
+            }
+        }
+        if let Some(build) = &spec.build {
+            let valid = build.strip_prefix("crates/channels").is_ok_and(|sub| {
+                sub.components().next().is_some()
+                    && build
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+            });
+            if !valid || build.as_os_str().as_bytes().contains(&0) {
+                return Err(at(path, format!("{name}: build must name a relative crate below crates/channels/ with no '..'")));
+            }
+            let canonical_state = state.canonicalize().unwrap_or_else(|_| state.to_path_buf());
+            if spec.command.file_name().is_none()
+                || spec
+                    .command
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+            {
+                return Err(at(
+                    path,
+                    format!("{name}: build command must name a file with no '..'"),
+                ));
+            }
+            // Starting an unmanaged channel never writes its command. A managed command is an
+            // install destination: reject state itself, including through a symlinked ancestor.
+            if spec.command.starts_with(state)
+                || spec.command.starts_with(&canonical_state)
+                || spec.command.ancestors().any(|p| {
+                    p.canonicalize()
+                        .is_ok_and(|p| p.starts_with(&canonical_state))
+                })
+            {
+                return Err(at(
+                    path,
+                    format!("{name}: build command cannot be inside the atm state folder"),
+                ));
+            }
+        }
+        // The people line can name guests only. Speaking for the owner is a separate grant.
         if let Some(owner) = owner.filter(|owner| {
             let named = |person: &ValidId| person.as_str() == *owner;
             spec.people.iter().flatten().any(named)
@@ -468,6 +595,12 @@ fn read_specs(path: &Path, strict_top_level: bool, owner: Option<&str>) -> io::R
                     "{name}: people cannot name the owner ({owner}); only a channel with no people line \
                      acts as the owner"
                 ),
+            ));
+        }
+        if spec.update && spec.scope.is_some() {
+            return Err(at(
+                path,
+                format!("{name}: scope = 'speaks-for-owner' cannot be used with update = true"),
             ));
         }
         if spec.update && spec.people.is_some() {
@@ -520,7 +653,98 @@ mod tests {
         }
         let paths = Paths::at(dir.path());
         let config = paths.config();
-        Files::new(paths, dir.path().into()).read_config(&config)
+        Files::new(paths, dir.path().into(), PathBuf::new(), PathBuf::new()).read_config(&config)
+    }
+
+    #[test]
+    fn boxed_channels_require_a_safe_folder_and_a_restricted_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let state = data.join("state");
+        let folder = home.join("relay");
+        let sensitive = home.join(".ssh");
+        for dir in [&state, &folder, &sensitive] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let paths = Paths::at(&state);
+        let config = paths.config();
+        let files = Files::new(paths, home.clone(), PathBuf::new(), PathBuf::new());
+        let load = |lines: &str| {
+            fs::write(&config, format!("{RELAY}{lines}")).unwrap();
+            files.read_config(&config)
+        };
+        assert!(load("box = false\n").is_ok());
+        let error = load("box = true\npeople = []\n").unwrap_err();
+        assert!(error.to_string().ends_with("box = true requires folder"));
+        for bad in [
+            &home,
+            &sensitive,
+            &data,
+            &state,
+            &config,
+            &home.join("../relay"),
+            &PathBuf::from("relative"),
+        ] {
+            let lines = format!("box = true\npeople = []\nfolder = '{}'\n", bad.display());
+            assert!(load(&lines).is_err(), "accepted {bad:?}");
+        }
+        let lines = format!("box = true\nfolder = '{}'\n", folder.display());
+        let error = load(&lines).unwrap_err();
+        assert!(error
+            .to_string()
+            .ends_with("box = true requires scope = 'speaks-for-owner' or a people line"));
+        assert!(load(&format!("{lines}people = []\n")).is_ok());
+        assert!(load(&format!("{lines}scope = 'speaks-for-owner'\n")).is_ok());
+    }
+
+    #[test]
+    fn build_requires_a_relative_channel_crate() {
+        for build in [
+            "",
+            "/crates/channels/relay",
+            "crates/channels",
+            "crates/channels/../relay",
+            "crates/relay",
+        ] {
+            let config = format!("{RELAY}build = '{build}'\n");
+            let error = load(Some(&config), None).unwrap_err().to_string();
+            assert!(
+                error.contains("relay: build must name a relative crate below crates/channels/"),
+                "{error}"
+            );
+        }
+        let config = format!("{RELAY}build = 'crates/channels/relay'\n");
+        let specs = load(Some(&config), None).unwrap();
+        assert_eq!(
+            specs.values().next().unwrap().build.as_deref(),
+            Some(Path::new("crates/channels/relay"))
+        );
+    }
+
+    #[test]
+    fn build_commands_cannot_be_in_state_even_through_parent_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let alias = dir.path().join("alias");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let files = Files::new(
+            Paths::at(&state),
+            dir.path().into(),
+            PathBuf::new(),
+            PathBuf::new(),
+        );
+        let path = state.join("config.toml");
+        for parent in [state, alias] {
+            let command = parent.join("not-yet-created/relay");
+            fs::write(&path, format!("[[channel]]\nname = 'relay'\ncommand = '{}'\nbuild = 'crates/channels/relay'\n", command.display())).unwrap();
+            let error = files.read_config(&path).unwrap_err().to_string();
+            assert!(
+                error.contains("relay: build command cannot be inside the atm state folder"),
+                "{error}"
+            );
+        }
     }
 
     /// A stand-in keeper that has exited and is not reaped.
@@ -536,6 +760,7 @@ mod tests {
         Process {
             child,
             held,
+            attachments: None,
             reported: false,
             next_pass: None,
             pause: FIRST_PAUSE,
@@ -636,6 +861,30 @@ mod tests {
     }
 
     #[test]
+    fn owner_voice_is_opt_in_and_cannot_update() {
+        let scope = |lines: &str| {
+            load(Some(&format!("{RELAY}{lines}")), None)
+                .map(|specs| specs.values().next().unwrap().scope)
+        };
+        assert_eq!(scope("").unwrap(), None);
+        let voice = "scope = 'speaks-for-owner'\n";
+        assert_eq!(scope(voice).unwrap(), Some(ChannelScope::SpeaksForOwner));
+        assert_eq!(
+            scope(&format!("{voice}people = ['ada']\nupdate = false\n")).unwrap(),
+            Some(ChannelScope::SpeaksForOwner)
+        );
+        for bad in ["scope = 'owner'", "scope = true", "scope = ''"] {
+            assert!(scope(bad).is_err(), "{bad}");
+        }
+        for people in ["", "people = []\n", "people = ['ada']\n"] {
+            let error = scope(&format!("{voice}{people}update = true\n")).unwrap_err();
+            assert!(error
+                .to_string()
+                .ends_with("scope = 'speaks-for-owner' cannot be used with update = true"));
+        }
+    }
+
+    #[test]
     fn only_a_channel_that_acts_as_the_owner_can_be_marked_for_updates() {
         let mark = |line: &str| {
             let config = format!("{RELAY}{line}");
@@ -668,15 +917,16 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, format!("{RELAY}people = ['grace', 'ada']\n")).unwrap();
         for strict in [false, true] {
-            let error = read_specs(&path, strict, Some("ada"))
+            let paths = Paths::at(dir.path());
+            let error = read_specs(&path, strict, Some("ada"), &paths, dir.path())
                 .unwrap_err()
                 .to_string();
             assert!(
                 error.ends_with("relay: people cannot name the owner (ada); only a channel with no people line acts as the owner"),
                 "{error}"
             );
-            assert!(read_specs(&path, strict, Some("someone-else")).is_ok());
-            assert!(read_specs(&path, strict, None).is_ok());
+            assert!(read_specs(&path, strict, Some("someone-else"), &paths, dir.path()).is_ok());
+            assert!(read_specs(&path, strict, None, &paths, dir.path()).is_ok());
         }
     }
 

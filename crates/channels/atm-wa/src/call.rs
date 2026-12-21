@@ -28,9 +28,12 @@ use whatsapp_rust::{
     voip_control::MediaCloseReason,
 };
 
-use crate::{config::Route, wa::mask_number};
+use crate::{atm::MessageId, config::Route, wa::mask_number};
 
+mod echo_ref;
+mod filler;
 pub mod speak;
+mod timing;
 mod turns;
 const MIC_FRAME: Duration = Duration::from_millis(60);
 // The pinned PCM backend emits 320-sample playout chunks, independent of the 60 ms mic frames.
@@ -67,7 +70,12 @@ impl Replies {
         (LiveReplies(self), rx)
     }
 
-    pub async fn try_speak(&self, route: &Route, text: &str) -> bool {
+    pub async fn try_speak(
+        &self,
+        route: &Route,
+        text: &str,
+        answers: impl IntoIterator<Item = MessageId>,
+    ) -> bool {
         let tx = self
             .active
             .borrow()
@@ -78,26 +86,22 @@ impl Replies {
             return false;
         };
         let (spoken, result) = oneshot::channel();
-        tx.try_send(turns::Reply {
-            text: text.to_owned(),
-            spoken,
-        })
-        .is_ok()
+        tx.try_send(turns::Reply::new(text.to_owned(), spoken, answers))
+            .is_ok()
             && result.await.is_ok()
     }
 }
 
 pub async fn relay_utterance(
     transcript: Result<String>,
-    send: impl AsyncFnOnce(String) -> Result<()>,
-) -> Result<bool> {
+    send: impl AsyncFnOnce(String) -> Result<MessageId>,
+) -> Result<Option<MessageId>> {
     let transcript = transcript?;
     let text = transcript.trim();
     if text.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    send(format!("[call] {text}")).await?;
-    Ok(true)
+    send(format!("[call] {text}")).await.map(Some)
 }
 
 pub struct Ended {
@@ -304,7 +308,14 @@ async fn answer(
     })
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Interaction {
+    pub barge_in: bool,
+    pub call_filler: bool,
+}
+
 pub struct TurnServices<H, D, S> {
+    pub interaction: Interaction,
     pub recognize: H,
     pub deliver: D,
     pub render: S,
@@ -324,7 +335,7 @@ pub async fn run<H, D, S>(
 ) -> Result<Ended>
 where
     H: Future<Output = Result<String>> + Send + 'static,
-    D: Future<Output = Result<bool>> + Send + 'static,
+    D: Future<Output = Result<Option<MessageId>>> + Send + 'static,
     S: Future<Output = Result<Vec<i16>>> + Send + 'static,
 {
     let (mic, source) = async_channel::bounded(2);
@@ -353,7 +364,10 @@ where
         let (active, rx) = replies.open(route.clone());
         // Supervise the media task so its panic still leads to cleanup and an ended notice.
         let mut media = JoinSet::new();
-        media.spawn(turns::run(mic, speaker, rx, services.recognize, services.deliver, services.render));
+        media.spawn(turns::run(
+            mic, speaker, rx, services.recognize, services.deliver, services.render,
+            turns::Options { interaction: services.interaction, reporter: timing::Reporter::default() },
+        ));
         let mut check_route = interval(Duration::from_secs(1));
         let result = loop {
             tokio::select! {
@@ -495,21 +509,21 @@ mod tests {
             ..route.clone()
         };
         let (active, mut rx) = router.open(route.clone());
-        assert!(!router.try_speak(&other_route, "different thread").await);
+        assert!(!router.try_speak(&other_route, "different thread", []).await);
         assert!(rx.try_recv().is_err());
-        let (spoken, ()) = tokio::join!(router.try_speak(&route, "speak this"), async {
+        let (spoken, ()) = tokio::join!(router.try_speak(&route, "speak this", []), async {
             let reply = rx.recv().await.unwrap();
             assert_eq!(reply.text, "speak this");
-            reply.spoken.send(()).unwrap();
+            reply.spoken.send(turns::SpeechDisposition::Played).unwrap();
         });
         assert!(spoken);
-        let (spoken, ()) = tokio::join!(router.try_speak(&route, "interrupted"), async {
+        let (spoken, ()) = tokio::join!(router.try_speak(&route, "interrupted", []), async {
             let reply = rx.recv().await.unwrap();
             drop(active);
             drop(reply); // E.g. fault or hangup during playback.
         });
         assert!(!spoken);
-        assert!(!router.try_speak(&route, "after call").await);
+        assert!(!router.try_speak(&route, "after call", []).await);
     }
 
     #[tokio::test]
@@ -542,7 +556,7 @@ mod tests {
                 async {
                     let reply = rx.recv().await.unwrap();
                     assert_eq!(reply.text, "speech");
-                    reply.spoken.send(()).unwrap();
+                    reply.spoken.send(turns::SpeechDisposition::Played).unwrap();
                 },
             );
             delivery.unwrap();
@@ -619,7 +633,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(speaking.text, "hello\nfinish");
                     if played {
-                        speaking.spoken.send(()).unwrap();
+                        speaking.spoken.send(turns::SpeechDisposition::Played).unwrap();
                     } // Otherwise drop the acknowledgement, simulating speech failure.
                 }
             );
@@ -656,16 +670,21 @@ mod tests {
     #[tokio::test]
     async fn call_messages_drop_blank_transcripts_and_format_elapsed_time() {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let id = MessageId::parse("m1").unwrap();
         let send = async |text| {
             tx.send(text).unwrap();
-            Ok(())
+            Ok(id)
         };
-        assert!(!relay_utterance(Ok("  \n ".into()), send).await.unwrap());
+        assert_eq!(
+            relay_utterance(Ok("  \n ".into()), send).await.unwrap(),
+            None
+        );
         assert!(rx.try_recv().is_err());
-        assert!(
+        assert_eq!(
             relay_utterance(Ok("  spoken words \n".into()), send)
                 .await
-                .unwrap()
+                .unwrap(),
+            Some(id)
         );
         assert_eq!(rx.try_recv().unwrap(), "[call] spoken words");
         assert_eq!(

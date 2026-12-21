@@ -2,6 +2,7 @@ import { pictureViewer } from './viewer.js';
 import { tracePanel } from './trace.js';
 import { usagePanel } from './usage.js';
 import { updatePanel } from './update.js';
+import { pushPanel } from './push.js';
 import { keepMath, typesetMath } from './math.js';
 
 const $ = (selector, at = document) => at.querySelector(selector);
@@ -14,6 +15,7 @@ const day = ms => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', d
 const iconPaths = {
   back: '<path d="M15 5l-7 7 7 7"/>', fwd: '<path d="M9 5l7 7-7 7"/>', plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
   send: '<path d="M12 19.5V5M5.5 11.5L12 5l6.5 6.5"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
   more: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></g>',
 };
 const icon = (name, weight = 2.2, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name]}</svg>`;
@@ -52,7 +54,7 @@ const toast = text => {
 
 async function get(path, signal) {
   const response = await fetch(path, { signal, cache: 'no-store' });
-  if (response.status === 401 && !signal.aborted) showPairing();
+  if (response.status === 401 && !signal.aborted) unpaired();
   if (!response.ok) {
     const { error } = await response.json().catch(() => ({}));
     throw Object.assign(Error(error || 'Cannot read from atmd'), { status: response.status });
@@ -122,10 +124,10 @@ function startStatus() {
     for (const a of S.agents) S.known.set(a.id, a);
     $('#counts').textContent = `${snapshot.working} working${snapshot.blocked ? ` · ${snapshot.blocked} needs you` : ''}`;
     connected(true);
+    if (openOnLoad) {
+      const target = openOnLoad; openOnLoad = null; return openLinkedConversation(target);
+    }
     if (!S.agent && S.agents.length) {
-      if (openOnLoad && S.known.has(openOnLoad.id)) {
-        const { id, screen } = openOnLoad; openOnLoad = null; return go(id, screen);
-      }
       S.agent = S.agents[0].id;
       setBox(); drawFocus(); updatePictures();
       startNewMark();
@@ -176,13 +178,24 @@ const entry = () => history.state?.visit === visit ? history.state : { d: 0 };
 const where = (d, id = null, screen = 'talk', pic = null) => ({ visit, d, id, screen, pic });
 const agentHash = (id, screen) => '#/' + encodeURIComponent(id) + (screen === 'details' ? '/details' : '');
 const paneOrder = ['agents', 'talk', 'details'];
+// Match the agent ids accepted by the notification worker.
+const linkId = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id);
 let openOnLoad = (() => {
+  if (!location.hash.startsWith('#/')) return null;
   try {
-    const [encoded, sub] = location.hash.slice(2).split('/');
-    return encoded ? { id: decodeURIComponent(encoded), screen: sub === 'details' ? 'details' : 'talk' } : null;
+    const [encoded, sub, extra] = location.hash.slice(2).split('/');
+    if (extra !== undefined || (sub !== undefined && sub !== 'details')) return null;
+    const id = decodeURIComponent(encoded);
+    return linkId(id) ? { id, screen: sub === 'details' ? 'details' : 'talk' } : null;
   } catch (_) { return null; }
 })();
 history.replaceState(where(0), '', '#/');
+function openLinkedConversation({ id, screen }) {
+  // The normal status renderer treats a known agent absent from live status as stopped.
+  // A later status row replaces this entry, and the normal history feed supplies messages.
+  if (!S.known.has(id)) S.known.set(id, { id, untaken: [] });
+  go(id, screen);
+}
 function go(id, screen = 'talk') {
   const loc = agentHash(id, screen), next = where(1, id, screen);
   if (entry().d) history.replaceState(next, '', loc); else history.pushState(next, '', loc);
@@ -217,6 +230,19 @@ function route() {
   checkEnd(); watchConversation();
 }
 addEventListener('popstate', route);
+globalThis.navigator?.serviceWorker?.addEventListener('message', event => {
+  const notice = event.data;
+  if (event.source?.scriptURL !== new URL('/sw.js', location.origin).href || notice?.type !== 'push-open') return;
+  openOnLoad = null;
+  if (!linkId(notice.agent)) {
+    const { d } = entry();
+    if (d) history.go(-d);
+    return;
+  }
+  const target = { id: notice.agent, screen: 'talk' };
+  if (S.paired && S.wasConnected) openLinkedConversation(target);
+  else openOnLoad = target;
+});
 function pickAgent(id) {
   const autoFocus = !touch.matches;
   if (!autoFocus) box.blur();
@@ -445,7 +471,7 @@ function readPicture(file) {
 }
 async function request(path, body, signal) {
   const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
-  if (response.status === 401 && path !== '/api/pair') showPairing();
+  if (response.status === 401 && path !== '/api/pair') unpaired();
   let value;
   try { value = await response.json(); }
   catch (error) {
@@ -575,13 +601,22 @@ const updater = updatePanel(updateMark, {
   look: async signal => (await get('/api/update', signal)).json(),
   status: async signal => (await get('/api/update/status', signal)).json(),
   install: (commit, signal) => request('/api/update/install', { commit }, signal),
-  banner: $('#update-result'), bannerText: $('#update-result-line'),
+  banner: $('#update-result'), bannerText: $('#update-result-line'), bannerStatus: $('#update-result-status'),
   changed: () => { if (S.sheet?.kind === 'update') drawSheet(); },
   closeIcon: icon('x'), esc,
 });
 $('#update-result-dismiss').addEventListener('click', () => updater.dismiss());
+const bell = $('#push-bell');
+bell.innerHTML = icon('bell');
+const notifications = pushPanel({
+  key: async signal => (await get('/api/push/key', signal)).json(),
+  subscribe: (value, signal) => request('/api/push/subscribe', value, signal),
+  unsubscribe: (value, signal) => request('/api/push/unsubscribe', value, signal),
+  changed: () => { if (S.sheet?.kind === 'push') drawSheet(); },
+  closeIcon: icon('x'),
+});
 // The sheets that are drawn again while they are open, each with the button that opens it.
-const panels = { usage: [usage, usageMeter], update: [updater, updateMark] };
+const panels = { usage: [usage, usageMeter], update: [updater, updateMark], push: [notifications, bell] };
 let sheetOpener = usageMeter;
 function watchDetails() {
   const items = allArtifacts(), visible = threePanes.matches ? S.details : S.screen === 'details';
@@ -688,6 +723,8 @@ const actions = {
   updateask() { updater.ask(); },
   updatecancel() { updater.cancel(); },
   updateinstall() { updater.confirm(); },
+  push() { S.sheet = { kind: 'push' }; drawSheet(); checkEnd(); notifications.open(); },
+  pushswitch() { notifications.toggle(); },
   close() { S.sheet = null; drawSheet(); },
   menu() { S.menu = !S.menu; drawTalkHead(); },
   stop() {
@@ -907,14 +944,18 @@ function showPairing(message = '') {
   S.link = 'on'; S.wasConnected = false; S.lastLive = null;
   unfollowStatus?.(); unfollowStatus = null; watchConversation(); watchDetails();
   if (panels[S.sheet?.kind]) actions.close();
-  usage.clear(); updater.clear();
+  usage.clear(); updater.clear(); notifications.clear();
   stage.hidden = true; $('#pairing').hidden = false; $('#pair-form').hidden = false; $('#pair-status').textContent = message;
   S.viewer = null; viewer.show();
+}
+function unpaired() {
+  showPairing();
+  notifications.retire();
 }
 async function session() {
   const response = await fetch('/api/session', { cache: 'no-store' });
   if (!response.ok) throw Error('This browser cannot access atm.');
-  if (!await response.json()) { showPairing(); return false; }
+  if (!await response.json()) { unpaired(); return false; }
   if (!S.paired) {
     S.paired = true; $('#pairing').hidden = true; stage.hidden = false; route(); startStatus(); usage.start(); updater.start();
   }

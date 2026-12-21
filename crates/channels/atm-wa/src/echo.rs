@@ -115,7 +115,10 @@ impl ThreadEcho {
         }
     }
 
-    pub async fn record_send(&self, send: impl Future<Output = Result<MessageId>>) -> Result<()> {
+    pub async fn record_send(
+        &self,
+        send: impl Future<Output = Result<MessageId>>,
+    ) -> Result<MessageId> {
         self.sends_in_flight.send_modify(|count| *count += 1);
         let _active = SendInFlight(&self.sends_in_flight);
         let id = send.await?;
@@ -127,7 +130,7 @@ impl ThreadEcho {
         // ATM accepted the message. Keep the ID in memory and let ingress dedupe
         // the WhatsApp message even if the ledger couldn't be written to disk.
         self.save(&ledger, id);
-        Ok(())
+        Ok(id)
     }
 
     pub async fn deliver(
@@ -154,7 +157,15 @@ impl ThreadEcho {
         };
         let mut reply = outbound::Reply::split(text, id);
         // Tags and valid file/poll directives are never spoken.
-        if !reply.text.trim().is_empty() && calls.try_speak(route, &reply.text).await {
+        if !reply.text.trim().is_empty()
+            && calls
+                .try_speak(
+                    route,
+                    &reply.text,
+                    reply_to.into_iter().chain(also_answers.iter().copied()),
+                )
+                .await
+        {
             reply.text.clear();
         }
         if reply.text.trim().is_empty() && reply.items.is_empty() {

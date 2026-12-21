@@ -54,7 +54,7 @@ impl From<CallError> for Fault {
                 match e.code.as_str() {
                     code::INVALID_PARAMS => 400,
                     code::NOT_FOUND => 404,
-                    code::REFUSED => 403,
+                    code::REFUSED | code::FILE_NOT_NAMED | code::FILE_OUTSIDE_FOLDERS => 403,
                     code::CONFLICT | code::ALREADY_TAKEN => 409,
                     _ => 502,
                 },
@@ -73,6 +73,7 @@ pub(super) struct Usage {
     at: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct Daemon {
     pub socket: PathBuf,
     pub uploads: PathBuf,
@@ -195,6 +196,7 @@ impl Daemon {
             reply_to: request.reply_to.map(|id| id.to_string()),
             body,
             images,
+            files: Vec::new(),
             as_: None,
             sent_at: None,
             edits: None,

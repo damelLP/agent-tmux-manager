@@ -29,10 +29,10 @@ export function progress(sent, status) {
 
 // One request at a time. `look` fetches main and is asked for only by the owner's hand; `status` is cheap and
 // is asked for again and again while following an update, even after the sheet closes.
-export function updatePanel(mark, { look, status, install, banner, bannerText, changed, closeIcon, esc }) {
+export function updatePanel(mark, { look, status, install, banner, bannerText, bannerStatus, changed, closeIcon, esc }) {
   let enabled = false, state = null, head = null, lookedAt = null, pending = null, doing = null;
   let failure = null, denied = false, asked = null, sent = null, refusal = null, timer = null;
-  let dismissed = null;
+  let dismissed = null, shownResult = null;
   try { dismissed = localStorage.getItem(DISMISSED); } catch { /* Storage may be unavailable. */ }
   function remember(key) {
     if (key === dismissed) return;
@@ -43,6 +43,23 @@ export function updatePanel(mark, { look, status, install, banner, bannerText, c
     } catch { /* Keep working for this page. */ }
   }
 
+  function setExpanded(expanded) {
+    bannerText.setAttribute('aria-expanded', String(expanded));
+    if (!expanded) bannerText.scrollTop = 0;
+  }
+  function toggleResult() {
+    if (!banner.hidden) setExpanded(bannerText.getAttribute('aria-expanded') !== 'true');
+  }
+  bannerText.addEventListener('click', () => {
+    if (!String(getSelection())) toggleResult();
+  });
+  bannerText.addEventListener('keydown', e => {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    e.stopPropagation(); // Enter elsewhere in the app focuses the message box.
+    if (!e.repeat) toggleResult();
+  });
+
   const stage = () => sent && state ? progress(sent, state) : null;
   const atWork = now => Boolean(state?.running) || now?.state === 'started' || now?.state === 'running';
 
@@ -51,7 +68,14 @@ export function updatePanel(mark, { look, status, install, banner, bannerText, c
     mark.textContent = state ? state.version : failure && !denied ? '!' : '';
     mark.setAttribute('aria-label', state ? `atm ${state.version}: update` : 'Update atm: could not be read; open to retry');
     const result = enabled && !denied && !atWork(stage()) ? state?.last?.line ?? '' : '';
-    banner.hidden = !result || resultKey(state.last) === dismissed;
+    const key = result ? resultKey(state.last) : null;
+    const visible = key === dismissed ? null : key;
+    if (visible !== shownResult) {
+      shownResult = visible;
+      setExpanded(false);
+      bannerStatus.textContent = visible === null ? '' : result;
+    }
+    banner.hidden = visible === null;
     if (bannerText.textContent !== result) bannerText.textContent = result;
     changed();
   }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{route, watch, Caller, Daemon};
+use super::{agent, health, route, watch, Caller, Daemon};
 use crate::procid::{kill_session, Held, Sweep};
 use crate::seat_runtime;
 use atm_core::limits::{CLEANUP_WAIT, LAUNCHER_WAIT};
@@ -17,6 +17,8 @@ pub fn stop(d: &Arc<Daemon>, caller: &Caller, p: StopParams) -> Result<StopResul
     let id: atm_core::id::AgentId =
         p.id.parse()
             .map_err(|_| WireError::new(code::NOT_FOUND, format!("no agent '{}'", p.id)))?;
+    // Let boot recovery remove the stale record or replace it before we claim the name.
+    d.boot_recovery.wait(&id);
     let busy = || WireError::new(code::CONFLICT, format!("{id} is busy"));
     let _claim = d.claim(&id).ok_or_else(busy)?;
     let record = d
@@ -48,9 +50,18 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutco
     let id = &record.id;
     crate::launcher::Ticket::revoke(&d.config().paths.agent(id), record.launcher)
         .map_err(|e| stop_error(id, e))?;
-    let was_running = terminate(record).map_err(|e| stop_error(id, e))?;
+    let observed = agent::now_ms();
+    let ended = terminate(record).map_err(|e| stop_error(id, e))?;
     // Peek before registry removal so a failure there keeps the report and markers intact.
     let lock_kill = watch::peek_lock_kill(d, record);
+    // A stop may claim an already-dead generation before its watcher does. It is still
+    // an unexpected exit, even if termination cleaned up live descendants of that run.
+    let unexpected_exit = !ended.launcher_was_live
+        && lock_kill.is_none()
+        && record.seat.is_some()
+        && agent::parked(&d.config().paths.delivery(id), record.launcher)
+            .inspect_err(|error| eprintln!("atmd: cannot check whether {id} was parked: {error}"))
+            .is_ok_and(|parked| !parked);
     // Clean scratch and seat-runtime before removing the entry; clear_lock_kill_files removes any
     // remaining empty agents/<id> folder afterwards while leaving outputs and seat folders intact.
     let _ = atm_sandbox::clean_scratch(&d.config().paths.scratch(id));
@@ -62,24 +73,39 @@ pub(super) fn stop_claimed(d: &Arc<Daemon>, record: &Record) -> Result<StopOutco
         watch::notify_lock_kill(d, record, &report);
         true
     } else {
+        if unexpected_exit {
+            health::record_stop(d, record.seat.as_ref(), observed);
+        }
         false
     };
     watch::clear_lock_kill_files(d, id);
     Ok(StopOutcome {
-        was_running,
+        was_running: ended.was_running,
         lock_killed,
     })
 }
 
+pub(super) struct Terminated {
+    was_running: bool,
+    launcher_was_live: bool,
+}
+
 /// Stop just the recorded process generation. Delivery and schedule obligations are not process resources.
-pub(super) fn terminate(record: &Record) -> Result<bool, String> {
+pub(super) fn terminate(record: &Record) -> Result<Terminated, String> {
     let launcher = Held::open(record.launcher).map_err(|e| e.to_string())?;
+    let mut launcher_was_live = false;
     if let Some(held) = &launcher {
-        held.signal(libc::SIGTERM)
-            .and_then(|()| held.exited(LAUNCHER_WAIT))
-            .map_err(|e| e.to_string())?;
+        launcher_was_live = !held.exited(Duration::ZERO).map_err(|e| e.to_string())?;
+        if launcher_was_live {
+            held.signal(libc::SIGTERM)
+                .and_then(|()| held.exited(LAUNCHER_WAIT))
+                .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(cleanup(record)? || launcher.is_some())
+    Ok(Terminated {
+        was_running: cleanup(record)? || launcher_was_live,
+        launcher_was_live,
+    })
 }
 
 /// Kills what is left of an agent whose launcher did not clean up: the launcher's session, then the agent if

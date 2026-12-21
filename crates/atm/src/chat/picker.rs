@@ -91,13 +91,14 @@ pub fn start(
     seat: SeatName,
     tx: Sender<Update>,
 ) -> io::Result<()> {
+    let folder = super::scratch::folder().map_err(io::Error::other)?;
     std::thread::Builder::new()
         .name("seat picker".into())
         .spawn(move || {
             let result = choose(
                 &seat,
                 |method, params| client::call(&socket, method, params, CALL_WAIT),
-                |title, offer| popup(&tmux, &launch, title, offer, size(title, offer)),
+                |title, offer| popup(folder, &tmux, &launch, title, offer, size(title, offer)),
             );
             let _ = tx.send(Update::SeatChosen(result));
         })

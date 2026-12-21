@@ -1,12 +1,12 @@
 use std::{
-    fs::{self, File},
+    fs::File,
     future::Future,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    os::fd::AsRawFd,
+    path::Path,
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
-use rustix::fs::{self as fd, FileType, Mode, OFlags};
+use anyhow::{Context, Result};
 use whatsapp_rust::{
     ErrorChainExt,
     client::Client,
@@ -20,8 +20,11 @@ use whatsapp_rust::{
     },
 };
 
-use super::{expand_seat_dir, fd_path, home_dir, opus_duration};
-use crate::{atm::MessageId, poll};
+use super::{opus_duration, stage_dir};
+use crate::{
+    atm::{self, MessageId},
+    poll,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item {
@@ -30,6 +33,7 @@ pub enum Item {
 }
 
 pub struct Reply {
+    id: MessageId,
     pub text: String,
     pub items: Vec<Item>,
 }
@@ -52,11 +56,13 @@ impl Reply {
             .any(|line| line.starts_with("[file] ") || poll_question(line).is_some())
         {
             return Self {
+                id,
                 text,
                 items: Vec::new(),
             };
         }
         let mut reply = Self {
+            id,
             text: String::new(),
             items: Vec::new(),
         };
@@ -91,17 +97,16 @@ impl Reply {
 
     /// Called only after the echo gate. A notification counts as delivery of a
     /// failed item, but a failed notification still leaves the reply unacked.
-    pub async fn send<Seat, Ready, Upload, SendMessage, SendPoll>(
+    pub async fn send<Ready, Upload, SendMessage, SendPoll>(
         self,
-        id: MessageId,
-        seat_dir: impl Fn() -> Seat,
+        atm: &Path,
+        state_dir: &Path,
         ready: impl Fn() -> Ready,
         upload: impl Fn(Attachment) -> Upload,
         send: impl Fn(Message) -> SendMessage,
         send_poll: impl Fn(poll::Definition) -> SendPoll,
     ) -> Result<()>
     where
-        Seat: Future<Output = Result<PathBuf>>,
         Ready: Future<Output = Result<bool>>,
         Upload: Future<Output = Result<Message>>,
         SendMessage: Future<Output = Result<()>>,
@@ -113,11 +118,7 @@ impl Reply {
         if !self.text.trim().is_empty() {
             send(Message::text(self.text)).await?;
         }
-        if self.items.is_empty() {
-            return Ok(());
-        }
-        let home = home_dir();
-        let mut seat = None;
+        let id = self.id;
         for item in self.items {
             if !ready().await? {
                 return Ok(());
@@ -129,17 +130,11 @@ impl Reply {
                 }
                 Item::File(path) => path,
             };
-            let seat = match &mut seat {
-                Some(seat) => seat,
-                empty @ None => empty.insert(
-                    seat_dir()
-                        .await
-                        .and_then(|path| SeatFolder::open(&path, home.as_deref())),
-                ),
-            };
             let attempt = async {
-                let seat = seat.as_ref().map_err(|error| anyhow!("{error}"))?;
-                let attachment = seat.attachment(&requested, home.as_deref())?;
+                let stage = stage_dir(state_dir)?;
+                let path = stage.path().join("download");
+                atm::history_file(atm, id, &requested, &path).await?;
+                let attachment = Attachment::from_staged(&path, &requested)?;
                 upload(attachment).await
             }
             .await;
@@ -172,73 +167,6 @@ impl Reply {
     }
 }
 
-struct SeatFolder(PathBuf);
-
-impl SeatFolder {
-    fn open(path: &Path, home: Option<&Path>) -> Result<Self> {
-        let path = expand_seat_dir(path, home)?;
-        let path = fs::canonicalize(path).context("could not resolve seat folder")?;
-        ensure!(path.is_dir(), "seat folder is not a directory");
-        Ok(Self(path))
-    }
-
-    fn attachment(&self, requested: &str, home: Option<&Path>) -> Result<Attachment> {
-        ensure!(
-            (requested.starts_with('/') || requested.starts_with("~/"))
-                && !requested.chars().any(char::is_control),
-            "expected an absolute path or ~/path"
-        );
-        let path = expand_seat_dir(Path::new(requested), home)?;
-        let path = fs::canonicalize(path).context("could not resolve file")?;
-        let relative = path
-            .strip_prefix(&self.0)
-            .context("file must be inside the seat folder")?;
-        ensure!(
-            !relative
-                .components()
-                .any(|component| component.as_os_str().as_encoded_bytes().starts_with(b".")),
-            "hidden files are not sent"
-        );
-
-        let file = read_regular_at(&path)?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.contains('\\') && !name.chars().any(char::is_control))
-            .context("file name is not suitable for WhatsApp")?;
-        let (media_type, mime) = media_type_for_path(&path);
-        Ok(Attachment {
-            file,
-            name: name.to_owned(),
-            mime,
-            media_type,
-        })
-    }
-}
-
-fn read_regular_at(canonical: &Path) -> Result<File> {
-    // O_PATH doesn't open devices or block on FIFOs. Verify the resolved
-    // handle, not just the prior pathname, in case a component changed.
-    let handle = fd::open(
-        canonical,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .context("could not open file")?;
-    let stat = fd::fstat(&handle).context("could not inspect file")?;
-    ensure!(
-        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
-        "not a regular file"
-    );
-    let pinned = fd_path(&handle);
-    ensure!(
-        fs::read_link(&pinned).context("could not verify file location")? == canonical,
-        "file location changed"
-    );
-    // Reopen this inode for reading, never the original pathname.
-    File::open(pinned).context("could not read file")
-}
-
 pub struct Attachment {
     file: File,
     name: String,
@@ -247,6 +175,24 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    fn from_staged(path: &Path, requested: &str) -> Result<Self> {
+        // The directive supplies display metadata only; the staged file is
+        // the only path the bridge opens.
+        let requested = Path::new(requested);
+        let name = requested
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.contains('\\') && !name.chars().any(char::is_control))
+            .context("file name is not suitable for WhatsApp")?;
+        let (media_type, mime) = media_type_for_path(requested);
+        Ok(Self {
+            file: File::open(path).context("could not open staged file")?,
+            name: name.to_owned(),
+            mime,
+            media_type,
+        })
+    }
+
     pub async fn upload(self, client: &Client) -> Result<Message> {
         let Self {
             file,
@@ -361,7 +307,7 @@ impl UploadSource for Ciphertext {
 
     fn reader_from(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
         // Reopen, not try_clone: retries/resumes need an independent offset.
-        let mut reader = File::open(fd_path(&self.file))?;
+        let mut reader = File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?;
         reader.seek(SeekFrom::Start(offset))?;
         Ok(Box::new(reader))
     }
@@ -453,9 +399,13 @@ mod tests {
     use super::*;
     use std::{
         cell::{Cell, RefCell},
+        fs,
         future::ready,
-        os::unix::{fs::symlink, net::UnixListener},
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
     };
+
+    use anyhow::anyhow;
 
     fn id() -> MessageId {
         MessageId::parse("m10").unwrap()
@@ -559,7 +509,8 @@ mod tests {
     #[test]
     fn playable_audio_extensions_choose_audio_uploads() {
         let dir = tempfile::tempdir().unwrap();
-        let seat = SeatFolder::open(dir.path(), None).unwrap();
+        let path = dir.path().join("download");
+        fs::write(&path, b"synthetic file").unwrap();
         for (name, media_type, mime) in [
             ("drill.MP3", MediaType::Audio, "audio/mpeg"),
             ("track.m4a", MediaType::Audio, "audio/mp4"),
@@ -571,9 +522,7 @@ mod tests {
             ("track.mp4", MediaType::Document, "video/mp4"),
             ("track.mp3.pdf", MediaType::Document, "application/pdf"),
         ] {
-            let path = dir.path().join(name);
-            fs::write(&path, b"synthetic file").unwrap();
-            let file = seat.attachment(path.to_str().unwrap(), None).unwrap();
+            let file = Attachment::from_staged(&path, name).unwrap();
             assert_eq!((file.media_type, file.mime), (media_type, mime), "{name}");
         }
     }
@@ -615,97 +564,39 @@ mod tests {
         }
     }
 
-    #[test]
-    fn containment_uses_canonical_paths_and_expands_the_seat_and_file_home() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        let root = home.join("seat");
-        let sibling = home.join("seat-other");
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        fs::write(root.join("clip.MP4"), b"inside bytes").unwrap();
-        let outside = sibling.join("private.pdf");
-        fs::write(&outside, b"private bytes").unwrap();
-        symlink(&outside, root.join("escaped.pdf")).unwrap();
-        symlink("clip.MP4", root.join("inside-link")).unwrap();
-        let socket = root.join("socket");
-        let _socket = UnixListener::bind(&socket).unwrap();
-
-        let seat = SeatFolder::open(Path::new("~/seat"), Some(home)).unwrap();
-        for path in ["~/seat/sub/../clip.MP4", "~/seat/inside-link"] {
-            let mut document = seat.attachment(path, Some(home)).unwrap();
-            assert_eq!(document.name, "clip.MP4");
-            assert_eq!(document.mime, "video/mp4");
-            let mut bytes = Vec::new();
-            document.file.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes, b"inside bytes");
-        }
-        for path in [
-            "~/seat/../seat-other/private.pdf",
-            "~/seat/escaped.pdf",
-            outside.to_str().unwrap(),
-        ] {
-            assert_eq!(
-                seat.attachment(path, Some(home)).err().unwrap().to_string(),
-                "file must be inside the seat folder"
-            );
-        }
-        for path in ["~/seat/sub", socket.to_str().unwrap()] {
-            assert_eq!(
-                seat.attachment(path, Some(home)).err().unwrap().to_string(),
-                "not a regular file"
-            );
-        }
-        for path in ["clip.MP4", "~elsewhere/clip.MP4", ""] {
-            assert!(seat.attachment(path, Some(home)).is_err());
-        }
-        assert!(seat.attachment("~/seat/clip.MP4", None).is_err());
-    }
-
-    #[test]
-    fn hidden_components_below_the_seat_are_refused_after_resolving_links() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join(".seat");
-        fs::create_dir_all(root.join("work/.config")).unwrap();
-        fs::write(root.join("visible.txt"), b"visible").unwrap();
-        fs::write(root.join(".secret"), b"hidden file").unwrap();
-        fs::write(root.join("work/.config/settings.txt"), b"hidden directory").unwrap();
-        symlink("work/.config/settings.txt", root.join("alias.txt")).unwrap();
-        let seat = SeatFolder::open(&root, None).unwrap();
-        assert!(
-            seat.attachment(root.join("visible.txt").to_str().unwrap(), None)
-                .is_ok()
-        );
-        for path in [".secret", "work/.config/settings.txt", "alias.txt"] {
-            let result = seat.attachment(root.join(path).to_str().unwrap(), None);
-            assert_eq!(
-                result.err().unwrap().to_string(),
-                "hidden files are not sent"
-            );
-        }
-    }
-
-    #[test]
-    fn replacing_a_parent_after_canonicalization_cannot_redirect_the_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let safe = dir.path().join("safe");
-        let other = dir.path().join("other");
-        fs::create_dir(&safe).unwrap();
-        fs::create_dir(&other).unwrap();
-        fs::write(safe.join("a.txt"), b"safe").unwrap();
-        fs::write(other.join("a.txt"), b"private").unwrap();
-        let path = fs::canonicalize(safe.join("a.txt")).unwrap();
-        let mut opened = read_regular_at(&path).unwrap();
-        fs::rename(&safe, dir.path().join("moved")).unwrap();
-        symlink(&other, &safe).unwrap();
-
-        assert_eq!(
-            read_regular_at(&path).unwrap_err().to_string(),
-            "file location changed"
-        );
-        let mut bytes = String::new();
-        opened.read_to_string(&mut bytes).unwrap();
-        assert_eq!(bytes, "safe");
+    fn fake_atm(dir: &Path) -> PathBuf {
+        let path = dir.join("fake-atm");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+[ "$#" = 6 ]
+[ "$1 $2 $3 $5" = 'history file m10 --out' ]
+[ "$(readlink /proc/$$/fd/1)" = /dev/null ]
+[ "$(readlink /proc/$$/fd/2)" = /dev/null ]
+base=$(cd "${0%/*}" && pwd -P)
+case "$6" in
+    "$base"/state/transfer-*/download) ;;
+    *) exit 7 ;;
+esac
+[ "$(stat -c %a "${6%/*}")" = 700 ]
+printf '%s\n' "$4" >> "${0%/*}/requested"
+case "$4" in
+    '~/work/one two.mp4'|'/work/upload-fails.zip'|'/work/send-fails.pdf'|'/work/last.txt')
+        printf 'synthetic file' > "$6" ;;
+    '~/work/missing.txt')
+        printf '%s\n' "atm: not on that message's [file] line" >&2
+        exit 3 ;;
+    '/outside/outside.txt')
+        printf '%s\n' "atm: outside the sender's folders" >&2
+        exit 4 ;;
+    *) exit 7 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
     }
 
     fn fake_document(attachment: Attachment) -> Message {
@@ -723,33 +614,25 @@ mod tests {
 
     #[tokio::test]
     async fn chat_sends_text_first_then_polls_documents_and_safe_failure_notices_in_order() {
+        let _guard = crate::PROCESS_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let seat = dir.path().join("seat");
-        fs::create_dir(&seat).unwrap();
-        for name in ["one.mp4", "upload-fails.zip", "send-fails.pdf", "last.txt"] {
-            fs::write(seat.join(name), b"synthetic file").unwrap();
-        }
-        let outside = dir.path().join("outside.txt");
-        fs::write(&outside, b"not for WhatsApp").unwrap();
-        let body = format!(
-            "before\n[poll] First?\n- Yes\n- No\n[file] {}\n[file] {}\nafter\n[file] {}\n[file] {}\n[poll] Second?\n- A\n- B\n[file] {}",
-            seat.join("one.mp4").display(),
-            outside.display(),
-            seat.join("upload-fails.zip").display(),
-            seat.join("send-fails.pdf").display(),
-            seat.join("last.txt").display(),
-        );
+        let atm = fake_atm(dir.path());
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let body = "before\n[poll] First?\n- Yes\n- No\n[file] ~/work/one two.mp4\n\
+            [file] /outside/outside.txt\n[file] ~/work/missing.txt\nafter\n[file] /work/upload-fails.zip\n\
+            [file] /work/send-fails.pdf\n[poll] Second?\n- A\n- B\n[file] /work/last.txt";
         let sent = RefCell::new(Vec::new());
-        let seat_lookups = Cell::new(0);
-        Reply::split(body, id())
+        Reply::split(body.into(), id())
             .send(
-                id(),
-                || {
-                    seat_lookups.set(seat_lookups.get() + 1);
-                    ready(Ok(seat.clone()))
-                },
+                &atm,
+                &state,
                 || ready(Ok(true)),
-                |attachment| {
+                |mut attachment| {
+                    let mut bytes = String::new();
+                    attachment.file.read_to_string(&mut bytes).unwrap();
+                    assert_eq!(bytes, "synthetic file");
+                    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
                     ready(if attachment.name == "upload-fails.zip" {
                         Err(anyhow!("https://cdn.example/hidden").context("WhatsApp upload failed"))
                     } else {
@@ -772,10 +655,7 @@ mod tests {
                     ready(Ok(()))
                 },
                 |definition| {
-                    assert_eq!(
-                        seat_lookups.get(),
-                        usize::from(definition.question == "Second?")
-                    );
+                    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
                     sent.borrow_mut().push(format!(
                         "poll: {} {}",
                         definition.question,
@@ -786,14 +666,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(seat_lookups.get(), 1);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("requested")).unwrap(),
+            "~/work/one two.mp4\n/outside/outside.txt\n~/work/missing.txt\n/work/upload-fails.zip\n/work/send-fails.pdf\n/work/last.txt\n"
+        );
         assert_eq!(
             *sent.borrow(),
             [
                 "before\nafter\n",
                 "poll: First? Yes/No",
-                "document: one.mp4 (video/mp4)",
-                "[file] outside.txt could not be sent: file must be inside the seat folder",
+                "document: one two.mp4 (video/mp4)",
+                "[file] outside.txt could not be sent: outside the sender's folders",
+                "[file] missing.txt could not be sent: not on that message's [file] line",
                 "[file] upload-fails.zip could not be sent: WhatsApp upload failed",
                 "[file] send-fails.pdf could not be sent: WhatsApp document send failed",
                 "poll: Second? A/B",
@@ -804,16 +689,21 @@ mod tests {
 
     #[tokio::test]
     async fn failed_notification_returns_error_to_leave_the_reply_pending() {
-        let result = Reply::split("[file] ~/missing.txt".into(), id())
+        let _guard = crate::PROCESS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let atm = fake_atm(dir.path());
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let result = Reply::split("[file] ~/work/missing.txt".into(), id())
             .send(
-                id(),
-                || ready(Err(anyhow!("seat has no folder"))),
+                &atm,
+                &state,
                 || ready(Ok(true)),
-                |_| async { panic!("must not attempt upload without a seat") },
+                |_| async { panic!("must not attempt upload after refusal") },
                 |message| {
                     assert_eq!(
                         message.conversation.as_deref(),
-                        Some("[file] missing.txt could not be sent: seat has no folder")
+                        Some("[file] missing.txt could not be sent: not on that message's [file] line")
                     );
                     ready(Err(anyhow!("WhatsApp unavailable")))
                 },
@@ -821,18 +711,21 @@ mod tests {
             )
             .await;
         assert_eq!(result.unwrap_err().to_string(), "WhatsApp unavailable");
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[tokio::test]
     async fn route_retired_during_upload_never_sends_a_document() {
-        let seat = tempfile::tempdir().unwrap();
-        let path = seat.path().join("one.txt");
-        fs::write(&path, b"synthetic file").unwrap();
+        let _guard = crate::PROCESS_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let atm = fake_atm(dir.path());
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
         let current = Cell::new(true);
-        Reply::split(format!("[file] {}", path.display()), id())
+        Reply::split("[file] /work/last.txt".into(), id())
             .send(
-                id(),
-                || ready(Ok(seat.path().to_owned())),
+                &atm,
+                &state,
                 || ready(Ok(current.get())),
                 |attachment| {
                     current.set(false);
@@ -844,6 +737,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!current.get());
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[test]

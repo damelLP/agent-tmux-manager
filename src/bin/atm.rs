@@ -14,20 +14,22 @@ use atm_core::paths::Paths;
 use atm_core::seat::{parse_voice, ListEntry, McpSource, SeatView, SkillSource};
 use atm_core::step::StepKind;
 use atm_protocol::{
-    AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HistoryLine, HistoryParams,
-    InterruptParams, Interrupted, ListParams, ListResult, MeResult, PeerHold, PeerListResult,
-    PeerState, PeerSwitchParams, PeerSwitchResult, PersonAssistantParams, PersonEntry,
-    PersonListEntry, PersonRemoveParams, PersonTzParams, QuietParams, QuietResult, RestartParams,
-    RestartResult, SeatChoice, SeatChoicesParams, SeatChoicesResult, SeatNewParams, SeatRmParams,
-    SeatRmResult, SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent,
-    StartResult, StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult,
-    TraceLine, TraceParams, Work,
+    code, AgentStatus, Answer, ChoiceKind, ChoiceSource, ContextUsage, Ended, HealthReport,
+    HistoryFileLine, HistoryFileParams, HistoryLine, HistoryParams, InterruptParams, Interrupted,
+    ListParams, ListResult, MeResult, PeerHold, PeerListResult, PeerState, PeerSwitchParams,
+    PeerSwitchResult, PersonAssistantParams, PersonEntry, PersonListEntry, PersonRemoveParams,
+    PersonTzParams, QuietParams, QuietResult, RestartParams, RestartResult, SeatChoice,
+    SeatChoicesParams, SeatChoicesResult, SeatNewParams, SeatRmParams, SeatRmResult,
+    SeatShowParams, SeatUpdateParams, SeenParams, SeenResult, SendParams, Sent, StartResult,
+    StatusLine, StatusParams, StepBody, StepBodyParams, StopParams, StopResult, TraceLine,
+    TraceParams, Work,
 };
 use atm_protocol::{
     ChannelEntry, ChannelParams, ChannelState, ChannelView, Paused, Resumed, ScheduleAddParams,
     ScheduleList, ScheduleListParams, ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status,
     UpdateInstallParams, UpdateStarted, UsageRow, VersionResult, WhenText,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
@@ -109,6 +111,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print seven days of messaging incidents (owner or manage seats only)
+    Health,
     /// Print an agent's latest turn: what started it, its steps, and how it ended
     Trace(TraceArgs),
     /// End an agent's current turn; it keeps running, with its context. After yours, it hears from you next
@@ -131,7 +135,7 @@ enum Command {
     /// Have atmd check, build and install one commit of main, restart itself, and go back if that fails
     #[command(
         after_help = "Only the owner can update. Set the checkout in config.toml: [update] repo = \"...\".\n\
-            The result arrives as a message. Channel bridges such as atm-wa are not updated."
+            The result arrives as a message. Only channels with a build setting are rebuilt."
     )]
     Update {
         /// The full id of the commit to install: forty hex digits, on main
@@ -292,14 +296,17 @@ struct ScheduleAddArgs {
     /// Who gets the answer or message: @login for a person, or an agent's id [default: you, if you are a person]
     ///
     /// For a listed person, the seat must be their assistant and be in their reach list.
+    /// A seat can name itself to wake without sending its answer to anyone.
     #[arg(long = "for", value_name = "WHO")]
     for_: Option<String>,
-    /// Send TEXT to WHO from the seat, without waking the seat
+    /// Send TEXT to WHO from the seat, without waking the seat; not for the seat itself
     #[arg(long)]
     say: bool,
     /// Run CMD in the seat's box first; exit 0 with no stdout skips this occasion, otherwise include the output
     ///
-    /// Checks use the seat's configured environment and offline setting, without a harness login or this daemon's socket.
+    /// Boxed checks use the seat's configured environment and offline setting, without a harness login.
+    /// A boxed check can use atm me and atm list (local entries only), plus atm usage if the seat has manage enabled.
+    /// The daemon refuses all other ATM requests from a boxed check.
     #[arg(long, value_name = "CMD")]
     check: Option<String>,
     /// Once, at "2026-12-04 19:00", "2026-12-04T19:00", "19:00" (today) or an RFC 3339 time
@@ -337,6 +344,8 @@ enum ChatPart {
     },
     /// The selected agent's skills and access
     Profile,
+    /// Start a quick chat with the message box open
+    New,
     /// Print the agent selected in this tmux window, for a pane of your own to follow; with ID, select it
     Focus {
         /// Select this agent in the window
@@ -548,6 +557,15 @@ struct SendArgs {
     /// Deliver with the recipient's next turn, without waking it or asking for a reply
     #[arg(long)]
     fyi: bool,
+    /// Attach a local file; repeat for more files.
+    ///
+    /// PNG, JPEG, GIF and WebP extensions select the picture path; without an extension, use the content signature.
+    /// Other files are plain attachments. Pictures are limited to 10 MiB each and 20 MiB together.
+    #[arg(long, value_name = "PATH", conflicts_with = "edits")]
+    attach: Vec<PathBuf>,
+    /// Always attach as a plain file, regardless of extension or content; repeat for more files. No picture size limits
+    #[arg(long, value_name = "PATH", conflicts_with = "edits")]
+    attach_file: Vec<PathBuf>,
     /// The message: words joined by spaces, or with --reply-to/--edits one quoted argument [default: stdin]
     #[arg(value_name = "TEXT")]
     text: Vec<String>,
@@ -575,7 +593,13 @@ struct TraceArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_precedence_over_arg = true
+)]
 struct HistoryArgs {
+    #[command(subcommand)]
+    part: Option<HistoryPart>,
     /// One address: your conversation with it. Two: their conversation with each other
     #[arg(num_args = 0..=2, value_name = "ADDRESS")]
     with: Vec<String>,
@@ -591,6 +615,24 @@ struct HistoryArgs {
     /// Print each message as one JSON object per line (a stable format: connector contract 1)
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum HistoryPart {
+    /// Read a file named by a stored message
+    #[command(
+        after_help = "Exit 3: not on that message's [file] line.\nExit 4: outside the sender's folders."
+    )]
+    File {
+        #[arg(value_name = "MSG")]
+        id: atm_core::id::MessageId,
+        /// The path exactly as shown on the line, or with ~/ spelled out
+        #[arg(value_name = "PATH")]
+        path: String,
+        /// Save raw bytes to FILE instead of stdout
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
 }
 
 impl Cli {
@@ -700,7 +742,7 @@ fn run(
             } else {
                 addressed(s.to, s.reply_to.as_deref(), s.text)?
             };
-            let params = SendParams {
+            let mut params = SendParams {
                 as_: s.as_,
                 sent_at: s.sent_at,
                 to,
@@ -712,12 +754,16 @@ fn run(
                 wait: s.wait || (s.blocker && !s.no_wait),
                 fyi: s.fyi,
                 images: Vec::new(),
+                files: Vec::new(),
             };
             if let Some(why) = params.fyi_conflict() {
                 return Err(why.to_owned());
             }
-            // An old daemon must refuse, not silently wake the seat or use the owner's login.
-            let method = if params.fyi {
+            add_attachments(&mut params, s.attach, s.attach_file)?;
+            // An old daemon must refuse, not silently drop files, wake the seat or use the owner's login.
+            let method = if !params.files.is_empty() {
+                "send.attach"
+            } else if params.fyi {
                 "send.fyi"
             } else if params.as_.is_some() {
                 "send.as"
@@ -725,7 +771,22 @@ fn run(
                 "send"
             };
             let mut lines = open(paths, method, &params, FIRST_LINE_WAIT)?;
-            let sent: Sent = next(&mut lines, Some(FIRST_LINE_WAIT))?;
+            let sent: Sent = if params.files.is_empty() {
+                next(&mut lines, Some(FIRST_LINE_WAIT))?
+            } else {
+                match lines.next(None) {
+                    Err(client::CallError::Daemon(error)) if error.code == code::UNKNOWN_METHOD => {
+                        return Err(
+                            "this atmd does not support file attachments; update atmd".into()
+                        );
+                    }
+                    Err(error) => return Err(error.to_string()),
+                    Ok(None) => return Err("atmd closed without answering".into()),
+                    Ok(Some(result)) => {
+                        serde_json::from_value(result).map_err(|e| e.to_string())?
+                    }
+                }
+            };
             if let Some(why) = &sent.queued {
                 say(
                     out,
@@ -811,6 +872,14 @@ fn run(
             }
         }
         Command::History(h) => {
+            if let Some(HistoryPart::File {
+                id,
+                path,
+                out: dest,
+            }) = h.part
+            {
+                return history_file(paths, HistoryFileParams { id, path }, dest.as_deref(), out);
+            }
             let params = HistoryParams {
                 with: h.with,
                 last: h.last,
@@ -829,12 +898,29 @@ fn run(
             }
         }
         Command::List { all, json } => {
-            let status: StatusLine = call(
-                paths,
+            let status: StatusLine = match client::call(
+                &paths.socket(),
                 "status",
-                &StatusParams { follow: false },
+                serde_json::json!({"follow": false}),
                 FIRST_LINE_WAIT,
-            )?;
+            ) {
+                Ok(value) => serde_json::from_value(value)
+                    .map_err(|e| format!("unexpected reply from atmd: {e}"))?,
+                Err(client::CallError::Daemon(error))
+                    if error.code == atm_protocol::code::CHECK_STATUS_REFUSED =>
+                {
+                    let entries = list(paths, all)?;
+                    if json {
+                        for entry in &entries {
+                            say(out, json_line(entry)?)?;
+                        }
+                    } else if !entries.is_empty() {
+                        say(out, list_lines(&entries, tty))?;
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             let stopped: Vec<ListEntry> = if all {
                 list(paths, true)?
                     .into_iter()
@@ -897,6 +983,27 @@ fn run(
             } else {
                 print_usage(out, &rows)?;
             }
+        }
+        Command::Health => {
+            let report: HealthReport = call(paths, "health", &(), FIRST_LINE_WAIT)?;
+            say(out, format!("Messaging health ({})", report.zone))?;
+            say(
+                out,
+                "Date        Double answers  Held deliveries  Unnoticed stops",
+            )?;
+            for day in report.days {
+                say(
+                    out,
+                    format!(
+                        "{:<10}  {:>14}  {:>15}  {:>15}",
+                        day.date, day.double_answers, day.held_deliveries, day.unnoticed_stops
+                    ),
+                )?;
+            }
+            say(
+                out,
+                "Silent hangs with no pending delivery are not counted.",
+            )?;
         }
         Command::Trace(t) => {
             if let Some(step) = t.step {
@@ -1018,6 +1125,7 @@ fn run(
                 Some(ChatPart::Talk { id }) => chat::part(paths, chat::Kind::Talk, id, commands)?,
                 Some(ChatPart::Trace { id }) => chat::part(paths, chat::Kind::Trace, id, commands)?,
                 Some(ChatPart::Profile) => chat::part(paths, chat::Kind::Profile, None, commands)?,
+                Some(ChatPart::New) => chat::new_chat(paths, commands)?,
                 Some(ChatPart::Focus { id, follow, json }) => {
                     chat::focus(paths, id, follow, json, out)?
                 }
@@ -1065,7 +1173,7 @@ fn run(
                 out,
                 format!(
                     "updating to {}\nlog: {}\nThe result arrives as a message. \
-                     Channel bridges such as atm-wa are not updated.",
+                     Only channels with a build setting are rebuilt.",
                     r.commit, r.log
                 ),
             )?;
@@ -1233,8 +1341,15 @@ fn channel_change(
     say(out, channel_line(&entry))
 }
 
-/// Whose messages a channel may send: the owner's, or only those of the people on its `people` line.
+/// Whose messages a channel may send, and whether it has the owner's other powers.
 fn channel_acts_as(view: &ChannelView) -> String {
+    if view.scope.is_some() {
+        let mut who = "speaks for the owner (restricted)".to_owned();
+        for name in view.people.iter().flatten() {
+            who.push_str(&format!(", @{name}"));
+        }
+        return who;
+    }
     match view.people.as_deref() {
         None => "the owner (no people line: it can do all the owner can)".into(),
         Some([]) => "nobody (an empty people line)".into(),
@@ -1504,7 +1619,8 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
         let shown = line_shown(&peer.name, tty);
         let clock = |since| atm_core::render::clock_time(since, zone);
         let status = match &peer.state {
-            PeerState::Asking => Some("not asked yet".to_owned()),
+            PeerState::Asking => Some("no answer yet".to_owned()),
+            PeerState::Unknown => Some("unknown state (update atm)".to_owned()),
             PeerState::Answered { agents } => {
                 for agent in agents {
                     let mut line = format!("{:<width$}  running", name(&agent.id, &peer.name));
@@ -1534,10 +1650,11 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 "messages"
             };
             let waiting = format!("{} {noun} waiting", queue.waiting);
-            // A switch can be newer than the shipper's previous delivery hold.
-            let state_explains = matches!(&peer.state, PeerState::Off { .. })
+            // A switch or login refusal can be newer than the shipper's previous delivery hold.
+            // Also keep an unknown state visible rather than replacing it with a hold reason.
+            let state_explains = matches!(&peer.state, PeerState::Off { .. } | PeerState::Unknown)
                 || matches!(&peer.state, PeerState::Refused { reason: Some(reason), .. }
-                    if reason == atm_protocol::PEER_OFF_THERE);
+                    if matches!(reason.as_str(), atm_protocol::PEER_OFF_THERE | atm_protocol::PEER_LOGIN_THERE));
             Some(match queue.held.as_ref().filter(|_| !state_explains) {
                 Some(PeerHold::Unreachable { since }) => {
                     format!("unreachable since {}, {waiting}", clock(*since))
@@ -1551,6 +1668,9 @@ fn peer_lines(peers: &PeerListResult, zone: &jiff::tz::TimeZone, tty: bool) -> V
                 }
                 Some(PeerHold::LocalFailure) => {
                     format!("{waiting}: delivery is held by a local error")
+                }
+                Some(PeerHold::Unknown) => {
+                    format!("{waiting}: unknown delivery state (update atm)")
                 }
                 None => {
                     status.map_or_else(|| waiting.clone(), |status| format!("{status}, {waiting}"))
@@ -1574,6 +1694,9 @@ fn peer_json(peers: &PeerListResult) -> Vec<serde_json::Value> {
         match &peer.state {
             PeerState::Asking => {
                 lines.push(serde_json::json!({"peer": peer.name, "state": "asking"}))
+            }
+            PeerState::Unknown => {
+                lines.push(serde_json::json!({"peer": peer.name, "state": "unknown"}))
             }
             PeerState::Answered { agents } => {
                 lines.extend(agents.iter().map(|agent| {
@@ -1845,12 +1968,23 @@ fn push_context(text: &mut String, context: Option<ContextUsage>) {
 /// own folders. An agent also gets its own context usage when known.
 fn me_lines(me: &MeResult, tty: bool) -> String {
     match me {
-        MeResult::Channel { name, people } => {
+        MeResult::Check { seat } => format!("check of seat {seat}"),
+        MeResult::Channel {
+            name,
+            people,
+            owner,
+        } => {
             let people = people
                 .iter()
                 .map(|name| format!("@{name}"))
                 .collect::<Vec<_>>();
-            if people.is_empty() {
+            if let Some(owner) = owner {
+                let mut who = format!("channel {name}, speaking for @{owner}");
+                if !people.is_empty() {
+                    who.push_str(&format!(" and as {}", people.join(", ")));
+                }
+                who
+            } else if people.is_empty() {
                 format!("channel {name}, speaking as nobody (no listed person on its people line)")
             } else {
                 format!("channel {name}, speaking as {}", people.join(", "))
@@ -2235,7 +2369,7 @@ fn answered(
         None => say(
             out,
             format!(
-                "no answer yet to {}; the reply will arrive as a message",
+                "no answer yet to {}; any later reply will arrive as a message",
                 sent.id
             ),
         )?,
@@ -2474,6 +2608,113 @@ fn person_line(entry: impl Into<PersonListEntry>) -> String {
     line
 }
 
+fn add_attachments(
+    params: &mut SendParams,
+    paths: Vec<PathBuf>,
+    plain: Vec<PathBuf>,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let inputs = paths
+        .into_iter()
+        .map(|path| (path, false))
+        .chain(plain.into_iter().map(|path| (path, true)));
+    for (position, (path, force_plain)) in inputs.enumerate() {
+        let absolute =
+            std::path::absolute(&path).map_err(|e| format!("invalid attachment path: {e}"))?;
+        let image = if force_plain {
+            false
+        } else if let Some(ext) = absolute.extension() {
+            ext.to_str().is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp"
+                )
+            })
+        } else {
+            atmd::attachment_is_picture(&absolute)
+                .map_err(|e| format!("cannot open attachment {}: {e}", position + 1))?
+        };
+        let path = absolute
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "attachment paths must be UTF-8".to_owned())?;
+        if image {
+            let number = u32::try_from(params.images.len() + 1).map_err(|e| e.to_string())?;
+            write!(params.body, "\n[Image #{number}]").map_err(|e| e.to_string())?;
+            params.images.push(atm_protocol::SendImage { number, path });
+        } else {
+            params.files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn history_file(
+    paths: &Paths,
+    params: HistoryFileParams,
+    dest: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<ExitCode, String> {
+    let params = serde_json::to_value(params).map_err(|e| e.to_string())?;
+    let mut lines = client::open(&paths.socket(), "history.file", params, FIRST_LINE_WAIT)
+        .map_err(|e| e.to_string())?;
+    let header = match lines.next(Some(FIRST_LINE_WAIT)) {
+        Ok(line) => line,
+        Err(client::CallError::Daemon(e)) if e.code == code::FILE_NOT_NAMED => {
+            eprintln!("atm: {}", e.message);
+            return Ok(ExitCode::from(3));
+        }
+        Err(client::CallError::Daemon(e)) if e.code == code::FILE_OUTSIDE_FOLDERS => {
+            eprintln!("atm: {}", e.message);
+            return Ok(ExitCode::from(4));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let invalid = "atmd returned an incomplete or invalid file";
+    let Some(HistoryFileLine::File { bytes, .. }) =
+        header.and_then(|value| serde_json::from_value(value).ok())
+    else {
+        return Err(invalid.into());
+    };
+
+    // Don't replace an output file until the complete stream has been checked.
+    let disk = |e| format!("cannot save file: {e}");
+    let mut staged = if let Some(dest) = dest {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Some(tempfile::NamedTempFile::new_in(parent).map_err(disk)?)
+    } else {
+        None
+    };
+    let writer: &mut dyn Write = match &mut staged {
+        Some(file) => file,
+        None => out,
+    };
+    let mut remaining = bytes;
+    while let Some(value) = lines.next(None).map_err(|e| e.to_string())? {
+        let HistoryFileLine::Chunk(chunk) = serde_json::from_value(value).map_err(|_| invalid)?
+        else {
+            return Err(invalid.into());
+        };
+        let chunk = STANDARD.decode(chunk).map_err(|_| invalid)?;
+        if chunk.is_empty() || chunk.len() as u64 > remaining {
+            return Err(invalid.into());
+        }
+        writer.write_all(&chunk).map_err(disk)?;
+        remaining -= chunk.len() as u64;
+    }
+    if remaining != 0 {
+        return Err(invalid.into());
+    }
+    writer.flush().map_err(disk)?;
+    if let (Some(file), Some(dest)) = (staged, dest) {
+        file.persist(dest).map_err(|e| disk(e.error))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn say(out: &mut impl Write, line: impl Display) -> Result<(), String> {
     writeln!(out, "{line}").map_err(|e| format!("cannot print: {e}"))
 }
@@ -2665,6 +2906,7 @@ mod tests {
 
     fn evil(notice: bool) -> Message {
         Message {
+            via_channel: None,
             origin: None,
             firing: None,
             id: "m20".parse().unwrap(),
@@ -2680,6 +2922,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             at: 5,
             sent_at: None,
         }
@@ -3234,6 +3477,23 @@ mod tests {
             Command::Schedule(ScheduleCommand::Add(a)) => schedule_add_params(a),
             other => panic!("parsed as {other:?}"),
         }
+    }
+
+    #[test]
+    fn schedule_add_help_explains_what_a_boxed_check_can_run() {
+        let help = Cli::parse_args(["atm", "schedule", "add", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), ClapErrorKind::DisplayHelp);
+        let text = help.to_string();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("atm me and atm list (local entries only)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("atm usage if the seat has manage enabled"),
+            "{text}"
+        );
+        assert!(text.contains("refuses all other ATM requests"), "{text}");
     }
 
     #[test]

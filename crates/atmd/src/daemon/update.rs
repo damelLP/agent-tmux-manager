@@ -5,9 +5,9 @@
 //! Only the owner may ask any of them, and only in one of two ways ([`allowed`]): himself, or through a
 //! channel that his settings mark for it (`update = true`), which is how a tap in `atm web` arrives. An agent
 //! is refused before anything of its request is checked or acted on, whatever it may manage: what `atmd` runs
-//! decides what every box is, so no grant reaches it. A scoped channel never arrives here: its table of
-//! requests in `channel.rs` names none of these. A channel with no `people` line is the owner everywhere
-//! else; here it is refused unless it has the mark, so a chat bridge cannot install anything.
+//! decides what every box is, so no grant reaches it. A restricted channel never arrives here: its table
+//! in `channel.rs` names none of these. A channel with neither `scope` nor `people` acts as the owner
+//! elsewhere; here it is refused unless it has the mark, so a chat bridge cannot install anything.
 //!
 //! What this daemon starts itself (a schedule's check command under `sandbox = none`, a usage probe and
 //! whatever that runs) has the owner's login and no launcher above it, so everywhere else it is the owner. Here
@@ -31,7 +31,8 @@ use super::who::Via;
 use super::{internal, invalid_params, refused, route, Caller, Daemon};
 use crate::update::mirror::{self, Mirror};
 use crate::update::{
-    ended_by, short, Commit, Job, Layout, Outcome, State, QUEUED, SERVICE, UNIT, UNIT_MAX_SECS,
+    ended_by, short, ChannelOutcome, Commit, Job, Layout, Outcome, State, CHECK_ENV, QUEUED,
+    SERVICE, UNIT, UNIT_MAX_SECS,
 };
 use atm_core::address::Address;
 use atm_core::message::Draft;
@@ -630,6 +631,18 @@ fn start(job: &Job) -> Result<(), WireError> {
     if let Some(path) = std::env::var_os("PATH").and_then(|path| path.into_string().ok()) {
         command.arg(format!("--setenv=PATH={path}"));
     }
+    // Resolve the service's own settings during preflight, not settings supplied by the user manager.
+    // Set absent variables to empty so user-manager defaults cannot silently change that context.
+    for key in CHECK_ENV {
+        let value = std::env::var_os(key).unwrap_or_default();
+        let mut arg = std::ffi::OsString::from(format!("--setenv={key}="));
+        if key == "ATM_CORE_HOME" && !value.is_empty() {
+            arg.push(&job.state);
+        } else {
+            arg.push(value);
+        }
+        command.arg(arg);
+    }
     let run: Vec<_> = std::iter::once(exe.into_os_string())
         .chain(job.to_args())
         .collect();
@@ -828,7 +841,7 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         state => state.words(),
     };
     let id = short(&outcome.commit);
-    let line = match &outcome.version {
+    let mut line = match &outcome.version {
         Some(version) => format!("atm {version} ({id}) {state}"),
         None => format!("atm ({id}) {state}"),
     };
@@ -841,6 +854,16 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
     if let Some(reason) = &outcome.reason {
         details.push_str(&format!("\n{reason}"));
     }
+    if !outcome.seat_warnings.is_empty() {
+        // A count only: the names can run to dozens and go in the details, or the line fills a phone screen.
+        let count = outcome.seat_warnings.len();
+        let plural = if count == 1 { "" } else { "s" };
+        line.push_str(&format!("; {count} stopped seat warning{plural}"));
+        details.push_str(&format!(
+            "\nStopped seat warnings:\n{}",
+            outcome.seat_warnings.join("\n")
+        ));
+    }
     if outcome.swapped && outcome.state != State::Live {
         details.push_str(&format!(
             "\nThe installed binaries may be the new ones. The ones that were live are kept under {}",
@@ -848,7 +871,12 @@ fn words(outcome: &Outcome, layout: &Layout) -> (String, String) {
         ));
     }
     details.push_str(&format!("\nlog: {}", outcome.log.display()));
-    details.push_str("\nChannel bridges such as atm-wa were not updated.");
+    if let Some(summary) = outcome.channels.as_ref().and_then(ChannelOutcome::summary) {
+        line.push_str(&format!("; {summary}"));
+        details.push_str(&format!("\n{summary}"));
+    } else if outcome.channels.is_none() {
+        details.push_str("\nChannel bridges such as atm-wa were not updated.");
+    }
     (line, details)
 }
 
@@ -868,7 +896,9 @@ mod tests {
             step: "health".to_owned(),
             version: Some("1.2.3".to_owned()),
             reason: None,
+            seat_warnings: Vec::new(),
             swapped: false,
+            channels: None,
             log: "/state/update/logs/x.log".into(),
             notify: Vec::new(),
             told: false,
@@ -1499,6 +1529,15 @@ mod tests {
         let mut early = outcome(State::NotInstalled);
         early.version = None;
         assert_eq!(line(&early), "atm (0123456789ab) not installed");
+        // Stopped seat warnings are counted on the line; their text goes only in the details.
+        let mut warned = outcome(State::Live);
+        warned.seat_warnings = vec!["one: gone".to_owned(), "two: gone".to_owned()];
+        assert_eq!(
+            line(&warned),
+            "atm 1.2.3 (0123456789ab) live; 2 stopped seat warnings"
+        );
+        let details = words(&warned, &layout).1;
+        assert!(details.contains("\nStopped seat warnings:\none: gone\ntwo: gone\n"));
     }
 
     #[test]

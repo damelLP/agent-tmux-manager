@@ -4,7 +4,7 @@ use super::channel::Scoped;
 use super::{invalid_params, Daemon, Reply};
 use crate::{images, seats::SeatStore};
 use atm_core::address::Address;
-use atm_core::id::{MessageId, SeatName};
+use atm_core::id::{MessageId, SeatName, ValidId};
 use atm_core::limits::MAX_LINE;
 use atm_core::message::Message;
 use atm_core::registry::Record;
@@ -55,28 +55,53 @@ pub fn history(
     stream(d, params, keep, out)
 }
 
-/// A scoped channel's history: only messages that one of its people is a side of, whatever it asks for. The
-/// addresses it gives can only narrow that. The check is made on every message as it is read, also while
-/// following, so a person the owner removes from the list stops being read from that moment.
+/// A restricted channel reads only messages involving its listed guests or, if it speaks for the owner,
+/// the owner. Apply this check on every message, also while following, so removing a guest revokes access.
 pub(super) fn channel_history(
     d: &Arc<Daemon>,
     channel: &Scoped,
+    owner: Option<&ValidId>,
     params: HistoryParams,
     out: &mut Reply,
 ) -> io::Result<()> {
     if params.with.len() > 2 {
         return out.error(invalid_params("history takes at most two addresses"));
     }
-    let with: Vec<Address> = match params.with.iter().map(|s| s.parse()).collect() {
+    let with: Vec<Address> = match params
+        .with
+        .iter()
+        .map(|s| {
+            if owner.is_some() {
+                Address::parse_wire(s)
+            } else {
+                s.parse()
+            }
+        })
+        .collect()
+    {
         Ok(with) => with,
         Err(error) => return out.error(invalid_params(error)),
     };
+    let owner = owner.map(|id| Address::Person(id.to_string()));
+    let visible = |m: &Message| channel.can_read(d, m, owner.as_ref());
+    // Do not let a voice channel use the cursor lookup to confirm an unrelated message exists.
+    if let Some(after) = params
+        .after
+        .filter(|_| owner.is_some() && params.last.is_none())
+    {
+        if !d.store().get(&after).is_some_and(|m| visible(&m)) {
+            return out.error(super::not_found(format!("no message '{after}'")));
+        }
+    }
     let keep = |m: &Message| {
-        channel.can_read(d, m)
-            && match with.as_slice() {
-                [] => true,
-                [one] => &m.from == one || &m.to == one,
-                [a, b, ..] => m.between(a, b),
+        visible(m)
+            && match (with.as_slice(), &owner) {
+                ([], _) => true,
+                // The bridge uses one argument for the owner's thread, two for a guest's. Don't mix
+                // their threads even when both people talk to the same agent.
+                ([one], Some(owner)) => m.between(owner, one),
+                ([one], None) => &m.from == one || &m.to == one,
+                ([a, b, ..], _) => m.between(a, b),
             }
     };
     stream(d, params, keep, out)
@@ -229,15 +254,10 @@ fn follow(
     }
 }
 
-pub fn list(
-    d: &Arc<Daemon>,
-    _from: Address,
-    params: ListParams,
-    out: &mut Reply,
-) -> io::Result<()> {
+pub(super) fn list(d: &Daemon, params: ListParams) -> ListResult {
     let entries = entries(d, params.all);
     let ids = entries.iter().map(|entry| entry.id.clone()).collect();
-    out.result(&ListResult { ids, entries })
+    ListResult { ids, entries }
 }
 
 /// The seat attached to this run and its current settings. Older records can

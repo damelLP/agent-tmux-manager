@@ -613,23 +613,19 @@ fn done_2_a_plain_message_waits_its_turn() {
 fn done_3_a_blocker_is_slipped_in_and_answered_with_send_reply_to() {
     Desk::each(&[], |d| {
         d.start("a");
+        d.atm(&["person", "add", "visitor", "--reach", "a"]);
         // Hold at a second tool gap so "before the turn ends" is an assertion,
         // not a race between the harness and the process printing the answer.
-        let work = format!(
-            "work 800 ; {} ; {} ; say first",
-            hold("gap"),
-            hold("finish")
-        );
-        let first = d.spawn(&["send", "a", "--wait", &work]);
-        until("the first input", WAIT, || d.sb.logged("got").len() == 1);
+        let work = format!("{} ; {} ; say first", hold("gap"), hold("finish"));
+        let first = d.spawn(&["send", "--as", "@visitor", "a", "--wait", &work]);
+        d.entered("gap");
         let blocker = d.spawn(&[
             "send",
             "a",
             "--blocker",
             r#"run "$ATM" send --reply-to "$ID" four ; say ignored"#,
         ]);
-        // If scheduling delays the send past `work`, it can still slip at
-        // `gap`. In either case we hold `finish` until the caller has printed it.
+        // Hold `finish` until the other sender has received their answer.
         until("the blocker to reach the pipe", WAIT, || {
             d.receipts("a") == 2
         });
@@ -639,7 +635,7 @@ fn done_3_a_blocker_is_slipped_in_and_answered_with_send_reply_to() {
         assert!(d.verdicts("a").is_empty());
         d.release("finish");
         assert_eq!(first.success(), "m1 sent to a\na: ignored\nfirst\n");
-        d.reply("m1", "a", &person(), "ignored\nfirst", false);
+        d.reply("m1", "a", "@visitor", "ignored\nfirst", false);
         d.reply("m2", "a", &person(), "four", false);
     });
 }
@@ -675,7 +671,8 @@ fn done_4_quiet_holds_a_blocker() {
                 "m1 sent to a\na: first\n"
             };
             assert_eq!(first.success(), expected);
-            assert_eq!(blocker.success(), "m2 sent to a\na: side\n");
+            let expected = if expires { "side\nfirst" } else { "side" };
+            assert_eq!(blocker.success(), format!("m2 sent to a\na: {expected}\n"));
 
             // Quiet is off in the next turn: a blocker can get into its pipe
             // before the forced-delivery timeout, while the tool is still held.
@@ -694,7 +691,7 @@ fn done_4_quiet_holds_a_blocker() {
             });
             d.release("next");
             assert!(next.success().ends_with("a: free\nnext\n"));
-            assert!(blocker.success().ends_with("a: free\n"));
+            assert!(blocker.success().ends_with("a: free\nnext\n"));
         });
     }
 }
@@ -841,7 +838,7 @@ fn done_9_mutual_blockers_both_return() {
                 })
                 .unwrap();
             let output = format!(
-                "{id} sent to {to}\nno answer yet to {id}; the reply will arrive as a message",
+                "{id} sent to {to}\nno answer yet to {id}; any later reply will arrive as a message",
                 id = ask.id
             );
             d.ran(
@@ -864,9 +861,10 @@ fn done_10_not_running_is_refused() {
 }
 
 #[test]
-fn done_11_an_ignored_blocker_gets_its_own_turn() {
+fn done_11_an_ignored_blocker_from_another_sender_gets_its_own_turn() {
     Desk::each(&[], |d| {
         d.start("a");
+        d.atm(&["person", "add", "visitor", "--reach", "a"]);
         let first = d.spawn(&[
             "send",
             "a",
@@ -876,7 +874,7 @@ fn done_11_an_ignored_blocker_gets_its_own_turn() {
         d.entered("ignore");
         let queued = d.spawn(&["send", "a", "--wait", "say later"]);
         d.await_send("m2");
-        let blocker = d.spawn(&["send", "a", "--blocker", "say side"]);
+        let blocker = d.spawn(&["send", "--as", "@visitor", "a", "--blocker", "say side"]);
         until("the blocker to reach the pipe", WAIT, || {
             d.receipts("a") == 2
         });
@@ -887,7 +885,7 @@ fn done_11_an_ignored_blocker_gets_its_own_turn() {
         assert_eq!(blocker.success(), "m3 sent to a\na: side\n");
         assert_eq!(queued.success(), "m2 sent to a\na: later\n");
         assert_eq!(d.verdicts("a"), ["side\nfirst", "side", "later"]);
-        d.reply("m3", "a", &person(), "side", false);
+        d.reply("m3", "a", "@visitor", "side", false);
     });
 }
 
@@ -1071,7 +1069,8 @@ fn replies_4_an_agent_follows_up_another_agent() {
         assert!(back.final_text);
         assert_eq!(d.verdicts("b"), ["four", "five"]);
         assert!(d.sb.logged("got").contains(&format!(
-            "[m4 from a, {}, in reply to your m3]",
+            "[m4 from a, {}, in reply to your m3. What you say at the end of this turn is sent to a. \
+             End with just (no reply) if you have nothing new for them.]",
             d.sent_time("m4")
         )));
     });
@@ -1127,7 +1126,7 @@ fn replies_6_a_late_answer_to_a_blocker_gets_one_turn_back() {
         );
         d.ran(
             &ask,
-            "m2 sent to b\nno answer yet to m2; the reply will arrive as a message",
+            "m2 sent to b\nno answer yet to m2; any later reply will arrive as a message",
         );
         // m4 b's typed answer starts a turn for a; its final text m5 goes to b; b's turn sends nothing back.
         until("b's turn started by a's final text", WAIT, || {
@@ -1257,9 +1256,12 @@ fn replies_2_an_answer_sent_as_a_blocker_slips_in_with_the_answer_command() {
     Desk::each(&[], |d| {
         d.start("a");
         let me = person();
-        // m1 to a; m2 a's plain question to the person, then a holds its turn open.
+        d.atm(&["person", "add", "visitor", "--reach", "a"]);
+        // m1 from the visitor; m2 a's plain question to the owner, then a holds its turn open.
         let first = d.spawn(&[
             "send",
+            "--as",
+            "@visitor",
             "a",
             "--wait",
             &format!(
@@ -1443,8 +1445,11 @@ fn replies_a_blocker_follow_up_on_a_final_text_says_its_sender_waits_and_is_aske
             d.atm(&["send", "a", "--blocker", "say one"]),
             "m1 sent to a\na: one\n"
         );
+        d.atm(&["person", "add", "visitor", "--reach", "a"]);
         let busy = d.spawn(&[
             "send",
+            "--as",
+            "@visitor",
             "a",
             "--wait",
             &format!("{} ; say busy", hold("busy")),

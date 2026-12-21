@@ -42,7 +42,13 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 #linkbar { flex: none; display: none; padding: 5px 12px; font-size: 0.87em; text-align: center; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #linkbar.lost { display: block; background: color-mix(in srgb, var(--yellow) 14%, var(--bg)); color: var(--yellow); }
 #linkbar.back { display: block; background: color-mix(in srgb, var(--green) 14%, var(--bg)); color: var(--green); }
-#update-result { flex: none; padding: 5px 12px; font-size: 0.87em; text-align: center; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#update-result { display: flex; flex: none; align-items: flex-start; gap: 4px; padding: 5px 12px; font-size: 0.87em; line-height: max(22px, 1.45em); border-bottom: 1px solid var(--line); }
+#update-result-line { flex: 1; min-width: 0; overflow-wrap: anywhere; cursor: pointer; }
+#update-result-line[aria-expanded="false"] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#update-result-line[aria-expanded="true"] { max-height: calc(var(--shell-height) * .5); overflow-y: auto; overscroll-behavior: contain; }
+#update-result-dismiss { flex: none; align-items: start; }
+/* Keep the announcement available to assistive technology even while the banner is hidden. */
+#update-result-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .pane:last-child { border-right: 0; }
 .pane > header {
@@ -241,7 +247,7 @@ code, pre, .mono { font-family: var(--mono); font-size: 0.92em; }
 .usage-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 12px; font-size: 0.88em; }
 .usage-foot button { padding: 4px 12px; min-height: 36px; color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); }
 @media (hover: hover) { .usage-foot button:hover { background: var(--raise); } }
-.usage-foot button[aria-disabled="true"], .update-sheet .btns button[aria-disabled="true"] { opacity: 0.65; cursor: default; }
+.usage-foot button[aria-disabled="true"], .update-sheet .btns button[aria-disabled="true"], .push-sheet .btns button[aria-disabled="true"] { opacity: 0.65; cursor: default; }
 /* The version under the name, so the counts keep their room. Its tap area reaches over the name. */
 .brand { flex: none; display: flex; flex-direction: column; justify-content: center; }
 .update-mark { position: relative; font-size: 0.7em; line-height: 1.2; color: var(--dim); text-align: left; font-variant-numeric: tabular-nums; }

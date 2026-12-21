@@ -1,6 +1,6 @@
 //! Import image bytes once, then read archived pictures or expose them to the receiving run.
 
-use crate::fs_atomic;
+use crate::{attachments::AttachmentSource, fs_atomic};
 use atm_core::id::{AgentId, MessageId};
 use atm_core::limits::{MAX_IMAGE, MAX_IMAGE_COUNT, MAX_IMAGE_TOTAL};
 use atm_core::message::{image_type, Image, Message};
@@ -21,7 +21,11 @@ pub(crate) struct Imported {
 }
 
 /// All validation and input I/O happen before the routing gate is taken.
-pub(crate) fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, String> {
+pub(crate) fn read(
+    body: &str,
+    inputs: &[SendImage],
+    source: AttachmentSource<'_>,
+) -> Result<Vec<Imported>, String> {
     if inputs.len() > MAX_IMAGE_COUNT {
         return Err(format!(
             "A message can have at most {MAX_IMAGE_COUNT} images"
@@ -43,8 +47,11 @@ pub(crate) fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, St
                 "{label} is attached but has no label in the message"
             ));
         }
-        let mut file = open_image(Path::new(path))
-            .map_err(|err| format!("{label} cannot be opened: {err}"))?;
+        let mut file = source
+            .open(Path::new(path), |err| {
+                format!("{label} cannot be opened: {err}")
+            })
+            .map_err(|err| err.to_string())?;
         let len = file
             .metadata()
             .map_err(|err| format!("{label} cannot be read: {err}"))?
@@ -95,7 +102,15 @@ pub(crate) fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, St
     Ok(images)
 }
 
-fn open_image(path: &Path) -> io::Result<File> {
+/// Classify a local attachment by signature, without following links or opening special files.
+/// On send, the daemon independently checks the bytes it copies.
+pub fn attachment_is_picture(path: &Path) -> io::Result<bool> {
+    let mut header = Vec::new();
+    open_attachment(path)?.take(12).read_to_end(&mut header)?;
+    Ok(image_type(&header).is_some())
+}
+
+pub(crate) fn open_attachment(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::Error::other("the path must be absolute"));
     }
@@ -156,7 +171,7 @@ pub(crate) fn load(folder: &Path, id: MessageId, image: &Image) -> io::Result<Ve
     }
     let path = std::path::absolute(folder.join(filename(id, image)?))?;
     let mut data = Vec::new();
-    open_image(&path)?
+    open_attachment(&path)?
         .take(image.bytes + 1)
         .read_to_end(&mut data)?;
     if data.len() as u64 != image.bytes || image_type(&data) != Some(image.media_type.as_str()) {
@@ -219,6 +234,10 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
     const BODY: &str = "Look at [Image #1]";
+
+    fn read(body: &str, inputs: &[SendImage]) -> Result<Vec<Imported>, String> {
+        super::read(body, inputs, AttachmentSource::default())
+    }
 
     fn input(path: impl AsRef<Path>) -> SendImage {
         SendImage {

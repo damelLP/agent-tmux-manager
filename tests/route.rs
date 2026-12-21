@@ -67,7 +67,10 @@ impl Desk {
 
     /// Sends and keeps the connection, on which the answer comes.
     fn open(&self, to: &str, body: &str, blocker: bool) -> (Sent, Lines) {
-        let params = json!({"to": to, "body": body, "blocker": blocker, "wait": true});
+        self.open_send(json!({"to": to, "body": body, "blocker": blocker, "wait": true}))
+    }
+
+    fn open_send(&self, params: Value) -> (Sent, Lines) {
         let mut lines = client::open(&self.sb.paths.socket(), "send", params, WAIT).unwrap();
         let sent: Sent = serde_json::from_value(lines.next(Some(WAIT)).unwrap().unwrap()).unwrap();
         assert!(sent.waiting);
@@ -119,6 +122,22 @@ impl Desk {
     /// The first line each agent was shown for each message it took.
     fn got(&self) -> Vec<String> {
         self.sb.logged("got")
+    }
+
+    fn wait_at_gate(&self, name: &str) {
+        let entered = self.sb.dir.path().join(format!("{name}.entered"));
+        until(&format!("the harness to enter {name}"), || entered.exists());
+    }
+
+    fn wait_queued(&self, count: usize) {
+        until("the mid-turn inputs to reach the harness", || {
+            self.sb
+                .logged("in")
+                .iter()
+                .filter(|line| line.ends_with(" busy"))
+                .count()
+                >= count
+        });
     }
 
     fn status_when(&self, agent: &str, matches: impl Fn(&AgentStatus) -> bool) {
@@ -548,6 +567,88 @@ fn an_agents_blocker_is_answered_on_the_same_command() {
 }
 
 #[test]
+fn a_trimmed_no_reply_marker_does_not_store_a_reply_or_wake_its_sender() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let script =
+        r#"run $ATM send b "hold quiet-reply $(printf '\073') say   (no reply)  " ; say sent"#;
+    assert_eq!(desk.ask("a", script).1.body, "sent");
+    let asked = desk.sent_by("a");
+    desk.wait_at_gate("quiet-reply");
+    fs::write(desk.sb.dir.path().join("quiet-reply.release"), "").unwrap();
+
+    // A later turn in b proves it has finished routing the first one's answer. Then flush a's inbox too.
+    assert_eq!(desk.ask("b", "say b barrier").1.body, "b barrier");
+    assert_eq!(desk.ask("a", "say a barrier").1.body, "a barrier");
+    assert!(desk.replies_to(&asked.id).is_empty());
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 7, "{stored:?}");
+    let prompts = desk.sb.logged("text");
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(prompts[1].contains("End with just (no reply) if you have nothing new for them."));
+}
+
+#[test]
+fn a_marker_with_other_text_is_delivered_normally_to_an_agent() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    desk.ask("a", r#"run $ATM send b 'say Noted. (no reply)' ; say sent"#);
+    let asked = desk.sent_by("a");
+    until("b's answer in the store", || {
+        !desk.replies_to(&asked.id).is_empty()
+    });
+    let reply = desk.replies_to(&asked.id).remove(0);
+    assert!(reply.final_text && !reply.notice);
+    assert_eq!(reply.body, "Noted. (no reply)");
+    let shown = reply_line(&reply, "b");
+    until("b's answer delivered to a", || desk.got().contains(&shown));
+}
+
+#[test]
+fn a_marker_is_literal_final_text_to_a_person() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, reply) = desk.ask("a", "say (no reply)");
+    assert_eq!(reply.reply_to, Some(sent.id));
+    assert_eq!(reply.to, me());
+    assert_eq!(reply.body, "(no reply)");
+    assert!(reply.final_text && !reply.notice);
+    assert!(!desk.sb.logged("text")[0].contains("End with just (no reply)"));
+}
+
+#[test]
+fn a_marker_unblocks_waiting_agent_sends_with_a_no_answer_notice() {
+    for flag in ["--blocker", "--wait"] {
+        let desk = Desk::new(&[]);
+        desk.start("a");
+        desk.start("b");
+        let script = format!("run $ATM send b {flag} 'say (no reply)' ; say done");
+        assert_eq!(desk.ask("a", &script).1.body, "done");
+        let asked = desk.sent_by("a");
+        assert_eq!(asked.blocker, flag == "--blocker");
+        let replies = desk.replies_to(&asked.id);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let reply = &replies[0];
+        assert!(reply.notice && !reply.final_text);
+        assert_eq!(reply.body, "b's turn ended without an answer");
+        let log = desk.log();
+        assert!(
+            log.contains(&format!("-> 1: {} sent to b\n{}\n", asked.id, reply.body)),
+            "{log}"
+        );
+        assert_eq!(desk.ask("a", "say next").1.body, "next");
+        let prompts = desk.sb.logged("text");
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        if asked.blocker {
+            assert!(prompts[1].contains("who is waiting for your answer"));
+            assert!(!prompts[1].contains("End with just (no reply)"));
+        }
+    }
+}
+
+#[test]
 fn reply_reaches_the_waiting_command_and_only_it() {
     let desk = Desk::new(&[]);
     desk.start("a");
@@ -587,7 +688,7 @@ fn wait_limit_then_the_reply_arrives_as_a_message() {
     let asked = desk.sent_by("a");
     let log = desk.log();
     let told = format!(
-        "-> 0: {id} sent to b\nno answer yet to {id}; the reply will arrive as a message\n",
+        "-> 0: {id} sent to b\nno answer yet to {id}; any later reply will arrive as a message\n",
         id = asked.id
     );
     assert!(log.contains(&told), "{log}");
@@ -804,51 +905,225 @@ fn reply_to_refusals_and_the_old_method() {
 }
 
 #[test]
-fn an_agents_send_reply_to_answers_a_slipped_blocker() {
+fn a_direct_reply_settles_an_addition_before_final_text() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
-    until("a's turn", || desk.got().len() == 1);
-    // `$ID` is the message the fake is playing: here the blocker slipped into its turn.
+    let (_, mut first) = desk.open("a", "hold replying ; say done", false);
+    desk.wait_at_gate("replying");
     let (blocker, mut slipped) = desk.open(
         "a",
         "run $ATM send --reply-to $ID 'go left' ; say side",
         true,
     );
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("replying.release"), "").unwrap();
     let reply = answer(&mut slipped);
     assert_eq!(reply.body, "go left");
     assert!(!reply.blocker && !reply.notice && !reply.final_text);
-    assert_eq!(answer(&mut first).body, "side\ndone");
-
-    // The blocker was answered with `send --reply-to`, so it gets no turn of its own.
-    let (_, after) = desk.ask("a", "say after");
-    assert_eq!(after.body, "after");
+    let final_reply = answer(&mut first);
+    assert_eq!(final_reply.body, "side\ndone");
+    assert!(final_reply.also_answers.is_empty());
+    desk.status_when("a", |a| a.work == Work::Idle);
     assert_eq!(desk.replies_to(&blocker.id), [reply]);
-    assert_eq!(desk.got().len(), 3, "{:?}", desk.got());
+    assert_eq!(desk.got().len(), 2, "{:?}", desk.got());
 }
 
 #[test]
-fn a_persons_urgent_message_slips_in_without_waiting() {
+fn a_same_sender_blocker_adds_to_the_turn_but_a_different_sender_gets_a_reply() {
+    for (same_sender, wait) in [(true, false), (true, true), (false, true)] {
+        let desk = Desk::new(&[]);
+        desk.start("a");
+        desk.atm(&["person", "add", "visitor", "--reach", "a"]);
+        let (starter, mut first) = desk.open("a", "hold followup ; say done", false);
+        desk.wait_at_gate("followup");
+        let mut params = json!({"to": "a", "body": "say side", "blocker": true, "wait": wait});
+        if !same_sender {
+            params["as"] = json!("@visitor");
+        }
+        let (sent, other) = if wait {
+            let (sent, lines) = desk.open_send(params);
+            (sent, Some(lines))
+        } else {
+            let sent: Sent = serde_json::from_value(desk.sb.call("send", params).unwrap()).unwrap();
+            assert!(!sent.waiting);
+            (sent, None)
+        };
+        desk.wait_queued(1);
+        fs::write(desk.sb.dir.path().join("followup.release"), "").unwrap();
+        let reply = answer(&mut first);
+        assert_eq!(reply.body, "side\ndone");
+        assert_eq!(reply.reply_to, Some(starter.id));
+        assert!(reply.final_text && !reply.notice);
+        let second = other.map(|mut lines| answer(&mut lines));
+        desk.status_when("a", |a| a.work == Work::Idle);
+
+        let got = desk.got();
+        if same_sender {
+            assert_eq!(got.len(), 2, "{got:?}");
+            assert!(
+                got[1].contains("covers both")
+                    && got[1].contains("Neither case needs a separate reply"),
+                "{got:?}"
+            );
+            assert_eq!(reply.also_answers, [sent.id]);
+            if wait {
+                assert_eq!(second.as_ref(), Some(&reply));
+            }
+            let stored = desk.stored();
+            assert_eq!(stored.len(), 3, "{stored:?}");
+            assert_eq!(stored.last(), Some(&reply));
+        } else {
+            assert_eq!(got.len(), 3, "{got:?}");
+            assert!(
+                got[1].contains("who cannot go on until you answer. Answer now"),
+                "{got:?}"
+            );
+            assert!(
+                got[2].contains("who is still waiting for an answer to this"),
+                "{got:?}"
+            );
+            assert!(reply.also_answers.is_empty());
+            let second = second.unwrap();
+            assert_eq!(second.to.to_string(), "@visitor");
+            assert_eq!(second.reply_to, Some(sent.id));
+            assert_eq!(second.body, "side");
+        }
+    }
+}
+
+#[test]
+fn two_same_sender_additions_survive_a_daemon_restart_and_share_one_answer() {
+    let mut desk = Desk::new(&[]);
+    desk.start("a");
+    // The harness takes the second message at the first gap, but won't take the third before atmd restarts.
+    let (starter, _) = desk.open("a", "hold first-gap ; hold second-gap ; say done", false);
+    desk.wait_at_gate("first-gap");
+    let (second, _) = desk.open("a", "say second", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("first-gap.release"), "").unwrap();
+    desk.wait_at_gate("second-gap");
+    let (third, _) = desk.open("a", "say third", true);
+    desk.wait_queued(2);
+    desk.restart();
+    let id = starter.id.to_string();
+    desk.status_when(
+        "a",
+        |a| matches!(&a.work, Work::Working { message: Some(active), .. } if active == &id),
+    );
+    fs::write(desk.sb.dir.path().join("second-gap.release"), "").unwrap();
+    desk.status_when("a", |a| a.work == Work::Idle);
+
+    let got = desk.got();
+    assert_eq!(got.len(), 3, "{got:?}");
+    for line in &got[1..] {
+        assert!(
+            line.contains(&format!("adding to {}", starter.id)),
+            "{got:?}"
+        );
+        assert!(
+            line.contains("Neither case needs a separate reply"),
+            "{got:?}"
+        );
+    }
+    let stored = desk.stored();
+    assert_eq!(stored.len(), 4, "{stored:?}");
+    let reply = stored.last().unwrap();
+    assert_eq!(reply.body, "second\nthird\ndone");
+    assert!(reply.final_text && !reply.notice);
+    assert_eq!(reply.reply_to, Some(starter.id));
+    assert_eq!(reply.also_answers, [second.id, third.id]);
+}
+
+#[test]
+fn an_addition_taken_after_the_turn_answers_only_its_own_message() {
     let desk = Desk::new(&[]);
     desk.start("a");
-    let (_, mut first) = desk.open("a", "work 600 ; say done", false);
-    until("a's turn", || desk.got().len() == 1);
-    // As from a talk pane: a blocker's urgency, and the command does not wait.
-    let sent = desk
-        .sb
-        .call(
-            "send",
-            json!({"to": "a", "body": "say side", "blocker": true}),
-        )
-        .unwrap();
-    let sent: Sent = serde_json::from_value(sent).unwrap();
-    assert!(!sent.waiting);
-    // Taken at the turn's next gap, as any blocker.
-    assert_eq!(answer(&mut first).body, "side\ndone");
-    // Not answered in that turn, so it gets a turn of its own, whose final text answers it.
-    until("an answer to the urgent message", || {
-        desk.replies_to(&sent.id).iter().any(|m| m.body == "side")
-    });
+    // Unlike a tool gap, the end of thinking leaves the queued input for the next turn.
+    let (starter, mut first) = desk.open("a", "think late ; say first", false);
+    desk.wait_at_gate("late");
+    let (sent, mut second) = desk.open("a", "say second", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("late.release"), "").unwrap();
+    let early = answer(&mut first);
+    let late = answer(&mut second);
+    assert_eq!(early.body, "first");
+    assert_eq!(early.reply_to, Some(starter.id));
+    assert!(early.also_answers.is_empty());
+    assert_eq!(late.body, "second");
+    assert_eq!(late.reply_to, Some(sent.id));
+    let got = desk.got();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got[1].contains("If this starts a new turn, answer only this message"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn an_empty_final_notice_does_not_settle_an_addition() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (starter, mut first) = desk.open("a", "hold empty", false);
+    desk.wait_at_gate("empty");
+    let (sent, mut second) = desk.open("a", "tool Bash no final text", true);
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("empty.release"), "").unwrap();
+    let notice = answer(&mut first);
+    assert_eq!(notice.reply_to, Some(starter.id));
+    assert!(notice.notice && notice.also_answers.is_empty());
+    assert_eq!(answer(&mut second).reply_to, Some(sent.id));
+    let got = desk.got();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(
+        got[2].contains("who is still waiting for an answer to this"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_marker_settles_only_its_own_senders_grouped_additions() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    let script = r#"run $ATM send a "hold grouped-marker $(printf '\073') say (no reply)" ; run $ATM send a --blocker 'tool Bash addition' ; say sender done"#;
+    let (_, mut sender) = desk.open("b", script, false);
+    desk.wait_at_gate("grouped-marker");
+    desk.wait_queued(1);
+    let (different_sender, mut other) = desk.open("a", "tool Bash separate request", true);
+    desk.wait_queued(2);
+    fs::write(desk.sb.dir.path().join("grouped-marker.release"), "").unwrap();
+    assert_eq!(answer(&mut sender).body, "sender done");
+    let other_reply = answer(&mut other);
+    assert_eq!(other_reply.reply_to, Some(different_sender.id));
+    assert_eq!(other_reply.to, me());
+    assert!(other_reply.notice && other_reply.also_answers.is_empty());
+
+    let stored = desk.stored();
+    let asks: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("b") && m.to == agent("a"))
+        .collect();
+    assert_eq!(asks.len(), 2, "{stored:?}");
+    assert!(!asks[0].blocker && asks[1].blocker);
+    let replies = desk.replies_to(&asks[0].id);
+    assert_eq!(replies.len(), 1, "{stored:?}");
+    let reply = &replies[0];
+    assert_eq!(reply.to, agent("b"));
+    assert_eq!(reply.also_answers, [asks[1].id]);
+    assert!(reply.notice && !reply.final_text);
+    assert_eq!(reply.body, "a's turn ended without an answer");
+    assert!(desk.replies_to(&asks[1].id).is_empty());
+    let log = desk.log();
+    assert!(
+        log.contains(&format!("-> 1: {} sent to a\n{}\n", asks[1].id, reply.body)),
+        "{log}"
+    );
+    let got = desk.got();
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert!(
+        got[2].contains(&format!("adding to {}", asks[0].id)),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -868,6 +1143,63 @@ fn a_person_gets_the_final_text_after_a_mid_turn_reply() {
     assert_eq!((&final_reply.from, &final_reply.to), (&agent("a"), &me()));
     assert_eq!(final_reply.body, "final");
     assert!(final_reply.final_text && !final_reply.notice);
+}
+
+#[test]
+fn a_final_after_replying_to_an_agent_starter_still_answers_its_addition() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    desk.start("b");
+    // Shell quoting keeps a's script intact: the fake splits its own steps at literal " ; ".
+    let starter = r#""hold agent-turn $(printf '\073') run \$ATM send --reply-to \$ID progress $(printf '\073') say final""#;
+    let (_, mut sender) = desk.open(
+        "b",
+        &format!("run $ATM send a {starter} ; hold send-addition ; run $ATM send a --blocker 'say addition' ; say sender done"),
+        false,
+    );
+    desk.wait_at_gate("agent-turn");
+    fs::write(desk.sb.dir.path().join("send-addition.release"), "").unwrap();
+    desk.wait_queued(1);
+    fs::write(desk.sb.dir.path().join("agent-turn.release"), "").unwrap();
+    assert_eq!(answer(&mut sender).body, "sender done");
+
+    let stored = desk.stored();
+    let asks: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("b") && m.to == agent("a") && m.reply_to.is_none())
+        .collect();
+    assert_eq!(asks.len(), 2, "{stored:?}");
+    let replies: Vec<_> = stored
+        .iter()
+        .filter(|m| m.from == agent("a") && m.to == agent("b"))
+        .collect();
+    assert_eq!(replies.len(), 2, "{stored:?}");
+    assert_eq!(replies[0].reply_to, Some(asks[0].id));
+    assert_eq!(replies[0].body, "progress");
+    assert!(!replies[0].final_text);
+    assert_eq!(replies[1].reply_to, Some(asks[1].id));
+    assert_eq!(replies[1].body, "addition\nfinal");
+    assert!(replies[1].final_text && !replies[1].notice);
+    assert!(desk
+        .got()
+        .iter()
+        .any(|line| line.contains(&format!("adding to {}", asks[0].id))));
+}
+
+#[test]
+fn an_empty_final_notifies_only_if_no_reply_was_sent() {
+    let desk = Desk::new(&[]);
+    desk.start("a");
+    let (sent, progress) = desk.ask("a", "run $ATM send --reply-to $ID progress");
+    assert_eq!(progress.body, "progress");
+    assert!(!progress.final_text && !progress.notice);
+
+    // The next turn can't finish before atmd has processed the empty final from the first.
+    let (empty, notice) = desk.ask("a", "tool Bash no final text");
+    assert_eq!(desk.replies_to(&sent.id), [progress]);
+    assert_eq!(notice.reply_to, Some(empty.id));
+    assert!(notice.notice);
+    assert_eq!(notice.body, "a's turn ended without an answer");
 }
 
 #[test]
@@ -900,7 +1232,8 @@ fn a_second_answer_is_not_lost_to_a_command_that_already_returned() {
         ["one", "two"]
     );
     let shown = format!(
-        "[{} from b, {}, in reply to your {}]",
+        "[{} from b, {}, in reply to your {}. What you say at the end of this turn is sent to b. \
+         End with just (no reply) if you have nothing new for them.]",
         answers[1].id,
         sent_time(answers[1].at),
         asked.id
@@ -948,8 +1281,9 @@ fn quiet_holds_a_blocker_end_to_end() {
     });
     let held = asked.elapsed();
     assert!(held >= timeout - Duration::from_millis(20), "{held:?}");
-    assert_eq!(answer(&mut first).body, "side\ndone");
-    assert_eq!(answer(&mut slipped).body, "side");
+    let reply = answer(&mut first);
+    assert_eq!(reply.body, "side\ndone");
+    assert_eq!(answer(&mut slipped), reply);
 }
 
 #[test]

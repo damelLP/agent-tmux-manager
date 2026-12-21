@@ -35,6 +35,12 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 // The server rejects >5000 characters and returns only complete files. Use smaller
 // requests to bound the wait to the start of playback as well as the decoded audio size.
 const CHUNK_CHARS: usize = 1200;
+const MIN_FIRST_CHUNK_WORDS: usize = 3;
+const OPENING_TRANSITION_START: usize = 8;
+const OPENING_WORD_LIMIT: usize = 20;
+const OPENING_PUNCTUATION_LOOKAHEAD: usize = 5;
+const OPENING_TRANSITIONS: [&str; 8] =
+    ["and", "but", "so", "because", "or", "which", "that", "when"];
 
 const MAX_OGG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PCM_SAMPLES: usize = 180 * WA_SAMPLE_RATE as usize;
@@ -214,7 +220,7 @@ async fn select_voice(config: Option<&SpeakConfig>, atm_path: &Path, agent: &str
     )
 }
 
-async fn listed_voices(config: &SpeakConfig) -> Result<Vec<String>> {
+pub(super) async fn listed_voices(config: &SpeakConfig) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Health {
         voices: Vec<String>,
@@ -247,23 +253,129 @@ fn speech_request(config: &SpeakConfig) -> Command {
     command
 }
 
-fn last_sentence_end(head: &str, next: char) -> Option<usize> {
-    // Check word ends so a dot within a decimal, URL or filename is not a break.
-    let word_ends = head
-        .char_indices()
-        .rev()
-        .filter_map(|(i, ch)| ch.is_whitespace().then_some(i));
-    next.is_whitespace()
-        .then_some(head.len())
-        .into_iter()
-        .chain(word_ends)
-        .find(|&end| {
-            head.get(..end).is_some_and(|sentence| {
-                sentence
-                    .trim_end_matches(['"', '\'', '”', '’', '»', ')', ']'])
-                    .ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '॥'])
-            })
-        })
+const OPENERS: [char; 7] = ['"', '\'', '“', '‘', '«', '(', '['];
+const CLOSERS: [char; 7] = ['"', '\'', '”', '’', '»', ')', ']'];
+const INLINE_CLAUSE_ENDS: [char; 5] = ['—', '，', '、', '；', '：'];
+
+fn numbered_list_start(stem: &str, prefix: &str) -> Option<usize> {
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // A line may begin with Markdown quote markers before the numbered item.
+    let line = prefix
+        .rsplit(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .next()?;
+    line.trim_matches(|ch: char| ch == '>' || ch.is_whitespace())
+        .is_empty()
+        .then_some(prefix.len() - line.len())
+}
+
+fn ends_sentence(word: &str, prefix: &str) -> bool {
+    let word = word.trim_end_matches(CLOSERS);
+    if !word.ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '॥']) {
+        return false;
+    }
+    let Some(stem) = word.strip_suffix('.') else {
+        return true;
+    };
+    let stem = stem.trim_start_matches(OPENERS);
+    // A conservative hint, not sentence parsing: skip initials, list numbers and
+    // common abbreviations rather than separating them from the next word.
+    const ABBREVIATIONS: &[&str] = &[
+        "dr", "mr", "mrs", "ms", "prof", "jr", "sr", "st", "vs", "etc", "a.m", "p.m", "e.g", "i.e",
+    ];
+    !(matches!(stem.as_bytes(), [letter] if letter.is_ascii_alphabetic())
+        || numbered_list_start(stem, prefix).is_some()
+        || ABBREVIATIONS.contains(&stem.to_ascii_lowercase().as_str()))
+}
+
+fn natural_chunk_end(head: &str, next: Option<char>, opening: bool) -> Option<usize> {
+    let mut word_start = None;
+    let mut word_has_text = false;
+    let mut words = 0;
+    let mut last_sentence = None;
+    let mut last_clause = None;
+    let mut last_transition = None;
+    let mut opening_fallback = None;
+    // Count a final word at the end of the text, or just before whitespace at the limit.
+    let boundary = next
+        .is_none_or(char::is_whitespace)
+        .then_some((head.len(), ' '));
+    for (end, ch) in head.char_indices().chain(boundary) {
+        if !ch.is_whitespace() {
+            let has_text = ch.is_alphanumeric();
+            if has_text
+                && let Some(fallback) = opening_fallback
+                && (last_transition.is_some()
+                    || words >= OPENING_WORD_LIMIT + OPENING_PUNCTUATION_LOOKAHEAD)
+            {
+                return Some(fallback);
+            }
+            word_start.get_or_insert(end);
+            if INLINE_CLAUSE_ENDS.contains(&ch) && (words != 0 || word_has_text) {
+                let after = end + ch.len_utf8();
+                let next_char = head.get(after..)?.chars().next().or(next);
+                // Full-width punctuation also occurs in numeric tokens (12：30,
+                // 1，200). Include the overflow character when checking the right side.
+                let numeric = next_char.is_some_and(char::is_numeric)
+                    && head.get(..end)?.ends_with(char::is_numeric);
+                if !numeric && !next_char.is_some_and(|ch| CLOSERS.contains(&ch)) {
+                    if opening && words + usize::from(word_has_text) >= MIN_FIRST_CHUNK_WORDS {
+                        return Some(after);
+                    }
+                    last_clause = Some(after);
+                }
+            }
+            word_has_text |= has_text;
+        } else if let Some(start) = word_start.take() {
+            let word = head.get(start..end)?;
+            words += usize::from(word_has_text);
+            if words != 0 {
+                // Check commas, colons and hyphens at word ends, not inside numbers
+                // or words. Ordinary punctuation-only tokens don't count as speech.
+                let sentence = word_has_text && ends_sentence(word, head.get(..start)?);
+                let trimmed = word.trim_end_matches(CLOSERS);
+                let clause = trimmed.ends_with([',', ';', ':'])
+                    || trimmed.ends_with(INLINE_CLAUSE_ENDS)
+                    || matches!(trimmed, "-" | "–");
+                if opening && words >= MIN_FIRST_CHUNK_WORDS && (sentence || clause) {
+                    return Some(end);
+                }
+                if sentence {
+                    last_sentence = Some(end);
+                } else if clause {
+                    last_clause = Some(end);
+                }
+            }
+            if opening && word_has_text {
+                if (OPENING_TRANSITION_START..=OPENING_WORD_LIMIT).contains(&words)
+                    && OPENING_TRANSITIONS
+                        .iter()
+                        .any(|transition| word.eq_ignore_ascii_case(transition))
+                {
+                    last_transition = Some(start);
+                }
+                // A spaced dash can still make word 20 a natural boundary. Without a
+                // transition, give punctuation up to five more words to finish the thought.
+                if words == OPENING_WORD_LIMIT {
+                    let prefix = head.get(..start)?;
+                    let before_list =
+                        word.trim_end_matches(CLOSERS)
+                            .strip_suffix('.')
+                            .and_then(|stem| {
+                                numbered_list_start(stem.trim_start_matches(OPENERS), prefix)
+                            });
+                    opening_fallback = Some(last_transition.or(before_list).unwrap_or(end));
+                }
+            }
+            word_has_text = false;
+        }
+    }
+    // If lookahead reached the end with no punctuation, use the fallback only if
+    // there are words beyond the opening window or the hard limit forces a split.
+    opening_fallback
+        .filter(|_| words > OPENING_WORD_LIMIT)
+        .or(next.and(opening_fallback.or(last_sentence).or(last_clause)))
 }
 
 pub(super) fn chunks(text: &str) -> Result<VecDeque<String>> {
@@ -275,30 +387,44 @@ pub(super) fn chunks(text: &str) -> Result<VecDeque<String>> {
     ensure!(!remaining.is_empty(), "reply has no text to speak");
     let mut chunks = VecDeque::new();
     while !remaining.is_empty() {
-        let end = if let Some((limit, next)) = remaining.char_indices().nth(CHUNK_CHARS) {
-            let head = remaining
-                .get(..limit)
-                .context("invalid speech chunk boundary")?;
-            // Separate synthesis requests create an audible pause. Prefer a sentence
-            // end, then a word break, then the UTF-8-safe limit for an unbroken word.
-            last_sentence_end(head, next)
-                .or_else(|| next.is_whitespace().then_some(limit))
-                .or_else(|| head.rfind(char::is_whitespace))
-                .unwrap_or(limit)
+        let overflow = remaining.char_indices().nth(CHUNK_CHARS);
+        let head = remaining
+            .get(..overflow.map_or(remaining.len(), |(limit, _)| limit))
+            .context("invalid speech chunk boundary")?;
+        let opening = chunks.is_empty();
+        let natural = if opening || overflow.is_some() {
+            natural_chunk_end(head, overflow.map(|(_, next)| next), opening)
         } else {
-            remaining.len()
+            None
         };
+        let end = natural.unwrap_or_else(|| {
+            overflow.map_or(remaining.len(), |(limit, next)| {
+                // A word break (or a UTF-8-safe cut in an unbroken word) is
+                // unavoidable only when no natural break fits the hard limit.
+                if next.is_whitespace() {
+                    limit
+                } else {
+                    head.rfind(char::is_whitespace).unwrap_or(limit)
+                }
+            })
+        });
         let (chunk, rest) = remaining
             .split_at_checked(end)
             .filter(|(chunk, _)| !chunk.is_empty())
             .context("invalid speech chunk boundary")?;
+        if overflow.is_none() && !rest.chars().any(char::is_alphanumeric) {
+            // Keep a trailing emoji or punctuation with speech instead of asking
+            // the server to speak it on its own. Never exceed the hard chunk limit.
+            chunks.push_back(remaining.to_owned());
+            break;
+        }
         chunks.push_back(chunk.trim_end().to_owned());
         remaining = rest.trim_start();
     }
     Ok(chunks)
 }
 
-async fn synthesize(config: &SpeakConfig, voice: &str, text: &str) -> Result<Vec<i16>> {
+pub(super) async fn synthesize(config: &SpeakConfig, voice: &str, text: &str) -> Result<Vec<i16>> {
     let body = serde_json::to_vec(&serde_json::json!({
         "input": text,
         "voice": voice,
@@ -628,12 +754,223 @@ mod tests {
     }
 
     #[test]
-    fn long_replies_prefer_the_last_complete_sentence_to_a_later_word_break() {
-        let prefix = "First sentence. She said “That is enough!”";
+    fn starts_at_the_first_clause() {
+        for (text, first, rest) in [
+            ("If it helps, read on.", "If it helps,", "read on."),
+            (
+                "Read this first—then go on.",
+                "Read this first—",
+                "then go on.",
+            ),
+            (
+                "Read this first - then go on.",
+                "Read this first -",
+                "then go on.",
+            ),
+            (
+                "- Count 1,200 blue-green seeds, then go on.",
+                "- Count 1,200 blue-green seeds,",
+                "then go on.",
+            ),
+            (
+                "One two\tthree four five six seven eight nine, then ten.",
+                "One two\tthree four five six seven eight nine,",
+                "then ten.",
+            ),
+        ] {
+            assert_eq!(chunks(text).unwrap(), [first, rest], "{text}");
+        }
+        assert_eq!(
+            chunks("I'll read the next page.").unwrap(),
+            ["I'll read the next page."]
+        );
+    }
+
+    #[test]
+    fn keeps_a_phrase_together_even_past_the_eighth_word() {
+        let clause = "I will ask you to help the channels lead";
+        for (punctuation, rest) in [
+            (",", "then send an update."),
+            (":", "she needs a second opinion."),
+            (";", "then send an update."),
+            (".", "Send an update afterward."),
+        ] {
+            let first = format!("{clause}{punctuation}");
+            let text = format!("{first} {rest}");
+            assert_eq!(chunks(&text).unwrap(), [first, rest.to_owned()], "{text}");
+        }
+        let text = format!("{clause} and report back.");
+        assert_eq!(chunks(&text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn unpunctuated_opening_under_twenty_words_stays_whole() {
+        let text = "I will ask the channels lead to confirm the schedule before we send the update";
+        assert_eq!(chunks(text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn long_opening_breaks_before_the_last_transition_in_range() {
+        let opening = "One two three four five six seven and nine ten but twelve thirteen fourteen because sixteen seventeen eighteen nineteen";
+        let rest = "when another transition comes, then the reply continues.";
+        assert_eq!(
+            chunks(&format!("{opening} {rest}")).unwrap(),
+            [opening, rest]
+        );
+        // Punctuation on the twentieth word beats all the earlier transitions.
+        let opening = format!("{opening} twenty,");
+        assert_eq!(
+            chunks(&format!("{opening} {rest}")).unwrap(),
+            [opening.as_str(), rest]
+        );
+    }
+
+    #[test]
+    fn a_spaced_dash_after_word_twenty_is_still_a_natural_break() {
+        let first = "One two three four five six seven and nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        let rest = "now continue the reply.";
+        for dash in ["—", "–", "-"] {
+            let opening = format!("{first} {dash}");
+            let text = format!("{opening} {rest}");
+            assert_eq!(chunks(&text).unwrap(), [opening.as_str(), rest]);
+        }
+        let text = format!("{first} 👍");
+        assert_eq!(chunks(&text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn long_opening_without_a_transition_breaks_at_twenty_words() {
+        let first = "One two three four five six and eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        for rest in [
+            "finish this reply without punctuation",
+            "or check every item on the list, then send it.",
+        ] {
+            assert_eq!(chunks(&format!("{first} {rest}")).unwrap(), [first, rest]);
+        }
+    }
+
+    #[test]
+    fn the_opening_fallback_keeps_a_numbered_list_label_with_its_item() {
+        let intro = "These instructions describe how to prepare the table carefully prior to placing the glass trays in their marked locations";
+        for label in ["1.", "> 1.", "> > 1."] {
+            let item =
+                format!("{label} Lift it gently onto the marked tray before moving it again.");
+            let text = format!("{intro}\n{item}");
+            assert_eq!(chunks(&text).unwrap(), [intro, item.as_str()]);
+        }
+        let text = format!("{intro}\n1. Lift it gently.");
+        assert_eq!(chunks(&text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn no_transition_keeps_a_nearby_sentence_tail_with_the_opening() {
+        let first = "The team will send a detailed update to each person involved in the project plus everyone else on the list";
+        let text = format!("{first} today.");
+        assert_eq!(chunks(&text).unwrap(), [text]);
+
+        let opening = format!("{first} for the whole group today.");
+        let text = format!("{opening} Now continue.");
+        assert_eq!(chunks(&text).unwrap(), [opening.as_str(), "Now continue."]);
+
+        let rest = "for the whole group here today. Now continue.";
+        let text = format!("{first} {rest}");
+        assert_eq!(chunks(&text).unwrap(), [first, rest]);
+    }
+
+    #[test]
+    fn does_not_treat_inline_numeric_separators_as_clause_ends() {
+        for text in [
+            "The gate opens at 12：30 today.",
+            "The gate opens at １２：３０ today.",
+            "There were at least 1，200 visitors.",
+        ] {
+            assert_eq!(chunks(text).unwrap(), [text]);
+        }
+        // The digit after the colon is outside the scanned head, but the time
+        // still fits in the next clip without splitting the numeric token.
+        let tail = " gate opens at 12：";
+        let prefix = "x".repeat(CHUNK_CHARS - tail.chars().count());
+        let before_time = format!("{prefix} gate opens at");
+        let time = "12：30 today.";
+        let text = format!("{before_time} {time}");
+        assert_eq!(chunks(&text).unwrap(), [before_time.as_str(), time]);
+    }
+
+    #[test]
+    fn prefers_a_clause_to_a_word_break_in_later_chunks() {
+        let first = "Here is the plan.";
+        let clause = format!("Check the new {}report;", "project ".repeat(50));
+        let rest = format!("{}then send an update.", "word ".repeat(200));
+        let text = format!("{first} {clause} {rest}");
+        assert_eq!(chunks(&text).unwrap(), [first, &clause, &rest]);
+    }
+
+    #[test]
+    fn opening_boundary_skips_abbreviations_list_numbers_and_bare_punctuation() {
+        for first in [
+            "Dr. Smith will call…",
+            "1. Open the file now.",
+            "Call me at 3 p.m. tomorrow.",
+            "? I did not see it.",
+            "— Read the next page.",
+        ] {
+            let text = format!("{first} Next sentence.");
+            assert_eq!(chunks(&text).unwrap(), [first, "Next sentence."], "{text}");
+        }
+        for text in [
+            "... okay then. Next sentence.",
+            "? ! ... ? ! ... ? ! Read on.",
+            "Yes, I can help.",
+        ] {
+            assert_eq!(chunks(text).unwrap(), [text]);
+        }
+        let text = "One two three four five six seven Dr. Smith continues.";
+        assert_eq!(chunks(text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn ends_a_sentence_on_a_number_but_not_on_a_list_marker() {
+        for first in [
+            "The answer is 42.",
+            "A launch is due in 2026.",
+            "> The answer is 42.",
+        ] {
+            let text = format!("{first} More details follow.");
+            assert_eq!(chunks(&text).unwrap(), [first, "More details follow."]);
+        }
+        for marker in [
+            "\n1.",
+            "\r1.",
+            "\r\n1.",
+            "\u{2028}1.",
+            "\u{2029}1.",
+            "\n> 1.",
+            "\n > > 1.",
+        ] {
+            let first = format!("Here are the steps{marker} Open the lid and check inside.");
+            let text = format!("{first} Close it.");
+            assert_eq!(chunks(&text).unwrap(), [first.as_str(), "Close it."]);
+        }
+    }
+
+    #[test]
+    fn keeps_letterless_trailing_text_with_the_spoken_piece() {
+        for text in ["I can read it right now. 👍", "We can do that today.   ..."] {
+            assert_eq!(chunks(text).unwrap(), [text]);
+        }
+        let text = format!("{}...", "word ".repeat(8));
+        assert_eq!(chunks(&text).unwrap(), [text]);
+    }
+
+    #[test]
+    fn starts_at_a_short_first_sentence_and_keeps_later_sentence_boundaries() {
+        let first = "Use 3.14 and config.toml.";
+        let second = "She said “That is enough!”";
         let continuation = " 3.14 and config.toml are not sentence breaks".repeat(40);
-        let text = format!("{prefix}{continuation}");
+        let text = format!("{first} {second}{continuation}");
         let parts = chunks(&text).unwrap();
-        assert_eq!(parts[0], prefix);
+        assert_eq!(parts[0], first);
+        assert_eq!(parts[1], second);
         assert_eq!(parts.into_iter().collect::<Vec<_>>().join(" "), text);
 
         let exact = format!("{}।", "क".repeat(CHUNK_CHARS - 1));

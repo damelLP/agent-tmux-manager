@@ -4,10 +4,10 @@
 //! `skip`) as one step, under the routing gate. Locks are taken in one order: the gate, then
 //! `waiters`, then `agents`. Nothing waits, joins a thread or writes to a client while it holds the gate.
 
-use super::channel::Scoped;
+use super::channel::{voice_refused, Scoped};
 use super::peer::Outbound;
 use super::{agent, internal, invalid_params, not_found, refused, Caller, Daemon, Reply};
-use crate::{harness, images, store::Store};
+use crate::{attachments, harness, images, store::Store};
 use atm_core::address::{Address, AddressKind};
 use atm_core::id::{AgentId, MessageId, ValidId};
 use atm_core::limits::MAX_BODY;
@@ -48,6 +48,14 @@ impl Router {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .map(|handle| handle.endpoint().clone())
+    }
+
+    /// Whether a `--wait` sender is still listening, even if the message was not a blocker. Call under the gate.
+    pub(super) fn has_waiter(&self, original: MessageId) -> bool {
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&original)
     }
 
     /// Look up and append an occurrence under the same routing gate as a worker's recovery cut. A new
@@ -195,6 +203,9 @@ pub(super) fn detach(d: &Arc<Daemon>, id: &atm_core::id::AgentId, stopped: bool)
 /// Routes a message appended under the gate to a waiting sender or to its intended recipient.
 /// False means an agent recipient has no active delivery thread.
 fn route(d: &Daemon, message: &Message) -> bool {
+    if message.history_only() {
+        return true;
+    }
     if let Some(asked) = message
         .reply_to
         .as_ref()
@@ -209,7 +220,7 @@ fn route(d: &Daemon, message: &Message) -> bool {
             .map(|id| d.store().original(*id))
             .collect();
         // A waiting send takes its place away under this lock, so the answer is in its channel before it
-        // leaves, or it finds no channel here. A stop notice can settle other sends from the same sender too.
+        // leaves, or it finds no channel here. A grouped answer can settle other sends from the same sender too.
         let mut waiters = d
             .router()
             .waiters
@@ -289,7 +300,7 @@ pub fn send(
         Ok(from) => from,
         Err(error) => return out.error(error),
     };
-    deliver(d, from, params, Some(caller), out)
+    deliver(d, from, params, Some(caller), None, out)
 }
 
 /// A scoped channel's send: as one of its people, and nothing but a plain message. Who it is from comes from the
@@ -301,20 +312,50 @@ pub(super) fn send_as(
     out: &mut Reply,
 ) -> io::Result<()> {
     match channel_sender(d, channel, &params) {
-        Ok(from) => deliver(d, from, params, None, out),
+        Ok(from) => deliver(d, from, params, None, None, out),
         Err(error) => out.error(error),
     }
 }
 
-fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
-    if params.blocker
-        || params.wait
-        || params.fyi
-        || params.edits.is_some()
-        || !params.images.is_empty()
+/// An owner-voice channel may relay a plain message and its attachments to a local agent,
+/// optionally as a listed guest and with the original timestamp.
+pub(super) fn send_voice(
+    d: &Arc<Daemon>,
+    channel: &Scoped,
+    owner: &ValidId,
+    as_guest: bool,
+    params: SendParams,
+    out: &mut Reply,
+) -> io::Result<()> {
+    if !plain_channel_send(&params) || params.reply_to.is_some() || as_guest != params.as_.is_some()
     {
+        return out.error(voice_refused());
+    }
+    if !matches!(
+        params.to.as_deref().map(Address::parse_wire),
+        Some(Ok(Address::Agent(_)))
+    ) {
+        return out.error(voice_refused());
+    }
+    let from = if let Some(as_) = &params.as_ {
+        match guest_sender(d, channel, as_) {
+            Ok(from) => from,
+            Err(error) => return out.error(error),
+        }
+    } else {
+        Address::Person(owner.to_string())
+    };
+    deliver(d, from, params, None, Some(channel), out)
+}
+
+fn plain_channel_send(params: &SendParams) -> bool {
+    !(params.blocker || params.wait || params.fyi || params.edits.is_some())
+}
+
+fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<Address, WireError> {
+    if !plain_channel_send(params) || !params.images.is_empty() || !params.files.is_empty() {
         return Err(refused(format!(
-            "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or pictures",
+            "channel '{}' sends plain messages only: no --blocker, --wait, --fyi, --edits or attachments",
             channel.name
         )));
     }
@@ -325,20 +366,27 @@ fn channel_sender(d: &Daemon, channel: &Scoped, params: &SendParams) -> Result<A
             channel.name
         ))
     })?;
+    let from = guest_sender(d, channel, as_)?;
+    // A follow-up goes to the other side of the message it points at, so the person must be a side of it:
+    // otherwise naming someone else's message would pick the recipient.
+    if let Some(id) = &params.reply_to {
+        let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
+        if !earlier
+            .is_some_and(|m| channel.can_read(d, &m, None) && (m.from == from || m.to == from))
+        {
+            return Err(refused(format!("{id} is not a message to or from {from}")));
+        }
+    }
+    Ok(from)
+}
+
+fn guest_sender(d: &Daemon, channel: &Scoped, as_: &str) -> Result<Address, WireError> {
     let from = as_.parse::<Address>().map_err(invalid_params)?;
     if !channel.speaks_for(d, &from) {
         return Err(refused(format!(
             "channel '{}' may not speak as {from}: not a listed person on its people line",
             channel.name
         )));
-    }
-    // A follow-up goes to the other side of the message it points at, so the person must be a side of it:
-    // otherwise naming someone else's message would pick the recipient.
-    if let Some(id) = &params.reply_to {
-        let earlier = id.parse().ok().and_then(|id| d.store().get(&id));
-        if !earlier.is_some_and(|m| channel.can_read(d, &m) && (m.from == from || m.to == from)) {
-            return Err(refused(format!("{id} is not a message to or from {from}")));
-        }
     }
     Ok(from)
 }
@@ -349,15 +397,25 @@ fn deliver(
     from: Address,
     params: SendParams,
     caller: Option<&Caller>,
+    channel: Option<&Scoped>,
     out: &mut Reply,
 ) -> io::Result<()> {
     let (to, earlier) = match recipient(d, &from, &params, caller) {
         Ok(found) => found,
         Err(error) => return out.error(error),
     };
-    let images = match images::read(&params.body, &params.images) {
+    let source = attachments::AttachmentSource(channel.and_then(|c| c.attachments.as_ref()));
+    let images = match images::read(&params.body, &params.images, source) {
         Ok(images) => images,
         Err(why) => return out.error(invalid_params(why)),
+    };
+    let files = match attachments::Staged::copy(
+        &d.config().paths.message_images(),
+        &params.files,
+        source,
+    ) {
+        Ok(files) => files,
+        Err(error) => return out.error(invalid_params(error)),
     };
     // `blocker` is urgency only: a person's message from a talk pane is urgent and does not wait.
     let waiting = params.wait;
@@ -377,7 +435,14 @@ fn deliver(
         final_text: false,
         sent_at: params.sent_at,
     };
-    let posted = post(d, draft, waiting, &images);
+    let posted = post(
+        d,
+        draft,
+        waiting,
+        &images,
+        files.as_ref(),
+        channel.map(|c| &c.name),
+    );
     let Posted {
         message,
         waiter,
@@ -421,6 +486,9 @@ fn edit(d: &Daemon, caller: &Caller, id: &str, params: &SendParams) -> Result<Me
     }
     if !params.images.is_empty() {
         return Err(refused("a message with pictures can't be edited"));
+    }
+    if !params.files.is_empty() {
+        return Err(refused("an edit cannot attach files"));
     }
     sendable(&params.body)?;
     let edit = Edit {
@@ -471,6 +539,12 @@ pub(super) fn edit_target(d: &Daemon, edit: &Edit) -> Result<String, WireError> 
             edit.id
         )));
     }
+    if !old.files.is_empty() {
+        return Err(refused(format!(
+            "{} has file attachments and can't be edited",
+            edit.id
+        )));
+    }
     if old.fyi && atm_core::message::slash_line(&edit.body).is_some() {
         return Err(refused(
             "an FYI edit cannot be a bare slash command; send the command separately without --fyi",
@@ -502,6 +576,8 @@ fn post<'a>(
     draft: Draft,
     waiting: bool,
     images: &[images::Imported],
+    files: Option<&attachments::Staged>,
+    via_channel: Option<&ValidId>,
 ) -> Result<Posted<'a>, WireError> {
     let _gate = d
         .router()
@@ -527,7 +603,16 @@ fn post<'a>(
             "{why}; send without --blocker to queue it"
         )));
     }
-    let message = d.store().append_images(draft, images).map_err(internal)?;
+    let message = d
+        .store()
+        .append_attachments(draft, images, files, via_channel.cloned())
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                invalid_params(error)
+            } else {
+                internal(error)
+            }
+        })?;
     let waiter = waiting.then(|| Waiter::new(d, &message.id));
     hand_on(d, &message).map_err(internal)?;
     Ok(Posted {
@@ -633,7 +718,7 @@ pub(super) fn end_peer_waits(
 
 /// Stores and hands on a message the daemon writes itself, under the same rules as any other.
 pub(super) fn tell(d: &Daemon, draft: Draft) -> Result<Message, WireError> {
-    post(d, draft, false, &[]).map(|posted| posted.message)
+    post(d, draft, false, &[], None, None).map(|posted| posted.message)
 }
 
 fn sender(d: &Daemon, caller: &Caller, as_: Option<&str>) -> Result<Address, WireError> {
@@ -660,7 +745,11 @@ fn recipient(
     params: &SendParams,
     caller: Option<&Caller>,
 ) -> Result<(Address, Option<Message>), WireError> {
-    sendable(&params.body)?;
+    if params.files.is_empty() || !params.body.trim().is_empty() {
+        sendable(&params.body)?;
+    } else if params.body.len() > MAX_BODY {
+        return Err(invalid_params("message too long"));
+    }
     let (to, earlier) = match (&params.to, &params.reply_to) {
         (Some(to), None) => (Address::parse_wire(to).map_err(invalid_params)?, None),
         (None, Some(id)) => {
@@ -679,6 +768,9 @@ fn recipient(
         }
     }
     authorize_pair(d, from, &to)?;
+    if !params.files.is_empty() && !matches!(to, Address::Agent(_)) {
+        return Err(refused("file attachments can only be sent to local agents"));
+    }
     match &to {
         Address::Group(_) => return Err(refused("groups are not built yet")),
         Address::Person(_) => (),
@@ -697,6 +789,14 @@ fn recipient(
             if !params.images.is_empty() && !d.config().paths.image_inbox(&record.id).is_dir() {
                 return Err(invalid_params(format!(
                     "{id} was started before images were supported; restart it to send it pictures"
+                )));
+            }
+            if !params.files.is_empty()
+                && !record.unboxed
+                && !d.config().paths.image_inbox(&record.id).is_dir()
+            {
+                return Err(refused(format!(
+                    "{id} has no attachment inbox; restart it to send it files"
                 )));
             }
         }
@@ -861,6 +961,7 @@ fn hold_reason(peer: &str, hold: PeerHold, owner: bool) -> String {
         PeerHold::AtPeer => format!("delivery to {peer} is held at the peer"),
         PeerHold::Unsupported => format!("{peer} runs an atm that does not take messages yet"),
         PeerHold::LocalFailure => format!("delivery to {peer} is held by a local error"),
+        PeerHold::Unknown => format!("delivery to {peer} is held for an unknown reason"),
     }
 }
 

@@ -627,7 +627,7 @@ fn refused_login() -> Value {
 }
 
 fn retry_login() -> Value {
-    json!({"error":{"code":"internal","message":"could not check the calling device's tailnet login"}})
+    json!({"error":{"code":"caller_check_failed","message":"could not check the calling device's tailnet login"}})
 }
 
 #[test]
@@ -860,7 +860,12 @@ fi
     );
     assert!(stored(&south).is_empty());
     assert!(!stored(&north).iter().any(|m| m.notice));
-    fs::write(ready, "").unwrap();
+    wait_state(&north, "south", "refused");
+    assert_eq!(
+        peer_rows(&north, 0),
+        ["south: refused (check tailnet login and peer log), 1 message waiting"]
+    );
+    fs::write(&ready, "").unwrap();
     assert!(ask(north_port, "south", "north", NORTH_SOUTH, LIST).unwrap()["result"].is_object());
     assert!(
         next_matching(&mut there, |m| m.body == "wait for lookup to recover")
@@ -869,6 +874,22 @@ fi
     );
     assert_eq!(stored(&south).len(), 1);
     assert!(!stored(&north).iter().any(|m| m.notice));
+
+    wait_peer(&north, "south", |peer| peer["queue"].is_null());
+    fs::remove_file(ready).unwrap();
+    let mut here = follow(&north);
+    ok_atm(&north, &["send", &to, "lookup failed before off"]);
+    wait_peer(&north, "south", |peer| {
+        peer["queue"]["held"]["kind"] == "at_peer"
+    });
+    ok_atm(&south, &["peer", "off", "north"]);
+    south_lists_north(&north);
+    let notice = next_matching(&mut here, |m| m.notice);
+    assert_eq!(
+        notice.body,
+        "south has switched this link off; not delivered"
+    );
+    assert_eq!(stored(&south).len(), 1);
 }
 
 #[test]
@@ -915,6 +936,19 @@ fn a_tailnet_refusal_ends_the_senders_wait_without_an_outbound_lookup() {
         .any(|m| m.notice && m.origin.is_none()));
     assert!(stored(&south).is_empty());
     assert!(!mark.exists());
+    let refused = wait_peer(&north, "south", |peer| {
+        peer["state"] == "refused" && peer["queue"].is_null()
+    });
+    let reason = "check tailnet login and peer log";
+    assert_eq!(refused["reason"], reason);
+    assert_eq!(peer_rows(&north, 0), [format!("south: refused ({reason})")]);
+    assert_eq!(
+        atm_list(&north, &["--json"])
+            .iter()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap())
+            .collect::<Vec<_>>(),
+        [json!({"peer": "south", "state": "refused", "since": refused["since"], "reason": reason})]
+    );
     south_daemon.wait_log("whois refusal", |log| {
         log.text.contains("login did not match")
     });
@@ -2739,13 +2773,14 @@ fn remote_blockers_and_fyis_wait_for_a_remote_turn_but_a_local_slip_keeps_its_fe
         remote.contains("remote fyi waits") && remote.contains("who is waiting for your answer"),
         "{remote}"
     );
-    for body in [
-        "say local slip into owner turn",
-        "say local slip into remote turn",
-    ] {
-        let slip = frame(body);
-        assert!(slip.contains("who cannot go on until you answer"), "{slip}");
-    }
+    let addition = frame("say local slip into owner turn");
+    assert!(
+        addition.contains("covers both")
+            && addition.contains("Neither case needs a separate reply"),
+        "{addition}"
+    );
+    let slip = frame("say local slip into remote turn");
+    assert!(slip.contains("who cannot go on until you answer"), "{slip}");
     assert!(
         frames
             .iter()
@@ -3199,7 +3234,12 @@ fn a_queued_message_reaches_a_dead_run_recovered_on_boot() {
     gate.entered();
     assert_eq!(peer_list(&south)["door"]["listening"], false);
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, south_port)).is_err());
+    let unrelated_stop = south.call("stop", json!({"id": "other"}));
     gate.release();
+    assert!(
+        matches!(&unrelated_stop, Err(client::CallError::Daemon(error)) if error.code == "not_found"),
+        "unrelated stop during recovery: {unrelated_stop:?}"
+    );
     south_daemon.listening();
     south_lists_north(&north);
     next_final(&mut history, "after boot");
@@ -4121,7 +4161,7 @@ fn a_peer_that_did_not_answer_is_not_asked_again_for_the_interval() {
     assert_eq!(peer_state(&pair.north, "south"), down);
     ok_atm(&pair.north, &["peer", "off", "south"]);
     ok_atm(&pair.north, &["peer", "on", "south"]);
-    assert_eq!(peer_rows(&pair.north, 0), ["south: not asked yet"]);
+    assert_eq!(peer_rows(&pair.north, 0), ["south: no answer yet"]);
 }
 
 #[test]
@@ -4199,7 +4239,7 @@ fn atm_list_does_not_wait_for_a_silent_peer() {
     for _ in 0..3 {
         let rows = ok_atm(&sb, &["list"]);
         assert!(
-            rows.lines().any(|row| row == "south: not asked yet"),
+            rows.lines().any(|row| row == "south: no answer yet"),
             "{rows}"
         );
     }
@@ -4816,6 +4856,39 @@ fn an_internal_error_holds_the_whole_peer_queue_and_is_shown_in_status() {
         .get("peer_holds")
         .is_some()
     {}
+}
+
+#[test]
+fn a_caller_check_failure_does_not_clear_uncertainty_from_an_unknown_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let deliveries = AtomicUsize::new(0);
+    let port = answering_with(NORTH_SOUTH, move |request| {
+        if request["method"] == "list" {
+            return json!({"result": {"agents": []}});
+        }
+        assert_eq!(request["method"], "deliver");
+        let (code, message) = match deliveries.fetch_add(1, Ordering::Relaxed) {
+            // Simulate a wire code from a newer receiver that this sender does not know.
+            0 => ("unknown_future_error", "first attempt failed"),
+            1 => ("caller_check_failed", "caller check failed"),
+            _ => ("off", "link off"),
+        };
+        json!({"error": {"code": code, "message": message}})
+    });
+    let sb = north_of(port);
+    let daemon = start(&sb, &[]);
+    let mut history = follow(&sb);
+    ok_atm(&sb, &["send", "reviewer@south", "possibly stored"]);
+    wait_held(&daemon, &sb, "south", "at_peer");
+    south_lists_north(&sb);
+    daemon.line("atmd: peer 'south' gave a delivery error: caller check failed");
+    south_lists_north(&sb);
+    let notice = next_matching(&mut history, |m| m.notice);
+    assert_eq!(
+        notice.body,
+        "south has switched this link off; delivery is uncertain"
+    );
 }
 
 #[test]

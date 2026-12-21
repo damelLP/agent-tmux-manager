@@ -1,5 +1,8 @@
 //! Two real SDK media endpoints over a synthetic in-process relay. No WhatsApp account or sockets.
 
+mod interrupt;
+mod scripted;
+
 use super::{
     CALL_AUDIO, CAPTURE_FRAMES, Capture, MIC_FRAMES, PLAYOUT_SAMPLES, beep_frame, capture, feed_mic,
 };
@@ -21,9 +24,10 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-use super::{MIC_FRAME, Replies, relay_utterance, speak, tone_frame, turns};
+use super::{MIC_FRAME, Replies, relay_utterance, speak, timing, tone_frame, turns};
 use crate::{
     PROCESS_TEST_LOCK,
+    atm::MessageId,
     config::{Config, Route},
     voice::{TranscribeConfig, transcribe_call},
 };
@@ -619,6 +623,8 @@ async fn caller_utterance_to_agent_reply_and_spoken_audio_through_the_sdk() {
         let replies = Replies::default();
         let (active, rx) = replies.open(route.clone());
         let (agent, mut agent_rx) = mpsc::unbounded_channel();
+        let id = MessageId::parse("m1").unwrap();
+        let (samples, mut sample_rx) = mpsc::unbounded_channel();
         let media = tokio::spawn(turns::run(
             bridge.mic.clone(),
             bridge.speaker.clone(),
@@ -632,7 +638,7 @@ async fn caller_utterance_to_agent_reply_and_spoken_audio_through_the_sdk() {
                 async move {
                     relay_utterance(transcript, async |text| {
                         agent.send(text).unwrap();
-                        Ok(())
+                        Ok(id)
                     })
                     .await
                 }
@@ -640,6 +646,10 @@ async fn caller_utterance_to_agent_reply_and_spoken_audio_through_the_sdk() {
             move |text: String| {
                 let speech = speech.clone();
                 async move { speech.synthesize(&text).await }
+            },
+            timing::Reporter {
+                samples: Some(samples),
+                ..timing::Reporter::default()
             },
         ));
         let caller = async {
@@ -659,8 +669,18 @@ async fn caller_utterance_to_agent_reply_and_spoken_audio_through_the_sdk() {
                 agent_rx.recv().await.as_deref(),
                 Some("[call] synthetic words")
             );
-            assert!(replies.try_speak(&route, "reply from agent").await);
-            assert!(!replies.try_speak(&route, "next reply").await);
+            assert!(replies.try_speak(&route, "reply from agent", [id]).await);
+            assert!(!replies.try_speak(&route, "next reply", []).await);
+            let sample = sample_rx.try_recv().unwrap();
+            let speech = sample.reply.unwrap();
+            assert!(sample.detected > sample.speech_end);
+            let requested = sample.requested.unwrap();
+            assert!(requested < sample.detected, "Whisper should start on the preview");
+            assert!(requested <= sample.transcript.unwrap());
+            assert!(speech.received >= sample.detected.max(sample.transcript.unwrap()));
+            assert!(speech.received <= speech.ready.unwrap());
+            assert!(speech.ready.unwrap() <= speech.played.unwrap());
+            assert!(sample_rx.try_recv().is_err());
         };
         let detect = async {
             let start = Instant::now();

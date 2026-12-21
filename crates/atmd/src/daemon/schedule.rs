@@ -23,8 +23,8 @@ use atm_core::render::{self, FiringNow};
 use atm_core::schedule::{moment, parse_at, parse_span, span_words, Cron, When};
 use atm_protocol::{
     code, Occurrence, Paused, Resumed, ScheduleAddParams, ScheduleList, ScheduleListParams,
-    ScheduleRmParams, ScheduleTargetParams, ScheduleView, StartParams, Status, StopSchedules, Try,
-    WhenText, WireError,
+    ScheduleRmParams, ScheduleTargetParams, ScheduleView, Status, StopSchedules, Try, WhenText,
+    WireError,
 };
 use jiff::tz::TimeZone;
 use std::collections::{HashMap, HashSet};
@@ -183,7 +183,7 @@ impl Scheduler {
         let state = self.lock();
         let live = state.diary.schedules.iter();
         live.filter(|s| s.seat == seat && s.live())
-            .map(|s| s.view(&zone(&s.tz), now))
+            .map(|s| s.view(&zone(&s.tz), now, false))
             .collect()
     }
 
@@ -571,7 +571,7 @@ impl Scheduler {
                 d.schedules().lock().starting.remove(&seat);
                 if let Err(why) = started {
                     eprintln!("atmd: starting {seat} for a schedule: {why}");
-                    d.schedules().cannot_take(&seat, &why);
+                    d.schedules().cannot_take(&seat, &why, true);
                 }
             }
         });
@@ -590,14 +590,19 @@ impl Scheduler {
         let handled = d.router().agent(seat).is_some_and(|handle| !handle.gone());
         if !handled && matches!(d.registry().get(seat), Ok(Some(_))) {
             let why = format!("{seat} is running but cannot be given messages");
-            self.cannot_take(seat, &why);
+            self.cannot_take(seat, &why, false);
         }
     }
 
     /// Nothing can give `seat` its firings, or read their ends: a failed try for each stored one, whatever its
     /// stage (a delivery that stopped after the turn began leaves it with nobody to see it end). Notices are
     /// owed, and stored by the next look.
-    fn cannot_take(&self, seat: &str, why: &str) {
+    fn cannot_take(&self, seat: &str, why: &str, start_failed: bool) {
+        // The seat can read its notices in history even when they're addressed to a person.
+        let safe = start_failed.then(|| {
+            format!("{seat} could not be started; the owner can see why in atm schedule list")
+        });
+        let reason = safe.as_deref().unwrap_or(why);
         let now = now_ms();
         let mut state = self.lock();
         let gap = millis(self.gap);
@@ -606,11 +611,12 @@ impl Scheduler {
             let Some(attempt) = s.open().and_then(|o| o.status.with_seat()).cloned() else {
                 continue;
             };
-            if s.failed_try(why, now, gap) {
+            if s.failed_try(reason, now, gap) {
+                s.start_failure = start_failed.then(|| why.to_owned());
                 notices.push(FiringNotice {
                     to: s.for_.clone(),
                     reply_to: Some(attempt.message),
-                    body: render::failed(&s.id.to_string(), seat, why, &s.text),
+                    body: render::failed(&s.id.to_string(), seat, reason, &s.text),
                 });
             }
         }
@@ -655,18 +661,20 @@ impl Scheduler {
             (None, Caller::Person(_)) => from.clone(),
             (None, Caller::Agent(..)) => {
                 return Err(invalid_params(
-                    "say who the schedule is for, with --for: the person or agent who asked, as named on the \
+                    "say who the schedule is for, with --for: your own seat or whoever asked, as named on the \
                      line that began their message (@NAME for a person)",
                 ))
             }
         };
-        // A known person's name needs its @. Any other bare name may be an agent.
+        let for_own_seat = matches!(&for_, Address::Agent(name) if name == &seat);
+        let self_schedule = for_own_seat && matches!(caller, Caller::Agent(..));
+        // A known person's name needs its @ unless the caller explicitly names its own seat.
         if let Address::Agent(name) = &for_ {
             let known = crate::procid::own_login().as_ref() == Some(name)
                 || matches!(caller, Caller::Person(me) if me.as_str() == name)
                 || d.people().is_listed(name)
                 || d.seen().knows(name);
-            if known {
+            if known && !self_schedule {
                 return Err(refused(format!(
                     "did you mean @{name}? A bare name is an agent"
                 )));
@@ -684,10 +692,13 @@ impl Scheduler {
                 return Err(refused("a schedule is for a person or an agent here"))
             }
         };
-        if for_ == Address::Agent(seat.clone()) {
+        if for_own_seat && !self_schedule {
             return Err(refused(format!(
-                "a schedule cannot send to its own seat {seat}: name who it is for"
+                "only {seat} can set a schedule for its own seat: name who it is for"
             )));
+        }
+        if self_schedule && p.say {
+            return Err(refused("--say cannot send to your own seat"));
         }
         // Under the seat's claim from here until the schedule is in the diary, as `seat rm` counts schedules under
         // it: a seat cannot be removed between the check that it exists and the schedule's adding.
@@ -800,6 +811,7 @@ impl Scheduler {
             next: Some(next),
             occurrence: None,
             check_result: None,
+            start_failure: None,
         };
         let view = {
             let mut state = self.lock();
@@ -815,7 +827,7 @@ impl Scheduler {
                 return Err(internal(format!("cannot save the schedule: {error}")));
             }
             let added = state.diary.get(id).ok_or_else(|| internal("lost"))?;
-            added.view(&tz, now)
+            added.view(&tz, now, matches!(caller, Caller::Person(_)))
         };
         drop(claim);
         // A confirmation when a seat sets one for a person, unless during a firing's turn (goal 5's receipt).
@@ -852,8 +864,11 @@ impl Scheduler {
             p.seat.as_ref().is_none_or(|seat| &s.seat == seat)
                 && own.is_none_or(|own| s.seat == own.as_str())
         });
+        let for_person = matches!(caller, Caller::Person(_));
         Ok(ScheduleList {
-            schedules: shown.map(|s| s.view(&zone(&s.tz), now)).collect(),
+            schedules: shown
+                .map(|s| s.view(&zone(&s.tz), now, for_person))
+                .collect(),
         })
     }
 
@@ -871,7 +886,11 @@ impl Scheduler {
             let removed = diary
                 .remove(id)
                 .ok_or_else(|| not_found(format!("no schedule '{id}'")))?;
-            Ok(removed.view(&zone(&removed.tz), now_ms()))
+            Ok(removed.view(
+                &zone(&removed.tz),
+                now_ms(),
+                matches!(caller, Caller::Person(_)),
+            ))
         })
     }
 
@@ -1007,32 +1026,16 @@ impl Scheduler {
 /// nothing granted that a person starting it would not grant. Already running, or being started or stopped by
 /// someone else: not a failure; the next look hands the firing on.
 fn start_seat(d: &Arc<Daemon>, seat: &str) -> Result<(), String> {
+    let name = seat
+        .parse()
+        .map_err(|_| format!("invalid seat name {seat}"))?;
     let config = SeatStore::new(d.config().paths.clone())
-        .load_config(
-            &seat
-                .parse()
-                .map_err(|_| format!("invalid seat name {seat}"))?,
-        )
+        .load_config(&name)
         .map_err(|error| format!("{seat}'s seat.toml cannot be read: {error}"))?;
     if config.dir.is_none() {
         return Err(format!("{seat}'s seat.toml names no working folder"));
     }
-    let params = StartParams {
-        id: None,
-        harness: None,
-        model: None,
-        effort: None,
-        // The seat's own `dir` replaces it.
-        dir: d.config().host_home.clone(),
-        wrapper: Vec::new(),
-        args: Vec::new(),
-        manage: false,
-        sandbox: Default::default(),
-        seat: Some(seat.to_owned()),
-        dir_explicit: false,
-        auth_explicit: false,
-        manage_explicit: None,
-    };
+    let params = start::saved_start(&name, d.config().host_home.clone());
     // Asked again once the seat is claimed: a stop, a pause or a remove that came after the look that asked for
     // this start has ended the firing, and the seat stays stopped.
     let still = || {
@@ -1339,6 +1342,7 @@ mod tests {
                     say: false,
                     check: None,
                     check_result: None,
+                    start_failure: None,
                     paused: false,
                     next: None,
                     occurrence: Some(Occurrence {
@@ -1357,6 +1361,7 @@ mod tests {
                 .unwrap();
         }
         let message = Message {
+            via_channel: None,
             origin: None,
             id: "m9".parse().unwrap(),
             from: Address::Person("ada".into()),
@@ -1371,6 +1376,7 @@ mod tests {
             edits: None,
             withdrawn: false,
             images: Vec::new(),
+            files: Vec::new(),
             firing: Some(Firing {
                 schedule: "s1".parse().unwrap(),
                 for_: Address::Person("ada".into()),

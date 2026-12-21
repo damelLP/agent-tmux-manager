@@ -10,6 +10,10 @@ use std::{
     path::Path,
 };
 
+// Two capped 32 KiB brief sections and a 16 KiB fallback soul leave room for the greeting,
+// JSON framing, and an ordinary first message without reserving pipe-max-size for every seat.
+pub(super) const DEFAULT_CAPACITY: usize = 128 * 1024;
+
 /// The queue alone appears in delivery.json. The FIFO is opened for this run after restore.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -19,6 +23,12 @@ pub(super) struct PipeWriter {
     pub(super) fd: Option<File>,
     #[serde(skip)]
     pub(super) capacity: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) size: Option<fn(&File) -> io::Result<usize>>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) resize: Option<fn(&File, usize) -> io::Result<()>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +71,10 @@ impl Pending {
             ..Self::new(marker, line)
         }
     }
+
+    fn unsent_message(&self) -> bool {
+        self.written == 0 && !self.uncertain && !self.control && !self.line.starts_with('\n')
+    }
 }
 
 pub(super) enum WriteResult {
@@ -89,21 +103,95 @@ impl PipeWriter {
             }
             Err(error) => return Err(error),
         };
+        self.capacity = 0;
         if let Some(pipe) = &self.fd {
-            // A line that fits is written whole or not at all, so the bigger the better.
-            if let Some(max) = fs::read_to_string("/proc/sys/fs/pipe-max-size")
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-            {
-                let _ = launcher::set_pipe_size(pipe, max);
-            }
-            self.capacity = launcher::pipe_size(pipe)?;
+            let target = pipe_max_size()
+                .unwrap_or(DEFAULT_CAPACITY)
+                .min(DEFAULT_CAPACITY);
+            let current = self.get_size(pipe)?;
+            // Shrink a FIFO left by the last daemon if the occupied pages fit. If the kernel
+            // denies a resize (e.g. EBUSY on shrink or EPERM on growth), use the actual capacity.
+            self.capacity = if current != target && self.set_size(pipe, target).is_ok() {
+                self.get_size(pipe)?
+            } else {
+                current
+            };
         }
         Ok(())
     }
 
-    pub(super) fn too_long(&self, len: usize) -> bool {
-        self.fd.is_some() && len > self.capacity
+    fn get_size(&self, pipe: &File) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(size) = self.size {
+            return size(pipe);
+        }
+        launcher::pipe_size(pipe)
+    }
+
+    fn set_size(&self, pipe: &File, size: usize) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(resize) = self.resize {
+            return resize(pipe, size);
+        }
+        launcher::set_pipe_size(pipe, size)
+    }
+
+    /// Ensure a whole frame fits in an empty FIFO. No open FIFO is not a resize refusal.
+    pub(super) fn fit_line(&mut self, len: usize) -> Result<(), String> {
+        let Some(pipe) = self.fd.as_ref().filter(|_| len > self.capacity) else {
+            return Ok(());
+        };
+        let max =
+            pipe_max_size().map_err(|error| format!("cannot read fs.pipe-max-size: {error}"))?;
+        if len > max {
+            return Err(format!(
+                "line is {len} bytes, over fs.pipe-max-size ({max} bytes); shorten the message"
+            ));
+        }
+        let page = launcher::page_size();
+        let target = len
+            .div_ceil(page)
+            .checked_next_power_of_two()
+            .and_then(|pages| pages.checked_mul(page))
+            .unwrap_or(max)
+            .min(max);
+        self.set_size(pipe, target).map_err(|error| match error.raw_os_error() {
+            Some(libc::EPERM) => format!(
+                "cannot grow the input pipe from {} to {target} bytes: the per-user pipe budget is full; run fewer seats or raise fs.pipe-user-pages-soft",
+                self.capacity
+            ),
+            _ => format!("cannot grow the input pipe to {target} bytes: {error}"),
+        })?;
+        self.capacity = self.get_size(pipe).map_err(|error| {
+            format!("cannot read input pipe capacity after growing it: {error}")
+        })?;
+        if len > self.capacity {
+            return Err(format!(
+                "input pipe only holds {} bytes after growth; the line needs {len}",
+                self.capacity
+            ));
+        }
+        Ok(())
+    }
+
+    /// Grow before the first byte. Replay dialects may still stream if the kernel won't grow
+    /// the pipe; whole-frame dialects must refuse the message instead.
+    pub(super) fn fit_front(&mut self, dialect: &mut dyn Dialect) -> Option<(String, String)> {
+        let len = self
+            .pending
+            .front()
+            .filter(|p| p.unsent_message())?
+            .line
+            .len();
+        let why = self.fit_line(len).err()?;
+        if dialect.write_policy() == WritePolicy::Replay {
+            return None;
+        }
+        let marker = self.pending.pop_front()?.marker;
+        if let AckMode::Queue(queue) = dialect.ack_mode() {
+            queue.dropped(&marker);
+        }
+        Some((marker, why))
     }
 
     pub(super) fn contains(&self, marker: &str) -> bool {
@@ -141,7 +229,7 @@ impl PipeWriter {
     pub(super) fn unsent_front(&self) -> Option<&str> {
         self.pending
             .front()
-            .filter(|p| p.written == 0 && !p.uncertain && !p.control && !p.line.starts_with('\n'))
+            .filter(|p| p.unsent_message())
             .map(|p| p.marker.as_str())
     }
 
@@ -152,13 +240,9 @@ impl PipeWriter {
     /// None of the message could have reached the harness. A replay frame beginning with a
     /// newline still has to end the partial write already in the pipe.
     pub(super) fn is_unsent(&self, marker: &str) -> bool {
-        self.pending.iter().any(|p| {
-            p.marker == marker
-                && !p.control
-                && p.written == 0
-                && !p.uncertain
-                && !p.line.starts_with('\n')
-        })
+        self.pending
+            .iter()
+            .any(|p| p.marker == marker && p.unsent_message())
     }
 
     /// Rewind an unsent message and the unwritten messages after it, so already-formatted later
@@ -225,9 +309,10 @@ impl PipeWriter {
             }
             front.uncertain = false;
             let len = front.line.len();
-            let known_whole = front.write_window.take().is_some_and(|at| {
-                len <= libc::PIPE_BUF || at.observed_empty && fits(len, at.capacity)
-            });
+            let known_whole = front
+                .write_window
+                .take()
+                .is_some_and(|at| len <= libc::PIPE_BUF || at.observed_empty && len <= at.capacity);
             if front.written == 0 && known_whole {
                 // No partial write from lack of room: replay it as it is (rule 13's rare duplicate).
                 eprintln!(
@@ -264,17 +349,27 @@ impl PipeWriter {
         if !replay && front.uncertain {
             return Ok(None);
         }
+        let len = front.line.len();
         let mut observed_empty = false;
-        if front.written == 0 && (!replay || fits(front.line.len(), self.capacity)) {
-            let unread = launcher::pipe_unread(pipe)?;
-            observed_empty = unread == 0;
-            if !(fits(front.line.len(), self.capacity.saturating_sub(unread))
-                || !replay && observed_empty)
-            {
-                return Ok(None);
+        if front.written == 0 {
+            if !replay {
+                // Long nonblocking writes are only guaranteed to fit in an empty pipe. For
+                // shorter writes the kernel guarantees either all bytes or EAGAIN.
+                if len > self.capacity || len > libc::PIPE_BUF && launcher::pipe_unread(pipe)? != 0
+                {
+                    return Ok(None);
+                }
+            } else if len <= self.capacity && (len > libc::PIPE_BUF || fits(len, self.capacity)) {
+                let unread = launcher::pipe_unread(pipe)?;
+                observed_empty = unread == 0;
+                // Even a line that uses the whole capacity fits in an empty pipe. The
+                // cushion is needed only against the room estimate for a part-full pipe.
+                if !observed_empty && !fits(len, self.capacity.saturating_sub(unread)) {
+                    return Ok(None);
+                }
             }
         }
-        let checkpoint = !replay || front.control || front.line.len() > libc::PIPE_BUF;
+        let checkpoint = !replay || front.control || len > libc::PIPE_BUF;
         front.uncertain = checkpoint;
         // atmd is the only writer: after an empty observation, the reader cannot use up space.
         // For a part-full pipe, bytes unread do not prove how many page slots are free.
@@ -319,6 +414,13 @@ impl PipeWriter {
         }
     }
 }
+fn pipe_max_size() -> io::Result<usize> {
+    fs::read_to_string("/proc/sys/fs/pipe-max-size")?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)
+}
+
 /// Leave a cushion for partially used page slots. This is a room estimate, not an atomic-write guarantee.
 fn fits(len: usize, room: usize) -> bool {
     len.saturating_add(2 * launcher::page_size()) <= room
@@ -346,6 +448,7 @@ mod tests {
             // Simulate the reported capacity for preparation only; these tests don't write the line.
             capacity: line.len() + 2 * launcher::page_size() + spare,
             pending: [Pending::new("marker".into(), line)].into(),
+            ..Default::default()
         };
         (reader, pipe)
     }
@@ -372,6 +475,14 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_over_pipe_max_size_is_refused_without_a_resize_request() {
+        let (_reader, mut pipe) = pipe_with_line(false, 0);
+        pipe.resize = Some(|_, _| panic!("must not request a resize past the kernel limit"));
+        let why = pipe.fit_line(usize::MAX).unwrap_err();
+        assert!(why.contains("over fs.pipe-max-size"));
+    }
+
+    #[test]
     fn preparation_waits_for_a_fitting_frame_when_unread_data_leaves_too_little_room() {
         let (mut reader, mut pipe) = pipe_with_line(true, 0);
         assert!(pipe.prepare_write(WritePolicy::Replay).unwrap().is_none());
@@ -385,6 +496,18 @@ mod tests {
             repair_line(&prepared_checkpoint(false), launcher::page_size()),
             long_line()
         );
+    }
+
+    #[test]
+    fn a_frame_that_uses_the_entire_capacity_waits_for_empty_and_replays_whole() {
+        let (mut reader, mut pipe) = pipe_with_line(true, 0);
+        let line = long_line();
+        pipe.capacity = line.len();
+        assert!(pipe.prepare_write(WritePolicy::Replay).unwrap().is_none());
+        reader.read_exact(&mut [0]).unwrap();
+        assert!(pipe.prepare_write(WritePolicy::Replay).unwrap().is_some());
+        let saved = serde_json::to_vec(&pipe).unwrap();
+        assert_eq!(repair_line(&saved, launcher::page_size()), line);
     }
 
     #[test]

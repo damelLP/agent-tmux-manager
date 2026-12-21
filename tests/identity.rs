@@ -780,8 +780,7 @@ atm start --seat w
 if atm seat new rejected-mcp --mcp m2 > refusal 2>&1; then exit 1; fi
 grep -F "MCP 'm2' is not granted to caller" refusal
 if atm seat new rejected-rw -f too-wide.toml > refusal 2>&1; then exit 1; fi
-grep -F 'privilege escalation refused' refusal
-grep -F 'outside' refusal
+grep -Fx "atm: the seat's sandbox settings are not allowed for this caller" refusal
 "#,
     );
     let worker = d.record("w");

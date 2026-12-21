@@ -16,7 +16,10 @@ mod paths;
 pub use bwrap::BOX_IMAGES;
 pub use grants::check_login_grants;
 pub use harness::default_auth_dir;
-pub use paths::{check_choices_login_dir, check_grant_dir, check_login_dir, ChoicesLoginRoot};
+pub use paths::{
+    check_choices_login_dir, check_grant_dir, check_grant_location, check_login_dir,
+    ChoicesLoginRoot,
+};
 
 /// Resolve the whole authorization list without preparing or mounting unused accounts.
 pub fn login_list(
@@ -103,13 +106,16 @@ pub struct SandboxSpec {
     pub seat: Option<SeatMounts>,
 }
 
-/// A seat's plain-command box. Only the seat's own notes and skills are mounted from state.
+/// A seat's plain-command box. Only the daemon's run directory and the seat's notes and skills
+/// are mounted from state.
 pub struct CheckSpec {
     /// The daemon's bubblewrap binary.
     pub bwrap_program: PathBuf,
     /// Canonical host `$HOME`.
     pub host_home: PathBuf,
     pub paths: Paths,
+    /// Full path to this daemon's `atm` binary.
+    pub atm_bin: PathBuf,
     pub seat: SeatName,
     pub dir: PathBuf,
     pub config: SandboxConfig,
@@ -118,6 +124,39 @@ pub struct CheckSpec {
     pub known_logins: Vec<PathBuf>,
     /// A single command string passed verbatim to `/bin/sh -c`.
     pub command: String,
+}
+
+/// A channel has no harness or login mounts. Only its own folder is written on the host.
+pub struct ChannelSpec<'a> {
+    pub bwrap_program: &'a Path,
+    pub host_home: &'a Path,
+    pub paths: &'a Paths,
+    pub atm_bin: &'a Path,
+    pub folder: &'a Path,
+    pub command: &'a Path,
+    pub args: &'a [String],
+}
+
+pub struct PreparedChannel {
+    pub argv: Vec<String>,
+    /// Passed only to bwrap, as with [`PreparedSandbox::fds`].
+    pub fds: Vec<OwnedFd>,
+    /// The same directory mounted writable in the box, for daemon-side attachment opens.
+    pub folder: std::fs::File,
+}
+
+/// Checks the channel folder's configured location without requiring it to exist. Launch setup
+/// separately verifies it is a real directory at that exact path and pins it for the box.
+pub fn check_channel_folder_location(
+    folder: &Path,
+    home: &Path,
+    paths: &Paths,
+) -> Result<(), SandboxError> {
+    bwrap::check_channel_folder_location(folder, home, paths)
+}
+
+pub fn prepare_channel(spec: &ChannelSpec<'_>) -> Result<PreparedChannel, SandboxError> {
+    bwrap::prepare_channel(spec)
 }
 
 pub struct PreparedSandbox {
@@ -172,7 +211,14 @@ pub enum SandboxError {
     #[error("reserved environment variable '{0}' cannot be set in [sandbox].env")]
     ReservedEnv(String),
     #[error("privilege escalation refused: {0}")]
-    Escalation(String),
+    Escalation(&'static str),
+    #[error("privilege escalation refused: readable path {} is outside caller's grants", .0.display())]
+    ReadGrantEscalation(PathBuf),
+    #[error("privilege escalation refused: writable path {} is outside caller's writable grants", .0.display())]
+    WriteGrantEscalation(PathBuf),
+    /// A manager's preview must not display login paths; the original failure is for the daemon log.
+    #[error("privilege escalation refused: seat login grants could not be verified")]
+    SeatLoginPreview(#[source] Box<Self>),
     #[error("sandbox setup failed for {path}: {why}")]
     Io {
         path: PathBuf,
@@ -228,7 +274,10 @@ impl From<SandboxError> for CheckSetupError {
             }
             SandboxError::BadGitIdentity(_) => "the seat's Git identity is invalid",
             SandboxError::ReservedEnv(_) => "the seat's environment has a reserved or invalid key",
-            SandboxError::Escalation(_) => "the check box would exceed the seat's grants",
+            SandboxError::Escalation(_)
+            | SandboxError::ReadGrantEscalation(_)
+            | SandboxError::WriteGrantEscalation(_)
+            | SandboxError::SeatLoginPreview(_) => "the check box would exceed the seat's grants",
             SandboxError::Io { .. } => "could not prepare the check box's mounts or scratch folder",
         };
         let cause = match err {
@@ -254,8 +303,23 @@ impl From<SandboxError> for CheckSetupError {
 pub fn resolve(spec: &SandboxSpec) -> Result<Resolved<'_>, SandboxError> {
     Ok(Resolved {
         spec,
-        checked: bwrap::resolve(&bwrap::BoxSpec::from(spec))?,
+        checked: bwrap::resolve(&bwrap::BoxSpec::from(spec), |err| err)?,
     })
+}
+
+/// Checks a saved start without creating mounts or placeholders. The daemon-generated settings
+/// may live in private scratch outside state; nothing returned here can be used to launch a box.
+pub fn preflight_seat(spec: &SandboxSpec, preview_runtime: &Path) -> Result<(), SandboxError> {
+    bwrap::preflight(spec, preview_runtime)
+}
+
+/// Projects grants for a seat manager without exposing paths from login validation failures.
+/// The original login error is available to the daemon for logging only.
+pub fn preview_seat_grants(spec: &SandboxSpec) -> Result<EffectiveGrants, SandboxError> {
+    bwrap::resolve(&bwrap::BoxSpec::from(spec), |err| {
+        SandboxError::SeatLoginPreview(Box::new(err))
+    })
+    .map(|checked| checked.grants)
 }
 
 /// [`resolve`], then [`Resolved::prepare`]: for a start no manager bounds.
@@ -267,7 +331,7 @@ pub fn prepare(spec: &SandboxSpec) -> Result<PreparedSandbox, SandboxError> {
 /// and stdout/stderr piped; mount descriptor inheritance is the same as for [`prepare`].
 pub fn prepare_check(spec: &CheckSpec) -> Result<PreparedSandbox, CheckSetupError> {
     let spec = bwrap::BoxSpec::from(spec);
-    bwrap::prepare(&spec, bwrap::resolve(&spec)?).map_err(Into::into)
+    bwrap::prepare(&spec, bwrap::resolve(&spec, |err| err)?).map_err(Into::into)
 }
 
 /// Refuses a child start that would get more than its managing parent already has.

@@ -14,6 +14,21 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+const CLAUDE_MODELS: &[(&str, &str)] = &[
+    ("claude-opus-5-5", "Opus"),
+    ("claude-fable-5-2", "Fable"),
+    ("claude-spark-5-1", "Spark"),
+];
+
+/// Simulate the model commands the demo's Claude picker offers, not arbitrary chat text.
+pub(super) fn claude_model_pick(body: &str) -> Option<&str> {
+    let model = body.trim().strip_prefix("/model ")?.trim();
+    CLAUDE_MODELS
+        .iter()
+        .any(|(name, _)| *name == model)
+        .then_some(model)
+}
+
 pub struct Seats {
     paths: Paths,
     names: Vec<SeatName>,
@@ -348,11 +363,7 @@ fn demo_choices(cfg: &SeatConfig, live: Vec<ChoiceKind>) -> SeatChoicesResult {
     }
 
     let harness_models: &[(&str, &str)] = match harness {
-        "claude" => &[
-            ("claude-opus-5-5", "Opus"),
-            ("claude-fable-5-2", "Fable"),
-            ("claude-spark-5-1", "Spark"),
-        ],
+        "claude" => CLAUDE_MODELS,
         "pi" => &[
             ("openai-codex/gpt-5.6-luna", "Luna"),
             ("anthropic/claude-opus-5-5", "Opus"),
